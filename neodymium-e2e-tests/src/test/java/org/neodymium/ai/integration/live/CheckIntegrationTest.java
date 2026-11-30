@@ -28,6 +28,7 @@ import static com.codeborne.selenide.Condition.selected;
 import static com.codeborne.selenide.Selenide.$;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.neodymium.ai.config.ExecutionMode;
@@ -39,6 +40,7 @@ import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
+import org.neodymium.util.Neodymium;
 
 /**
  * Live integration test for the CHECK action plugin verifying checkbox and radio button
@@ -65,6 +67,16 @@ public class CheckIntegrationTest extends BaseAiTest
     {
         final String pageUrl = String.format("http://localhost:%d/CheckActionTest/testCheckHappyPath.html", server.getPort());
         session.data().putDynamic("check.test.url", pageUrl, false);
+        Neodymium.getData().put("neodymium.ai.visualRca.enabled", "false");
+    }
+
+    /**
+     * Cleans up thread-local Visual RCA override after each test execution.
+     */
+    @AfterEach
+    public void tearDownProperties()
+    {
+        Neodymium.getData().remove("neodymium.ai.visualRca.enabled");
     }
 
     /**

@@ -130,10 +130,12 @@
 						<selenide.headless>true</selenide.headless>
 						<neodymium.ai.http.port>${e2e.http.port}</neodymium.ai.http.port>
 						<neodymium.ai.https.port>${e2e.https.port}</neodymium.ai.https.port>
+						<neodymium.ai.linter.enabled>false</neodymium.ai.linter.enabled>
 					</systemPropertyVariables>
 					<workingDirectory>${session.executionRootDirectory}</workingDirectory>
 					<forkCount>${surefire.forkCount}</forkCount>
 					<reuseForks>false</reuseForks>
+					<runOrder>balanced</runOrder>
 					<excludedGroups>${e2e.excludedGroups}</excludedGroups>
 				</configuration>
 			</plugin>

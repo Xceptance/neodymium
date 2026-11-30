@@ -43,6 +43,7 @@ import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
+import org.neodymium.util.Neodymium;
 
 /**
  * Live integration test for the HOVER action plugin verifying CSS :hover reveals,
@@ -71,14 +72,16 @@ public class HoverIntegrationTest extends BaseAiTest
     {
         final String pageUrl = String.format("http://localhost:%d/HoverActionTest/testHoverDropdown.html", server.getPort());
         session.data().putDynamic("hover.test.url", pageUrl, false);
+        Neodymium.getData().put("neodymium.ai.visualRca.enabled", "false");
     }
 
     /**
-     * Resets mouse position after each test to prevent lingering hover states.
+     * Resets mouse position and cleans up Visual RCA override after each test execution.
      */
     @AfterEach
     public void resetHoverState()
     {
+        Neodymium.getData().remove("neodymium.ai.visualRca.enabled");
         if (WebDriverRunner.hasWebDriverStarted())
         {
             $("body").hover();

@@ -27,6 +27,8 @@ import static com.codeborne.selenide.Condition.exactText;
 import static com.codeborne.selenide.Selenide.$;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.junit.AiLinter;
@@ -37,6 +39,7 @@ import org.neodymium.ai.pipeline.ExpectedBugNotReproducedException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
+import org.neodymium.util.Neodymium;
 
 /**
  * Live integration test verifying that the (bug) tag
@@ -53,6 +56,24 @@ import org.neodymium.common.browser.Browser;
 @AiLinter(false)
 public class BugIntegrationTest extends BaseAiTest
 {
+    /**
+     * Disables Visual RCA for expected-bug failure scenarios before each test execution.
+     */
+    @BeforeEach
+    public void setupProperties()
+    {
+        Neodymium.getData().put("neodymium.ai.visualRca.enabled", "false");
+    }
+
+    /**
+     * Cleans up thread-local Visual RCA override after each test execution.
+     */
+    @AfterEach
+    public void tearDownProperties()
+    {
+        Neodymium.getData().remove("neodymium.ai.visualRca.enabled");
+    }
+
     /**
      * Executes Bug integration test in live, strict replay, and healing replay modes.
      * Verifies that a failing step tagged with (bug) halts execution gracefully without failing the test.

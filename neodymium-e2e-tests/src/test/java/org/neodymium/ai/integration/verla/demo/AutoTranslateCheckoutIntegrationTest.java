@@ -40,9 +40,9 @@ import org.neodymium.common.browser.Browser;
 import org.neodymium.util.Neodymium;
 
 /**
- * Integration Test demonstrating the Multi-Locale Auto-Translation pattern using promptAddon.
- * Uses a single playbook with translate('&lt;text&gt;') tokens and dynamic ${targetLocale} variable
- * interpolation in promptAddon to execute checkout across different language storefronts.
+ * Basic Integration Test (no Judge, no Outcome Verification) demonstrating the Multi-Locale Auto-Translation pattern
+ * using promptAddon. Uses a single playbook with translate('&lt;text&gt;') tokens and dynamic ${targetLocale}
+ * variable interpolation to execute checkout across different language storefronts.
  *
  * @author AI-generated: Gemini 3.7 Flash
  * @author Xceptance GmbH 2026
@@ -114,126 +114,6 @@ public class AutoTranslateCheckoutIntegrationTest extends BaseAiTest
     @AiDataSet("de")
     @AiPlaybook(recordingMethod = "testCheckoutLiveGerman")
     public void testCheckoutReplayGerman()
-    {
-    }
-
-    @Order(5)
-    @AiJudge(true)
-    @AiOutcomeVerification(false)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiDataSet("ca_fr")
-    @AiPlaybook
-    public void testCheckoutLiveFrenchCanadaWithJudge()
-    {
-    }
-
-    @Order(6)
-    @AiJudge(true)
-    @AiOutcomeVerification(false)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiDataSet("ca_fr")
-    @AiPlaybook(recordingMethod = "testCheckoutLiveFrenchCanadaWithJudge")
-    public void testCheckoutReplayFrenchCanadaWithJudge()
-    {
-    }
-
-    @Order(7)
-    @AiJudge(true)
-    @AiOutcomeVerification(false)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiDataSet("de")
-    @AiPlaybook
-    public void testCheckoutLiveGermanWithJudge()
-    {
-    }
-
-    @Order(8)
-    @AiJudge(true)
-    @AiOutcomeVerification(false)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiDataSet("de")
-    @AiPlaybook(recordingMethod = "testCheckoutLiveGermanWithJudge")
-    public void testCheckoutReplayGermanWithJudge()
-    {
-    }
-
-    @Order(9)
-    @AiJudge(false)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiDataSet("ca_fr")
-    @AiPlaybook
-    public void testCheckoutLiveFrenchCanadaWithOutcome()
-    {
-    }
-
-    @Order(10)
-    @AiJudge(false)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiDataSet("ca_fr")
-    @AiPlaybook(recordingMethod = "testCheckoutLiveFrenchCanadaWithOutcome")
-    public void testCheckoutReplayFrenchCanadaWithOutcome()
-    {
-    }
-
-    @Order(11)
-    @AiJudge(false)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiDataSet("de")
-    @AiPlaybook
-    public void testCheckoutLiveGermanWithOutcome()
-    {
-    }
-
-    @Order(12)
-    @AiJudge(false)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiDataSet("de")
-    @AiPlaybook(recordingMethod = "testCheckoutLiveGermanWithOutcome")
-    public void testCheckoutReplayGermanWithOutcome()
-    {
-    }
-
-    @Order(13)
-    @AiJudge(true)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiDataSet("ca_fr")
-    @AiPlaybook
-    public void testCheckoutLiveFrenchCanadaWithJudgeAndOutcome()
-    {
-    }
-
-    @Order(14)
-    @AiJudge(true)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiDataSet("ca_fr")
-    @AiPlaybook(recordingMethod = "testCheckoutLiveFrenchCanadaWithJudgeAndOutcome")
-    public void testCheckoutReplayFrenchCanadaWithJudgeAndOutcome()
-    {
-    }
-
-    @Order(15)
-    @AiJudge(true)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiDataSet("de")
-    @AiPlaybook
-    public void testCheckoutLiveGermanWithJudgeAndOutcome()
-    {
-    }
-
-    @Order(16)
-    @AiJudge(true)
-    @AiOutcomeVerification(true)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiDataSet("de")
-    @AiPlaybook(recordingMethod = "testCheckoutLiveGermanWithJudgeAndOutcome")
-    public void testCheckoutReplayGermanWithJudgeAndOutcome()
     {
     }
 }

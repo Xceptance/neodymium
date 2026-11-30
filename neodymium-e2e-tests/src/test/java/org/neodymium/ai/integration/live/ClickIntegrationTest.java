@@ -27,6 +27,7 @@ import static com.codeborne.selenide.Condition.exactText;
 import static com.codeborne.selenide.Selenide.$;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.neodymium.ai.config.ExecutionMode;
@@ -37,6 +38,7 @@ import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
+import org.neodymium.util.Neodymium;
 
 /**
  * Live integration test for the CLICK action plugin verifying buttons, anchor links,
@@ -76,6 +78,16 @@ public class ClickIntegrationTest extends BaseAiTest
         session.data().putDynamic("click.test.table.url", tableUrl, false);
         session.data().putDynamic("click.test.hidden.url", hiddenUrl, false);
         session.data().putDynamic("click.test.checkbox.url", checkboxUrl, false);
+        Neodymium.getData().put("neodymium.ai.visualRca.enabled", "false");
+    }
+
+    /**
+     * Cleans up thread-local Visual RCA override after each test execution.
+     */
+    @AfterEach
+    public void tearDownProperties()
+    {
+        Neodymium.getData().remove("neodymium.ai.visualRca.enabled");
     }
 
     /**

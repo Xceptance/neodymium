@@ -80,3 +80,6 @@ target/aura-sandbox/
 **/aura-manager/data/
 **/aura-manager/storage/
 *.db
+
+# Maven Surefire balanced runOrder statistics
+.surefire-*

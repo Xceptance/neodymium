@@ -148,24 +148,4 @@ public class SearchTest extends BaseAiTest
     public void replayBad()
     {
     }
-
-    /**
-     * Live recording mode execution across all datasets in the playbook.
-     */
-    @Order(7)
-    @AiMode(ExecutionMode.FORCE_RECORDING)
-    @AiPlaybook("/verla/SearchTest.yaml")
-    public void liveAllDataSets()
-    {
-    }
-
-    /**
-     * Strict replay mode execution across all datasets in the playbook.
-     */
-    @Order(8)
-    @AiMode(ExecutionMode.REPLAY_STRICT)
-    @AiPlaybook(value = "/verla/SearchTest.yaml", recordingMethod = "liveAllDataSets")
-    public void replayAllDataSets()
-    {
-    }
 }

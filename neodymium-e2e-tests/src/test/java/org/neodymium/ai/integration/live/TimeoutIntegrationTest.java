@@ -28,6 +28,7 @@ import static com.codeborne.selenide.Selenide.$;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.neodymium.ai.config.ExecutionMode;
@@ -38,6 +39,7 @@ import org.neodymium.ai.junit.NeodymiumAiTest;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
+import org.neodymium.util.Neodymium;
 
 /**
  * Live integration test verifying that the (timeout:X) tag overrides the search timeout
@@ -65,6 +67,16 @@ public class TimeoutIntegrationTest extends BaseAiTest
     {
         final String pageUrl = String.format("http://localhost:%d/AllActionsTest/test.html", server.getPort());
         session.data().putDynamic("timeout.test.url", pageUrl, false);
+        Neodymium.getData().put("neodymium.ai.visualRca.enabled", "false");
+    }
+
+    /**
+     * Cleans up thread-local Visual RCA override after each test execution.
+     */
+    @AfterEach
+    public void tearDownProperties()
+    {
+        Neodymium.getData().remove("neodymium.ai.visualRca.enabled");
     }
 
     /**
