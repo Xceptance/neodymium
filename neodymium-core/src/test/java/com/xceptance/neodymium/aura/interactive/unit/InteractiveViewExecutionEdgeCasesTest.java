@@ -107,14 +107,16 @@ public final class InteractiveViewExecutionEdgeCasesTest extends BaseInteractive
 
             // Auto-run should pause at Step 1
             step1.shouldHave(Condition.cssClass("active"), Duration.ofSeconds(10));
-            btnAuto.shouldNotHave(Condition.cssClass("btn-primary"));
+            btnAuto.shouldHave(Condition.cssClass("btn-auto-blue"), Duration.ofSeconds(10));
+            btnAuto.shouldNotHave(Condition.cssClass("btn-pause-orange"));
 
             // Click Auto again
             jsClick(btnAuto);
 
             // Auto-run should pause at Step 3
             step3.shouldHave(Condition.cssClass("active"), Duration.ofSeconds(10));
-            btnAuto.shouldNotHave(Condition.cssClass("btn-primary"));
+            btnAuto.shouldHave(Condition.cssClass("btn-auto-blue"), Duration.ofSeconds(10));
+            btnAuto.shouldNotHave(Condition.cssClass("btn-pause-orange"));
         }
         finally
         {

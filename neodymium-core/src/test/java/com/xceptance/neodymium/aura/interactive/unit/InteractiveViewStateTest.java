@@ -182,7 +182,8 @@ public final class InteractiveViewStateTest extends BaseInteractiveViewTest
             // Since Step 3 has a breakpoint, the autoplay must stop/pause before executing Step 3
             step3.should(Condition.exist);
             step3.shouldHave(Condition.cssClass("active"), Duration.ofSeconds(10));
-            btnAuto.shouldNotHave(Condition.cssClass("btn-primary")); // Auto turned off / paused
+            btnAuto.shouldHave(Condition.cssClass("btn-auto-blue"), Duration.ofSeconds(10)); // Auto turned off / paused
+            btnAuto.shouldNotHave(Condition.cssClass("btn-pause-orange"));
 
             // Click edit on Step 3
             jsClick(step3.$(".step-edit-btn"));
