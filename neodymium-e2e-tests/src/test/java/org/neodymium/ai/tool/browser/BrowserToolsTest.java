@@ -45,6 +45,7 @@ import org.neodymium.ai.event.structural.ActionExecutedEvent;
 import org.neodymium.ai.executor.TargetExecutor;
 import org.neodymium.ai.executor.selenide.PageAnalyzer;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
+import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.PlaybookStep;
@@ -71,7 +72,9 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -2199,6 +2202,249 @@ public class BrowserToolsTest
             Selenide.closeWebDriver();
             Configuration.browser = originalBrowser;
             Configuration.headless = originalHeadless;
+        }
+    }
+
+    @Test
+    public void testClickToolRejectsHiddenOrdinalItemAndAllowsVisiblePseudo() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final JavalinTestServer server = new JavalinTestServer(0, 0);
+        server.start();
+        try
+        {
+            Selenide.open("http://localhost:" + server.getPort() + "/OrdinalChallengesTest/testOrdinalComponents.html");
+            final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+
+            final ToolCall hiddenOrdinalCall = new ToolCall(
+                    "call-hidden-ord-1",
+                    "click",
+                    mapper.createObjectNode().put("selector", "#filtered-orders >> li >> nth=1"));
+            final AssertionError toolError = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> clickTool.execute(hiddenOrdinalCall, null));
+            Assertions.assertTrue(toolError.getMessage().contains("hidden"),
+                    "Expected hidden diagnostic in error message: " + toolError.getMessage());
+            Assertions.assertTrue(toolError.getMessage().contains("display: none"),
+                    "Expected display: none reason in error message: " + toolError.getMessage());
+            Assertions.assertTrue(toolError.getMessage().contains(":visible"),
+                    "Expected :visible hint in error message: " + toolError.getMessage());
+            Assertions.assertEquals("Ready", $("#status-message").getText(),
+                    "Hidden list item click handler must not be invoked when click tool rejects visibility");
+
+            final ClickAction clickAction = new ClickAction();
+            final Action hiddenOrdinalAction = new Action("CLICK", "#filtered-orders >> li >> nth=1", "Click hidden ordinal");
+            Assertions.assertThrows(AssertionError.class, () -> clickAction.execute(hiddenOrdinalAction));
+            Assertions.assertEquals("Ready", $("#status-message").getText(),
+                    "Hidden list item click handler must not be invoked when ClickAction rejects visibility");
+
+            final ToolCall visibleOrdinalCall = new ToolCall(
+                    "call-visible-ord-1",
+                    "click",
+                    mapper.createObjectNode().put("selector", "#filtered-orders >> li:visible >> nth=1"));
+            final ToolResult visibleResult = clickTool.execute(visibleOrdinalCall, null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, visibleResult.status());
+            Assertions.assertEquals("Selected Active Order #403", $("#status-message").getText());
+        }
+        finally
+        {
+            Selenide.closeWebDriver();
+            server.stop();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testClickToolAndClickActionRejectHiddenCssVariantsWithoutFiringHandlers() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><title>Hidden Click Variants</title></head>
+            <body>
+                <button id="btn-display-none" style="display:none;">Hidden</button>
+                <div style="display:none;">
+                    <button id="btn-hidden-ancestor">Hidden Child</button>
+                    <a id="a-sr-in-hidden" class="sr-only" href="#">Hidden A11y</a>
+                    <label><input type="checkbox" id="cb-in-hidden-panel"> Hidden CB</label>
+                </div>
+                <button id="btn-vis-hidden" style="visibility:hidden;">Vis Hidden</button>
+                <button id="btn-opacity-zero" style="opacity:0;">Opacity Zero</button>
+                <button id="btn-disabled" disabled>Disabled</button>
+                <div id="log"></div>
+                <script>
+                    const log = document.getElementById('log');
+                    function record(name) {
+                        log.textContent += name + ';';
+                    }
+                    document.getElementById('btn-display-none').addEventListener('click', () => record('btn-display-none'));
+                    document.getElementById('btn-hidden-ancestor').addEventListener('click', () => record('btn-hidden-ancestor'));
+                    document.getElementById('btn-vis-hidden').addEventListener('click', () => record('btn-vis-hidden'));
+                    document.getElementById('btn-opacity-zero').addEventListener('click', () => record('btn-opacity-zero'));
+                    document.getElementById('btn-disabled').addEventListener('click', () => record('btn-disabled'));
+                    document.getElementById('a-sr-in-hidden').addEventListener('click', (e) => {
+                        e.preventDefault();
+                        record('a-sr-in-hidden');
+                    });
+                    document.getElementById('cb-in-hidden-panel').addEventListener('change', () => record('cb-in-hidden-panel'));
+                </script>
+            </body>
+            </html>
+            """;
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+
+            final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+            final Map<String, String> expectedReasons = Map.of(
+                    "#btn-display-none", "display: none",
+                    "#btn-hidden-ancestor", "ancestor has display: none",
+                    "#btn-vis-hidden", "visibility: hidden",
+                    "#btn-opacity-zero", "opacity: 0",
+                    "#a-sr-in-hidden", "ancestor has display: none",
+                    "#cb-in-hidden-panel", "ancestor has display: none");
+
+            for (final Map.Entry<String, String> entry : expectedReasons.entrySet())
+            {
+                final String selector = entry.getKey();
+                final String expectedReason = entry.getValue();
+                final ToolCall call = new ToolCall("call-" + selector, "click", mapper.createObjectNode().put("selector", selector));
+                final AssertionError err = Assertions.assertThrows(AssertionError.class, () -> clickTool.execute(call, null),
+                        "Expected click tool to fail for hidden selector: " + selector);
+                Assertions.assertTrue(err.getMessage().contains(expectedReason),
+                        "Expected reason '" + expectedReason + "' for " + selector + ", got: " + err.getMessage());
+            }
+
+            final ToolCall disabledCall = new ToolCall("call-disabled", "click", mapper.createObjectNode().put("selector", "#btn-disabled"));
+            Assertions.assertThrows(AssertionError.class, () -> clickTool.execute(disabledCall, null));
+
+            final ClickAction clickAction = new ClickAction();
+            for (final String selector : List.of(
+                    "#btn-display-none",
+                    "#btn-hidden-ancestor",
+                    "#a-sr-in-hidden",
+                    "#btn-disabled",
+                    "#does-not-exist"))
+            {
+                final Action action = new Action("CLICK", selector, "Click " + selector);
+                Assertions.assertThrows(AssertionError.class, () -> clickAction.execute(action),
+                        "Expected ClickAction to throw for: " + selector);
+            }
+
+            Assertions.assertEquals("", $("#log").getText(), "No hidden or disabled click handler should fire");
+            Assertions.assertFalse($("#cb-in-hidden-panel").isSelected(), "Checkbox inside display:none container must remain unchecked");
+        }
+        finally
+        {
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testClickToolAndClickActionPreserveAllowlistedFallbacks() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final JavalinTestServer server = new JavalinTestServer(0, 0);
+        server.start();
+        try
+        {
+            final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+            final ClickAction clickAction = new ClickAction();
+
+            // 1. Custom checkbox with display:none inside visible wrapping label
+            final String invisibleCheckboxUrl = "http://localhost:" + server.getPort() + "/ClickActionTest/testClickInvisibleCheckbox.html";
+            Selenide.open(invisibleCheckboxUrl);
+            final ToolCall cbToolCall = new ToolCall("call-cb-tool", "click", mapper.createObjectNode().put("selector", "#checkbox-invisible"));
+            final ToolResult cbToolResult = clickTool.execute(cbToolCall, null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, cbToolResult.status());
+            Assertions.assertEquals("Checked", $("#result").getText());
+
+            Selenide.open(invisibleCheckboxUrl);
+            clickAction.execute(new Action("CLICK", "#checkbox-invisible", "Click custom checkbox"));
+            Assertions.assertEquals("Checked", $("#result").getText());
+
+            // 2. Sibling label[for] custom checkbox and legitimate sr-only anchor inside visible parent
+            final String inlineHtml = """
+                <!DOCTYPE html>
+                <html>
+                <head><title>Allowlisted Click Fallbacks</title></head>
+                <body>
+                    <input type="checkbox" id="cb-for" style="display:none;">
+                    <label for="cb-for">Sibling Label</label>
+                    <div id="sibling-cb-status">Unchecked</div>
+                    <div id="sr-parent">
+                        <a id="sr-link" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);" href="#">Skip</a>
+                    </div>
+                    <div id="sr-status">Idle</div>
+                    <script>
+                        const cbFor = document.getElementById('cb-for');
+                        cbFor.addEventListener('change', () => {
+                            document.getElementById('sibling-cb-status').textContent = cbFor.checked ? 'Sibling checked' : 'Unchecked';
+                        });
+                        document.getElementById('sr-parent').addEventListener('click', (e) => {
+                            e.preventDefault();
+                            document.getElementById('sr-status').textContent = 'Parent clicked';
+                        });
+                    </script>
+                </body>
+                </html>
+                """;
+            final String encodedInlineHtml = Base64.getEncoder().encodeToString(inlineHtml.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedInlineHtml);
+
+            final ToolCall siblingCbCall = new ToolCall("call-cb-for", "click", mapper.createObjectNode().put("selector", "#cb-for"));
+            final ToolResult siblingCbRes = clickTool.execute(siblingCbCall, null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, siblingCbRes.status());
+            Assertions.assertTrue($("#cb-for").isSelected());
+            Assertions.assertEquals("Sibling checked", $("#sibling-cb-status").getText());
+
+            clickAction.execute(new Action("CLICK", "#sr-link", "Click sr-only link"));
+            Assertions.assertEquals("Parent clicked", $("#sr-status").getText());
+
+            // 3. Intercepted visible button must still succeed via JS click fallback
+            final String interceptUrl = "http://localhost:" + server.getPort() + "/AuraGlanceTest/shop/sandbox/click-intercept.html";
+            Selenide.open(interceptUrl);
+            final ToolCall interceptToolCall = new ToolCall("call-intercept-tool", "click", mapper.createObjectNode().put("selector", "#intercepted-btn"));
+            final ToolResult interceptToolRes = clickTool.execute(interceptToolCall, null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, interceptToolRes.status());
+            Assertions.assertEquals("Transaction Successful!", $("#intercept-status").getText());
+
+            Selenide.open(interceptUrl);
+            clickAction.execute(new Action("CLICK", "#intercepted-btn", "Click intercepted button"));
+            Assertions.assertEquals("Transaction Successful!", $("#intercept-status").getText());
+        }
+        finally
+        {
+            Selenide.closeWebDriver();
+            server.stop();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
         }
     }
 }
