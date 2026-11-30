@@ -484,5 +484,28 @@ public class LlmSanitizerHelperTest
         assertEquals("Check pin [MASKED_VAR_pin]", parsed.path("note").asText(), "String literal must be masked");
         assertEquals("⚠️ Passive Diagnostic Alert: Token [MASKED_VAR_token] failed.", alertPart, "Alert must be masked");
     }
+
+    @Test
+    public void testUnmaskResponsePreservesTruncationMetadata()
+    {
+        final LlmResponse truncatedResponse = new LlmResponse(
+            "Use [MASKED_VAR_password] then",
+            null,
+            "gemini-3.8-flash",
+            List.of(),
+            "Thinking with [MASKED_VAR_password]",
+            true,
+            "LENGTH"
+        );
+        final Map<String, String> maskMap = Map.of("[MASKED_VAR_password]", "${password}");
+
+        final LlmResponse unmasked = LlmSanitizerHelper.unmaskResponse(truncatedResponse, maskMap);
+
+        assertNotNull(unmasked);
+        assertEquals("Use ${password} then", unmasked.content());
+        assertEquals("Thinking with ${password}", unmasked.thinking());
+        assertTrue(unmasked.isTruncated(), "Truncation flag must survive response unmasking");
+        assertEquals("LENGTH", unmasked.finishReason(), "Finish reason must survive response unmasking");
+    }
 }
 

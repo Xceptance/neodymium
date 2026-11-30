@@ -39,6 +39,7 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.openai.OpenAiChatModel;
+import dev.langchain4j.model.output.FinishReason;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -55,6 +56,8 @@ import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.prompt.SanitizedPayload;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolDefinition;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Native OpenAI provider backed by LangChain4j OpenAiChatModel.
@@ -65,6 +68,7 @@ import org.neodymium.ai.tool.ToolDefinition;
  */
 public final class OpenAiLlmProvider implements LlmProvider
 {
+    private static final Logger LOGGER = LoggerFactory.getLogger(OpenAiLlmProvider.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final AiConfiguration config;
@@ -93,16 +97,16 @@ public final class OpenAiLlmProvider implements LlmProvider
     }
 
     /**
-     * Builds an OpenAiChatModel instance with specified temperature, timeout, response schema, and reasoning effort.
+     * Builds an OpenAiChatModel instance with specified temperature, timeout, response schema, reasoning effort, and output cap.
      */
     private ChatModel buildChatModel(
         final double temperature,
         final int timeoutSeconds,
         final ResponseSchema responseSchema,
-        final ReasoningEffort reasoningEffort
+        final ReasoningEffort reasoningEffort,
+        final int maxTokens
     )
     {
-        final int maxTokens = ResponseSchema.resolveMaxOutputTokens(responseSchema);
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(responseSchema);
 
         final String effortString = switch (effort)
@@ -150,9 +154,10 @@ public final class OpenAiLlmProvider implements LlmProvider
         final int timeout = timeoutSeconds > 0 ? timeoutSeconds : 180;
         final ResponseSchema schema = responseSchema != null ? responseSchema : ResponseSchema.TEXT;
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(schema);
+        final int maxTokens = this.config.getMaxOutputTokens(schema);
         final boolean isLoggingActive = LlmCommunicationLogger.isLoggingActive();
-        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%b", this.modelName, temp, timeout, schema.name(), effort.name(), isLoggingActive);
-        return this.modelCache.computeIfAbsent(cacheKey, k -> buildChatModel(temp, timeout, schema, effort));
+        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%d:%b", this.modelName, temp, timeout, schema.name(), effort.name(), maxTokens, isLoggingActive);
+        return this.modelCache.computeIfAbsent(cacheKey, k -> buildChatModel(temp, timeout, schema, effort, maxTokens));
     }
 
     /**
@@ -301,6 +306,16 @@ public final class OpenAiLlmProvider implements LlmProvider
                     request.reasoningEffort()
                 );
                 final ChatResponse response = activeModel.chat(chatRequest);
+                final FinishReason finishReason = response.finishReason();
+                final boolean truncated = finishReason == FinishReason.LENGTH;
+                final String finishReasonName = finishReason != null ? finishReason.name() : null;
+                if (truncated)
+                {
+                    final ResponseSchema effectiveSchema = request.responseSchema() != null ? request.responseSchema() : ResponseSchema.TEXT;
+                    final int maxTokens = this.config.getMaxOutputTokens(effectiveSchema);
+                    LOGGER.warn("⚠️ OpenAI response truncated because maxOutputTokens ({}) was reached (finishReason: LENGTH). Model: {}, Usage: {}",
+                        maxTokens, this.modelName, response.tokenUsage());
+                }
 
                 final var usage = response.tokenUsage();
 
@@ -324,7 +339,20 @@ public final class OpenAiLlmProvider implements LlmProvider
                         final JsonNode argsNode;
                         if (ter.arguments() != null && !ter.arguments().isBlank())
                         {
-                            argsNode = MAPPER.readTree(ter.arguments());
+                            try
+                            {
+                                argsNode = MAPPER.readTree(ter.arguments());
+                            }
+                            catch (final Exception parseEx)
+                            {
+                                if (truncated)
+                                {
+                                    LOGGER.debug("Skipping partial tool-call arguments on truncated OpenAI response for '{}': {}",
+                                        ter.name(), parseEx.getMessage());
+                                    continue;
+                                }
+                                throw parseEx;
+                            }
                         }
                         else
                         {
@@ -338,7 +366,7 @@ public final class OpenAiLlmProvider implements LlmProvider
                 }
 
                 final String content = (aiMsg != null && aiMsg.text() != null) ? aiMsg.text() : "";
-                final LlmResponse rawResponse = new LlmResponse(content, mappedUsage, this.modelName, toolCalls);
+                final LlmResponse rawResponse = new LlmResponse(content, mappedUsage, this.modelName, toolCalls, null, truncated, finishReasonName);
                 return LlmSanitizerHelper.unmaskResponse(rawResponse, sanitizedPayload.maskToVariableMap());
             }
             catch (final Exception e)
