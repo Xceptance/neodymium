@@ -341,4 +341,15 @@ public class AuraInteractiveControllerTest
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON));
     }
+
+    @Test
+    public void testMaterialSymbolsFont() throws Exception
+    {
+        final MvcResult result = mockMvc.perform(get("/material-symbols-outlined.woff2"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.parseMediaType("font/woff2")))
+                .andReturn();
+        assertTrue(result.getResponse().getContentAsByteArray().length > 0,
+            "material-symbols-outlined.woff2 served from neodymium-core classpath should be non-empty");
+    }
 }
