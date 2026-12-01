@@ -60,8 +60,22 @@ public final class ClickFallbackGuard
                     if (style.display === 'none') {
                         return cur === node ? 'display: none' : 'ancestor has display: none';
                     }
-                    if (style.visibility === 'hidden' || style.visibility === 'collapse') {
-                        return cur === node ? ('visibility: ' + style.visibility) : ('ancestor has visibility: ' + style.visibility);
+                    if (cur === node && (style.visibility === 'hidden' || style.visibility === 'collapse')) {
+                        return 'visibility: ' + style.visibility;
+                    }
+                }
+                cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+            }
+            return null;
+        }
+        function getZeroOpacityReason(node, includeSelf) {
+            var cur = includeSelf ? node : (node.parentElement || (node.getRootNode && node.getRootNode().host) || null);
+            while (cur && cur.nodeType === 1) {
+                var style = window.getComputedStyle(cur);
+                if (style) {
+                    var opacity = parseFloat(style.opacity);
+                    if (!isNaN(opacity) && opacity < 0.01) {
+                        return cur === node ? 'opacity: 0' : 'ancestor has opacity: 0';
                     }
                 }
                 cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
@@ -69,19 +83,8 @@ public final class ClickFallbackGuard
             return null;
         }
         function isNodeVisuallyRendered(node) {
-            if (!node || !node.isConnected || getHiddenCssReason(node) !== null) {
+            if (!node || !node.isConnected || getHiddenCssReason(node) !== null || getZeroOpacityReason(node, true) !== null) {
                 return false;
-            }
-            var cur = node;
-            while (cur && cur.nodeType === 1) {
-                var style = window.getComputedStyle(cur);
-                if (style) {
-                    var opacity = parseFloat(style.opacity);
-                    if (!isNaN(opacity) && opacity < 0.01) {
-                        return false;
-                    }
-                }
-                cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
             }
             var rect = node.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
@@ -105,12 +108,16 @@ public final class ClickFallbackGuard
             if (el.id) {
                 var root = el.getRootNode ? el.getRootNode() : document;
                 if (root && typeof root.querySelectorAll === 'function') {
-                    var escapedId = el.id.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
-                    var forLabels = root.querySelectorAll('label[for="' + escapedId + '"]');
-                    for (var j = 0; j < forLabels.length; j++) {
-                        if (labels.indexOf(forLabels[j]) === -1) {
-                            labels.push(forLabels[j]);
+                    try {
+                        var escapedId = el.id.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+                        var forLabels = root.querySelectorAll('label[for="' + escapedId + '"]');
+                        for (var j = 0; j < forLabels.length; j++) {
+                            if (labels.indexOf(forLabels[j]) === -1) {
+                                labels.push(forLabels[j]);
+                            }
                         }
+                    } catch (e) {
+                        // Ignore invalid CSS selector characters; el.labels already covers standard label[for] associations
                     }
                 }
             }
@@ -123,7 +130,8 @@ public final class ClickFallbackGuard
                 return { allowed: true, reason: 'custom checkable input in visible container' };
             }
         }
-        if (hiddenCssReason === null && el.classList
+        var ancestorOpacityReason = getZeroOpacityReason(el, false);
+        if (hiddenCssReason === null && ancestorOpacityReason === null && el.classList
                 && (el.classList.contains('sr-only')
                     || el.classList.contains('screen-reader-text')
                     || el.classList.contains('visually-hidden'))) {
@@ -132,12 +140,9 @@ public final class ClickFallbackGuard
         if (hiddenCssReason !== null) {
             return { allowed: false, reason: hiddenCssReason };
         }
-        var selfStyle = window.getComputedStyle(el);
-        if (selfStyle) {
-            var selfOpacity = parseFloat(selfStyle.opacity);
-            if (!isNaN(selfOpacity) && selfOpacity < 0.01) {
-                return { allowed: false, reason: 'opacity: 0' };
-            }
+        var zeroOpacityReason = getZeroOpacityReason(el, true);
+        if (zeroOpacityReason !== null) {
+            return { allowed: false, reason: zeroOpacityReason };
         }
         var rect = el.getBoundingClientRect();
         if (rect.width === 0 || rect.height === 0) {
@@ -182,8 +187,7 @@ public final class ClickFallbackGuard
             {
                 final String lower = message.toLowerCase(Locale.ROOT);
                 if (lower.contains("click intercepted")
-                        || lower.contains("is not clickable at point")
-                        || lower.contains("element click intercepted"))
+                        || lower.contains("is not clickable at point"))
                 {
                     return true;
                 }
@@ -228,8 +232,8 @@ public final class ClickFallbackGuard
 
     /**
      * Checks whether the given element is a visually hidden accessibility anchor ({@code <a>} carrying
-     * {@code screen-reader-text}, {@code sr-only}, or {@code visually-hidden}) that is not inside a
-     * {@code display: none} or {@code visibility: hidden}/{@code collapse} subtree.
+     * {@code screen-reader-text}, {@code sr-only}, or {@code visually-hidden}) that is not hidden via
+     * {@code display: none}, effective {@code visibility: hidden}/{@code collapse}, or an {@code opacity: 0} ancestor.
      *
      * @param element the candidate element
      * @return {@code true} if parent-delegated accessibility clicking is safe and permitted

@@ -2284,6 +2284,10 @@ public class BrowserToolsTest
                 </div>
                 <button id="btn-vis-hidden" style="visibility:hidden;">Vis Hidden</button>
                 <button id="btn-opacity-zero" style="opacity:0;">Opacity Zero</button>
+                <div style="opacity:0;">
+                    <button id="btn-opacity-ancestor">Opacity Ancestor Child</button>
+                    <a id="a-sr-in-opacity-zero" class="sr-only" href="#">Opacity Zero A11y</a>
+                </div>
                 <button id="btn-disabled" disabled>Disabled</button>
                 <div id="log"></div>
                 <script>
@@ -2295,6 +2299,11 @@ public class BrowserToolsTest
                     document.getElementById('btn-hidden-ancestor').addEventListener('click', () => record('btn-hidden-ancestor'));
                     document.getElementById('btn-vis-hidden').addEventListener('click', () => record('btn-vis-hidden'));
                     document.getElementById('btn-opacity-zero').addEventListener('click', () => record('btn-opacity-zero'));
+                    document.getElementById('btn-opacity-ancestor').addEventListener('click', () => record('btn-opacity-ancestor'));
+                    document.getElementById('a-sr-in-opacity-zero').addEventListener('click', (e) => {
+                        e.preventDefault();
+                        record('a-sr-in-opacity-zero');
+                    });
                     document.getElementById('btn-disabled').addEventListener('click', () => record('btn-disabled'));
                     document.getElementById('a-sr-in-hidden').addEventListener('click', (e) => {
                         e.preventDefault();
@@ -2317,6 +2326,8 @@ public class BrowserToolsTest
                     "#btn-hidden-ancestor", "ancestor has display: none",
                     "#btn-vis-hidden", "visibility: hidden",
                     "#btn-opacity-zero", "opacity: 0",
+                    "#btn-opacity-ancestor", "ancestor has opacity: 0",
+                    "#a-sr-in-opacity-zero", "ancestor has opacity: 0",
                     "#a-sr-in-hidden", "ancestor has display: none",
                     "#cb-in-hidden-panel", "ancestor has display: none");
 
@@ -2338,6 +2349,8 @@ public class BrowserToolsTest
             for (final String selector : List.of(
                     "#btn-display-none",
                     "#btn-hidden-ancestor",
+                    "#btn-opacity-ancestor",
+                    "#a-sr-in-opacity-zero",
                     "#a-sr-in-hidden",
                     "#btn-disabled",
                     "#does-not-exist"))
@@ -2401,6 +2414,18 @@ public class BrowserToolsTest
                         <a id="sr-link" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);" href="#">Skip</a>
                     </div>
                     <div id="sr-status">Idle</div>
+                    <div style="visibility:hidden;">
+                        <label style="visibility:visible;">
+                            <input type="checkbox" id="cb-vis-override" style="display:none;">
+                            Visible Override Checkbox
+                        </label>
+                        <div id="sr-vis-override-parent" style="visibility:visible;">
+                            <a id="sr-vis-override-link" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);" href="#">Skip Override</a>
+                        </div>
+                    </div>
+                    <div id="vis-override-status">Idle</div>
+                    <input type="checkbox" id="cb&#10;special" data-test="special-id-cb" style="display:none;">
+                    <label for="cb&#10;special">Special ID Label</label>
                     <script>
                         const cbFor = document.getElementById('cb-for');
                         cbFor.addEventListener('change', () => {
@@ -2409,6 +2434,10 @@ public class BrowserToolsTest
                         document.getElementById('sr-parent').addEventListener('click', (e) => {
                             e.preventDefault();
                             document.getElementById('sr-status').textContent = 'Parent clicked';
+                        });
+                        document.getElementById('sr-vis-override-parent').addEventListener('click', (e) => {
+                            e.preventDefault();
+                            document.getElementById('vis-override-status').textContent = 'Override parent clicked';
                         });
                     </script>
                 </body>
@@ -2425,6 +2454,19 @@ public class BrowserToolsTest
 
             clickAction.execute(new Action("CLICK", "#sr-link", "Click sr-only link"));
             Assertions.assertEquals("Parent clicked", $("#sr-status").getText());
+
+            final ToolCall visOverrideCbCall = new ToolCall("call-cb-vis-override", "click", mapper.createObjectNode().put("selector", "#cb-vis-override"));
+            final ToolResult visOverrideCbRes = clickTool.execute(visOverrideCbCall, null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, visOverrideCbRes.status());
+            Assertions.assertTrue($("#cb-vis-override").isSelected());
+
+            clickAction.execute(new Action("CLICK", "#sr-vis-override-link", "Click sr-only link inside visibility:visible child"));
+            Assertions.assertEquals("Override parent clicked", $("#vis-override-status").getText());
+
+            final ToolCall specialIdCbCall = new ToolCall("call-cb-special-id", "click", mapper.createObjectNode().put("selector", "[data-test='special-id-cb']"));
+            final ToolResult specialIdCbRes = clickTool.execute(specialIdCbCall, null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, specialIdCbRes.status());
+            Assertions.assertTrue($("[data-test='special-id-cb']").isSelected());
 
             // 3. Intercepted visible button must still succeed via JS click fallback
             final String interceptUrl = "http://localhost:" + server.getPort() + "/AuraGlanceTest/shop/sandbox/click-intercept.html";
