@@ -5,7 +5,7 @@
 
 	<groupId>com.xceptance</groupId>
 	<artifactId>neodymium-parent</artifactId>
-	<version>6.0.0-BETA</version>
+	<version>6.0.0-BETA-2-SNAPSHOT</version>
 	<packaging>pom</packaging>
 
 	<name>neodymium-parent</name>
@@ -54,6 +54,13 @@
 		<developerConnection>scm:git:ssh://github.com/Xceptance/neodymium.git</developerConnection>
 		<url>https://github.com/Xceptance/neodymium/tree/master</url>
 	</scm>
+
+	<distributionManagement>
+		<snapshotRepository>
+			<id>central</id>
+			<url>https://central.sonatype.com/repository/maven-snapshots/</url>
+		</snapshotRepository>
+	</distributionManagement>
 
 	<modules>
 		<module>neodymium-test-server</module>
