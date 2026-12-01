@@ -44,9 +44,14 @@
         const toggle = document.getElementById('promo-toggle-delayed');
         const container = document.getElementById('promo-container-delayed');
         const status = document.getElementById('promo-status-delayed');
+        let revealTriggered = false;
 
         toggle.addEventListener('click', function(e) {
             e.preventDefault();
+            if (revealTriggered) {
+                return;
+            }
+            revealTriggered = true;
             
             // Random delay between 300ms and 900ms, completely unlisted in page DOM
             const randomDelayMs = Math.floor(Math.random() * 600) + 300;

@@ -43,6 +43,7 @@ import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
+import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.ExpectedBugNotReproducedException;
@@ -53,6 +54,7 @@ import org.neodymium.ai.pipeline.PlaybookPipelineStep;
 import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.pipeline.structural.SequenceStep;
 import org.neodymium.ai.pipeline.structural.TryCatchStep;
+import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.replay.IncompatiblePlaybookSchemaException;
 import org.neodymium.ai.replay.PlaybookToolReplayer;
 import org.neodymium.ai.session.AiSession;
@@ -684,6 +686,7 @@ public final class ExecuteActionsStep
                 c.getTransientData().remove(ExecutionContext.KEY_PRE_ACTION_STATE);
                 c.getTransientData().remove(ExecutionContext.KEY_PRE_HEALING_TARGETS);
                 c.getTransientData().remove("KEY_IS_FULL_PAGE_SCREENSHOT");
+                updateLastCompletedStepInstruction(c, step);
 
                 if (session != null && session.getEventBus() != null)
                 {
@@ -807,6 +810,7 @@ public final class ExecuteActionsStep
                 }
 
                 step.setStatus(PlaybookStepStatus.SUCCESS);
+                updateLastCompletedStepInstruction(contextState, step);
                 if (session != null && session.getEventBus() != null)
                 {
                     session.getEventBus().dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
@@ -1321,5 +1325,35 @@ public final class ExecuteActionsStep
     {
         return step != null && step.getActions() != null && step.getActions().stream()
             .anyMatch(a -> a != null && ClickAction.parseCoordinateTarget(a.getTarget()) != null);
+    }
+
+    /**
+     * Records a sanitized summary of the most recently completed step instruction into the
+     * execution context so the next step avoids redundantly repeating it, or clears the entry
+     * when a step failed or was skipped.
+     *
+     * @param contextState the active execution context
+     * @param step         the completed, skipped, or failed playbook step
+     */
+    private static void updateLastCompletedStepInstruction(final ExecutionContext contextState, final PlaybookStep step)
+    {
+        if (contextState == null)
+        {
+            return;
+        }
+        if (step != null && !step.isFailed() && step.getStatus() != PlaybookStepStatus.SKIPPED
+                && step.getInstruction() != null && !step.getInstruction().isBlank())
+        {
+            final String raw = step.getInstruction().trim();
+            final SessionData sessionData = contextState.getSessionData();
+            final String sanitized = sessionData != null
+                    ? new DefaultActionSanitizer().sanitizeText(raw, sessionData)
+                    : raw;
+            contextState.getTransientData().put(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION, sanitized);
+        }
+        else
+        {
+            contextState.getTransientData().remove(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION);
+        }
     }
 }

@@ -355,6 +355,7 @@ public final class StateMachineRunner
 
                         context.getTransientData().remove(ExecutionContext.KEY_LAST_EXECUTION_ERROR);
                         context.getTransientData().remove(ExecutionContext.KEY_IS_HEALED_STEP);
+                        context.getTransientData().remove(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION);
 
                         final String bugComment = playbookStep.getBugDetails();
                         final String bugStr = bugComment != null ? " (" + bugComment + ")" : "";
@@ -418,6 +419,7 @@ public final class StateMachineRunner
 
                         context.getTransientData().remove(ExecutionContext.KEY_LAST_EXECUTION_ERROR);
                         context.getTransientData().remove(ExecutionContext.KEY_IS_HEALED_STEP);
+                        context.getTransientData().remove(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION);
 
                         // Add failure to warnings/reporting list
                         @SuppressWarnings("unchecked")

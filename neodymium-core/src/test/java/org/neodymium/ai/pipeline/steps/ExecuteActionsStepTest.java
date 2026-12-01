@@ -84,6 +84,7 @@ import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.HealingRequiredException;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
+import org.neodymium.ai.pipeline.structural.SequenceStep;
 import org.neodymium.ai.pipeline.structural.TryCatchStep;
 import org.neodymium.ai.report.DiskReportFormat;
 import org.neodymium.ai.report.PreliminaryReportListener;
@@ -2521,6 +2522,76 @@ public final class ExecuteActionsStepTest
         {
             ExecutionContext.setActiveContext(null);
         }
+    }
+
+    @Test
+    public void testCompletedStepRecordsSanitizedLastCompletedStepInstructionAndFailedOptionalClearsIt() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secretPass", "MY_SECRET_PASS", true);
+        final ExecutionEventBus eventBus = new ExecutionEventBus();
+        final MockTargetExecutor executor = new MockTargetExecutor();
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        final LlmRegistry registry = new LlmRegistry();
+        registry.setDefaultProvider(mockProvider);
+
+        final AiSession session = AiSession.mock(sessionData, registry, eventBus, executor);
+        final ExecutionContext context = session.getExecutionContext();
+
+        context.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+        context.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, executor);
+        context.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+
+        final ToolRegistry toolRegistry = new ToolRegistry();
+        toolRegistry.register(new AiTool()
+        {
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return new ToolDefinition("click", "Clicks target", JsonNodeFactory.instance.objectNode());
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolContext)
+            {
+                return ToolResult.success(call.callId(), "Clicked");
+            }
+        });
+        context.getTransientData().put("KEY_TOOL_REGISTRY", toolRegistry);
+
+        final PlaybookStep step1 = new PlaybookStep("Enter MY_SECRET_PASS and click Continue");
+        step1.setToolCalls(List.of(new ToolCall("c-1", "click", JsonNodeFactory.instance.objectNode().put("selector", "#continue"))));
+        final PlaybookStep step2 = new PlaybookStep("Click missing button (optional)");
+        context.getTransientData().put("playbook.steps", List.of(step1, step2));
+        context.getTransientData().put("playbook.flatSteps", List.of(step1, step2));
+
+        final AtomicReference<Object> afterStep1 = new AtomicReference<>();
+        final PipelineStep probeAfterStep1 = c -> afterStep1.set(
+                c.getTransientData().get(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION));
+
+        context.pushStep(new SequenceStep(List.of(
+                ExecuteActionsStep.mapPlaybookStepToPipelineStep(step1, session, context),
+                probeAfterStep1,
+                ExecuteActionsStep.mapPlaybookStepToPipelineStep(step2, session, context)
+        )));
+
+        ExecutionContext.setActiveContext(context);
+        try
+        {
+            new StateMachineRunner(session).run();
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+
+        final String recorded = (String) afterStep1.get();
+        assertNotNull(recorded, "Completed step must record sanitized lastCompletedStepInstruction");
+        assertTrue(recorded.contains("click Continue"), "Recorded instruction must preserve step text");
+        assertFalse(recorded.contains("MY_SECRET_PASS"), "Sensitive secret value must be masked before storing in context");
+        assertEquals(PlaybookStepStatus.FAILED, step2.getStatus(), "Optional failing step 2 should be marked FAILED");
+        assertNull(context.getTransientData().get(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION),
+                "Failed optional step must clear lastCompletedStepInstruction so downstream steps are not misled");
     }
 }
 

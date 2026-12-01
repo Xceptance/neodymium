@@ -134,6 +134,7 @@ public final class ExecutionContext
     public static final String KEY_PRE_CLICK_COORD_TILE_MATRIX = "preClickCoordTileMatrix";
     public static final String KEY_TOTAL_INTERACTIVE_PAUSE_MS = "totalInteractivePauseMs";
     public static final String KEY_STEP_INTERACTIVE_PAUSE_MS = "stepInteractivePauseMs";
+    public static final String KEY_LAST_COMPLETED_STEP_INSTRUCTION = "lastCompletedStepInstruction";
 
     /**
      * The LIFO execution stack containing steps yet to be processed.

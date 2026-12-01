@@ -6063,6 +6063,64 @@ public class AgentToolLoopStepTest
         Assertions.assertTrue(seenFeedback.get(0).contains("Use exact URL or on-page UI elements"),
                 "Single-shot fallback prompt must include the guard's recommendation payload");
     }
+
+    @Test
+    public void testPrecedingCompletedStepContextIncludedInTurn1PromptAndRule1GuidancePresent() throws Exception
+    {
+        final String previousStep = "Click the link with text \"Have a promo code?\"";
+        this.context.getTransientData().put(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION, previousStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Type DISCOUNT into the coupon input field");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            turn.incrementAndGet();
+            final String systemPrompt = req.messages().get(0).content();
+            final String userPrompt = req.messages().get(1).content();
+            Assertions.assertTrue(systemPrompt.contains("immediately preceding step"),
+                    "Rule 1 must prohibit repeating actions already completed by the immediately preceding step");
+            Assertions.assertTrue(systemPrompt.contains("'request_context'"),
+                    "Rule 1 must direct invoking request_context when an expected target is not yet in initial DOM");
+            Assertions.assertTrue(userPrompt.contains("### Immediately Preceding Completed Step:"),
+                    "Turn 1 user prompt must include immediately preceding completed step section");
+            Assertions.assertTrue(userPrompt.contains(previousStep),
+                    "Turn 1 user prompt must include exact sanitized preceding step instruction");
+            Assertions.assertTrue(userPrompt.contains("do not repeat"),
+                    "Turn 1 user prompt must remind not to repeat preceding completed step");
+            return new LlmResponse("Typed discount", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 5);
+        step.execute(this.context);
+
+        Assertions.assertEquals(1, turn.get());
+    }
+
+    @Test
+    public void testPrecedingCompletedStepSectionOmittedWhenAbsent() throws Exception
+    {
+        this.context.getTransientData().remove(ExecutionContext.KEY_LAST_COMPLETED_STEP_INSTRUCTION);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Open the storefront");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            turn.incrementAndGet();
+            final String userPrompt = req.messages().get(1).content();
+            Assertions.assertFalse(userPrompt.contains("### Immediately Preceding Completed Step:"),
+                    "Turn 1 user prompt must omit preceding step header when no preceding step is recorded");
+            return new LlmResponse("Opened storefront", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 5);
+        step.execute(this.context);
+
+        Assertions.assertEquals(1, turn.get());
+    }
 }
 
 

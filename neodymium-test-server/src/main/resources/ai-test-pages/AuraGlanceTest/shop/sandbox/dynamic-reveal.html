@@ -45,9 +45,14 @@
         const toggle = document.getElementById('promo-toggle');
         const container = document.getElementById('promo-container');
         const status = document.getElementById('promo-status');
+        let revealTriggered = false;
 
         toggle.addEventListener('click', function(e) {
             e.preventDefault();
+            if (revealTriggered) {
+                return;
+            }
+            revealTriggered = true;
             
             // Simulate dynamic rendering/AJAX delay of 200ms before appending DOM
             setTimeout(function() {
