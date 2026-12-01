@@ -359,4 +359,211 @@ public class PlaywrightSelectorEvaluatorBrowserTest
         Assertions.assertEquals(1, inputResults.size(), "Should find input in triple nested shadow roots");
         Assertions.assertEquals("field-input", inputResults.get(0).getAttribute("id"));
     }
+
+    @Test
+    public void testHasWithRelativeChildAndNestedTextIsAndHasText()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="page-wrapper">
+                <div id="order-summary">
+                  <h3>Order Summary</h3>
+                  <div id="totals-list">
+                    <div id="subtotal-row"><span>Subtotal</span><span>$59.99</span></div>
+                    <div id="shipping-row"><span>Subtotal Discount</span><span>$0.00</span></div>
+                    <div id="total-row"><span>Total</span><span>$59.99</span></div>
+                  </div>
+                </div>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> subtotalAmount = evaluateViaPlaywrightBy(driver, "div:has(> span:text-is(\"Subtotal\")) > span:nth-child(2)");
+        Assertions.assertEquals(1, subtotalAmount.size(), "Should match exact Subtotal amount span");
+        Assertions.assertEquals("$59.99", subtotalAmount.get(0).getText().trim());
+
+        final List<WebElement> subtotalRow = evaluateViaPlaywrightBy(driver, "div:has(> span:text-is(\"Subtotal\"))");
+        Assertions.assertEquals(1, subtotalRow.size(), "Direct child > inside :has() must exclude ancestor wrappers and substring matches");
+        Assertions.assertEquals("subtotal-row", subtotalRow.get(0).getAttribute("id"));
+
+        final List<WebElement> summaryExact = evaluateViaPlaywrightBy(driver, "div:has(> h3:text-is(\"Order Summary\"))");
+        Assertions.assertEquals(1, summaryExact.size(), "Should match only #order-summary with direct h3:text-is");
+        Assertions.assertEquals("order-summary", summaryExact.get(0).getAttribute("id"));
+
+        final List<WebElement> summaryHasText = evaluateViaPlaywrightBy(driver, "div:has(> h3:has-text(\"Order Summary\"))");
+        Assertions.assertEquals(1, summaryHasText.size(), "Should match only #order-summary with direct h3:has-text");
+        Assertions.assertEquals("order-summary", summaryHasText.get(0).getAttribute("id"));
+    }
+
+    @Test
+    public void testHasWithNestedCombinatorsMultipleHasCommasAndQuotedParens()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="outer-container">
+                <div id="summary-card">
+                  <h3>Order Summary</h3>
+                  <div id="rows-wrapper">
+                    <div id="subtotal-row" class="summary-row"><span>Subtotal</span><span>$59.99</span></div>
+                    <div id="discount-row" class="summary-row"><span>Discount (10%)</span><span>-$6.00</span></div>
+                    <div id="note-row" class="summary-row"><span>Note: &quot;Final&quot;</span><span>Confirmed</span></div>
+                  </div>
+                  <section id="direct-section">
+                    <div id="section-row"><span>Nested Item</span><span>$10.00</span></div>
+                  </section>
+                </div>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> multiLevel = evaluateViaPlaywrightBy(driver, "div:has(> div > span:text-is(\"Subtotal\"))");
+        Assertions.assertEquals(1, multiLevel.size(), "Multi-level relative child combinator inside :has() should match #rows-wrapper");
+        Assertions.assertEquals("rows-wrapper", multiLevel.get(0).getAttribute("id"));
+
+        final List<WebElement> doublyNested = evaluateViaPlaywrightBy(driver, "section:has(> div:has(> span:text-is(\"Nested Item\")))");
+        Assertions.assertEquals(1, doublyNested.size(), "Doubly nested :has() should match #direct-section");
+        Assertions.assertEquals("direct-section", doublyNested.get(0).getAttribute("id"));
+
+        final List<WebElement> multipleHas = evaluateViaPlaywrightBy(driver, "div:has(> span:text-is(\"Subtotal\")):has(> span:text-is(\"$59.99\"))");
+        Assertions.assertEquals(1, multipleHas.size(), "Multiple :has() clauses on one element should all be enforced");
+        Assertions.assertEquals("subtotal-row", multipleHas.get(0).getAttribute("id"));
+
+        final List<WebElement> commaBranches = evaluateViaPlaywrightBy(driver, "div:has(> h2:text-is(\"Missing\"), > h3:text-is(\"Order Summary\"))");
+        Assertions.assertEquals(1, commaBranches.size(), "Comma-separated relative branches inside :has() should match #summary-card");
+        Assertions.assertEquals("summary-card", commaBranches.get(0).getAttribute("id"));
+
+        final List<WebElement> quotedParens = evaluateViaPlaywrightBy(driver, "div:has(> span:text-is(\"Discount (10%)\"))");
+        Assertions.assertEquals(1, quotedParens.size(), "Quoted parentheses inside nested :text-is() must stay balanced");
+        Assertions.assertEquals("discount-row", quotedParens.get(0).getAttribute("id"));
+
+        final List<WebElement> escapedQuotes = evaluateViaPlaywrightBy(driver, "div:has(> span:text-is(\"Note: \\\"Final\\\"\"))");
+        Assertions.assertEquals(1, escapedQuotes.size(), "Escaped quotes inside nested :text-is() must stay balanced");
+        Assertions.assertEquals("note-row", escapedQuotes.get(0).getAttribute("id"));
+
+        final List<WebElement> negatedHas = evaluateViaPlaywrightBy(driver, "div.summary-row:not(:has(> span:text-is(\"Subtotal\")))");
+        Assertions.assertEquals(2, negatedHas.size(), ":not(:has(...)) must exclude #subtotal-row and retain remaining summary rows");
+        Assertions.assertEquals("discount-row", negatedHas.get(0).getAttribute("id"));
+        Assertions.assertEquals("note-row", negatedHas.get(1).getAttribute("id"));
+    }
+
+    @Test
+    public void testHasWithRelativeSiblingCombinators()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="card">
+                <h3 id="title-heading">Summary</h3>
+                <p id="details-p">Details here</p>
+                <div id="footer-div">Footer notes</div>
+              </div>
+              <div id="row">
+                <span id="lbl">Subtotal</span>
+                <span id="val">$59.99</span>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> adjHeading = evaluateViaPlaywrightBy(driver, "h3:has(+ p:has-text(\"Details\"))");
+        Assertions.assertEquals(1, adjHeading.size(), "Leading + combinator inside :has() should match adjacent <p>");
+        Assertions.assertEquals("title-heading", adjHeading.get(0).getAttribute("id"));
+
+        final List<WebElement> adjSpan = evaluateViaPlaywrightBy(driver, "span:text-is(\"Subtotal\"):has(+ span:text-is(\"$59.99\"))");
+        Assertions.assertEquals(1, adjSpan.size(), "Leading + combinator should match #lbl adjacent to $59.99");
+        Assertions.assertEquals("lbl", adjSpan.get(0).getAttribute("id"));
+
+        final List<WebElement> nonAdj = evaluateViaPlaywrightBy(driver, "h3:has(+ div:has-text(\"Footer\"))");
+        Assertions.assertTrue(nonAdj.isEmpty(), "Leading + combinator must not match non-adjacent sibling");
+
+        final List<WebElement> generalSib = evaluateViaPlaywrightBy(driver, "h3:has(~ div:has-text(\"Footer\"))");
+        Assertions.assertEquals(1, generalSib.size(), "Leading ~ combinator inside :has() should match subsequent sibling");
+        Assertions.assertEquals("title-heading", generalSib.get(0).getAttribute("id"));
+    }
+
+    @Test
+    public void testHasWithRelativeChildPiercesOpenShadowDom()
+    {
+        final WebDriver driver = WebDriverRunner.getWebDriver();
+        final List<WebElement> results = evaluateViaPlaywrightBy(driver, "c-custom-login:has(> .login-wrapper > button:text-is(\"Log In Now\"))");
+
+        Assertions.assertEquals(1, results.size(), ":has(> ...) must traverse direct children inside open Shadow DOM");
+        Assertions.assertEquals("login-comp", results.get(0).getAttribute("id"));
+    }
+
+    @Test
+    public void testExactTextLeafVsAncestorHasTextAndDivTableOrdinal()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div class="products-grid">
+                <div id="card-1" class="product-card-bad">
+                  <div class="inner-wrap">
+                    <div class="product-title-bad">Minimalist Linen Shirt</div>
+                    <div id="add-1" class="add-btn">Add</div>
+                  </div>
+                </div>
+                <div id="card-2" class="product-card-bad">
+                  <div class="inner-wrap">
+                    <div class="product-title-bad">Structured Wool Coat</div>
+                    <div id="add-2" class="add-btn">Add</div>
+                  </div>
+                </div>
+              </div>
+              <div id="tailwind-order-table" class="tw-table">
+                <div class="tw-grid tw-header"><div>Order Ref</div><div>Action</div></div>
+                <div class="tw-grid tw-row"><div class="order-ref">REF-101</div><div><button id="btn-101">Inspect</button></div></div>
+                <div class="tw-grid tw-row"><div class="order-ref">REF-102</div><div><button id="btn-102">Inspect</button></div></div>
+                <div class="tw-grid tw-row"><div class="order-ref">REF-103</div><div><button id="btn-103">Inspect</button></div></div>
+                <div class="tw-grid tw-row"><div class="order-ref">REF-104</div><div><button id="btn-104">Inspect</button></div></div>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> exactLeafBtns = evaluateViaPlaywrightBy(driver, "div:text-is(\"Add\")");
+        Assertions.assertEquals(2, exactLeafBtns.size(), "div:text-is('Add') must match only the leaf add controls, never wrappers");
+        Assertions.assertEquals("add-1", exactLeafBtns.get(0).getAttribute("id"));
+        Assertions.assertEquals("add-2", exactLeafBtns.get(1).getAttribute("id"));
+
+        final List<WebElement> ancestorHasText = evaluateViaPlaywrightBy(driver, "div:has-text(\"Add\")");
+        Assertions.assertEquals(7, ancestorHasText.size(), "Bare div:has-text('Add') includes ancestor containers in document order");
+        Assertions.assertEquals("products-grid", ancestorHasText.get(0).getAttribute("class"));
+
+        final List<WebElement> nthRowButton = evaluateViaPlaywrightBy(driver, "#tailwind-order-table .tw-row >> nth=2 >> button");
+        Assertions.assertEquals(1, nthRowButton.size(), "0-based >> nth=2 on .tw-row must resolve the 3rd data row button");
+        Assertions.assertEquals("btn-103", nthRowButton.get(0).getAttribute("id"));
+
+        final List<WebElement> nthOfTypeButton = evaluateViaPlaywrightBy(driver, "#tailwind-order-table .tw-row:nth-of-type(3) button");
+        Assertions.assertEquals(1, nthOfTypeButton.size(), ":nth-of-type(3) counts the header div and shifts to the 2nd data row");
+        Assertions.assertEquals("btn-102", nthOfTypeButton.get(0).getAttribute("id"));
+    }
+
+    private static WebDriver openBase64Html(final String html)
+    {
+        Selenide.open("data:text/html;base64," + Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8)));
+        return WebDriverRunner.getWebDriver();
+    }
+
+    private static List<WebElement> evaluateViaPlaywrightBy(final WebDriver driver, final String selector)
+    {
+        return PlaywrightBy.of(selector).findElements(driver);
+    }
 }
