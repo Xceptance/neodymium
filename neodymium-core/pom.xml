@@ -140,6 +140,19 @@
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-source-plugin</artifactId>
 				<version>3.4.0</version>
+				<configuration>
+					<excludes>
+						<exclude>**/*.woff2</exclude>
+						<exclude>**/*.woff</exclude>
+						<exclude>**/*.ttf</exclude>
+						<exclude>**/*.png</exclude>
+						<exclude>**/*.jpg</exclude>
+						<exclude>**/*.jpeg</exclude>
+						<exclude>**/*.gif</exclude>
+						<exclude>**/*.ico</exclude>
+						<exclude>**/*.webp</exclude>
+					</excludes>
+				</configuration>
 				<executions>
 					<execution>
 						<id>attach-sources</id>
