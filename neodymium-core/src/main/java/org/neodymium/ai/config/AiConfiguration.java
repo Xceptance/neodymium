@@ -38,6 +38,8 @@ import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import org.neodymium.ai.client.ReasoningEffort;
 import org.neodymium.ai.model.ContextLevel;
+import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.pipeline.ExecutionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.neodymium.util.Neodymium;
@@ -53,6 +55,11 @@ import org.neodymium.util.PropertiesUtil;
  */
 public final class AiConfiguration
 {
+    /**
+     * Thread-local re-entrancy guard preventing infinite recursion when resolving active session data entries.
+     */
+    private static final ThreadLocal<Boolean> RESOLVING_SESSION_DATA = new ThreadLocal<>();
+
     /**
      * Cached shared configuration instance.
      */
@@ -105,7 +112,9 @@ public final class AiConfiguration
     }
 
     /**
-     * Returns an unmodifiable snapshot of all loaded configuration property names and their resolved values.
+     * Returns an unmodifiable snapshot of all loaded configuration property names and their resolved values,
+     * including dynamic {@code neodymium.ai*} overrides from the active {@link ExecutionContext} session data
+     * while masking sensitive session entries as {@code [SENSITIVE_VALUE]}.
      *
      * @return map of all loaded configuration property names and their resolved values
      */
@@ -114,15 +123,52 @@ public final class AiConfiguration
         final Map<String, String> all = new HashMap<>();
         for (final String name : this.properties.stringPropertyNames())
         {
-            all.put(name, getProperty(name, ""));
+            all.put(name, isSensitiveInActiveSession(name) ? "[SENSITIVE_VALUE]" : getProperty(name, ""));
         }
         for (final String sysName : System.getProperties().stringPropertyNames())
         {
             if (sysName.startsWith("neodymium.ai"))
             {
-                all.put(sysName, getProperty(sysName, ""));
+                all.put(sysName, isSensitiveInActiveSession(sysName) ? "[SENSITIVE_VALUE]" : getProperty(sysName, ""));
             }
         }
+
+        final Map<String, Boolean> dynamicAiKeys = new HashMap<>();
+        final ExecutionContext activeContext = ExecutionContext.getActiveContext();
+        if (activeContext != null && !Boolean.TRUE.equals(RESOLVING_SESSION_DATA.get()))
+        {
+            RESOLVING_SESSION_DATA.set(Boolean.TRUE);
+            try
+            {
+                final SessionData sessionData = activeContext.getSessionData();
+                if (sessionData != null)
+                {
+                    for (final Map.Entry<String, SessionData.DataEntry> entry : sessionData.getDynamicEntries().entrySet())
+                    {
+                        final String key = entry.getKey();
+                        final SessionData.DataEntry dataEntry = entry.getValue();
+                        if (key != null && key.startsWith("neodymium.ai") && dataEntry != null && dataEntry.value() != null)
+                        {
+                            dynamicAiKeys.put(key, dataEntry.sensitive());
+                        }
+                    }
+                }
+            }
+            catch (final Throwable ignored)
+            {
+            }
+            finally
+            {
+                RESOLVING_SESSION_DATA.remove();
+            }
+        }
+
+        for (final Map.Entry<String, Boolean> entry : dynamicAiKeys.entrySet())
+        {
+            final String key = entry.getKey();
+            all.put(key, entry.getValue() ? "[SENSITIVE_VALUE]" : getProperty(key, ""));
+        }
+
         return Collections.unmodifiableMap(all);
     }
 
@@ -229,9 +275,173 @@ public final class AiConfiguration
     }
 
     /**
+     * Looks up a property value from the active {@link ExecutionContext}'s {@link SessionData},
+     * reading strictly from either the dynamic layer or the static layer without triggering fallback
+     * resolution. Guarded against re-entrant invocations.
+     *
+     * @param key the property key to look up
+     * @param dynamicOnly {@code true} to query dynamic overrides, {@code false} to query static entries
+     * @return the stringified value if present and non-null, or {@code null} otherwise
+     */
+    private String lookupActiveSessionValue(final String key, final boolean dynamicOnly)
+    {
+        if (key == null || Boolean.TRUE.equals(RESOLVING_SESSION_DATA.get()))
+        {
+            return null;
+        }
+        final ExecutionContext activeContext = ExecutionContext.getActiveContext();
+        if (activeContext == null)
+        {
+            return null;
+        }
+
+        RESOLVING_SESSION_DATA.set(Boolean.TRUE);
+        try
+        {
+            final SessionData sessionData = activeContext.getSessionData();
+            if (sessionData == null)
+            {
+                return null;
+            }
+            final SessionData.DataEntry entry = dynamicOnly
+                ? sessionData.getDynamicEntry(key)
+                : sessionData.getStaticEntry(key);
+            if (entry != null && entry.value() != null)
+            {
+                return String.valueOf(entry.value());
+            }
+        }
+        catch (final Throwable ignored)
+        {
+        }
+        finally
+        {
+            RESOLVING_SESSION_DATA.remove();
+        }
+        return null;
+    }
+
+    /**
+     * Checks whether the specified key is marked as sensitive in the active {@link ExecutionContext}'s
+     * {@link SessionData} (dynamic layer takes precedence over static layer).
+     *
+     * @param key the property key to check
+     * @return {@code true} if an entry exists in active session data and is marked sensitive, {@code false} otherwise
+     */
+    private boolean isSensitiveInActiveSession(final String key)
+    {
+        if (key == null || Boolean.TRUE.equals(RESOLVING_SESSION_DATA.get()))
+        {
+            return false;
+        }
+        final ExecutionContext activeContext = ExecutionContext.getActiveContext();
+        if (activeContext == null)
+        {
+            return false;
+        }
+
+        RESOLVING_SESSION_DATA.set(Boolean.TRUE);
+        try
+        {
+            final SessionData sessionData = activeContext.getSessionData();
+            if (sessionData == null)
+            {
+                return false;
+            }
+            final SessionData.DataEntry dynamicEntry = sessionData.getDynamicEntry(key);
+            if (dynamicEntry != null)
+            {
+                return dynamicEntry.sensitive();
+            }
+            final SessionData.DataEntry staticEntry = sessionData.getStaticEntry(key);
+            if (staticEntry != null)
+            {
+                return staticEntry.sensitive();
+            }
+        }
+        catch (final Throwable ignored)
+        {
+        }
+        finally
+        {
+            RESOLVING_SESSION_DATA.remove();
+        }
+        return false;
+    }
+
+    /**
+     * Overlays non-sensitive entries from either the static or dynamic layer of the active
+     * {@link ExecutionContext}'s {@link SessionData} onto the placeholder substitution map,
+     * guarded against re-entrant invocations.
+     *
+     * @param activeContext the active execution context, may be {@code null}
+     * @param dynamicOnly {@code true} to read dynamic entries, {@code false} for static entries
+     * @param target the target placeholder map
+     */
+    private static void overlayActiveSessionEntries(final ExecutionContext activeContext, final boolean dynamicOnly, final Map<String, String> target)
+    {
+        if (activeContext == null || Boolean.TRUE.equals(RESOLVING_SESSION_DATA.get()))
+        {
+            return;
+        }
+        RESOLVING_SESSION_DATA.set(Boolean.TRUE);
+        try
+        {
+            final SessionData sessionData = activeContext.getSessionData();
+            if (sessionData != null)
+            {
+                final Map<String, SessionData.DataEntry> entries = dynamicOnly
+                    ? sessionData.getDynamicEntries()
+                    : sessionData.getStaticEntries();
+                overlayNonSensitiveEntries(entries, target);
+            }
+        }
+        catch (final Throwable ignored)
+        {
+        }
+        finally
+        {
+            RESOLVING_SESSION_DATA.remove();
+        }
+    }
+
+    /**
+     * Overlays non-sensitive {@link SessionData} entries onto the placeholder substitution map,
+     * removing any shadowed keys that are explicitly marked sensitive in that layer.
+     *
+     * @param entries the session data layer entries
+     * @param target the target placeholder map
+     */
+    private static void overlayNonSensitiveEntries(final Map<String, SessionData.DataEntry> entries, final Map<String, String> target)
+    {
+        if (entries == null || entries.isEmpty())
+        {
+            return;
+        }
+        for (final Map.Entry<String, SessionData.DataEntry> entry : entries.entrySet())
+        {
+            final String key = entry.getKey();
+            final SessionData.DataEntry dataEntry = entry.getValue();
+            if (key == null || dataEntry == null)
+            {
+                continue;
+            }
+            if (dataEntry.sensitive())
+            {
+                target.remove(key);
+            }
+            else if (dataEntry.value() != null)
+            {
+                target.put(key, String.valueOf(dataEntry.value()));
+            }
+        }
+    }
+
+    /**
      * Resolves property placeholders formatted as {@code ${VAR_NAME}} against System properties,
-     * environment variables, loaded configuration properties, and Neodymium data overrides
-     * using {@link PropertiesUtil#substitutePropertyValue(String, Map, java.util.Set)}.
+     * environment variables, loaded configuration properties, non-sensitive active {@link SessionData}
+     * entries, and Neodymium data overrides using
+     * {@link PropertiesUtil#substitutePropertyValue(String, Map, java.util.Set)}.
      *
      * @param value the raw property value
      * @return the resolved property value with placeholders replaced
@@ -257,11 +467,15 @@ public final class AiConfiguration
         // 3. System Properties
         System.getProperties().forEach((k, v) -> mergedMap.put(String.valueOf(k), String.valueOf(v)));
 
-        // 4. Thread-local Neodymium data overrides
+        // 4a. Non-sensitive static entries from active SessionData
+        final ExecutionContext activeContext = ExecutionContext.getActiveContext();
+        overlayActiveSessionEntries(activeContext, false, mergedMap);
+
+        // 4b. Thread-local Neodymium data overrides (skip keys marked sensitive in active SessionData)
         try
         {
             Neodymium.getData().forEach((k, v) -> {
-                if (v != null)
+                if (v != null && !isSensitiveInActiveSession(k))
                 {
                     mergedMap.put(k, String.valueOf(v));
                 }
@@ -271,12 +485,19 @@ public final class AiConfiguration
         {
         }
 
+        // 4c. Non-sensitive dynamic entries from active SessionData
+        overlayActiveSessionEntries(activeContext, true, mergedMap);
+
         return PropertiesUtil.substitutePropertyValue(value, mergedMap, new HashSet<>());
     }
 
     /**
      * Gets a configuration value by key, returning the default value if key is not found.
-     * Checks thread-local overrides in Neodymium data first.
+     * Resolves overrides in strict precedence order: active {@link ExecutionContext} dynamic
+     * {@link SessionData} overrides, thread-local {@link Neodymium#getData()} overrides,
+     * active {@link ExecutionContext} static {@link SessionData} entries, system properties
+     * (exact and normalized), loaded configuration properties/environment variables, and finally
+     * the provided default value.
      *
      * @param key the property key
      * @param defaultValue the default value fallback
@@ -284,6 +505,12 @@ public final class AiConfiguration
      */
     public String getProperty(final String key, final String defaultValue)
     {
+        final String dynamicVal = lookupActiveSessionValue(key, true);
+        if (dynamicVal != null)
+        {
+            return resolvePlaceholders(dynamicVal);
+        }
+
         try
         {
             final Object threadVal = Neodymium.getData().get(key);
@@ -295,6 +522,12 @@ public final class AiConfiguration
         catch (final Throwable ignored)
         {
             // Fallback in case Neodymium class is not initialized or on classpath
+        }
+
+        final String staticVal = lookupActiveSessionValue(key, false);
+        if (staticVal != null)
+        {
+            return resolvePlaceholders(staticVal);
         }
 
         final String sysProp = System.getProperty(key);
@@ -686,6 +919,37 @@ public final class AiConfiguration
         return getBoolean("neodymium.ai.replay.captureScreenshots", defaultCapture);
     }
     /**
+     * Attempts to resolve and parse a {@code double} configuration value from the active
+     * {@link ExecutionContext}'s {@link SessionData} across an ordered list of key aliases.
+     *
+     * @param keys ordered property key aliases to check
+     * @param dynamicOnly {@code true} for dynamic layer, {@code false} for static layer
+     * @return the parsed double value, or {@code null} if absent or unparseable
+     */
+    private Double parseDoubleOverride(final String[] keys, final boolean dynamicOnly)
+    {
+        for (final String key : keys)
+        {
+            final String rawVal = lookupActiveSessionValue(key, dynamicOnly);
+            if (rawVal != null && !rawVal.isBlank())
+            {
+                final String resolved = resolvePlaceholders(rawVal);
+                if (resolved != null && !resolved.isBlank())
+                {
+                    try
+                    {
+                        return Double.parseDouble(resolved.trim());
+                    }
+                    catch (final NumberFormatException ignored)
+                    {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * Returns the minimum structural similarity index (SSIM) score required for visual assertion matches.
      *
      * @return minimum SSIM score threshold (default: 0.99)
@@ -693,6 +957,13 @@ public final class AiConfiguration
     public double getVisualSsimMinScore()
     {
         final String[] keys = new String[]{"neodymium.ai.ssim.minScore", "neodymium.ai.visual.threshold", "neodymium.ai.visual.minScore"};
+
+        // 0. Active ExecutionContext SessionData dynamic overrides
+        final Double sessionDynamic = parseDoubleOverride(keys, true);
+        if (sessionDynamic != null)
+        {
+            return sessionDynamic;
+        }
 
         // 1. Thread data / dynamic test overrides
         for (final String key : keys)
@@ -708,6 +979,13 @@ public final class AiConfiguration
             catch (final Throwable ignored)
             {
             }
+        }
+
+        // 1b. Active ExecutionContext SessionData static entries
+        final Double sessionStatic = parseDoubleOverride(keys, false);
+        if (sessionStatic != null)
+        {
+            return sessionStatic;
         }
 
         // 2. System property overrides
@@ -1087,11 +1365,26 @@ public final class AiConfiguration
      */
     public boolean isCommunicationLogEnabled()
     {
-        for (final String key : new String[] {
+        final String[] keys = new String[] {
             "neodymium.ai.communicationLog.enabled",
             "neodymium.ai.communicationLog",
             "neodymium.ai.communication.log"
-        })
+        };
+
+        for (final String key : keys)
+        {
+            final String dynamicVal = lookupActiveSessionValue(key, true);
+            if (dynamicVal != null)
+            {
+                final String resolved = resolvePlaceholders(dynamicVal);
+                if (resolved != null)
+                {
+                    return Boolean.parseBoolean(resolved.trim());
+                }
+            }
+        }
+
+        for (final String key : keys)
         {
             final String sysVal = System.getProperty(key);
             if (sysVal != null)
@@ -1100,11 +1393,7 @@ public final class AiConfiguration
             }
         }
 
-        for (final String key : new String[] {
-            "neodymium.ai.communicationLog.enabled",
-            "neodymium.ai.communicationLog",
-            "neodymium.ai.communication.log"
-        })
+        for (final String key : keys)
         {
             final String val = getProperty(key, null);
             if (val != null)

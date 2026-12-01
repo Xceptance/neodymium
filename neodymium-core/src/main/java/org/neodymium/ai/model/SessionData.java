@@ -111,6 +111,54 @@ public final class SessionData
     }
 
     /**
+     * Returns the variable entry for a key strictly from the dynamic data layer,
+     * checking exact key match, nested dot-path navigation, and case-insensitive match
+     * without falling back to {@link Neodymium#getData()}, static data,
+     * system properties, or framework configuration.
+     *
+     * @param key the variable key name
+     * @return the dynamic {@link DataEntry} associated with the key, or null if absent
+     */
+    public DataEntry getDynamicEntry(final String key)
+    {
+        return findEntryInLayer(this.dynamicData, key);
+    }
+
+    /**
+     * Returns the variable entry for a key strictly from the static dataset layer,
+     * checking exact key match, nested dot-path navigation, and case-insensitive match
+     * without falling back to dynamic data, {@link Neodymium#getData()},
+     * system properties, or framework configuration.
+     *
+     * @param key the variable key name
+     * @return the static {@link DataEntry} associated with the key, or null if absent
+     */
+    public DataEntry getStaticEntry(final String key)
+    {
+        return findEntryInLayer(this.staticData, key);
+    }
+
+    /**
+     * Returns an unmodifiable view of all entries in the dynamic data layer.
+     *
+     * @return unmodifiable map of dynamic {@link DataEntry} objects keyed by variable name
+     */
+    public Map<String, DataEntry> getDynamicEntries()
+    {
+        return Collections.unmodifiableMap(this.dynamicData);
+    }
+
+    /**
+     * Returns an unmodifiable view of all entries in the static dataset layer.
+     *
+     * @return unmodifiable map of static {@link DataEntry} objects keyed by variable name
+     */
+    public Map<String, DataEntry> getStaticEntries()
+    {
+        return this.staticData;
+    }
+
+    /**
      * Returns the variable entry for a key. Checks the dynamic layer first,
      * falling back to the static layer.
      *
@@ -125,25 +173,14 @@ public final class SessionData
         }
 
         // 1. Resolve from dynamic data first
-        if (this.dynamicData.containsKey(key))
+        final DataEntry dynamicEntry = getDynamicEntry(key);
+        if (dynamicEntry != null)
         {
-            return this.dynamicData.get(key);
-        }
-        final DataEntry dynamicNested = resolveNestedPath(this.dynamicData, key);
-        if (dynamicNested != null)
-        {
-            return dynamicNested;
-        }
-        for (final Map.Entry<String, DataEntry> entry : this.dynamicData.entrySet())
-        {
-            if (entry.getKey().equalsIgnoreCase(key))
-            {
-                return entry.getValue();
-            }
+            return dynamicEntry;
         }
 
         // 2. Check Neodymium test data properties (runtime code overrides via Neodymium.getData().put)
-        final DataEntry staticEntry = findStaticEntry(key);
+        final DataEntry staticEntry = getStaticEntry(key);
         final boolean staticSensitive = staticEntry != null && staticEntry.sensitive();
         final String neoProp = lookupNeodymiumDataOverride(key);
         if (neoProp != null)
@@ -341,25 +378,30 @@ public final class SessionData
     }
 
     /**
-     * Resolves a key against {@link #staticData} using exact, nested dot-path, and case-insensitive matching.
+     * Resolves a key against a single dataset layer using exact, nested dot-path, and case-insensitive matching.
      *
+     * @param layer the dataset layer map to search
      * @param key the variable key name
-     * @return the matching static {@link DataEntry}, or null if absent
+     * @return the matching {@link DataEntry}, or null if absent
      */
-    private DataEntry findStaticEntry(final String key)
+    private DataEntry findEntryInLayer(final Map<String, DataEntry> layer, final String key)
     {
-        if (this.staticData.containsKey(key))
+        if (key == null || layer == null || layer.isEmpty())
         {
-            return this.staticData.get(key);
+            return null;
         }
-        final DataEntry staticNested = resolveNestedPath(this.staticData, key);
-        if (staticNested != null)
+        if (layer.containsKey(key))
         {
-            return staticNested;
+            return layer.get(key);
         }
-        for (final Map.Entry<String, DataEntry> entry : this.staticData.entrySet())
+        final DataEntry nested = resolveNestedPath(layer, key);
+        if (nested != null)
         {
-            if (entry.getKey().equalsIgnoreCase(key))
+            return nested;
+        }
+        for (final Map.Entry<String, DataEntry> entry : layer.entrySet())
+        {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key))
             {
                 return entry.getValue();
             }
