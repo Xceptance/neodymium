@@ -573,38 +573,121 @@
             </div>
 
             <!-- SUB-TAB 3: ALLURE MULTI-THREAD TIMELINE -->
-            <div id="runReportSubTabTimeline" class="view-state" th:classappend="${activeSubTab == 'runReportSubTabTimeline' or activeSubTab == 'Timeline' or activeSubTab == 'timeline' ? 'active' : ''}">
+            <div id="runReportSubTabTimeline" class="view-state"
+                 th:with="timeline=${report?.executionTimeline}"
+                 th:classappend="${activeSubTab == 'runReportSubTabTimeline' or activeSubTab == 'Timeline' or activeSubTab == 'timeline' ? 'active' : ''}">
                 <div class="panel">
                     <div class="panel-header">
                         <div>
                             <div class="panel-title"><span class="material-symbols-outlined text-accent">timeline</span> Execution Timeline</div>
-                            <div class="panel-subtitle">Click any test block to open its test execution detail page.</div>
+                            <div class="panel-subtitle">Click any test block to inspect execution details.</div>
+                            <div class="timeline-meta-row" th:if="${timeline != null and !timeline.empty}">
+                                <span class="timeline-meta-chip" th:text="${timeline.totalExecutions + (timeline.totalExecutions == 1 ? ' execution' : ' executions')}">0 executions</span>
+                                <span class="timeline-meta-chip" th:text="${timeline.lanes.size() + (timeline.hasExplicitThreads ? (timeline.lanes.size() == 1 ? ' thread' : ' threads') : (timeline.lanes.size() == 1 ? ' lane' : ' lanes'))}">1 lane</span>
+                                <span class="timeline-meta-chip" th:text="${'Span: ' + timeline.totalSpanFormatted}">Span: 0s</span>
+                                <span class="timeline-meta-chip timeline-meta-chip-warn" th:if="${timeline.syntheticTiming}" title="Start timestamps were unavailable; blocks are shown in sequential execution order.">Estimated order (no start timestamps)</span>
+                            </div>
+                        </div>
+                        <div class="timeline-controls" th:if="${timeline != null and !timeline.empty}">
+                            <div class="btn-group-pills" role="group" aria-label="Timeline zoom controls">
+                                <button type="button" class="pill-btn" id="timelineZoomFitBtn" onclick="setExecutionTimelineZoomMode('fit')" title="Fit entire timeline into view">Fit</button>
+                                <button type="button" class="pill-btn active" id="timelineZoomAutoBtn" onclick="setExecutionTimelineZoomMode('auto')" title="Auto-scale for readable block labels">Auto</button>
+                                <button type="button" class="pill-btn" id="timelineZoomOutBtn" onclick="zoomExecutionTimeline(-1)" title="Zoom out" aria-label="Zoom out">&minus;</button>
+                                <span id="timelineZoomReadout" class="timeline-zoom-readout">100%</span>
+                                <button type="button" class="pill-btn" id="timelineZoomInBtn" onclick="zoomExecutionTimeline(1)" title="Zoom in" aria-label="Zoom in">+</button>
+                            </div>
                         </div>
                     </div>
 
-                    <div class="timeline-container">
-                        <div class="timeline-header-scale">
-                            <div class="timeline-scale-tick">0s</div>
-                            <div class="timeline-scale-tick">30s</div>
-                            <div class="timeline-scale-tick">60s</div>
-                            <div class="timeline-scale-tick">90s</div>
-                            <div class="timeline-scale-tick">120s</div>
-                        </div>
+                    <div class="timeline-legend" th:if="${timeline != null and !timeline.empty}" aria-label="Execution status legend">
+                        <span class="timeline-legend-item"><span class="timeline-legend-swatch tb-pass"></span> Passed</span>
+                        <span class="timeline-legend-item"><span class="timeline-legend-swatch tb-fixed"></span> Succeeded-Fixed</span>
+                        <span class="timeline-legend-item"><span class="timeline-legend-swatch tb-known-fail"></span> Known Fail</span>
+                        <span class="timeline-legend-item"><span class="timeline-legend-swatch tb-unknown-fail"></span> Fail</span>
+                        <span class="timeline-legend-item"><span class="timeline-legend-swatch tb-ignored"></span> Skipped</span>
+                        <span class="timeline-legend-item"><span class="timeline-legend-swatch tb-running"></span> Running</span>
+                    </div>
 
-                        <div class="timeline-threads">
-                            <div class="thread-row">
-                                <div class="thread-label"><span class="material-symbols-outlined">dns</span> Execution Thread</div>
-                                <div class="thread-track">
-                                    <div th:each="exec, iterStat : ${report?.executions}" class="timeline-block js-open-side-panel"
-                                         th:classappend="${exec.status == 'passed-clean' ? 'tb-pass' : (exec.status == 'succeeded-fixed' ? 'tb-fixed' : (exec.status == 'failed-known' ? 'tb-known-fail' : (exec.status == 'failed-unknown' ? 'tb-unknown-fail' : 'tb-ignored')))}"
-                                         th:style="'left: ' + ${(iterStat.index * 14) + 1} + '%; width: 12%;'"
-                                         th:data-row-id="${exec.id}"
-                                         th:data-test-name="${exec.testClass}"
-                                         th:data-dataset="${exec.title}"
-                                         th:data-status="${exec.status}"
-                                         th:data-duration-ms="${exec.durationMs}"
-                                         th:data-duration-formatted="${exec.durationFormatted}"
-                                         th:text="${exec.testClass}">TestClass</div>
+                    <div class="timeline-empty-state" th:if="${timeline == null or timeline.empty}">
+                        <span class="material-symbols-outlined">timeline</span>
+                        <div>No test executions recorded in this run.</div>
+                    </div>
+
+                    <div class="timeline-container" id="executionTimelineContainer"
+                         th:if="${timeline != null and !timeline.empty}"
+                         th:data-origin-ms="${timeline.originMs}"
+                         th:data-axis-max-ms="${timeline.axisMaxMs}"
+                         th:data-total-span-ms="${timeline.totalSpanMs}"
+                         th:data-synthetic-timing="${timeline.syntheticTiming}"
+                         th:data-has-explicit-threads="${timeline.hasExplicitThreads}"
+                         th:data-recommended-width-px="${timeline.recommendedTrackWidthPx}">
+                        <div class="timeline-scroll-viewport" id="executionTimelineViewport">
+                            <div class="timeline-canvas" id="executionTimelineCanvas"
+                                 th:style="'--timeline-track-width: ' + ${timeline.recommendedTrackWidthPx} + 'px;'">
+                                <div class="timeline-header-row">
+                                    <div class="timeline-corner-cell">
+                                        <span class="material-symbols-outlined">dns</span>
+                                        <span th:text="${timeline.hasExplicitThreads ? 'Thread' : 'Execution Lane'}">Execution Lane</span>
+                                    </div>
+                                    <div class="timeline-header-scale" id="executionTimelineScale">
+                                        <div th:each="tick : ${timeline.ticks}"
+                                             class="timeline-scale-tick"
+                                             th:style="'left: ' + ${tick.positionPctFormatted} + '%;'"
+                                             th:text="${tick.label}">0s</div>
+                                    </div>
+                                </div>
+
+                                <div class="timeline-threads" id="executionTimelineThreads">
+                                    <div th:each="lane : ${timeline.lanes}" class="thread-row">
+                                        <div class="thread-label" th:title="${lane.label}">
+                                            <span class="material-symbols-outlined">dns</span>
+                                            <span class="thread-label-text" th:text="${lane.label}">Lane 1</span>
+                                            <span class="thread-count-badge" th:text="${lane.blocks.size()}">1</span>
+                                        </div>
+                                        <div class="thread-track">
+                                            <div class="timeline-gridlines" aria-hidden="true">
+                                                <div th:each="tick : ${timeline.ticks}"
+                                                     class="timeline-gridline"
+                                                     th:style="'left: ' + ${tick.positionPctFormatted} + '%;'"></div>
+                                            </div>
+                                            <div th:each="block : ${lane.blocks}"
+                                                 class="timeline-block js-open-side-panel"
+                                                 role="button"
+                                                 tabindex="0"
+                                                 th:classappend="${block.statusCssClass + (block.flaky ? ' tb-flaky' : '') + (block.healed ? ' tb-healed' : '')}"
+                                                 th:style="'left: ' + ${block.leftPctFormatted} + '%; width: ' + ${block.widthPctFormatted} + '%;'"
+                                                 th:title="${block.tooltipText}"
+                                                 th:attr="aria-label=${block.tooltipText}"
+                                                 th:data-row-id="${block.executionId}"
+                                                 th:data-run-id="${report?.runId ?: runId}"
+                                                 th:data-test-name="${block.testClass}"
+                                                 th:data-simple-class="${block.simpleClassName}"
+                                                 th:data-test-method="${block.testMethod}"
+                                                 th:data-dataset="${block.datasetTitle}"
+                                                 th:data-status="${block.rawStatus}"
+                                                 th:data-status-key="${block.displayStatusKey}"
+                                                 th:data-status-label="${block.statusLabel}"
+                                                 th:data-bugs="${block.bugsCsv}"
+                                                 th:data-browser="${block.browser}"
+                                                 th:data-location="${block.location}"
+                                                 th:data-mode="${block.displayMode}"
+                                                 th:data-lane-label="${block.laneLabel}"
+                                                 th:data-start-offset-ms="${block.startOffsetMs}"
+                                                 th:data-duration-ms="${block.durationMs}"
+                                                 th:data-effective-duration-ms="${block.effectiveDurationMs}"
+                                                 th:data-duration-formatted="${block.durationFormatted}"
+                                                 th:data-timestamp-ms="${block.timestampMs}"
+                                                 th:data-start-time="${block.startTimeFormatted}"
+                                                 th:data-failure-snippet="${block.failureSnippet}"
+                                                 th:data-healed="${block.healed}"
+                                                 th:data-flaky="${block.flaky}">
+                                                <span th:if="${block.healed}" class="material-symbols-outlined timeline-block-flag-icon" aria-hidden="true">auto_fix_high</span>
+                                                <span th:if="${block.flaky}" class="material-symbols-outlined timeline-block-flag-icon" aria-hidden="true">shuffle</span>
+                                                <span class="timeline-block-label" th:text="${block.displayLabel}">testMethod</span>
+                                                <span class="timeline-block-duration" th:text="${block.compactDuration}">0ms</span>
+                                            </div>
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>

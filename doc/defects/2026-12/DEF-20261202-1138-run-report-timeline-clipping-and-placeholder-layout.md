@@ -1,0 +1,23 @@
+# [DEF-20261202-1138] Run Report Execution Timeline Clips Overflowing Executions and Renders Static Placeholder Layout
+
+- **Status:** `Resolved`
+- **Opened:** 2026-12-02 11:11
+- **Closed:** 2026-12-02 11:38
+- **Component:** `aura-manager` (`ExecutionTimelineDto`, `RunReportDto`, `TestExecutionDto`, `LocalRunJsonStorageService`, `run-report.html`, `report-manager.css`, `report-manager.js`) & `neodymium-core` (`ExecutionContext`, `InteractiveStateBuilder`)
+- **Scope:** `UI/Report` & `Data Model`
+- **Issue:** GitLab #164
+- **Symptom:**
+  In the Run Report **Timeline** tab (`#runReportSubTabTimeline`), test execution blocks beyond ~7 items overflow past the right edge of `.thread-track` and are permanently clipped with no horizontal scrollbar. Every block renders the truncated fully-qualified class name (`exec.testClass`), all blocks share one hardcoded `Execution Thread` row placed against a static `0s`–`120s` axis by loop index (`left: (index * 14 + 1)%`, `width: 12%`), and `ignored` / `running` executions lack CSS rules (`.tb-ignored` / `.tb-running`).
+- **Root Cause:**
+  1. `.thread-track` had `flex: 1; overflow: hidden;` with no scrollable inner canvas width, so blocks positioned beyond `100%` were clipped before `.timeline-container { overflow-x: auto; }` could scroll. In addition, `#runReportSubTabTimeline` lacked panel layout overrides against `dashboard-styles.css` (`.panel { height: 100%; overflow: hidden; }`).
+  2. The Timeline sub-tab had remained a static mockup using hardcoded `0s`–`120s` ticks, loop-index coordinates, raw `exec.testClass` labels, and raw `exec.status` branching rather than being backed by real execution start timestamps, durations, normalized status keys, and thread/concurrency lanes.
+  3. Execution snapshots did not capture or preserve `threadName`, `LocalRunJsonStorageService.buildRunJsonContent` only preserved `timestampMs` when `"startTime"` was present, and `report-manager.css` had no rules for `.tb-ignored` or `.tb-running`, nor was `.selected-timeline-block` synchronized in `report-manager.js`.
+- **Detection Gap ("What did we miss?"):**
+  No unit, Thymeleaf fragment, or static-asset behavioral tests covered `#runReportSubTabTimeline`, its CSS rules, or multi-execution timeline layouts (>7 executions, overlapping parallel runs, missing/mixed timestamps, or ignored/running statuses).
+- **Resolution:**
+  1. Captured `threadName` on `ExecutionContext` and emitted it in `InteractiveStateBuilder`; preserved `threadName` (with `thread`/`worker`/`workerName` aliases) and numeric `timestampMs` in `TestExecutionDto` and `LocalRunJsonStorageService`.
+  2. Implemented `ExecutionTimelineDto` (exposed via `@JsonIgnore RunReportDto.getExecutionTimeline()`) to compute real wall-clock origin/span, greedy interval-graph concurrency lanes (or real `threadName` groups with overlap sub-packing), dedicated `Untimed` / sequential fallback handling, dynamic nice ticks, collision-aware concise labels (filtering runner boilerplate methods like `executeYamlTest` and `executeTest` so YAML tests display `<SimpleClassName> [<dataset>]`), normalized status CSS classes (`.tb-pass`, `.tb-fixed`, `.tb-known-fail`, `.tb-unknown-fail`, `.tb-ignored`, `.tb-running`), and rich tooltip summaries.
+  3. Replaced `#runReportSubTabTimeline` in `run-report.html`, updated `report-manager.css` with a sticky-label scrollable timeline viewport (`overflow: visible` tracks inside an `overflow-x: auto` viewport) and full light/dark status + tooltip styling, bumped static asset cache busters in `index.html` (`report-manager.css?v=1.1.16`, `report-manager.js?v=1.1.10`) so browsers do not serve stale cached assets, and added interactive tick generation, `Fit`/`Auto`/`+`/`−` zoom controls (with `100%` Fit-mode canvas width guard to avoid sub-pixel scrollbars), `28px` minimum clickable block width with anti-overlap sub-row stacking, escaped hover tooltips with defensive inline `position: fixed` styling, `ResizeObserver` reflow, and `.selected-timeline-block` side-panel synchronization in `report-manager.js`.
+- **Safety Net Added:**
+  - `neodymium-core`: `InteractiveConsoleEngineTest.testBuildStateJsonSerializesExecutionThreadName`
+  - `aura-manager`: `ExecutionTimelineDtoTest`, `TestExecutionDtoTest.testThreadNameDeserializationAliasesAndSerialization`, `RunStorageSyncServiceTest.testBuildRunJsonContentPreservesThreadNameAndNumericStartTimestamp`, `AuraReportViewControllerTest.testRunReportTimelineRendersDynamicScaleLanesLabelsAndEmptyState`, and `StaticResourceSyntaxTest` CSS, cache-buster, and Node `vm` behavioral tests (including Fit-mode `100%` width and tooltip inline `position: fixed` assertions).
