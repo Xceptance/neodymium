@@ -28,4 +28,5 @@
   - `AgentToolLoopStepTest#testOptionalVisualStepZeroActionCompleteStepAllowedImmediately`
   - `AgentToolLoopStepTest#testNonOptionalStepZeroActionCompleteStepNotChallenged`
   - `AgentToolLoopStepTest#testOptionalStepWithExecutedActionCompletesWithoutChallenge`
+  - `AgentToolLoopStepTest#testOptionalCompoundStepWithMilestonesZeroActionCompleteStepConfirmedWithoutThrashing`
   - Verified via targeted AI unit tests (`mvn -B test -pl neodymium-core -Dtest="org.neodymium.ai.pipeline.**.*Test,org.neodymium.ai.runner.**.*Test,org.neodymium.ai.model.PlaybookStepTest"`, 256 tests, 0 failures, 0 errors) and `mvn -B test -pl neodymium-e2e-tests -Dtest="org.neodymium.ai.integration.mock.OptionalIntegrationTest"` (2 tests, 0 failures, 0 errors).

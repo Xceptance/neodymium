@@ -917,6 +917,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     context.getTransientData().put("KEY_CURRENT_STEP_NO_REPLAY", true);
 
                     lastProposedToolWasCompleteStep = false;
+                    hasChallengedEmptyOptionalCompleteStep = false;
                     hasAutoEscalatedOnFailStep = false;
                     toolContext.setVariable(NavigationProvenanceInterceptor.KEY_BLOCKED_NAV_ATTEMPTS, 0);
                     hasActionToolFailed = false;
@@ -1230,7 +1231,12 @@ public final class AgentToolLoopStep implements PipelineStep
                         if (!hasChallengedEmptyOptionalCompleteStep)
                         {
                             hasChallengedEmptyOptionalCompleteStep = true;
-                            final String rejectMsg = "Cannot complete step yet: no action or assertion has been executed for this step. "
+                            lastProposedToolWasCompleteStep = true;
+                            final String milestonesNote = (milestones != null && !milestones.isEmpty())
+                                    ? " Pending milestones: " + milestones + "."
+                                    : "";
+                            final String rejectMsg = "Cannot complete step yet: no action or assertion has been executed for this step."
+                                    + milestonesNote + " "
                                     + "If the target element is missing, unavailable, or cannot be verified, you MUST invoke 'fail_step' "
                                     + "(do NOT call 'complete_step' to skip an optional or missing target—the runner handles (optional) soft failures). "
                                     + "Only invoke 'complete_step' again if this instruction contains an explicit conditional clause whose condition evaluated to false with no else branch.";

@@ -6313,6 +6313,50 @@ public class AgentToolLoopStepTest
         Assertions.assertEquals("Button clicked",
                 this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
     }
+
+    @Test
+    public void testOptionalCompoundStepWithMilestonesZeroActionCompleteStepConfirmedWithoutThrashing()
+    {
+        registerMockSuccessTool("query_dom", "Queries DOM", "{\"status\":\"SUCCESS\",\"action\":\"query_dom\",\"matches\":[]}");
+        configurePlaybookStep(
+                "When promo dialog is open, click dismiss and verify banner closed (optional)",
+                "When promo dialog is open, click dismiss and verify banner closed");
+        this.context.getTransientData().put(ExecutionContext.KEY_INTERNAL_MILESTONES,
+                List.of("click dismiss", "verify banner closed"));
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Checking for promo dialog", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("q-1", "query_dom", MAPPER.createObjectNode().put("query", "promo dialog"))));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Dialog absent, skipping", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Promo dialog is not open"))));
+            }
+            final List<ChatMessage> messages = req.messages();
+            final String feedback = messages.get(messages.size() - 1).content();
+            Assertions.assertTrue(feedback.contains("Cannot complete step yet: no action or assertion has been executed"),
+                    "Compound optional step must receive the empty-optional challenge once");
+            Assertions.assertTrue(feedback.contains("click dismiss") && feedback.contains("verify banner closed"),
+                    "Challenge feedback on compound optional step must also mention pending milestones");
+            return new LlmResponse("Confirmed conditional skip", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-3", "complete_step", MAPPER.createObjectNode().put("summary", "Promo dialog is not open"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+        Assertions.assertEquals(3, turn.get(),
+                "Confirmed conditional skip on compound optional step must complete on Turn 3 without double-challenge or thrashing");
+        Assertions.assertEquals("Promo dialog is not open",
+                this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
 }
 
 
