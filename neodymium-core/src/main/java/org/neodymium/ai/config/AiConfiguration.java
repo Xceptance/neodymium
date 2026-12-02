@@ -148,15 +148,16 @@ public final class AiConfiguration
                     {
                         final String key = entry.getKey();
                         final SessionData.DataEntry dataEntry = entry.getValue();
-                        if (key != null && key.startsWith("neodymium.ai") && dataEntry != null && dataEntry.value() != null)
+                        if (key != null && key.toLowerCase(Locale.ROOT).startsWith("neodymium.ai") && dataEntry != null && dataEntry.value() != null)
                         {
                             dynamicAiKeys.put(key, dataEntry.sensitive());
                         }
                     }
                 }
             }
-            catch (final Throwable ignored)
+            catch (final RuntimeException e)
             {
+                LOG.debug("Failed to read dynamic SessionData entries for getAllProperties(): {}", e.getMessage());
             }
             finally
             {
@@ -312,8 +313,9 @@ public final class AiConfiguration
                 return String.valueOf(entry.value());
             }
         }
-        catch (final Throwable ignored)
+        catch (final RuntimeException e)
         {
+            LOG.debug("Failed to look up active SessionData value for key '{}': {}", key, e.getMessage());
         }
         finally
         {
@@ -324,7 +326,8 @@ public final class AiConfiguration
 
     /**
      * Checks whether the specified key is marked as sensitive in the active {@link ExecutionContext}'s
-     * {@link SessionData} (dynamic layer takes precedence over static layer).
+     * {@link SessionData} (dynamic layer takes precedence over static layer, falling through to the
+     * static layer when a non-sensitive dynamic entry holds a {@code null} value).
      *
      * @param key the property key to check
      * @return {@code true} if an entry exists in active session data and is marked sensitive, {@code false} otherwise
@@ -350,7 +353,7 @@ public final class AiConfiguration
                 return false;
             }
             final SessionData.DataEntry dynamicEntry = sessionData.getDynamicEntry(key);
-            if (dynamicEntry != null)
+            if (dynamicEntry != null && (dynamicEntry.sensitive() || dynamicEntry.value() != null))
             {
                 return dynamicEntry.sensitive();
             }
@@ -360,8 +363,9 @@ public final class AiConfiguration
                 return staticEntry.sensitive();
             }
         }
-        catch (final Throwable ignored)
+        catch (final RuntimeException e)
         {
+            LOG.debug("Failed to check sensitivity in active SessionData for key '{}': {}", key, e.getMessage());
         }
         finally
         {
@@ -397,8 +401,9 @@ public final class AiConfiguration
                 overlayNonSensitiveEntries(entries, target);
             }
         }
-        catch (final Throwable ignored)
+        catch (final RuntimeException e)
         {
+            LOG.debug("Failed to overlay active SessionData entries for placeholder resolution: {}", e.getMessage());
         }
         finally
         {
@@ -429,7 +434,7 @@ public final class AiConfiguration
             }
             if (dataEntry.sensitive())
             {
-                target.remove(key);
+                target.keySet().removeIf(k -> k != null && k.equalsIgnoreCase(key));
             }
             else if (dataEntry.value() != null)
             {
@@ -1468,6 +1473,7 @@ public final class AiConfiguration
             "neodymium.ai.communication.log"
         };
 
+        // 1. Active ExecutionContext SessionData dynamic overrides
         for (final String key : keys)
         {
             final String dynamicVal = lookupActiveSessionValue(key, true);
@@ -1481,15 +1487,56 @@ public final class AiConfiguration
             }
         }
 
+        // 2. Thread-local Neodymium data overrides
+        for (final String key : keys)
+        {
+            try
+            {
+                final Object threadVal = Neodymium.getData().get(key);
+                if (threadVal != null)
+                {
+                    final String resolved = resolvePlaceholders(String.valueOf(threadVal));
+                    if (resolved != null)
+                    {
+                        return Boolean.parseBoolean(resolved.trim());
+                    }
+                }
+            }
+            catch (final Throwable ignored)
+            {
+                // Fallback in case Neodymium class is not initialized or on classpath
+            }
+        }
+
+        // 3. Active ExecutionContext SessionData static entries
+        for (final String key : keys)
+        {
+            final String staticVal = lookupActiveSessionValue(key, false);
+            if (staticVal != null)
+            {
+                final String resolved = resolvePlaceholders(staticVal);
+                if (resolved != null)
+                {
+                    return Boolean.parseBoolean(resolved.trim());
+                }
+            }
+        }
+
+        // 4. System properties
         for (final String key : keys)
         {
             final String sysVal = System.getProperty(key);
             if (sysVal != null)
             {
-                return Boolean.parseBoolean(sysVal.trim());
+                final String resolved = resolvePlaceholders(sysVal);
+                if (resolved != null)
+                {
+                    return Boolean.parseBoolean(resolved.trim());
+                }
             }
         }
 
+        // 5. Loaded configuration properties / environment variables
         for (final String key : keys)
         {
             final String val = getProperty(key, null);

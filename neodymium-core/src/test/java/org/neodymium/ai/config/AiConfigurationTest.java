@@ -610,6 +610,25 @@ public class AiConfigurationTest
         System.setProperty("neodymium.ai.communicationLog.enabled", "false");
         assertTrue(AiConfiguration.getInstance().isCommunicationLogEnabled(),
             "Dynamic SessionData .enabled=true must override System property false.");
+
+        // Full precedence ladder for isCommunicationLogEnabled():
+        // SessionData dynamic > Neodymium.getData() > SessionData static > System property
+        final Map<String, SessionData.DataEntry> commStaticMap = new HashMap<>();
+        commStaticMap.put("neodymium.ai.communicationLog.enabled", new SessionData.DataEntry(true, false));
+        final SessionData commSession = new SessionData(commStaticMap);
+        ExecutionContext.setActiveContext(new ExecutionContext(commSession));
+
+        System.setProperty("neodymium.ai.communicationLog.enabled", "false");
+        assertTrue(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Static SessionData must take precedence over System property for communication log.");
+
+        Neodymium.getData().put("neodymium.ai.communicationLog.enabled", "false");
+        assertFalse(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Neodymium.getData() must take precedence over static SessionData for communication log.");
+
+        commSession.putDynamic("neodymium.ai.communicationLog.enabled", true, false);
+        assertTrue(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Dynamic SessionData must take precedence over Neodymium.getData() for communication log.");
     }
 
     @Test
@@ -624,28 +643,40 @@ public class AiConfigurationTest
 
         final SessionData sessionData = new SessionData(staticMap);
         sessionData.putDynamic("neodymium.ai.customHeader", "s3cr3t-dynamic", true);
+        sessionData.putDynamic("NEODYMIUM.AI.upperSecret", "s3cr3t-upper", true);
         sessionData.putDynamic("dynamicSecret", "dyn-secret-val", true);
+        sessionData.putDynamic("case_secret_key", "dyn-case-secret", true);
         sessionData.putDynamic("SESSION_NON_SENSITIVE", "public-session-val", false);
+        // Null non-sensitive dynamic override must fall through to static sensitivity
+        sessionData.putDynamic("neodymium.ai.staticCustomSecret", null, false);
+        sessionData.putDynamic("staticSecret", null, false);
         sessionData.putDynamic("neodymium.ai.placeholderTest",
-            "hdr=${SESSION_NON_SENSITIVE};dyn=${dynamicSecret};stat=${staticSecret}", false);
+            "hdr=${SESSION_NON_SENSITIVE};dyn=${dynamicSecret};stat=${staticSecret};case=${CASE_SECRET_KEY}", false);
 
         Neodymium.getData().put("staticSecret", "static-secret-val");
+        Neodymium.getData().put("CASE_SECRET_KEY", "neo-case-secret");
         ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
 
         final AiConfiguration config = AiConfiguration.getInstance();
         assertEquals("s3cr3t-dynamic", config.getProperty("neodymium.ai.customHeader", null),
             "Sensitive dynamic config property should still resolve for runtime callers.");
-        assertEquals("hdr=public-session-val;dyn=${dynamicSecret};stat=${staticSecret}",
+        assertEquals("hdr=public-session-val;dyn=${dynamicSecret};stat=${staticSecret};case=${CASE_SECRET_KEY}",
             config.getProperty("neodymium.ai.placeholderTest", null),
-            "Non-sensitive session placeholders should expand while sensitive entries remain unexpanded.");
+            "Non-sensitive session placeholders should expand while sensitive entries (including null dynamic fallthrough and case-variants) remain unexpanded.");
 
         final Map<String, String> all = config.getAllProperties();
         assertEquals("[SENSITIVE_VALUE]", all.get("neodymium.ai.customHeader"),
             "Sensitive dynamic neodymium.ai.* property must be masked in getAllProperties().");
+        assertEquals("[SENSITIVE_VALUE]", all.get("NEODYMIUM.AI.upperSecret"),
+            "Case-insensitive sensitive dynamic NEODYMIUM.AI.* property must be masked in getAllProperties().");
         assertEquals("[SENSITIVE_VALUE]", all.get("neodymium.ai.staticCustomSecret"),
-            "Static sensitive neodymium.ai.* property present in System properties must be masked in getAllProperties().");
+            "Static sensitive neodymium.ai.* property must stay masked even when a null non-sensitive dynamic override exists.");
         assertFalse(all.values().contains("s3cr3t-dynamic"),
             "Raw sensitive dynamic secret must never appear in getAllProperties().");
+        assertFalse(all.values().contains("sec-static"),
+            "Raw sensitive static secret must never appear in getAllProperties().");
+        assertFalse(all.values().contains("s3cr3t-upper"),
+            "Raw uppercase-prefixed sensitive dynamic secret must never appear in getAllProperties().");
     }
 
     @Test

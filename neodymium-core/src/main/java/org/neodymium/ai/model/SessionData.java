@@ -390,9 +390,10 @@ public final class SessionData
         {
             return null;
         }
-        if (layer.containsKey(key))
+        final DataEntry exact = layer.get(key);
+        if (exact != null)
         {
-            return layer.get(key);
+            return exact;
         }
         final DataEntry nested = resolveNestedPath(layer, key);
         if (nested != null)
