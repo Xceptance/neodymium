@@ -59,11 +59,13 @@ import com.xceptance.aura.report.dto.widget.WidgetValueFormat;
 import com.xceptance.aura.report.entity.TestBaseBugEntity;
 import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.entity.TestRunTagEntity;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Assertions;
@@ -6303,7 +6305,7 @@ public class WidgetAggregationServiceTest
             new DistributionRatioDto("Chrome_iPhoneX", 14, 11.9, "#8b5cf6"),
             new DistributionRatioDto("Firefox_1920x1080", 12, 10.2, "#ec4899"),
             new DistributionRatioDto("Safari_1920x1080", 11, 9.3, "#f59e0b"),
-            new DistributionRatioDto("Chrome_1920x1080", 2, 1.7, "#10b981")
+            new DistributionRatioDto("Chrome_1920x1080", 2, 1.7, CategoricalColorPalette.colorAt(0))
         );
 
         final DashboardWidgetViewDto view = service.aggregateWidget(
@@ -6320,7 +6322,7 @@ public class WidgetAggregationServiceTest
         Assertions.assertEquals("Chrome_1920x1080", slice.getLabel());
         Assertions.assertEquals(2, slice.getCount());
         Assertions.assertEquals(100.0, slice.getPercentage(), 0.01);
-        Assertions.assertEquals("#10b981", slice.getColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), slice.getColor());
     }
 
     @Test
@@ -7302,6 +7304,191 @@ public class WidgetAggregationServiceTest
         );
         Mockito.verify(spyDiffService, Mockito.times(2))
             .computeDifferential(Mockito.anyList(), Mockito.anyList(), Mockito.nullable(AuraReportDataService.class));
+    }
+
+    @Test
+    public void testAllFailedBatchTagWidgetsUseNeutralPaletteAcrossPresentations()
+    {
+        final List<BatchLatestVariationDto> failedVariations = List.of(
+            new BatchLatestVariationDto("k-fail-1", "failed-unknown", false, "JAVA", "run-f1", "Default", "Chrome_1500x1000", "US", "Checkout", "Default", Collections.emptyMap(), 0.0, 0L),
+            new BatchLatestVariationDto("k-fail-2", "failed-unknown", false, "JAVA", "run-f1", "Default", "Chrome_1500x1000", "US", "Checkout", "Default", Collections.emptyMap(), 0.0, 0L),
+            new BatchLatestVariationDto("k-fail-3", "failed-unknown", false, "JAVA", "run-f1", "Default", "Firefox", "US", "Checkout", "Default", Collections.emptyMap(), 0.0, 0L)
+        );
+        final TestRunEntity failedRun1 = new TestRunEntity();
+        failedRun1.setId("run-f1");
+        failedRun1.setStartTimeMs(1000L);
+        failedRun1.setTotalTests(3);
+        failedRun1.setFailedUnknownCount(3);
+        failedRun1.setPassRate(0.0);
+
+        final TestRunEntity failedRun2 = new TestRunEntity();
+        failedRun2.setId("run-f2");
+        failedRun2.setStartTimeMs(2000L);
+        failedRun2.setTotalTests(3);
+        failedRun2.setFailedUnknownCount(3);
+        failedRun2.setPassRate(0.0);
+
+        final Set<String> forbiddenResultColors = Set.of("#10b981", "#34d399", "#f59e0b", "#f97316");
+
+        // 1. Ratio Bar
+        final DashboardWidgetConfigDto ratioConfig = new DashboardWidgetConfigDto(
+            "w-tag-ratio", "Browser ratio", WidgetMetric.TAG, "browser",
+            WidgetPresentation.RATIO_BAR, WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto ratioView = service.aggregateWidget(
+            ratioConfig, List.of(failedRun1), failedVariations, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals(2, ratioView.getRatioSegments().size());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), ratioView.getRatioSegments().get(0).getColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), ratioView.getRatioSegments().get(1).getColor());
+        for (final DistributionRatioDto seg : ratioView.getRatioSegments())
+        {
+            Assertions.assertFalse(forbiddenResultColors.contains(seg.getColor().toLowerCase(Locale.ROOT)));
+        }
+
+        // 2. Pie Chart
+        final DashboardWidgetConfigDto pieConfig = new DashboardWidgetConfigDto(
+            "w-tag-pie", "Browser pie", WidgetMetric.TAG, "browser",
+            WidgetPresentation.PIE_CHART, WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto pieView = service.aggregateWidget(
+            pieConfig, List.of(failedRun1), failedVariations, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals(2, pieView.getPieSlices().size());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), pieView.getPieSlices().get(0).getColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), pieView.getPieSlices().get(0).getHealedColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), pieView.getPieSlices().get(1).getColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), pieView.getPieSlices().get(1).getHealedColor());
+
+        // 3. List
+        final DashboardWidgetConfigDto listConfig = new DashboardWidgetConfigDto(
+            "w-tag-list", "Browser list", WidgetMetric.TAG, "browser",
+            WidgetPresentation.LIST, WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto listView = service.aggregateWidget(
+            listConfig, List.of(failedRun1), failedVariations, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals(2, listView.getListItems().size());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), listView.getListItems().get(0).getColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), listView.getListItems().get(1).getColor());
+
+        // 4. Text & Text with Small Trend (Sparkline)
+        final DashboardWidgetConfigDto textConfig = new DashboardWidgetConfigDto(
+            "w-tag-text", "Browser KPI", WidgetMetric.TAG, "browser",
+            WidgetPresentation.TEXT, WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "quarter", 0
+        );
+        final DashboardWidgetViewDto textView = service.aggregateWidget(
+            textConfig, List.of(failedRun1), failedVariations, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), textView.getTextValueColor());
+
+        final DashboardWidgetConfigDto sparkConfig = new DashboardWidgetConfigDto(
+            "w-tag-spark", "Browser Sparkline", WidgetMetric.TAG, "browser",
+            WidgetPresentation.TEXT_WITH_SMALL_TREND, WidgetTrendMode.BY_RUNS, WidgetValueFormat.ABSOLUTE, "quarter", 0
+        );
+        final DashboardWidgetViewDto sparkView = service.aggregateWidget(
+            sparkConfig, List.of(failedRun1, failedRun2), failedVariations, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals(CategoricalColorPalette.DEFAULT_TREND_COLOR, sparkView.getTrendColor());
+        Assertions.assertNotEquals("#10b981", sparkView.getTrendColor());
+
+        // 5. Stacked Tag Trend Graph
+        final DashboardWidgetConfigDto trendConfig = new DashboardWidgetConfigDto(
+            "w-tag-trend", "Browser Trend", WidgetMetric.TAG, "browser",
+            WidgetPresentation.TREND_GRAPH, WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.ABSOLUTE,
+            WidgetPointScope.LATEST_TEST_STATUS, "full", 0, false
+        );
+        final BatchSuiteEvolutionPointDto pt1 = new BatchSuiteEvolutionPointDto(
+            "run-f1", 0, "2026-11-01 10:00", 3, 3,
+            0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0,
+            Map.of("browser", Map.of("Chrome_1500x1000", 2, "Firefox", 1))
+        );
+        final BatchSuiteEvolutionPointDto pt2 = new BatchSuiteEvolutionPointDto(
+            "run-f2", 1, "2026-11-02 10:00", 4, 1,
+            0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0,
+            Map.of("browser", Map.of("Chrome_1500x1000", 3, "Firefox", 1, "Safari", 1))
+        );
+        final DashboardWidgetViewDto trendView = service.aggregateWidget(
+            trendConfig, List.of(failedRun1, failedRun2), Collections.emptyList(), Collections.emptyList(),
+            Collections.emptyList(), null, new BatchSuiteEvolutionDto(List.of(pt1, pt2)), Collections.emptyList()
+        );
+        Assertions.assertEquals(CategoricalColorPalette.DEFAULT_TREND_COLOR, trendView.getTrendColor());
+        Assertions.assertEquals(3, trendView.getTrendLayers().size());
+        for (final WidgetTrendLayerDto layer : trendView.getTrendLayers())
+        {
+            Assertions.assertFalse(forbiddenResultColors.contains(layer.getColor().toLowerCase(Locale.ROOT)));
+            Assertions.assertTrue(CategoricalColorPalette.COLORS.contains(layer.getColor()));
+        }
+    }
+
+    @Test
+    public void testSemanticStatusWidgetsRemainUntouchedByNeutralPalette()
+    {
+        final TestRunEntity r1 = new TestRunEntity();
+        r1.setId("run-sem-1");
+        r1.setStartTimeMs(1000L);
+        r1.setTotalTests(4);
+        r1.setPassedCount(2);
+        r1.setFailedKnownCount(1);
+        r1.setFailedUnknownCount(1);
+        r1.setPassRate(50.0);
+
+        final TestRunEntity r2 = new TestRunEntity();
+        r2.setId("run-sem-2");
+        r2.setStartTimeMs(2000L);
+        r2.setTotalTests(4);
+        r2.setPassedCount(3);
+        r2.setFailedKnownCount(1);
+        r2.setFailedUnknownCount(0);
+        r2.setPassRate(75.0);
+
+        final List<BatchLatestVariationDto> vars = List.of(
+            new BatchLatestVariationDto("v1", "passed-clean", true, "HEALED", "run-sem-2", "Default", "Chrome", "US", "Checkout", "Default", Collections.emptyMap(), 0.0, 0L),
+            new BatchLatestVariationDto(
+                "v2", "v2", "failed-unknown", false, "JAVA", "run-sem-2", "Default",
+                "Chrome", "US", "Checkout", "Default", Collections.emptyMap(),
+                0.0, 0L, null, Collections.emptyList(), Collections.emptyList(),
+                true, 1, 2, "flaky"
+            )
+        );
+
+        final DashboardWidgetConfigDto statusPieConfig = new DashboardWidgetConfigDto(
+            "w-sem-status-pie", "Status Pie", WidgetMetric.STATUS, "", WidgetPresentation.PIE_CHART,
+            WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto statusPie = service.aggregateWidget(
+            statusPieConfig, List.of(r1, r2), vars, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals("var(--status-pass, #10b981)", statusPie.getPieSlices().get(0).getColor());
+        Assertions.assertEquals("var(--status-unknown-fail, #ef4444)", statusPie.getPieSlices().get(1).getColor());
+
+        final DashboardWidgetConfigDto statusTrendConfig = new DashboardWidgetConfigDto(
+            "w-sem-status-trend", "Status Trend", WidgetMetric.STATUS, "", WidgetPresentation.TREND_GRAPH,
+            WidgetTrendMode.BY_RUNS, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto statusTrend = service.aggregateWidget(
+            statusTrendConfig, List.of(r1, r2), vars, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals("#10b981", statusTrend.getTrendColor());
+
+        final DashboardWidgetConfigDto flakyPieConfig = new DashboardWidgetConfigDto(
+            "w-sem-flaky-pie", "Flakiness Pie", WidgetMetric.FLAKINESS, "", WidgetPresentation.PIE_CHART,
+            WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto flakyPie = service.aggregateWidget(
+            flakyPieConfig, List.of(r1, r2), vars, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertEquals("var(--status-flaky, #f59e0b)", flakyPie.getPieSlices().get(0).getColor());
+        Assertions.assertEquals("var(--status-pass, #10b981)", flakyPie.getPieSlices().get(1).getColor());
+
+        final DashboardWidgetConfigDto aiPieConfig = new DashboardWidgetConfigDto(
+            "w-sem-ai-pie", "AI Pie", WidgetMetric.AI_USAGE, "", WidgetPresentation.PIE_CHART,
+            WidgetTrendMode.LATEST_APPROACH, WidgetValueFormat.PERCENT, "half", 0
+        );
+        final DashboardWidgetViewDto aiPie = service.aggregateWidget(
+            aiPieConfig, List.of(r1, r2), vars, Collections.emptyList(), Collections.emptyList(), null, null, Collections.emptyList()
+        );
+        Assertions.assertTrue(aiPie.getPieSlices().stream().anyMatch(s -> "Healed".equals(s.getLabel()) && "#10b981".equals(s.getColor())));
     }
 }
 

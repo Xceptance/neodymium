@@ -35,6 +35,7 @@ import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.WebDriverRunner;
 import com.codeborne.selenide.WebElementCondition;
 import org.neodymium.ai.action.Action;
+import org.neodymium.ai.executor.selenide.ClickFallbackGuard;
 import org.neodymium.ai.executor.selenide.LocatorResolver;
 import org.neodymium.ai.executor.selenide.PageAnalyzer;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
@@ -67,7 +68,6 @@ import org.neodymium.ai.tool.ToolResult;
 import org.openqa.selenium.Alert;
 import org.openqa.selenium.By;
 import org.openqa.selenium.Dimension;
-import org.openqa.selenium.ElementClickInterceptedException;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.Keys;
 import org.openqa.selenium.NoAlertPresentException;
@@ -636,30 +636,14 @@ public final class BrowserToolProvider
             catch (final Exception | AssertionError e)
             {
                 // Check if element click was intercepted by an overlay, animation, or sticky element
-                final boolean isIntercepted = (e.getCause() instanceof ElementClickInterceptedException)
-                        || (e instanceof ElementClickInterceptedException)
-                        || (e.getMessage() != null && (e.getMessage().contains("click intercepted")
-                                || e.getMessage().contains("is not clickable at point")
-                                || e.getMessage().contains("element click intercepted")));
+                final boolean isIntercepted = ClickFallbackGuard.isClickIntercepted(e);
 
                 SelenideElement fallbackTargetEl = null;
                 if (isIntercepted)
                 {
                     // Fast-path: When native click is intercepted by an animation or overlay, directly execute JS click
                     // rather than wasting multi-second retry timeouts and dumping failure attachments
-                    if (el.is(Condition.disabled) || !el.is(Condition.enabled))
-                    {
-                        throw e;
-                    }
-                    try
-                    {
-                        SelenideElementFinder.scrollIntoViewIfNeeded(el);
-                        Selenide.executeJavaScript("arguments[0].click();", el);
-                    }
-                    catch (final Throwable ignored)
-                    {
-                        throw e;
-                    }
+                    ClickFallbackGuard.executeGuardedJsClickFallback(el, targetDesc, e);
                 }
                 else
                 {
@@ -681,19 +665,7 @@ public final class BrowserToolProvider
 
                     if (fallbackTargetEl == null)
                     {
-                        if (el.is(Condition.disabled) || !el.is(Condition.enabled))
-                        {
-                            throw e;
-                        }
-                        try
-                        {
-                            SelenideElementFinder.scrollIntoViewIfNeeded(el);
-                            Selenide.executeJavaScript("arguments[0].click();", el);
-                        }
-                        catch (final Throwable ignored)
-                        {
-                            throw e;
-                        }
+                        ClickFallbackGuard.executeGuardedJsClickFallback(el, targetDesc, e);
                     }
                 }
                 clickedEl = (fallbackTargetEl != null) ? fallbackTargetEl : el;

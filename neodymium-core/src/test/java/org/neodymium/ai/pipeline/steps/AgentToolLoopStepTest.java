@@ -6064,6 +6064,300 @@ public class AgentToolLoopStepTest
                 "Single-shot fallback prompt must include the guard's recommendation payload");
     }
 
+    /**
+     * Registers a simple mock tool that always returns a successful {@link ToolResult}.
+     *
+     * @param name          the tool name
+     * @param description   the tool description
+     * @param resultContent the JSON or text result payload
+     */
+    private void registerMockSuccessTool(final String name, final String description, final String resultContent)
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition(name, description, schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), resultContent);
+            }
+        });
+    }
+
+    /**
+     * Populates transient execution context fields for a playbook step instruction.
+     *
+     * @param rawInstruction      raw instruction including tags such as (optional)
+     * @param resolvedInstruction tag-stripped instruction visible to the LLM
+     */
+    private void configurePlaybookStep(final String rawInstruction, final String resolvedInstruction)
+    {
+        final PlaybookStep pbStep = new PlaybookStep(rawInstruction);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, pbStep);
+        this.context.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", rawInstruction);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, resolvedInstruction);
+    }
+
+    @Test
+    public void testOptionalStepZeroActionCompleteStepChallengedThenFailStep()
+    {
+        registerMockSuccessTool("query_dom", "Queries DOM", "{\"status\":\"SUCCESS\",\"action\":\"query_dom\",\"matches\":[]}");
+        configurePlaybookStep(
+                "Click the optional button #non-existent-button (optional)",
+                "Click the optional button #non-existent-button");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                final String systemPrompt = req.messages().get(0).content();
+                Assertions.assertTrue(systemPrompt.contains("'query_dom' returns 0 matches"),
+                        "Rule 3 must explicitly address missing targets when query_dom returns 0 matches");
+                Assertions.assertTrue(systemPrompt.contains("invoke 'fail_step' instead"),
+                        "Rule 3 must require fail_step rather than complete_step");
+                return new LlmResponse("Inspecting DOM for button", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("q-1", "query_dom", MAPPER.createObjectNode().put("query", "#non-existent-button"))));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Skipping optional button", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Button not found, skipping"))));
+            }
+            final List<ChatMessage> messages = req.messages();
+            final String feedback = messages.get(messages.size() - 1).content();
+            Assertions.assertTrue(feedback.contains("Cannot complete step yet: no action or assertion has been executed"),
+                    "Optional step with 0 executed actions must challenge complete_step once");
+            Assertions.assertTrue(feedback.contains("'fail_step'"),
+                    "Rejection feedback must explicitly instruct invoke 'fail_step'");
+            return new LlmResponse("Reporting missing button failure", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("f-3", "fail_step", MAPPER.createObjectNode().put("reason", "Target #non-existent-button not found"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+
+        final ConclusiveFailureException thrown = Assertions.assertThrows(
+                ConclusiveFailureException.class,
+                () -> step.execute(this.context));
+        Assertions.assertEquals(3, turn.get(), "Loop must execute query_dom, challenge complete_step, and process fail_step");
+        Assertions.assertTrue(thrown.getMessage().contains("Target #non-existent-button not found"));
+    }
+
+    @Test
+    public void testOptionalStepZeroActionCompleteStepConfirmedForConditionalSkip() throws Exception
+    {
+        registerMockSuccessTool("query_dom", "Queries DOM", "{\"status\":\"SUCCESS\",\"action\":\"query_dom\",\"matches\":[]}");
+        configurePlaybookStep(
+                "Close the VIP dialog when open (optional)",
+                "Close the VIP dialog when open");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Checking for VIP dialog", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("q-1", "query_dom", MAPPER.createObjectNode().put("query", "VIP dialog"))));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Dialog absent, skipping", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "VIP dialog is not open"))));
+            }
+            final List<ChatMessage> messages = req.messages();
+            final String feedback = messages.get(messages.size() - 1).content();
+            Assertions.assertTrue(feedback.contains("Cannot complete step yet: no action or assertion has been executed"),
+                    "Conditional optional step must receive confirmation challenge once");
+            return new LlmResponse("Confirmed conditional skip", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-3", "complete_step", MAPPER.createObjectNode().put("summary", "VIP dialog is not open"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+        Assertions.assertEquals(3, turn.get(), "Confirmed conditional skip should finish on Turn 3 without tripping thrashing breaker");
+        Assertions.assertEquals("VIP dialog is not open",
+                this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
+
+    @Test
+    public void testOptionalStepCoProposedQueryDomAndCompleteStepDeferredAndChallenged()
+    {
+        registerMockSuccessTool("query_dom", "Queries DOM", "{\"status\":\"SUCCESS\",\"action\":\"query_dom\",\"matches\":[]}");
+        configurePlaybookStep(
+                "Click the optional button #non-existent-button (optional)",
+                "Click the optional button #non-existent-button");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Query and complete", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("q-1", "query_dom", MAPPER.createObjectNode().put("query", "#non-existent-button")),
+                                new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Skipping optional click"))
+                        ));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Complete after query", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Skipping optional click"))));
+            }
+            final List<ChatMessage> messages = req.messages();
+            final String feedback = messages.get(messages.size() - 1).content();
+            Assertions.assertTrue(feedback.contains("Cannot complete step yet: no action or assertion has been executed"),
+                    "Turn 2 complete_step after deferred co-proposal must be challenged");
+            return new LlmResponse("Fail because target missing", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("f-3", "fail_step", MAPPER.createObjectNode().put("reason", "Target #non-existent-button not found"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+
+        final ConclusiveFailureException thrown = Assertions.assertThrows(
+                ConclusiveFailureException.class,
+                () -> step.execute(this.context));
+        Assertions.assertEquals(3, turn.get(), "Co-proposed complete_step on empty optional step must not short-circuit Turn 1");
+        Assertions.assertTrue(thrown.getMessage().contains("Target #non-existent-button not found"));
+    }
+
+    @Test
+    public void testOptionalVisualStepZeroActionCompleteStepAllowedImmediately() throws Exception
+    {
+        configurePlaybookStep(
+                "Verify banner layout (visual) (optional)",
+                "Verify banner layout");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            turn.incrementAndGet();
+            return new LlmResponse("Banner visually confirmed", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Visual check passed"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(1, turn.get(), "Visual optional step must complete on Turn 1 without challenge");
+        Assertions.assertEquals("Visual check passed",
+                this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
+
+    @Test
+    public void testNonOptionalStepZeroActionCompleteStepNotChallenged() throws Exception
+    {
+        configurePlaybookStep(
+                "When discount code is not empty, enter it",
+                "When discount code is not empty, enter it");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            turn.incrementAndGet();
+            return new LlmResponse("Condition false, completing", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Condition false, skipped"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(1, turn.get(), "Non-optional conditional step must complete immediately in 1 turn");
+        Assertions.assertEquals("Condition false, skipped",
+                this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
+
+    @Test
+    public void testOptionalStepWithExecutedActionCompletesWithoutChallenge() throws Exception
+    {
+        registerMockSuccessTool("click", "Clicks element", "{\"status\":\"SUCCESS\"}");
+        configurePlaybookStep(
+                "Click the button #btn-click (optional)",
+                "Click the button #btn-click");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Clicking button", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("a-1", "click", MAPPER.createObjectNode().put("selector", "#btn-click"))));
+            }
+            return new LlmResponse("Completed optional click", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Button clicked"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(2, turn.get(), "Optional step with executed click action must complete on Turn 2 without challenge");
+        Assertions.assertEquals("Button clicked",
+                this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
+
+    @Test
+    public void testOptionalCompoundStepWithMilestonesZeroActionCompleteStepConfirmedWithoutThrashing()
+    {
+        registerMockSuccessTool("query_dom", "Queries DOM", "{\"status\":\"SUCCESS\",\"action\":\"query_dom\",\"matches\":[]}");
+        configurePlaybookStep(
+                "When promo dialog is open, click dismiss and verify banner closed (optional)",
+                "When promo dialog is open, click dismiss and verify banner closed");
+        this.context.getTransientData().put(ExecutionContext.KEY_INTERNAL_MILESTONES,
+                List.of("click dismiss", "verify banner closed"));
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Checking for promo dialog", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("q-1", "query_dom", MAPPER.createObjectNode().put("query", "promo dialog"))));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Dialog absent, skipping", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Promo dialog is not open"))));
+            }
+            final List<ChatMessage> messages = req.messages();
+            final String feedback = messages.get(messages.size() - 1).content();
+            Assertions.assertTrue(feedback.contains("Cannot complete step yet: no action or assertion has been executed"),
+                    "Compound optional step must receive the empty-optional challenge once");
+            Assertions.assertTrue(feedback.contains("click dismiss") && feedback.contains("verify banner closed"),
+                    "Challenge feedback on compound optional step must also mention pending milestones");
+            return new LlmResponse("Confirmed conditional skip", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-3", "complete_step", MAPPER.createObjectNode().put("summary", "Promo dialog is not open"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, (call, tc) -> InterceptionVerdict.allow("ok"), caller, 10);
+
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+        Assertions.assertEquals(3, turn.get(),
+                "Confirmed conditional skip on compound optional step must complete on Turn 3 without double-challenge or thrashing");
+        Assertions.assertEquals("Promo dialog is not open",
+                this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
+
     @Test
     public void testFailStepOnAssertionStepAtRichThrowsAssertionErrorWithSanitizationAndScreenshot()
     {

@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import org.neodymium.ai.client.ReasoningEffort;
+import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.model.ContextLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1046,6 +1047,102 @@ public final class AiConfiguration
     public int getMaxRetriesAtMaxLevel()
     {
         return getInt("neodymium.ai.maxRetriesAtMaxLevel", 1);
+    }
+
+    /**
+     * Parses a positive integer configuration property, returning {@code null} when unset,
+     * blank, non-numeric, or non-positive.
+     *
+     * @param key the property key to resolve
+     * @return the parsed positive integer, or {@code null} if not configured or invalid
+     */
+    private Integer parsePositiveIntProperty(final String key)
+    {
+        final String raw = getProperty(key, null);
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        try
+        {
+            final int parsed = Integer.parseInt(raw.trim());
+            if (parsed > 0)
+            {
+                return parsed;
+            }
+            LOG.warn("⚠️ Invalid maxOutputTokens value '{}' for '{}'; expected positive integer, falling back.", raw, key);
+        }
+        catch (final NumberFormatException e)
+        {
+            LOG.warn("⚠️ Invalid maxOutputTokens value '{}' for '{}'; expected positive integer, falling back.", raw, key);
+        }
+        return null;
+    }
+
+    /**
+     * Resolves the maximum output token cap for a specific AI role, checking
+     * {@code neodymium.ai.<role>.maxOutputTokens}, then global {@code neodymium.ai.maxOutputTokens},
+     * and finally falling back to {@code defaultMaxTokens}.
+     *
+     * @param role the execution role (e.g., "linter", "judge", "verification", "execution")
+     * @param defaultMaxTokens fallback token cap when no positive property override is configured
+     * @return the resolved maximum output token cap
+     */
+    public int getMaxOutputTokens(final String role, final int defaultMaxTokens)
+    {
+        if (role != null && !role.isBlank())
+        {
+            final Integer roleOverride = parsePositiveIntProperty("neodymium.ai." + role.trim() + ".maxOutputTokens");
+            if (roleOverride != null)
+            {
+                return roleOverride;
+            }
+        }
+
+        final Integer globalOverride = parsePositiveIntProperty("neodymium.ai.maxOutputTokens");
+        if (globalOverride != null)
+        {
+            return globalOverride;
+        }
+
+        return defaultMaxTokens;
+    }
+
+    /**
+     * Resolves the maximum output token cap for the given {@link ResponseSchema}, checking
+     * schema/role-specific overrides first, then global {@code neodymium.ai.maxOutputTokens},
+     * and finally {@link ResponseSchema#resolveMaxOutputTokens(ResponseSchema)}.
+     *
+     * @param schema the response schema, or {@code null} for default text
+     * @return the resolved maximum output token cap
+     */
+    public int getMaxOutputTokens(final ResponseSchema schema)
+    {
+        final List<String> roleKeys = schema == null ? List.of() : switch (schema)
+        {
+            case LINTER -> List.of("linter");
+            case JUDGE -> List.of("judge");
+            case ASSERTION -> List.of("assertion", "verification");
+            case ACTIONS -> List.of("actions", "action");
+            case TEXT -> List.of("text", "execution");
+        };
+
+        for (final String roleKey : roleKeys)
+        {
+            final Integer roleOverride = parsePositiveIntProperty("neodymium.ai." + roleKey + ".maxOutputTokens");
+            if (roleOverride != null)
+            {
+                return roleOverride;
+            }
+        }
+
+        final Integer globalOverride = parsePositiveIntProperty("neodymium.ai.maxOutputTokens");
+        if (globalOverride != null)
+        {
+            return globalOverride;
+        }
+
+        return ResponseSchema.resolveMaxOutputTokens(schema);
     }
 
     /**

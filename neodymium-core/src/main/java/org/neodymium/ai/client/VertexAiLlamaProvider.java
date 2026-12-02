@@ -33,11 +33,13 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.model.openai.OpenAiChatModel.OpenAiChatModelBuilder;
+import dev.langchain4j.model.output.FinishReason;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -103,17 +105,14 @@ public final class VertexAiLlamaProvider implements LlmProvider
     }
 
     /**
-     * Builds an OpenAiChatModel instance configured for Vertex AI with specified temperature, timeout, and response schema.
+     * Builds an OpenAiChatModel instance configured for Vertex AI with specified temperature, timeout, and output cap.
      */
     private ChatModel buildChatModel(
         final double temperature,
         final int timeoutSeconds,
-        final ResponseSchema responseSchema,
-        final ReasoningEffort reasoningEffort
+        final int maxTokens
     )
     {
-        final int maxTokens = ResponseSchema.resolveMaxOutputTokens(responseSchema);
-
         final OpenAiChatModelBuilder builder = OpenAiChatModel.builder()
             .baseUrl(this.baseUrl)
             .apiKey(this.apiKey)
@@ -146,10 +145,11 @@ public final class VertexAiLlamaProvider implements LlmProvider
         final int timeout = timeoutSeconds > 0 ? timeoutSeconds : 180;
         final ResponseSchema schema = responseSchema != null ? responseSchema : ResponseSchema.TEXT;
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(schema);
+        final int maxTokens = this.config.getMaxOutputTokens(schema);
         final boolean isLoggingActive = LlmCommunicationLogger.isLoggingActive();
 
-        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%b", this.modelName, temp, timeout, schema.name(), effort.name(), isLoggingActive);
-        return this.modelCache.computeIfAbsent(cacheKey, k -> buildChatModel(temp, timeout, schema, effort));
+        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%d:%b", this.modelName, temp, timeout, schema.name(), effort.name(), maxTokens, isLoggingActive);
+        return this.modelCache.computeIfAbsent(cacheKey, k -> buildChatModel(temp, timeout, maxTokens));
     }
 
     @Override
@@ -222,6 +222,16 @@ public final class VertexAiLlamaProvider implements LlmProvider
             try
             {
                 final ChatResponse response = activeModel.chat(messages);
+                final FinishReason finishReason = response.finishReason();
+                final boolean truncated = finishReason == FinishReason.LENGTH;
+                final String finishReasonName = finishReason != null ? finishReason.name() : null;
+                if (truncated)
+                {
+                    final ResponseSchema effectiveSchema = request.responseSchema() != null ? request.responseSchema() : ResponseSchema.TEXT;
+                    final int maxTokens = this.config.getMaxOutputTokens(effectiveSchema);
+                    LOGGER.warn("⚠️ Vertex AI Llama response truncated because maxOutputTokens ({}) was reached (finishReason: LENGTH). Model: {}, Usage: {}",
+                        maxTokens, this.modelName, response.tokenUsage());
+                }
 
                 final var usage = response.tokenUsage();
 
@@ -236,7 +246,18 @@ public final class VertexAiLlamaProvider implements LlmProvider
                     );
                 }
 
-                final LlmResponse rawResponse = new LlmResponse(response.aiMessage().text(), mappedUsage, this.modelName);
+                final String content = (response.aiMessage() != null && response.aiMessage().text() != null)
+                    ? response.aiMessage().text()
+                    : "";
+                final LlmResponse rawResponse = new LlmResponse(
+                    content,
+                    mappedUsage,
+                    this.modelName,
+                    Collections.emptyList(),
+                    null,
+                    truncated,
+                    finishReasonName
+                );
                 return LlmSanitizerHelper.unmaskResponse(rawResponse, sanitizedPayload.maskToVariableMap());
             }
             catch (final Exception e)

@@ -24,6 +24,7 @@
 package org.neodymium.ai.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -32,6 +33,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.agent.tool.ToolExecutionRequest;
+import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.exception.RetriableException;
 import dev.langchain4j.http.client.HttpClient;
 import dev.langchain4j.http.client.HttpClientBuilder;
@@ -40,9 +43,15 @@ import dev.langchain4j.http.client.HttpRequest;
 import dev.langchain4j.http.client.SuccessfulHttpResponse;
 import dev.langchain4j.http.client.sse.ServerSentEventListener;
 import dev.langchain4j.http.client.sse.ServerSentEventParser;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.googleai.GoogleAiGeminiTokenUsage;
+import dev.langchain4j.model.output.FinishReason;
 import dev.langchain4j.model.output.TokenUsage;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -52,6 +61,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.pipeline.ExecutionContext;
 
 
 /**
@@ -82,6 +93,11 @@ public class GeminiLlmProviderTest
         {
             System.clearProperty("neodymium.ai.gemini.apiKey");
         }
+        System.clearProperty("neodymium.ai.maxOutputTokens");
+        System.clearProperty("neodymium.ai.linter.maxOutputTokens");
+        System.clearProperty("neodymium.ai.assertion.maxOutputTokens");
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(null);
     }
 
     @Test
@@ -571,5 +587,324 @@ public class GeminiLlmProviderTest
 
         final SuccessfulHttpResponse response = decoratedClient.execute(dummyRequest);
         assertSame(expectedResponse, response, "Response must match expected on successful execution.");
+    }
+
+    @Test
+    public void testExtractThoughtsTokens()
+    {
+        System.setProperty("neodymium.ai.gemini.apiKey", "mock-gemini-key");
+        final GeminiLlmProvider provider = new GeminiLlmProvider();
+
+        assertEquals(-1, provider.extractThoughtsTokens(null));
+
+        final GoogleAiGeminiTokenUsage withThoughts = GoogleAiGeminiTokenUsage.builder()
+            .inputTokenCount(100)
+            .outputTokenCount(50)
+            .totalTokenCount(7950)
+            .thoughtsTokenCount(7800)
+            .build();
+        assertEquals(7800, provider.extractThoughtsTokens(withThoughts));
+
+        final GoogleAiGeminiTokenUsage withoutThoughts = GoogleAiGeminiTokenUsage.builder()
+            .inputTokenCount(100)
+            .outputTokenCount(50)
+            .totalTokenCount(150)
+            .thoughtsTokenCount(null)
+            .build();
+        assertEquals(-1, provider.extractThoughtsTokens(withoutThoughts));
+
+        final TokenUsage standardUsage = new TokenUsage(100, 50, 150);
+        assertEquals(-1, provider.extractThoughtsTokens(standardUsage));
+    }
+
+    @Test
+    public void testMaxOutputTokensOverridesPropagatedToModelFactory() throws Exception
+    {
+        System.setProperty("neodymium.ai.linter.maxOutputTokens", "20000");
+        System.setProperty("neodymium.ai.maxOutputTokens", "12000");
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+        final List<Integer> recordedMaxTokens = new ArrayList<>();
+        final GeminiLlmProvider provider = new GeminiLlmProvider(
+            AiConfiguration.getInstance(),
+            "gemini-3.8-flash",
+            (temp, timeout, schema, effort, maxOutputTokens) -> {
+                recordedMaxTokens.add(maxOutputTokens);
+                return new ChatModel()
+                {
+                    @Override
+                    public ChatResponse chat(final ChatRequest request)
+                    {
+                        return ChatResponse.builder()
+                            .aiMessage(AiMessage.from("{\"findings\":[]}"))
+                            .finishReason(FinishReason.STOP)
+                            .tokenUsage(new TokenUsage(50, 10, 60))
+                            .build();
+                    }
+                };
+            }
+        );
+
+        final LlmResponse linterResp = provider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.LINTER, 0.0, 30));
+        assertFalse(linterResp.isTruncated());
+        assertEquals("STOP", linterResp.finishReason());
+
+        final LlmResponse judgeResp = provider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.JUDGE, 0.0, 30));
+        assertFalse(judgeResp.isTruncated());
+
+        assertEquals(List.of(20000, 12000), recordedMaxTokens,
+            "Role override (20000) and global override (12000) must reach ChatModelFactory and use separate cache keys.");
+    }
+
+    @Test
+    public void testLengthTruncationWithoutThinkingDominanceRetriesWithDoubledCapAndCombinesUsage() throws Exception
+    {
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+        final List<ReasoningEffort> recordedEfforts = new ArrayList<>();
+        final List<Integer> recordedMaxTokens = new ArrayList<>();
+
+        final GeminiLlmProvider provider = new GeminiLlmProvider(
+            AiConfiguration.getInstance(),
+            "gemini-3.8-flash",
+            (temp, timeout, schema, effort, maxOutputTokens) -> {
+                recordedEfforts.add(effort);
+                recordedMaxTokens.add(maxOutputTokens);
+                return new ChatModel()
+                {
+                    @Override
+                    public ChatResponse chat(final ChatRequest request)
+                    {
+                        if (maxOutputTokens == 16384)
+                        {
+                            return ChatResponse.builder()
+                                .aiMessage(AiMessage.from("{\"findings\":[{\"stepIndex\":1"))
+                                .finishReason(FinishReason.LENGTH)
+                                .tokenUsage(GoogleAiGeminiTokenUsage.builder()
+                                    .inputTokenCount(100)
+                                    .outputTokenCount(16000)
+                                    .thoughtsTokenCount(1000)
+                                    .totalTokenCount(17100)
+                                    .build())
+                                .build();
+                        }
+                        return ChatResponse.builder()
+                            .aiMessage(AiMessage.from("{\"findings\":[]}"))
+                            .finishReason(FinishReason.STOP)
+                            .tokenUsage(GoogleAiGeminiTokenUsage.builder()
+                                .inputTokenCount(100)
+                                .outputTokenCount(40)
+                                .thoughtsTokenCount(900)
+                                .totalTokenCount(1040)
+                                .build())
+                            .build();
+                    }
+                };
+            }
+        );
+
+        final LlmResponse result = provider.chat(
+            new LlmRequest("sys", "usr", List.of(), ResponseSchema.LINTER, 0.0, 30, ReasoningEffort.MEDIUM));
+
+        assertEquals(List.of(16384, 32768), recordedMaxTokens,
+            "Truncated LINTER call must retry with doubled maxOutputTokens using an uncached ChatModel.");
+        assertEquals(List.of(ReasoningEffort.MEDIUM, ReasoningEffort.MEDIUM), recordedEfforts,
+            "Non-thinking-dominated truncation must preserve original ReasoningEffort.");
+        assertFalse(result.isTruncated());
+        assertEquals("STOP", result.finishReason());
+        assertEquals("{\"findings\":[]}", result.content());
+        assertNotNull(result.tokenUsage());
+        assertEquals(200, result.tokenUsage().inputTokenCount());
+        assertEquals(16040, result.tokenUsage().outputTokenCount());
+        assertEquals(18140, result.tokenUsage().totalTokenCount());
+    }
+
+    @Test
+    public void testLengthTruncationWithThinkingDominanceStepsDownReasoningEffort() throws Exception
+    {
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+        final List<ReasoningEffort> recordedEfforts = new ArrayList<>();
+        final List<Integer> recordedMaxTokens = new ArrayList<>();
+
+        final GeminiLlmProvider provider = new GeminiLlmProvider(
+            AiConfiguration.getInstance(),
+            "gemini-3.8-flash",
+            (temp, timeout, schema, effort, maxOutputTokens) -> {
+                recordedEfforts.add(effort);
+                recordedMaxTokens.add(maxOutputTokens);
+                return new ChatModel()
+                {
+                    @Override
+                    public ChatResponse chat(final ChatRequest request)
+                    {
+                        if (recordedMaxTokens.size() == 1)
+                        {
+                            return ChatResponse.builder()
+                                .aiMessage(AiMessage.from("{\"findings\":["))
+                                .finishReason(FinishReason.LENGTH)
+                                .tokenUsage(GoogleAiGeminiTokenUsage.builder()
+                                    .inputTokenCount(200)
+                                    .outputTokenCount(300)
+                                    .thoughtsTokenCount(15800)
+                                    .totalTokenCount(16300)
+                                    .build())
+                                .build();
+                        }
+                        return ChatResponse.builder()
+                            .aiMessage(AiMessage.from("{\"findings\":[]}"))
+                            .finishReason(FinishReason.STOP)
+                            .tokenUsage(GoogleAiGeminiTokenUsage.builder()
+                                .inputTokenCount(200)
+                                .outputTokenCount(50)
+                                .thoughtsTokenCount(1200)
+                                .totalTokenCount(1450)
+                                .build())
+                            .build();
+                    }
+                };
+            }
+        );
+
+        final LlmResponse result = provider.chat(
+            new LlmRequest("sys", "usr", List.of(), ResponseSchema.LINTER, 0.0, 30, ReasoningEffort.MEDIUM));
+
+        assertEquals(List.of(16384, 32768), recordedMaxTokens);
+        assertEquals(List.of(ReasoningEffort.MEDIUM, ReasoningEffort.LOW), recordedEfforts,
+            "Thinking-dominated LENGTH truncation must step down ReasoningEffort from MEDIUM to LOW on retry.");
+        assertFalse(result.isTruncated());
+        assertEquals("STOP", result.finishReason());
+    }
+
+    @Test
+    public void testLengthTruncationOnBothAttemptsStopsAfterOneRetryAndSurfacesTruncated() throws Exception
+    {
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+        final List<Integer> recordedMaxTokens = new ArrayList<>();
+        final GeminiLlmProvider provider = new GeminiLlmProvider(
+            AiConfiguration.getInstance(),
+            "gemini-3.8-flash",
+            (temp, timeout, schema, effort, maxOutputTokens) -> {
+                recordedMaxTokens.add(maxOutputTokens);
+                return new ChatModel()
+                {
+                    @Override
+                    public ChatResponse chat(final ChatRequest request)
+                    {
+                        return ChatResponse.builder()
+                            .aiMessage(AiMessage.from("{\"partial\":"))
+                            .finishReason(FinishReason.LENGTH)
+                            .tokenUsage(new TokenUsage(50, maxOutputTokens, 50 + maxOutputTokens))
+                            .build();
+                    }
+                };
+            }
+        );
+
+        final LlmResponse result = provider.chat(
+            new LlmRequest("sys", "usr", List.of(), ResponseSchema.JUDGE, 0.0, 30, ReasoningEffort.MEDIUM));
+
+        assertEquals(List.of(8192, 16384), recordedMaxTokens, "Provider must stop after one retry.");
+        assertTrue(result.isTruncated(), "Final truncated LlmResponse must expose truncated=true.");
+        assertEquals("LENGTH", result.finishReason());
+        assertNotNull(result.tokenUsage());
+        assertEquals(100, result.tokenUsage().inputTokenCount());
+        assertEquals(8192 + 16384, result.tokenUsage().outputTokenCount());
+    }
+
+    @Test
+    public void testLengthTruncationAtMaxCeilingAndOffEffortSkipsRetry() throws Exception
+    {
+        System.setProperty("neodymium.ai.linter.maxOutputTokens", "65536");
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+        final List<Integer> recordedMaxTokens = new ArrayList<>();
+        final GeminiLlmProvider provider = new GeminiLlmProvider(
+            AiConfiguration.getInstance(),
+            "gemini-3.8-flash",
+            (temp, timeout, schema, effort, maxOutputTokens) -> {
+                recordedMaxTokens.add(maxOutputTokens);
+                return new ChatModel()
+                {
+                    @Override
+                    public ChatResponse chat(final ChatRequest request)
+                    {
+                        return ChatResponse.builder()
+                            .aiMessage(AiMessage.from("{\"partial\":"))
+                            .finishReason(FinishReason.LENGTH)
+                            .tokenUsage(new TokenUsage(50, 65536, 65586))
+                            .build();
+                    }
+                };
+            }
+        );
+
+        final LlmResponse result = provider.chat(
+            new LlmRequest("sys", "usr", List.of(), ResponseSchema.LINTER, 0.0, 30, ReasoningEffort.OFF));
+
+        assertEquals(List.of(65536), recordedMaxTokens,
+            "No retry should occur when already at Gemini max ceiling (65536) and ReasoningEffort.OFF.");
+        assertTrue(result.isTruncated());
+        assertEquals("LENGTH", result.finishReason());
+    }
+
+    @Test
+    public void testLengthTruncationWithMalformedPartialToolCallRecoversOnRetry() throws Exception
+    {
+        AiConfiguration.resetInstance();
+        ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+        final List<Integer> recordedMaxTokens = new ArrayList<>();
+        final GeminiLlmProvider provider = new GeminiLlmProvider(
+            AiConfiguration.getInstance(),
+            "gemini-3.8-flash",
+            (temp, timeout, schema, effort, maxOutputTokens) -> {
+                recordedMaxTokens.add(maxOutputTokens);
+                return new ChatModel()
+                {
+                    @Override
+                    public ChatResponse chat(final ChatRequest request)
+                    {
+                        if (maxOutputTokens == 8192)
+                        {
+                            final ToolExecutionRequest partialCall = ToolExecutionRequest.builder()
+                                .id("call_1")
+                                .name("click")
+                                .arguments("{\"target\":\"#unterminated")
+                                .build();
+                            return ChatResponse.builder()
+                                .aiMessage(AiMessage.from(List.of(partialCall)))
+                                .finishReason(FinishReason.LENGTH)
+                                .tokenUsage(new TokenUsage(40, 8192, 8232))
+                                .build();
+                        }
+                        final ToolExecutionRequest validCall = ToolExecutionRequest.builder()
+                            .id("call_2")
+                            .name("click")
+                            .arguments("{\"target\":\"#btn\"}")
+                            .build();
+                        return ChatResponse.builder()
+                            .aiMessage(AiMessage.from(List.of(validCall)))
+                            .finishReason(FinishReason.STOP)
+                            .tokenUsage(new TokenUsage(40, 20, 60))
+                            .build();
+                    }
+                };
+            }
+        );
+
+        final LlmResponse result = provider.chat(
+            new LlmRequest("sys", "usr", List.of(), ResponseSchema.TEXT, 0.0, 30, ReasoningEffort.HIGH));
+
+        assertEquals(List.of(8192, 16384), recordedMaxTokens);
+        assertFalse(result.isTruncated());
+        assertEquals(1, result.toolCalls().size());
+        assertEquals("#btn", result.toolCalls().get(0).arguments().path("target").asText());
     }
 }

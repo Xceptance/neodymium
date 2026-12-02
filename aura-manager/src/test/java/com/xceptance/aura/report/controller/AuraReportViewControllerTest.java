@@ -64,6 +64,7 @@ import com.xceptance.aura.report.repository.TestRunTagRepository;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.service.ReportDashboardSettingService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -6264,6 +6265,81 @@ public class AuraReportViewControllerTest
         // Locale and Environment filter blocks must be suppressed when collections are empty
         Assertions.assertFalse(html.contains("Filter by Locale:"), "Filter by Locale must be suppressed when candidateLocales is empty");
         Assertions.assertFalse(html.contains("Filter by Environment:"), "Filter by Environment must be suppressed when candidateEnvs is empty");
+    }
+
+    @Test
+    public void testFallbackTagRatioCardsUseNeutralPalette()
+    {
+        final String batchName = "batch-fallback-palette";
+        final TestRunEntity run1 = new TestRunEntity();
+        run1.setId("run-fb-1");
+        run1.setBatchName(batchName);
+        run1.setStatus("failed-unknown");
+        run1.setStartTimeMs(1000L);
+        run1.setEndTimeMs(2000L);
+
+        final List<TestRunEntity> runs = List.of(run1);
+        Mockito.when(runRepository.findByBatchNameAndIsDeletedFalseOrderByStartTimeMsDesc(batchName)).thenReturn(runs);
+        Mockito.when(dataService.getAllTagKeys()).thenReturn(List.of("Release"));
+
+        final BatchSummaryDto batchSummary = new BatchSummaryDto(
+            batchName, batchName, "PROD", "desc", "now", "0%", "", List.of("US"), List.of("Chrome")
+        );
+        final BatchLatestVariationDto var1 = new BatchLatestVariationDto(
+            "TestA#testOne#Default#US#Chrome",
+            "failed-unknown", false, "JAVA", "run-fb-1", "PROD",
+            "Chrome", "US", "@Browsing", "Default", Map.of("Release", "1.0")
+        );
+        final BatchLatestVariationDto var2 = new BatchLatestVariationDto(
+            "TestB#testTwo#Default#US#Chrome",
+            "failed-unknown", false, "JAVA", "run-fb-1", "PROD",
+            "Chrome", "US", "@Browsing", "Default", Map.of("Release", "2.0")
+        );
+        final BatchLatestExecutionsDto summary = new BatchLatestExecutionsDto(
+            batchSummary,
+            runs,
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyMap(),
+            List.of(var1, var2),
+            2,
+            1,
+            runs
+        );
+
+        Mockito.when(dataService.getBatchLatestTestExecutionsSummary(
+            Mockito.eq(batchName),
+            Mockito.any(),
+            Mockito.any(),
+            Mockito.any()
+        )).thenReturn(summary);
+        Mockito.when(dataService.getBatchTestBaseClasses(Mockito.eq(batchName), Mockito.any())).thenReturn(Collections.emptyList());
+
+        final Model model = new ConcurrentModel();
+        final String viewName = controller.batchHistory(batchName, null, "true", model);
+
+        Assertions.assertEquals("fragments/batch-history :: batchHistory", viewName);
+
+        @SuppressWarnings("unchecked")
+        final List<TagRatioCardDto> tagRatioCards = (List<TagRatioCardDto>) model.getAttribute("tagRatioCards");
+        Assertions.assertNotNull(tagRatioCards);
+        Assertions.assertEquals(1, tagRatioCards.size());
+
+        final List<DistributionRatioDto> releaseRatios = tagRatioCards.get(0).getRatios();
+        Assertions.assertEquals(2, releaseRatios.size());
+        Assertions.assertEquals("1.0", releaseRatios.get(0).getName());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), releaseRatios.get(0).getColor());
+        Assertions.assertEquals("2.0", releaseRatios.get(1).getName());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), releaseRatios.get(1).getColor());
+        for (final DistributionRatioDto ratio : releaseRatios)
+        {
+            Assertions.assertNotEquals("#10b981", ratio.getColor());
+            Assertions.assertNotEquals("#f59e0b", ratio.getColor());
+            Assertions.assertNotEquals("#f97316", ratio.getColor());
+        }
     }
 }
 

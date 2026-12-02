@@ -24,6 +24,7 @@
 package com.xceptance.aura.report.dto;
 
 import com.xceptance.aura.report.service.AuraReportDataService;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -931,10 +932,6 @@ public final class RunReportDto
             bMap.put(b, bMap.getOrDefault(b, 0) + 1);
         }
 
-        final String[] palette = new String[] {
-            "#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#6366f1", "#14b8a6"
-        };
-
         final int bTotal = bMap.values().stream().mapToInt(Integer::intValue).sum();
         int colorIdx = 0;
         for (final Map.Entry<String, Integer> entry : bMap.entrySet())
@@ -944,7 +941,7 @@ public final class RunReportDto
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
@@ -982,10 +979,6 @@ public final class RunReportDto
             lMap.put(loc, lMap.getOrDefault(loc, 0) + 1);
         }
 
-        final String[] palette = new String[] {
-            "#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#6366f1", "#14b8a6"
-        };
-
         final int lTotal = lMap.values().stream().mapToInt(Integer::intValue).sum();
         int colorIdx = 0;
         for (final Map.Entry<String, Integer> entry : lMap.entrySet())
@@ -995,7 +988,7 @@ public final class RunReportDto
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
