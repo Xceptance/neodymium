@@ -24,6 +24,7 @@
 package org.neodymium.ai.model;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -588,6 +589,139 @@ public final class SessionDataTest
             else
             {
                 Neodymium.getData().put(leafKey, prevLeaf);
+            }
+        }
+    }
+
+    /**
+     * Verifies that {@link SessionData#getDynamicEntry(String)} resolves exact, nested, and case-insensitive
+     * dynamic entries without falling back to static data, {@link Neodymium#getData()}, system properties,
+     * or framework configuration.
+     */
+    @Test
+    public void testGetDynamicEntryResolvesDynamicLayerOnlyWithoutFallbacks()
+    {
+        final String sysKey = "sessionDataTest.sysOnlyProp";
+        final String prevSys = System.getProperty(sysKey);
+        try
+        {
+            System.setProperty(sysKey, "sys-value");
+            Neodymium.getData().put("neoDataOnly", "neo-value");
+            Neodymium.getData().put("sharedKey", "neo-shared");
+
+            final Map<String, Object> nestedStatic = new HashMap<>();
+            nestedStatic.put("item", "static-nested");
+            final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+            staticMap.put("staticOnly", new SessionData.DataEntry("static-value", true));
+            staticMap.put("sharedKey", new SessionData.DataEntry("static-shared", false));
+            staticMap.put("nestedStatic", new SessionData.DataEntry(nestedStatic, false));
+
+            final SessionData session = new SessionData(staticMap);
+            final Map<String, Object> nestedDynamic = new HashMap<>();
+            nestedDynamic.put("child", "dynamic-nested");
+            session.putDynamic("dynamicOnly", false, false);
+            session.putDynamic("sharedKey", "dynamic-shared", true);
+            session.putDynamic("nestedDyn", nestedDynamic, false);
+            session.putDynamic("CamelCaseDyn", 42, false);
+
+            final SessionData.DataEntry dynEntry = session.getDynamicEntry("dynamicOnly");
+            assertNotNull(dynEntry);
+            assertEquals(false, dynEntry.value());
+            assertFalse(dynEntry.sensitive());
+
+            final SessionData.DataEntry sharedEntry = session.getDynamicEntry("sharedKey");
+            assertNotNull(sharedEntry);
+            assertEquals("dynamic-shared", sharedEntry.value());
+            assertTrue(sharedEntry.sensitive());
+
+            final SessionData.DataEntry nestedEntry = session.getDynamicEntry("nestedDyn.child");
+            assertNotNull(nestedEntry);
+            assertEquals("dynamic-nested", nestedEntry.value());
+
+            final SessionData.DataEntry caseInsensitiveEntry = session.getDynamicEntry("camelcasedyn");
+            assertNotNull(caseInsensitiveEntry);
+            assertEquals(42, caseInsensitiveEntry.value());
+
+            assertNull(session.getDynamicEntry("staticOnly"));
+            assertNull(session.getDynamicEntry("nestedStatic.item"));
+            assertNull(session.getDynamicEntry("neoDataOnly"));
+            assertNull(session.getDynamicEntry(sysKey));
+            assertNull(session.getDynamicEntry(null));
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+            if (prevSys == null)
+            {
+                System.clearProperty(sysKey);
+            }
+            else
+            {
+                System.setProperty(sysKey, prevSys);
+            }
+        }
+    }
+
+    /**
+     * Verifies that {@link SessionData#getStaticEntry(String)} resolves exact, nested, and case-insensitive
+     * static entries without falling back to dynamic data, {@link Neodymium#getData()}, or system properties.
+     */
+    @Test
+    public void testGetStaticEntryResolvesStaticLayerOnlyWithoutFallbacks()
+    {
+        final String sysKey = "sessionDataTest.sysOnlyStaticProp";
+        final String prevSys = System.getProperty(sysKey);
+        try
+        {
+            System.setProperty(sysKey, "sys-value");
+            Neodymium.getData().put("neoDataOnly", "neo-value");
+            Neodymium.getData().put("sharedKey", "neo-shared");
+
+            final Map<String, Object> nestedStatic = new HashMap<>();
+            nestedStatic.put("item", "static-nested");
+            final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+            staticMap.put("staticOnly", new SessionData.DataEntry("static-value", true));
+            staticMap.put("sharedKey", new SessionData.DataEntry("static-shared", false));
+            staticMap.put("nestedStatic", new SessionData.DataEntry(nestedStatic, false));
+            staticMap.put("StaticCase", new SessionData.DataEntry("case-val", false));
+
+            final SessionData session = new SessionData(staticMap);
+            session.putDynamic("dynamicOnly", "dyn-value", false);
+            session.putDynamic("sharedKey", "dynamic-shared", false);
+
+            final SessionData.DataEntry staticEntry = session.getStaticEntry("staticOnly");
+            assertNotNull(staticEntry);
+            assertEquals("static-value", staticEntry.value());
+            assertTrue(staticEntry.sensitive());
+
+            final SessionData.DataEntry sharedEntry = session.getStaticEntry("sharedKey");
+            assertNotNull(sharedEntry);
+            assertEquals("static-shared", sharedEntry.value());
+            assertFalse(sharedEntry.sensitive());
+
+            final SessionData.DataEntry nestedEntry = session.getStaticEntry("nestedStatic.item");
+            assertNotNull(nestedEntry);
+            assertEquals("static-nested", nestedEntry.value());
+
+            final SessionData.DataEntry caseInsensitiveEntry = session.getStaticEntry("staticcase");
+            assertNotNull(caseInsensitiveEntry);
+            assertEquals("case-val", caseInsensitiveEntry.value());
+
+            assertNull(session.getStaticEntry("dynamicOnly"));
+            assertNull(session.getStaticEntry("neoDataOnly"));
+            assertNull(session.getStaticEntry(sysKey));
+            assertNull(session.getStaticEntry(null));
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+            if (prevSys == null)
+            {
+                System.clearProperty(sysKey);
+            }
+            else
+            {
+                System.setProperty(sysKey, prevSys);
             }
         }
     }

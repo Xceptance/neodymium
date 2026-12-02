@@ -911,14 +911,16 @@ public final class StateMachineRunner
             return;
         }
 
-        if (!AiConfiguration.getInstance().isVisualRcaEnabled())
-        {
-            LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
-            return;
-        }
-
+        final ExecutionContext previousContext = ExecutionContext.getActiveContext();
         try
         {
+            ExecutionContext.setActiveContext(context);
+            if (!AiConfiguration.getInstance().isVisualRcaEnabled())
+            {
+                LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+                return;
+            }
+
             final TargetExecutor executor = (TargetExecutor) context.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
             if (executor == null)
             {
@@ -992,17 +994,7 @@ public final class StateMachineRunner
             LOGGER.debug("Calling LLM provider '{}' via capability: {} (Visual RCA)", provider.getClass().getSimpleName(), requiredCap);
             this.session.getEventBus().dispatch(new LlmRequestSentEvent(request, "VISUAL_RCA"));
             final long startTime = System.currentTimeMillis();
-            final ExecutionContext previousContext = ExecutionContext.getActiveContext();
-            final LlmResponse response;
-            try
-            {
-                ExecutionContext.setActiveContext(context);
-                response = provider.chat(request);
-            }
-            finally
-            {
-                ExecutionContext.setActiveContext(previousContext);
-            }
+            final LlmResponse response = provider.chat(request);
             final long durationMs = System.currentTimeMillis() - startTime;
             this.session.getEventBus().dispatch(new LlmResponseReceivedEvent(request, response, durationMs, "VISUAL_RCA"));
 
@@ -1073,6 +1065,10 @@ public final class StateMachineRunner
         catch (final Exception e)
         {
             LOGGER.debug("   ⚠️ Visual RCA skipped or failed: {}", e.getMessage());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(previousContext);
         }
     }
 

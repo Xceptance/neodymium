@@ -23,6 +23,7 @@
  */
 package org.neodymium.ai.config;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -32,12 +33,16 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.HashMap;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.client.ReasoningEffort;
 import org.neodymium.ai.client.ResponseSchema;
+import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.util.Neodymium;
 
 /**
  * Unit tests for {@link AiConfiguration}.
@@ -52,6 +57,8 @@ public class AiConfigurationTest
     @AfterEach
     public void resetConfig()
     {
+        ExecutionContext.setActiveContext(null);
+        Neodymium.clearThreadContext();
         AiConfiguration.resetInstance();
         System.clearProperty("neodymium.ai.executionMode");
         System.clearProperty("neodymium.ai.timeoutSeconds");
@@ -88,6 +95,14 @@ public class AiConfigurationTest
         System.clearProperty("neodymium.ai.action.maxOutputTokens");
         System.clearProperty("neodymium.ai.text.maxOutputTokens");
         System.clearProperty("neodymium.ai.execution.maxOutputTokens");
+        System.clearProperty("neodymium.ai.step.maxTokens");
+        System.clearProperty("neodymium.ai.step.maxTurns");
+        System.clearProperty("neodymium.ai.communicationLog.enabled");
+        System.clearProperty("neodymium.ai.communicationLog");
+        System.clearProperty("neodymium.ai.communication.log");
+        System.clearProperty("neodymium.ai.staticCustomSecret");
+        System.clearProperty("neodymium.ai.customHeader");
+        System.clearProperty("neodymium.ai.reentrantKey");
     }
 
     @Test
@@ -501,6 +516,192 @@ public class AiConfigurationTest
         System.setProperty("neodymium.ai.linter.maxOutputTokens", "-500");
         AiConfiguration.resetInstance();
         assertEquals(16384, AiConfiguration.getInstance().getMaxOutputTokens(ResponseSchema.LINTER));
+    }
+
+    @Test
+    public void testSessionDataDynamicOverridesPrecedenceAndContextIsolation()
+    {
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        Neodymium.getData().put("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("neodymium.ai.visualRca.enabled", false, false);
+        sessionData.putDynamic("neodymium.ai.step.maxTokens", 250_000, false);
+
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+        assertFalse(AiConfiguration.getInstance().isVisualRcaEnabled(),
+            "SessionData dynamic override false must override Neodymium.getData() and System properties.");
+        assertEquals(250_000, AiConfiguration.getInstance().getStepTokenBudget(),
+            "SessionData dynamic integer override must resolve in getStepTokenBudget().");
+
+        // Case-insensitive dynamic key lookup
+        final SessionData caseInsensitiveSession = new SessionData();
+        caseInsensitiveSession.putDynamic("neodymium.ai.visualrca.enabled", false, false);
+        ExecutionContext.setActiveContext(new ExecutionContext(caseInsensitiveSession));
+        assertFalse(AiConfiguration.getInstance().isVisualRcaEnabled(),
+            "Case-insensitive SessionData dynamic key should resolve.");
+
+        // Unbinding ExecutionContext must immediately revert overrides
+        ExecutionContext.setActiveContext(null);
+        assertTrue(AiConfiguration.getInstance().isVisualRcaEnabled(),
+            "Clearing active ExecutionContext must revert to Neodymium.getData()/System properties.");
+        assertEquals(100_000, AiConfiguration.getInstance().getStepTokenBudget(),
+            "Clearing active ExecutionContext must revert step token budget to default.");
+    }
+
+    @Test
+    public void testFullSessionDataPrecedenceLadderAndNullFallthrough()
+    {
+        System.setProperty("neodymium.ai.step.maxTurns", "30");
+        AiConfiguration.resetInstance();
+        assertEquals(30, AiConfiguration.getInstance().getStepMaxTurns());
+
+        final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+        staticMap.put("neodymium.ai.step.maxTurns", new SessionData.DataEntry(22, false));
+        final SessionData sessionData = new SessionData(staticMap);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+
+        assertEquals(22, AiConfiguration.getInstance().getStepMaxTurns(),
+            "Static SessionData entry must take precedence over System property.");
+
+        Neodymium.getData().put("neodymium.ai.step.maxTurns", "25");
+        assertEquals(25, AiConfiguration.getInstance().getStepMaxTurns(),
+            "Neodymium.getData() must take precedence over static SessionData entry.");
+
+        sessionData.putDynamic("neodymium.ai.step.maxTurns", 40, false);
+        assertEquals(40, AiConfiguration.getInstance().getStepMaxTurns(),
+            "Dynamic SessionData override must take precedence over Neodymium.getData().");
+
+        sessionData.putDynamic("neodymium.ai.step.maxTurns", null, false);
+        assertEquals(25, AiConfiguration.getInstance().getStepMaxTurns(),
+            "Dynamic SessionData entry with null value must fall through to lower tiers.");
+    }
+
+    @Test
+    public void testVisualSsimMinScoreAndCommunicationLogHonorSessionData()
+    {
+        System.setProperty("neodymium.ai.ssim.minScore", "0.90");
+        AiConfiguration.resetInstance();
+
+        final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+        staticMap.put("neodymium.ai.ssim.minScore", new SessionData.DataEntry(0.94, false));
+        final SessionData sessionData = new SessionData(staticMap);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+
+        assertEquals(0.94, AiConfiguration.getInstance().getVisualSsimMinScore(), 0.0001,
+            "Static SessionData should override System property for SSIM min score.");
+
+        Neodymium.getData().put("neodymium.ai.ssim.minScore", "0.92");
+        assertEquals(0.92, AiConfiguration.getInstance().getVisualSsimMinScore(), 0.0001,
+            "Neodymium.getData() should override static SessionData for SSIM min score.");
+
+        sessionData.putDynamic("neodymium.ai.ssim.minScore", 0.97, false);
+        assertEquals(0.97, AiConfiguration.getInstance().getVisualSsimMinScore(), 0.0001,
+            "Dynamic SessionData should override Neodymium.getData() for SSIM min score.");
+
+        System.setProperty("neodymium.ai.communicationLog.enabled", "true");
+        sessionData.putDynamic("neodymium.ai.communicationLog", true, false);
+        sessionData.putDynamic("neodymium.ai.communicationLog.enabled", false, false);
+        assertFalse(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Dynamic SessionData .enabled=false must override alias and System property.");
+
+        sessionData.putDynamic("neodymium.ai.communicationLog.enabled", true, false);
+        System.setProperty("neodymium.ai.communicationLog.enabled", "false");
+        assertTrue(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Dynamic SessionData .enabled=true must override System property false.");
+
+        // Full precedence ladder for isCommunicationLogEnabled():
+        // SessionData dynamic > Neodymium.getData() > SessionData static > System property
+        final Map<String, SessionData.DataEntry> commStaticMap = new HashMap<>();
+        commStaticMap.put("neodymium.ai.communicationLog.enabled", new SessionData.DataEntry(true, false));
+        final SessionData commSession = new SessionData(commStaticMap);
+        ExecutionContext.setActiveContext(new ExecutionContext(commSession));
+
+        System.setProperty("neodymium.ai.communicationLog.enabled", "false");
+        assertTrue(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Static SessionData must take precedence over System property for communication log.");
+
+        Neodymium.getData().put("neodymium.ai.communicationLog.enabled", "false");
+        assertFalse(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Neodymium.getData() must take precedence over static SessionData for communication log.");
+
+        commSession.putDynamic("neodymium.ai.communicationLog.enabled", true, false);
+        assertTrue(AiConfiguration.getInstance().isCommunicationLogEnabled(),
+            "Dynamic SessionData must take precedence over Neodymium.getData() for communication log.");
+    }
+
+    @Test
+    public void testSessionDataSensitivityMaskingAndPlaceholderSafety()
+    {
+        System.setProperty("neodymium.ai.staticCustomSecret", "sys-fallback");
+        AiConfiguration.resetInstance();
+
+        final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+        staticMap.put("staticSecret", new SessionData.DataEntry("static-secret-val", true));
+        staticMap.put("neodymium.ai.staticCustomSecret", new SessionData.DataEntry("sec-static", true));
+
+        final SessionData sessionData = new SessionData(staticMap);
+        sessionData.putDynamic("neodymium.ai.customHeader", "s3cr3t-dynamic", true);
+        sessionData.putDynamic("NEODYMIUM.AI.upperSecret", "s3cr3t-upper", true);
+        sessionData.putDynamic("dynamicSecret", "dyn-secret-val", true);
+        sessionData.putDynamic("case_secret_key", "dyn-case-secret", true);
+        sessionData.putDynamic("SESSION_NON_SENSITIVE", "public-session-val", false);
+        // Null non-sensitive dynamic override must fall through to static sensitivity
+        sessionData.putDynamic("neodymium.ai.staticCustomSecret", null, false);
+        sessionData.putDynamic("staticSecret", null, false);
+        sessionData.putDynamic("neodymium.ai.placeholderTest",
+            "hdr=${SESSION_NON_SENSITIVE};dyn=${dynamicSecret};stat=${staticSecret};case=${CASE_SECRET_KEY}", false);
+
+        Neodymium.getData().put("staticSecret", "static-secret-val");
+        Neodymium.getData().put("CASE_SECRET_KEY", "neo-case-secret");
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+
+        final AiConfiguration config = AiConfiguration.getInstance();
+        assertEquals("s3cr3t-dynamic", config.getProperty("neodymium.ai.customHeader", null),
+            "Sensitive dynamic config property should still resolve for runtime callers.");
+        assertEquals("hdr=public-session-val;dyn=${dynamicSecret};stat=${staticSecret};case=${CASE_SECRET_KEY}",
+            config.getProperty("neodymium.ai.placeholderTest", null),
+            "Non-sensitive session placeholders should expand while sensitive entries (including null dynamic fallthrough and case-variants) remain unexpanded.");
+
+        final Map<String, String> all = config.getAllProperties();
+        assertEquals("[SENSITIVE_VALUE]", all.get("neodymium.ai.customHeader"),
+            "Sensitive dynamic neodymium.ai.* property must be masked in getAllProperties().");
+        assertEquals("[SENSITIVE_VALUE]", all.get("NEODYMIUM.AI.upperSecret"),
+            "Case-insensitive sensitive dynamic NEODYMIUM.AI.* property must be masked in getAllProperties().");
+        assertEquals("[SENSITIVE_VALUE]", all.get("neodymium.ai.staticCustomSecret"),
+            "Static sensitive neodymium.ai.* property must stay masked even when a null non-sensitive dynamic override exists.");
+        assertFalse(all.values().contains("s3cr3t-dynamic"),
+            "Raw sensitive dynamic secret must never appear in getAllProperties().");
+        assertFalse(all.values().contains("sec-static"),
+            "Raw sensitive static secret must never appear in getAllProperties().");
+        assertFalse(all.values().contains("s3cr3t-upper"),
+            "Raw uppercase-prefixed sensitive dynamic secret must never appear in getAllProperties().");
+    }
+
+    @Test
+    public void testSessionDataRecursionGuardTerminatesCleanly()
+    {
+        final SessionData sessionData = new SessionData();
+        final Object reentrantValue = new Object()
+        {
+            @Override
+            public String toString()
+            {
+                return "value-" + AiConfiguration.getInstance().getProperty("neodymium.ai.reentrantKey", "fallback");
+            }
+        };
+        sessionData.putDynamic("neodymium.ai.reentrantKey", reentrantValue, false);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+
+        final String resolved = assertDoesNotThrow(
+            () -> AiConfiguration.getInstance().getProperty("neodymium.ai.reentrantKey", "default"),
+            "Re-entrant SessionData toString() invoking AiConfiguration must not throw StackOverflowError."
+        );
+        assertEquals("value-fallback", resolved);
+
+        // Verify guard was cleaned up so subsequent calls resolve normally
+        assertEquals("value-fallback", AiConfiguration.getInstance().getProperty("neodymium.ai.reentrantKey", "default"));
     }
 }
 

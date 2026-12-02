@@ -24,9 +24,9 @@
 package org.neodymium.ai.pipeline.steps;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +35,7 @@ import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
 import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.client.TokenUsage;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.event.ExecutionEvent;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.event.llm.LlmRequestSentEvent;
@@ -72,6 +73,14 @@ public class VisualRcaStepTest
         session = AiSession.mock(sessionData, registry, eventBus, new MockTargetExecutor());
         context = session.getExecutionContext();
         context.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+    }
+
+    @AfterEach
+    public void tearDown()
+    {
+        ExecutionContext.setActiveContext(null);
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
     }
 
     /**
@@ -193,5 +202,74 @@ public class VisualRcaStepTest
         Assertions.assertNotNull(summary);
         Assertions.assertEquals("CVV input field was marked with validation error border.", summary);
         Assertions.assertTrue(step.getFailureReason().contains("CVV input field was marked with validation error border."));
+    }
+
+    /**
+     * Goal: Verifies that setting {@code neodymium.ai.visualRca.enabled=false} via
+     * {@code session.data().putDynamic(...)} skips Visual RCA analysis, fallback capture,
+     * and LLM calls even when enabled via System property.
+     */
+    @Test
+    public void testVisualRcaSkippedWhenDisabledViaSessionDataDynamicOverride() throws Exception
+    {
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final List<ExecutionEvent> events = new ArrayList<>();
+        eventBus.registerListener(events::add);
+
+        session.data().putDynamic("neodymium.ai.visualRca.enabled", false, false);
+
+        final PlaybookStep step = new PlaybookStep("Verify #non-existent-element is visible");
+        context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+
+        final MockTargetExecutor executor = new MockTargetExecutor();
+        final SutAttachment screenshot = new SutAttachment("dynamic-screenshot.png", "image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+        executor.enqueueState(new MockSutState("Page DOM", List.of(screenshot), "hash-skip"));
+        context.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, executor);
+
+        mockLlmProvider.addResponse(new LlmResponse("Should not be called", new TokenUsage(10, 5, 15), "mock-model"));
+
+        final VisualRcaStep rcaStep = new VisualRcaStep("Element not found");
+        rcaStep.execute(context);
+
+        Assertions.assertTrue(events.stream().noneMatch(e -> e instanceof LlmRequestSentEvent),
+            "Visual RCA must not dispatch LlmRequestSentEvent when disabled via session.data().");
+        Assertions.assertNull(context.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY),
+            "Visual RCA summary must remain null when disabled via session.data().");
+        Assertions.assertNull(context.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT),
+            "RCA call count must remain null when disabled via session.data().");
+        Assertions.assertTrue(mockLlmProvider.hasQueuedResponses(),
+            "Queued mock LLM response must remain unconsumed.");
+        Assertions.assertNull(mockLlmProvider.getLastRequest(),
+            "No LLM request should reach provider when disabled via session.data().");
+        Assertions.assertTrue(executor.getCapturedContextLevels().isEmpty(),
+            "Fallback state capture must not run when Visual RCA is disabled.");
+    }
+
+    /**
+     * Goal: Verifies that setting {@code neodymium.ai.visualRca.enabled=true} via
+     * {@code session.data().putDynamic(...)} re-enables Visual RCA even when disabled
+     * globally via System property.
+     */
+    @Test
+    public void testVisualRcaEnabledViaSessionDataDynamicOverrideWhenSystemPropertyFalse() throws Exception
+    {
+        System.setProperty("neodymium.ai.visualRca.enabled", "false");
+        AiConfiguration.resetInstance();
+
+        session.data().putDynamic("neodymium.ai.visualRca.enabled", true, false);
+
+        final PlaybookStep step = new PlaybookStep("Click submit");
+        context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+
+        mockLlmProvider.addResponse(new LlmResponse("Submit button is disabled.", new TokenUsage(15, 10, 25), "mock-model"));
+
+        final VisualRcaStep rcaStep = new VisualRcaStep("ElementClickInterceptedException");
+        rcaStep.execute(context);
+
+        Assertions.assertEquals("Submit button is disabled.",
+            context.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
+        Assertions.assertEquals(1, context.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT));
     }
 }
