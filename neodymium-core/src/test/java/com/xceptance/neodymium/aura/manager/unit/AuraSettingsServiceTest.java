@@ -517,6 +517,71 @@ public final class AuraSettingsServiceTest
         Assertions.assertEquals(browserContent, Files.readString(browserPath));
     }
 
+    @Test
+    public void testParsePropertyFileDoesNotTreatFilenameOrColonWarningAsSectionTitle(@TempDir final Path tempDir) throws IOException
+    {
+        final String xtcContent = """
+                # Enable uploading test results and reports to XTC
+                xtc.api.enable = false
+
+                # Secrets for the XTC API access
+                # ATTENTION: should NOT be defined here, instead move it to dev-xtc-api.properties or dev-credentials.properties
+                xtc.api.key =
+                xtc.api.secret =
+                """;
+        Files.writeString(tempDir.resolve("xtc-api.properties"), xtcContent);
+
+        final AuraSettingsService service = new AuraSettingsService(tempDir);
+        final SettingsDataDto data = service.loadSettingsData();
+
+        final PropertyGroupDto xtcGroup = data.getGeneralGroups().stream()
+                .filter(g -> "xtc-api.properties".equals(g.getFileName()))
+                .findFirst()
+                .orElseThrow();
+
+        Assertions.assertEquals(1, xtcGroup.getSections().size(),
+                "Warning prose ending with .properties must not split properties into a bogus section");
+        Assertions.assertEquals("General Configuration", xtcGroup.getSections().get(0).getName());
+
+        final PropertyEntryDto keyEntry = findEntry(data, "xtc-api.properties", "xtc.api.key");
+        Assertions.assertTrue(keyEntry.getDescription().contains("ATTENTION: should NOT be defined here"));
+    }
+
+    @Test
+    public void testSavePropertyFilePreservesMixedCaseBooleanWithoutDiskWrite(@TempDir final Path tempDir) throws IOException
+    {
+        final String original = """
+                # Mixed-case boolean setting
+                neodymium.flag.enabled = False
+                neodymium.flag.other = TRUE
+                """;
+        final Path neoPath = tempDir.resolve("neodymium.properties");
+        Files.writeString(neoPath, original);
+
+        final FileTime olderTime = FileTime.from(Instant.now().minusSeconds(3600));
+        Files.setLastModifiedTime(neoPath, olderTime);
+
+        final AuraSettingsService service = new AuraSettingsService(tempDir);
+        service.savePropertyFile("neodymium.properties", Map.of(
+                "neodymium.flag.enabled", "false",
+                "neodymium.flag.other", "true"
+        ));
+
+        Assertions.assertEquals(olderTime, Files.getLastModifiedTime(neoPath),
+                "Case-only boolean differences from <select> options must not rewrite an untouched file");
+        Assertions.assertEquals(original, Files.readString(neoPath));
+
+        service.savePropertyFile("neodymium.properties", Map.of(
+                "neodymium.flag.enabled", "true",
+                "neodymium.flag.other", "true"
+        ));
+
+        final String updated = Files.readString(neoPath);
+        Assertions.assertTrue(updated.contains("neodymium.flag.enabled = true"));
+        Assertions.assertTrue(updated.contains("neodymium.flag.other = TRUE"),
+                "Unchanged mixed-case boolean line must remain verbatim when sibling property changes");
+    }
+
     private static PropertyEntryDto findEntry(final SettingsDataDto data, final String fileName, final String key)
     {
         return data.getGeneralGroups().stream()

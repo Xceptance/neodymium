@@ -945,6 +945,10 @@ public final class AuraSettingsService
 
     private boolean isSectionTitle(final String text)
     {
+        if (text.contains(":") || text.toLowerCase().endsWith(".properties"))
+        {
+            return false;
+        }
         if (text.endsWith("properties") || text.endsWith("Properties") || text.endsWith("Configuration")
                 || text.endsWith("Settings") || text.endsWith("Phase") || text.endsWith("Lighthouse")
                 || text.endsWith("Authentication") || text.endsWith("Localization") || text.endsWith("utils")
@@ -962,7 +966,7 @@ public final class AuraSettingsService
         {
             return "password";
         }
-        if ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))
+        if (isBooleanLiteral(value))
         {
             return "boolean";
         }
@@ -971,6 +975,22 @@ public final class AuraSettingsService
             return "number";
         }
         return "text";
+    }
+
+    private static boolean isUnchangedPropertyValue(final String currentValue, final String newValue)
+    {
+        if (currentValue.equals(newValue))
+        {
+            return true;
+        }
+        // Boolean <select> inputs submit lowercase "true"/"false"; treat case-only boolean differences as unchanged
+        return isBooleanLiteral(currentValue) && isBooleanLiteral(newValue)
+                && currentValue.equalsIgnoreCase(newValue);
+    }
+
+    private static boolean isBooleanLiteral(final String value)
+    {
+        return "true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value);
     }
 
     /**
@@ -1021,7 +1041,7 @@ public final class AuraSettingsService
                     final String currentValue = activeMatcher.group(2).trim();
                     final String rawNewValue = updatedProperties.get(key);
                     final String newValue = rawNewValue != null ? rawNewValue.trim() : "";
-                    if (currentValue.equals(newValue))
+                    if (isUnchangedPropertyValue(currentValue, newValue))
                     {
                         newLines.add(line);
                     }
