@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.dto;
 
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.util.Locale;
 
 /**
@@ -62,7 +63,7 @@ public final class DistributionRatioDto
         this.count = count;
         this.percentage = percentage;
         this.formattedPercentage = String.format(Locale.ROOT, "%.0f%%", percentage);
-        this.color = (color != null && !color.isBlank()) ? color : "var(--status-pass)";
+        this.color = (color != null && !color.isBlank()) ? color : CategoricalColorPalette.DEFAULT_FALLBACK_COLOR;
         this.healedCount = healedCount;
         this.aiCount = aiCount;
     }

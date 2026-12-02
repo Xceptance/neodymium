@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.dto;
 
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -239,15 +240,57 @@ public final class RunReportDtoTest
         Assertions.assertEquals("Chrome", browserRatios.get(0).getName());
         Assertions.assertEquals(2, browserRatios.get(0).getCount());
         Assertions.assertEquals("67%", browserRatios.get(0).getFormattedPercentage());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), browserRatios.get(0).getColor());
+        Assertions.assertNotEquals("#10b981", browserRatios.get(0).getColor());
         Assertions.assertEquals("Firefox", browserRatios.get(1).getName());
         Assertions.assertEquals(1, browserRatios.get(1).getCount());
         Assertions.assertEquals("33%", browserRatios.get(1).getFormattedPercentage());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), browserRatios.get(1).getColor());
 
         final List<DistributionRatioDto> localeRatios = report.getLocaleRatios();
         Assertions.assertEquals(1, localeRatios.size());
         Assertions.assertEquals("en_US", localeRatios.get(0).getName());
         Assertions.assertEquals(3, localeRatios.get(0).getCount());
         Assertions.assertEquals("100%", localeRatios.get(0).getFormattedPercentage());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), localeRatios.get(0).getColor());
+        Assertions.assertNotEquals("#10b981", localeRatios.get(0).getColor());
+    }
+
+    @Test
+    public void testAllFailedRunUsesNeutralColorsForBrowserAndLocaleRatios()
+    {
+        final TestExecutionDto failedExec1 = new TestExecutionDto(
+            "id-f1", "run-fail", "TestClassA", "TitleA", "testA", "playbookA", "testA.json",
+            "failed-unknown", "Java", "DE", "de_DE", "Chrome_1500x1000", "NONE", new ArrayList<>(),
+            "", "Browsing", new ArrayList<>(), null, null, null, null,
+            "t1", "d1", "RECORDING", "RECORDING", "10:00:00", "2026-08-20",
+            "10:00:00", 1000L, 5, 0, 5000L, "5.0s", 0, 0L, 0.0, ""
+        );
+        final TestExecutionDto failedExec2 = new TestExecutionDto(
+            "id-f2", "run-fail", "TestClassB", "TitleB", "testB", "playbookB", "testB.json",
+            "failed-unknown", "Java", "DE", "de_DE", "Chrome_1500x1000", "NONE", new ArrayList<>(),
+            "", "Browsing", new ArrayList<>(), null, null, null, null,
+            "t2", "d2", "RECORDING", "RECORDING", "10:00:01", "2026-08-20",
+            "10:00:01", 2000L, 5, 0, 3000L, "3.0s", 0, 0L, 0.0, ""
+        );
+
+        final RunReportDto failedReport = new RunReportDto(
+            "run-fail", "batch1", "2026-08-20", "8s", 2, 0, 0, 0, 2, 0, List.of(failedExec1, failedExec2)
+        );
+
+        final List<DistributionRatioDto> browserRatios = failedReport.getBrowserRatios();
+        Assertions.assertEquals(1, browserRatios.size());
+        Assertions.assertEquals("Chrome_1500x1000", browserRatios.get(0).getName());
+        Assertions.assertEquals("100%", browserRatios.get(0).getFormattedPercentage());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), browserRatios.get(0).getColor());
+        Assertions.assertNotEquals("#10b981", browserRatios.get(0).getColor());
+
+        final List<DistributionRatioDto> localeRatios = failedReport.getLocaleRatios();
+        Assertions.assertEquals(1, localeRatios.size());
+        Assertions.assertEquals("de_DE", localeRatios.get(0).getName());
+        Assertions.assertEquals("100%", localeRatios.get(0).getFormattedPercentage());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), localeRatios.get(0).getColor());
+        Assertions.assertNotEquals("#10b981", localeRatios.get(0).getColor());
     }
 
     @Test

@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.dto.widget;
 
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.util.Locale;
 
 /**
@@ -90,7 +91,7 @@ public final class WidgetPieSliceDto
         this.count = count;
         this.percentage = percentage;
         this.formattedPercentage = String.format(Locale.ROOT, "%.1f%%", percentage);
-        this.color = (color != null) ? color : "#64748b";
+        this.color = (color != null && !color.isBlank()) ? color : CategoricalColorPalette.DEFAULT_FALLBACK_COLOR;
         this.healedColor = (healedColor != null && !healedColor.isBlank())
             ? healedColor
             : resolveHealedColor(label, this.color);
@@ -147,7 +148,7 @@ public final class WidgetPieSliceDto
         {
             return "var(--status-unknown-healed, #f87171)";
         }
-        return (fallbackColor != null && !fallbackColor.isBlank()) ? fallbackColor : "#34d399";
+        return (fallbackColor != null && !fallbackColor.isBlank()) ? fallbackColor : CategoricalColorPalette.DEFAULT_FALLBACK_COLOR;
     }
 
     public String getLabel()
