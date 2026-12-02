@@ -556,6 +556,131 @@ public class PlaywrightSelectorEvaluatorBrowserTest
         Assertions.assertEquals("btn-102", nthOfTypeButton.get(0).getAttribute("id"));
     }
 
+    @Test
+    public void testNeodymiumAutomationIdsInsideNativeFunctionalPseudos()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="first" class="item" data-ai="xc101" data-note="#xc101">First</div>
+              <div id="second" class="item" data-ai="xc102">Second</div>
+              <div id="third" class="item" data-ai="xc103">Third</div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> notXc = evaluateViaPlaywrightBy(driver, "div.item:not(#xc101)");
+        Assertions.assertEquals(2, notXc.size(), ":not(#xc101) must rewrite #xc101 to [data-ai=\"xc101\"]");
+        Assertions.assertEquals("second", notXc.get(0).getAttribute("id"));
+        Assertions.assertEquals("third", notXc.get(1).getAttribute("id"));
+
+        final List<WebElement> isXc = evaluateViaPlaywrightBy(driver, "div:is(#xc101, #xc102)");
+        Assertions.assertEquals(2, isXc.size(), ":is(#xc101, #xc102) must rewrite both automation IDs");
+        Assertions.assertEquals("first", isXc.get(0).getAttribute("id"));
+        Assertions.assertEquals("second", isXc.get(1).getAttribute("id"));
+
+        final List<WebElement> whereXc = evaluateViaPlaywrightBy(driver, "div:where(#xc102)");
+        Assertions.assertEquals(1, whereXc.size(), ":where(#xc102) must rewrite automation ID");
+        Assertions.assertEquals("second", whereXc.get(0).getAttribute("id"));
+
+        final List<WebElement> literalAttrNotRewritten = evaluateViaPlaywrightBy(driver, "div.item:not([data-note=\"#xc101\"])");
+        Assertions.assertEquals(2, literalAttrNotRewritten.size(), "Quoted #xc inside attribute selector must not be rewritten");
+        Assertions.assertEquals("second", literalAttrNotRewritten.get(0).getAttribute("id"));
+    }
+
+    @Test
+    public void testNthMatchPreservesPrecedingPseudosAndDeduplicatesShadowDom()
+    {
+        final WebDriver defaultDriver = WebDriverRunner.getWebDriver();
+        final List<WebElement> firstShadowAwareButton = evaluateViaPlaywrightBy(defaultDriver, ":nth-match(button, 1)");
+        Assertions.assertEquals(1, firstShadowAwareButton.size(), ":nth-match(button, 1) must return exactly 1 element even with open Shadow DOMs");
+        Assertions.assertEquals("regular-button", firstShadowAwareButton.get(0).getAttribute("id"));
+
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="btn-scope">
+                <button id="b1">One</button>
+                <button id="b2" style="display:none">Two</button>
+                <button id="b3">Three</button>
+                <div id="shadow-host"></div>
+              </div>
+              <script>
+                const host = document.getElementById('shadow-host');
+                const shadow = host.attachShadow({ mode: 'open' });
+                shadow.innerHTML = '<button id="shadow-btn">Shadow</button>';
+              </script>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> hiddenSecond = evaluateViaPlaywrightBy(driver, "button:visible:nth-match(button, 2)");
+        Assertions.assertTrue(hiddenSecond.isEmpty(), "Preceding :visible must not be dropped by :nth-match when 2nd button is hidden");
+
+        final List<WebElement> visibleFirst = evaluateViaPlaywrightBy(driver, "button:visible:nth-match(button, 1)");
+        Assertions.assertEquals(1, visibleFirst.size(), "button:visible:nth-match(button, 1) should match visible #b1");
+        Assertions.assertEquals("b1", visibleFirst.get(0).getAttribute("id"));
+
+        final List<WebElement> secondVisible = evaluateViaPlaywrightBy(driver, ":nth-match(button:visible, 2)");
+        Assertions.assertEquals(1, secondVisible.size(), ":nth-match(button:visible, 2) should match #b3");
+        Assertions.assertEquals("b3", secondVisible.get(0).getAttribute("id"));
+
+        final List<WebElement> scopedDescendantNth = evaluateViaPlaywrightBy(driver, "#btn-scope :nth-match(button, 1)");
+        Assertions.assertEquals(1, scopedDescendantNth.size(), "Descendant :nth-match must not duplicate across open Shadow DOM");
+        Assertions.assertEquals("b1", scopedDescendantNth.get(0).getAttribute("id"));
+
+        final List<WebElement> shadowFourth = evaluateViaPlaywrightBy(driver, "#btn-scope :nth-match(button, 4)");
+        Assertions.assertEquals(1, shadowFourth.size(), "Descendant :nth-match should still pierce into open Shadow DOM");
+        Assertions.assertEquals("shadow-btn", shadowFourth.get(0).getAttribute("id"));
+    }
+
+    @Test
+    public void testComplexSelectorsInsideNotIsAndWhereWithCustomPseudos()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <header>
+                <span id="hdr-sub">Subtotal</span>
+              </header>
+              <section>
+                <span id="sec-sub">Subtotal</span>
+                <div>
+                  <div>
+                    <span id="deep-span">Deep Value</span>
+                  </div>
+                </div>
+              </section>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> notInHeader = evaluateViaPlaywrightBy(driver, "span:not(header span:has-text(\"Subtotal\"))");
+        Assertions.assertEquals(2, notInHeader.size(), ":not(header span:has-text(...)) must exclude #hdr-sub");
+        Assertions.assertEquals("sec-sub", notInHeader.get(0).getAttribute("id"));
+        Assertions.assertEquals("deep-span", notInHeader.get(1).getAttribute("id"));
+
+        final List<WebElement> isInSection = evaluateViaPlaywrightBy(driver, "span:is(section > span:text-is(\"Subtotal\"))");
+        Assertions.assertEquals(1, isInSection.size(), ":is(section > span:text-is(...)) must match only #sec-sub");
+        Assertions.assertEquals("sec-sub", isInSection.get(0).getAttribute("id"));
+
+        final List<WebElement> whereDeep = evaluateViaPlaywrightBy(driver, "span:where(div div span:has-text(\"Deep\"))");
+        Assertions.assertEquals(1, whereDeep.size(), ":where(div div span:has-text(...)) must match #deep-span");
+        Assertions.assertEquals("deep-span", whereDeep.get(0).getAttribute("id"));
+
+        final List<WebElement> invalidLeadingCombinatorNot = evaluateViaPlaywrightBy(driver, "span:not(> span:has-text(\"Subtotal\"))");
+        Assertions.assertTrue(invalidLeadingCombinatorNot.isEmpty(), "Invalid leading relative combinator inside :not(...) must fail closed");
+    }
+
     private static WebDriver openBase64Html(final String html)
     {
         Selenide.open("data:text/html;base64," + Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8)));
