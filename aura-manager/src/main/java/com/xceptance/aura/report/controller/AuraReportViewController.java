@@ -65,6 +65,7 @@ import com.xceptance.aura.report.service.DashboardEvaluationService;
 import com.xceptance.aura.report.service.DashboardEvaluationService.EvaluatedDashboardPage;
 import com.xceptance.aura.report.service.ReportDashboardSettingService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -4375,9 +4376,6 @@ public class AuraReportViewController
                     valCounts.put(effectiveVal, valCounts.getOrDefault(effectiveVal, 0) + 1);
                 }
                 final int total = valCounts.values().stream().mapToInt(Integer::intValue).sum();
-                final String[] palette = new String[] {
-                    "#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#6366f1", "#14b8a6"
-                };
                 int cIdx = 0;
                 final List<DistributionRatioDto> calculated = new ArrayList<>();
                 for (final Map.Entry<String, Integer> entry : valCounts.entrySet())
@@ -4387,7 +4385,7 @@ public class AuraReportViewController
                         entry.getKey(),
                         entry.getValue(),
                         pct,
-                        palette[cIdx % palette.length]
+                        CategoricalColorPalette.colorAt(cIdx)
                     ));
                     cIdx++;
                 }
