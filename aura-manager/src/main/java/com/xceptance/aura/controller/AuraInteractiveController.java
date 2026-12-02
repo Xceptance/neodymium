@@ -334,4 +334,23 @@ public class AuraInteractiveController
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(resource);
     }
+
+    /**
+     * Serves the shared Material Symbols Outlined webfont directly from the {@code neodymium-core} classpath so
+     * {@code aura-manager} does not duplicate the 3.8 MB binary font in its own JAR.
+     *
+     * @return the {@code material-symbols-outlined.woff2} font resource, or 404 if missing from the classpath
+     */
+    @GetMapping(value = "/material-symbols-outlined.woff2", produces = "font/woff2")
+    public ResponseEntity<Resource> getMaterialSymbolsFont()
+    {
+        final Resource resource = new ClassPathResource("com/xceptance/neodymium/ai/console/material-symbols-outlined.woff2");
+        if (!resource.exists())
+        {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("font/woff2"))
+                .body(resource);
+    }
 }

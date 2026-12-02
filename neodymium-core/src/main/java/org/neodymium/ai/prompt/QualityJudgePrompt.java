@@ -194,7 +194,7 @@ public class QualityJudgePrompt implements AiPrompt<QualityJudgePrompt.QualityJu
             compiledSystemPrompt = compiledSystemPrompt + "\n\n" + AiAgentPrompts.getSelenideLocatorRule().trim();
         }
 
-        return new LlmRequest(compiledSystemPrompt, userMsg, Collections.emptyList(), null, temp, timeout);
+        return new LlmRequest(compiledSystemPrompt, userMsg, Collections.emptyList(), ResponseSchema.JUDGE, temp, timeout);
     }
 
     /**
@@ -388,7 +388,7 @@ public class QualityJudgePrompt implements AiPrompt<QualityJudgePrompt.QualityJu
             compiledSystemPrompt = compiledSystemPrompt + "\n\n" + AiAgentPrompts.getSelenideLocatorRule().trim();
         }
 
-        return new LlmRequest(compiledSystemPrompt, userMsg, Collections.emptyList(), null, temp, timeout);
+        return new LlmRequest(compiledSystemPrompt, userMsg, Collections.emptyList(), ResponseSchema.JUDGE, temp, timeout);
     }
 
     /**

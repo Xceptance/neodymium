@@ -65,6 +65,7 @@ import com.xceptance.aura.report.repository.TestBaseVariationRepository;
 import com.xceptance.aura.report.repository.TestBatchRepository;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.repository.TestRunTagRepository;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -2931,10 +2932,6 @@ public class AuraReportDataService
             unknownAi
         );
 
-        final String[] palette = new String[] {
-            "#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#6366f1", "#14b8a6"
-        };
-
         final Map<String, Integer> bMap = new LinkedHashMap<>();
         for (final String br : variationBrowser.values())
         {
@@ -2950,7 +2947,7 @@ public class AuraReportDataService
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
@@ -2970,7 +2967,7 @@ public class AuraReportDataService
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
@@ -2990,7 +2987,7 @@ public class AuraReportDataService
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
@@ -3011,7 +3008,7 @@ public class AuraReportDataService
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
@@ -3031,7 +3028,7 @@ public class AuraReportDataService
                 entry.getKey(),
                 entry.getValue(),
                 pct,
-                palette[colorIdx % palette.length]
+                CategoricalColorPalette.colorAt(colorIdx)
             ));
             colorIdx++;
         }
@@ -3150,7 +3147,7 @@ public class AuraReportDataService
                     entry.getKey(),
                     entry.getValue(),
                     pct,
-                    palette[cIdx % palette.length]
+                    CategoricalColorPalette.colorAt(cIdx)
                 ));
                 cIdx++;
             }

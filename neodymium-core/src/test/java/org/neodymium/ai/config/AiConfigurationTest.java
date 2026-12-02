@@ -37,6 +37,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.client.ReasoningEffort;
+import org.neodymium.ai.client.ResponseSchema;
 
 /**
  * Unit tests for {@link AiConfiguration}.
@@ -78,6 +79,15 @@ public class AiConfigurationTest
         System.clearProperty("neodymium.ai.linter.reasoningEffort");
         System.clearProperty("neodymium.ai.linter.thinkingLevel");
         System.clearProperty("neodymium.ai.replay.captureScreenshots");
+        System.clearProperty("neodymium.ai.maxOutputTokens");
+        System.clearProperty("neodymium.ai.linter.maxOutputTokens");
+        System.clearProperty("neodymium.ai.judge.maxOutputTokens");
+        System.clearProperty("neodymium.ai.assertion.maxOutputTokens");
+        System.clearProperty("neodymium.ai.verification.maxOutputTokens");
+        System.clearProperty("neodymium.ai.actions.maxOutputTokens");
+        System.clearProperty("neodymium.ai.action.maxOutputTokens");
+        System.clearProperty("neodymium.ai.text.maxOutputTokens");
+        System.clearProperty("neodymium.ai.execution.maxOutputTokens");
     }
 
     @Test
@@ -435,6 +445,62 @@ public class AiConfigurationTest
             "Property override false should disable screenshot capture in REPLAY_WITH_HEALING");
         assertFalse(configOverrideFalse.isReplayScreenshotCaptureEnabled(ExecutionMode.LLM_ONLY),
             "Property override false should disable screenshot capture even in LLM_ONLY");
+    }
+
+    @Test
+    public void testGetMaxOutputTokensDefaultsAndOverrides()
+    {
+        AiConfiguration.resetInstance();
+        final AiConfiguration defaultConfig = AiConfiguration.getInstance();
+
+        // 1. Schema defaults
+        assertEquals(16384, defaultConfig.getMaxOutputTokens(ResponseSchema.LINTER));
+        assertEquals(16384, defaultConfig.getMaxOutputTokens(ResponseSchema.ACTIONS));
+        assertEquals(16384, defaultConfig.getMaxOutputTokens(ResponseSchema.ASSERTION));
+        assertEquals(8192, defaultConfig.getMaxOutputTokens(ResponseSchema.JUDGE));
+        assertEquals(8192, defaultConfig.getMaxOutputTokens(ResponseSchema.TEXT));
+        assertEquals(8192, defaultConfig.getMaxOutputTokens((ResponseSchema) null));
+        assertEquals(4096, defaultConfig.getMaxOutputTokens("customRole", 4096));
+
+        // 2. Global override applies across schemas lacking explicit role overrides
+        System.setProperty("neodymium.ai.maxOutputTokens", "24576");
+        AiConfiguration.resetInstance();
+        final AiConfiguration globalConfig = AiConfiguration.getInstance();
+        assertEquals(24576, globalConfig.getMaxOutputTokens(ResponseSchema.LINTER));
+        assertEquals(24576, globalConfig.getMaxOutputTokens(ResponseSchema.JUDGE));
+        assertEquals(24576, globalConfig.getMaxOutputTokens((ResponseSchema) null));
+        assertEquals(24576, globalConfig.getMaxOutputTokens("customRole", 4096));
+
+        // 3. Per-role overrides take precedence over global override (including role aliases)
+        System.setProperty("neodymium.ai.linter.maxOutputTokens", "32768");
+        System.setProperty("neodymium.ai.judge.maxOutputTokens", "12288");
+        System.setProperty("neodymium.ai.verification.maxOutputTokens", "20480");
+        System.setProperty("neodymium.ai.action.maxOutputTokens", "28672");
+        System.setProperty("neodymium.ai.execution.maxOutputTokens", "16384");
+        AiConfiguration.resetInstance();
+        final AiConfiguration roleConfig = AiConfiguration.getInstance();
+
+        assertEquals(32768, roleConfig.getMaxOutputTokens(ResponseSchema.LINTER));
+        assertEquals(12288, roleConfig.getMaxOutputTokens(ResponseSchema.JUDGE));
+        assertEquals(20480, roleConfig.getMaxOutputTokens(ResponseSchema.ASSERTION));
+        assertEquals(28672, roleConfig.getMaxOutputTokens(ResponseSchema.ACTIONS));
+        assertEquals(16384, roleConfig.getMaxOutputTokens(ResponseSchema.TEXT));
+        assertEquals(32768, roleConfig.getMaxOutputTokens("linter", 8192));
+
+        // Primary role key wins over alias when both are specified
+        System.setProperty("neodymium.ai.assertion.maxOutputTokens", "40960");
+        AiConfiguration.resetInstance();
+        assertEquals(40960, AiConfiguration.getInstance().getMaxOutputTokens(ResponseSchema.ASSERTION));
+
+        // 4. Invalid or non-positive values fall back cleanly
+        System.setProperty("neodymium.ai.linter.maxOutputTokens", "0");
+        System.setProperty("neodymium.ai.maxOutputTokens", "not-a-number");
+        AiConfiguration.resetInstance();
+        assertEquals(16384, AiConfiguration.getInstance().getMaxOutputTokens(ResponseSchema.LINTER));
+
+        System.setProperty("neodymium.ai.linter.maxOutputTokens", "-500");
+        AiConfiguration.resetInstance();
+        assertEquals(16384, AiConfiguration.getInstance().getMaxOutputTokens(ResponseSchema.LINTER));
     }
 }
 

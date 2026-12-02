@@ -6,9 +6,10 @@
   2. Playwright Text Matchers & Pseudo-Classes:
      - Exact text match: `tag:text-is("exact text")`, `tag:exact-text("exact text")`, or `text="exact text"`.
      - Substring text match: `tag:has-text("text")`, `tag:contains("text")`, or `text*="text"`.
+       * Warning: `:has-text("...")` matches EVERY ancestor whose subtree contains the text. NEVER click an interactive control via a generic wrapper tag like `div:has-text("...")` (standalone or with `>> nth=...`), because it matches enclosing inert wrapper `<div>` elements; instead prefer specific classes/attributes/roles (e.g. `.add-btn`, `role=button[name="..."]`), exact leaf text (`div:text-is("...")`), or direct-child scoping (`div:has(> span:text-is("..."))`). Do NOT use `>> nth=-1` as a generic leaf-picking workaround (on multi-card grids it targets the last card).
      - Text engine prefix / shorthands: `text="exact text"`, `"exact text"`, `'exact text'`, or regex `/pattern/flags`.
      - Element visibility: `tag:visible` or `visible=true` (matches elements that are displayed with non-zero dimensions).
-     - Subtree matching: `tag:has(subSelector)`.
+     - Subtree matching: `tag:has(subSelector)` — supports relative combinators and nested text matchers inside `:has(...)` (e.g. `div:has(> span:text-is("..."))`, `div:has(+ p)`).
      - Positional matching: `:nth-match(subSelector, index)` (1-based index).
      - Layout matching: `:left-of(selector[, distance])`, `:right-of(selector[, distance])`, `:above(selector[, distance])`, `:below(selector[, distance])`, `:near(selector[, distance])`.
   3. Playwright Semantic & Accessible Role Selectors:
@@ -28,7 +29,7 @@
      - Negative ordinal targeting: `selector >> nth=-1` selects the last element (`nth=-2` is second to last).
      - Preference rule: When locating an element whose position is incidental or arbitrary (e.g. clicking 'Edit' next to user 'Alice'), prefer relational anchors (`tr:has-text("Alice") >> ...`) over raw positional ordinals (`nth=N`) to ensure tests remain stable across table sorting, insertions, and deletions.
      - Positional / Ordinal Rule: When an instruction explicitly commands an ordinal or position (e.g. "first item", "second row", "3rd element", "nth element", "last item", or verifying item order after sorting):
-       * You MUST locate the element by its position within the parent container (using `:nth-of-type(N)`, `:nth-child(N)`, `container >> child >> nth=N`, `>> nth=0` for first, `>> nth=-1` for last; e.g. `.myList > div:nth-of-type(3)` or `ul >> li >> nth=2`).
+       * You MUST locate the element by its position within the parent container, prioritizing 0-based Playwright indexing on the target item selector (`container >> itemSelector >> nth=N`, `>> nth=0` for first, `>> nth=-1` for last; e.g. `ul >> li >> nth=2`, `#grid .item >> nth=2`). Use `:nth-of-type(N)` or `:nth-child(N)` ONLY when all direct children of the parent are homogeneous items with no header or separator siblings, because CSS `:nth-of-type(N)` and `:nth-child(N)` count ALL sibling elements by HTML tag (e.g. `<div>`), NOT by class.
        * NEVER substitute an ordinal/positional target with an element ID (`#cherry`), static class (`.lastItem`), or text locator, because doing so changes the test from testing the item AT THAT POSITION to testing an element regardless of position, masking sorting regressions and invalidating order assertions.
      - Dynamic Context & Container Scoping Rule: When an instruction commands targeting or verifying an element within a row, item, or container identified by a dynamic name, label, or placeholder (e.g. "table row with item name '${name}'", "row containing 'Item 123'", "card for product '${prod}'"):
        * You MUST scope the selector through that container matching the dynamic identifier (e.g. `tr[title="${name}"] td.price`, `tr:has-text("${name}") >> td.price`, or `#table >> tr:has-text("${name}") >> .price`).
@@ -36,6 +37,7 @@
      - Table/Grid Rows: When targeting the Nth row of a table or grid (e.g. "third row in table"):
        * In HTML tables: NEVER use bare `tr >> nth=N` or `tbody >> tr >> nth=N` because the header row may be inside `tbody` (especially in legacy tables lacking `<thead>`). ALWAYS target data rows containing cells: use `table >> tr:has(td) >> nth=N`, `tbody >> tr:has(td) >> nth=N`, or `[class*="row"]:not([class*="header"]) >> nth=N` so that column headers (`th`) are never counted as data rows.
        * In ARIA grids/tables: NEVER use bare `[role="row"] >> nth=N` because column header rows also use `role="row"`. ALWAYS target data rows: use `[role="table"] [role="row"]:has([role="cell"]) >> nth=N`, `[role="grid"] [role="row"]:has([role="gridcell"]) >> nth=N`, `[role="rowgroup"]:not(.header) [role="row"] >> nth=N`, or `.data-row >> nth=N` so that column header rows are excluded.
+       * In CSS-grid / `<div>`-based tables: NEVER use `.row-class:nth-of-type(N)` or `.row-class:nth-child(N)` because `:nth-of-type`/`:nth-child` count sibling elements by HTML tag (`<div>`), not by class — a preceding header or separator `<div>` shifts the index by 1+. ALWAYS filter to the data-row selector first and apply 0-based Playwright indexing: e.g. `#table .data-row >> nth=2 >> button` or `#table [class*="row"]:not([class*="header"]) >> nth=2 >> button`.
   7. Nested & Stacked Iframes (`>>>` or `frame` parameter):
      - Browsing contexts across nested iframes cannot be pierced by standard CSS or `>>`.
      - Elements inside iframes display `frameId="win_0:main >>> #iframe1 >>> #iframe2"` in the DOM tree.
