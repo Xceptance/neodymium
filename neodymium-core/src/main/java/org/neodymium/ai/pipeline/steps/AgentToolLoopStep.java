@@ -701,6 +701,11 @@ public final class AgentToolLoopStep implements PipelineStep
                 if (hasUnresolvedAssertion)
                 {
                     LOGGER.info("🛑 Assertion failed and agent concluded failure without tool calls: {}", lastAssertionFailureMessage);
+                    if (isAssertionStepContext(step, instruction, rawInstruction, true, hasActionToolFailed))
+                    {
+                        throw new AssertionError("Cannot complete step: Pending assertion failed: "
+                                + lastAssertionFailureMessage);
+                    }
                     throw new ConclusiveFailureException("Cannot complete step: Pending assertion failed: "
                             + lastAssertionFailureMessage);
                 }
@@ -1382,6 +1387,10 @@ public final class AgentToolLoopStep implements PipelineStep
                     }
 
                     LOGGER.error("🛑 Step failed via fail_step: {}", sanitizedReason);
+                    if (isAssertionStepContext(step, instruction, rawInstruction, hasUnresolvedAssertion, hasActionToolFailed))
+                    {
+                        throw new AssertionError("Step failed: " + sanitizedReason);
+                    }
                     throw new ConclusiveFailureException("Step failed: " + sanitizedReason);
                 }
 
@@ -3402,6 +3411,41 @@ public final class AgentToolLoopStep implements PipelineStep
             return false;
         }
         return PlaybookStep.INTERACTIVE_ACTION_PATTERN.matcher(trimmed).find();
+    }
+
+    /**
+     * Determines whether the current execution context represents an assertion/verification step
+     * whose failures should surface as {@link AssertionError} rather than {@link ConclusiveFailureException}.
+     *
+     * @param step the active {@link PlaybookStep}, if present
+     * @param instruction the resolved step instruction
+     * @param rawInstruction the raw step instruction prior to tag stripping
+     * @param hasUnresolvedAssertion whether an assertion tool previously failed in this step loop
+     * @param hasActionToolFailed whether a mutating action tool previously failed in this step loop
+     * @return {@code true} if the current step is an assertion/verification step
+     */
+    private static boolean isAssertionStepContext(
+            final PlaybookStep step,
+            final String instruction,
+            final String rawInstruction,
+            final boolean hasUnresolvedAssertion,
+            final boolean hasActionToolFailed)
+    {
+        if (step != null && step.isAssertionStep())
+        {
+            return true;
+        }
+        if (instruction != null && VERIFICATION_PREFIX_PATTERN.matcher(instruction.trim()).find())
+        {
+            return true;
+        }
+        if (rawInstruction != null && VERIFICATION_PREFIX_PATTERN.matcher(rawInstruction.trim()).find())
+        {
+            return true;
+        }
+        return hasUnresolvedAssertion
+                && !hasActionToolFailed
+                && !isInteractiveActionInstruction(rawInstruction, instruction, step);
     }
 
     private static boolean matchesTarget(final String instruction, final String failedTarget, final String callSelector)
