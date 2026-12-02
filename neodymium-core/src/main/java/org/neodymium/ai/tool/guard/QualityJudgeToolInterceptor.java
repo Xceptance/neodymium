@@ -486,6 +486,12 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
                         LOGGER.warn("Empty response from Judge in turn {}/{}", turn, maxTurns);
                         break;
                     }
+                    if (response.isTruncated())
+                    {
+                        LOGGER.warn("⚠️ Quality Judge discussion response truncated in turn {}/{} (finishReason: {}); ending deliberation cleanly.",
+                            turn, maxTurns, response.finishReason() != null ? response.finishReason() : "LENGTH");
+                        break;
+                    }
 
                     final QualityJudgeResult judgeResult = judgePrompt.parseResponse(response.content());
                     final String status = judgeResult.getStatus();
@@ -718,7 +724,12 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
 
                 recordMetrics(activeContext, response);
 
-                if (response != null && response.content() != null)
+                if (response != null && response.isTruncated())
+                {
+                    LOGGER.warn("⚠️ Quality Judge single-shot response truncated (finishReason: {}); retaining primary locator '{}'.",
+                        response.finishReason() != null ? response.finishReason() : "LENGTH", selector);
+                }
+                else if (response != null && response.content() != null)
                 {
                     final QualityJudgeResult judgeResult = judgePrompt.parseResponse(response.content());
                     LOGGER.info("⚖️ Quality Judge Judgment: {} | Chosen Locator: '{}' | Reasoning: {}",

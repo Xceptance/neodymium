@@ -25,6 +25,7 @@ package org.neodymium.ai.runner;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -37,7 +38,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
+import org.neodymium.ai.client.TokenUsage;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.executor.MockTargetExecutor;
@@ -75,6 +79,8 @@ public class StateMachineRunnerTest
     public void tearDown()
     {
         ExecutionContext.setActiveContext(null);
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
     }
 
     @Test
@@ -360,6 +366,48 @@ public class StateMachineRunnerTest
         assertEquals(PlaybookStepStatus.NOT_RUN, step3.getStatus(), "Unexecuted downstream step must be marked NOT_RUN");
         assertEquals("Not executed because step #2 failed.", step3.getNotRunReason(),
             "Downstream step notRunReason must reference step #2");
+    }
+
+    @Test
+    public void testStateMachineRunnerSkipsVisualRcaWhenDisabledViaSessionDataDynamicOverride()
+    {
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        mockProvider.addResponse(new LlmResponse("Visual RCA should not be called", new TokenUsage(10, 5, 15), "mock-model"));
+        final LlmRegistry registry = new LlmRegistry();
+        registry.setDefaultProvider(mockProvider);
+        registry.registerProvider(mockProvider);
+
+        final MockTargetExecutor mockExecutor = new MockTargetExecutor();
+        final AiSession session = AiSession.mock(new SessionData(), registry, new ExecutionEventBus(), mockExecutor);
+        session.data().putDynamic("neodymium.ai.visualRca.enabled", false, false);
+        final StateMachineRunner runner = new StateMachineRunner(session);
+
+        final ExecutionContext innerContext = session.getExecutionContext();
+        innerContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, mockExecutor);
+        innerContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify #non-existent-element is visible");
+        innerContext.pushStep(ctx -> {
+            throw new ConclusiveFailureException("Element not found");
+        });
+
+        assertThrows(ConclusiveFailureException.class, runner::run);
+
+        assertFalse(mockExecutor.getCapturedContextLevels().contains(ContextLevel.VISUAL_RICH),
+            "StateMachineRunner must skip VISUAL_RICH capture for Visual RCA when disabled via session.data().");
+        assertNull(innerContext.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY),
+            "Visual RCA summary must remain null when disabled via session.data().");
+        assertNull(innerContext.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT),
+            "RCA call count must remain null when disabled via session.data().");
+        assertTrue(mockProvider.hasQueuedResponses(),
+            "Queued mock LLM response must remain unconsumed.");
+        assertNull(mockProvider.getLastRequest(),
+            "No LLM request should reach provider when Visual RCA is disabled via session.data().");
+        assertSame(this.outerContext, ExecutionContext.getActiveContext(),
+            "Outer ThreadLocal ExecutionContext must be restored.");
+        assertTrue(AiConfiguration.getInstance().isVisualRcaEnabled(),
+            "Outer context without override must still observe Visual RCA enabled.");
     }
 }
 

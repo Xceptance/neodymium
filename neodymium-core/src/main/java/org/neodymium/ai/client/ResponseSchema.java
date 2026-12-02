@@ -48,22 +48,23 @@ public enum ResponseSchema
 
     /**
      * Resolves the maximum output token limit ceiling appropriate for the specified response schema.
+     * Defaults leave sufficient headroom for thinking/reasoning tokens on thinking models (such as Gemini)
+     * while staying within standard model output ceilings (e.g., 16,384 tokens on GPT-4o).
      *
      * @param schema the expected response schema, or null for default text
-     * @return the max output token limit
+     * @return the default max output token limit
      */
     public static int resolveMaxOutputTokens(final ResponseSchema schema)
     {
         if (schema == null)
         {
-            return 2048;
+            return 8192;
         }
 
         return switch (schema)
         {
-            case JUDGE -> 2048;
-            case TEXT -> 4096;
-            case ACTIONS, ASSERTION, LINTER -> 8192;
+            case JUDGE, TEXT -> 8192;
+            case ACTIONS, ASSERTION, LINTER -> 16384;
         };
     }
 

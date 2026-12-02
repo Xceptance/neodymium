@@ -60,6 +60,7 @@ import com.xceptance.aura.report.dto.widget.WidgetValueFormat;
 import com.xceptance.aura.report.entity.TestBaseBugEntity;
 import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.entity.TestRunTagEntity;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -97,10 +98,6 @@ public class WidgetAggregationService
 {
     private static final Pattern RUN_ID_TIMESTAMP_PATTERN = Pattern.compile("(\\d{8})[_-](\\d{6})");
     private static final Pattern RUN_ID_DATE_PATTERN = Pattern.compile("(\\d{8})");
-
-    private static final String[] PALETTE = new String[] {
-        "#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#ec4899", "#06b6d4", "#6366f1", "#14b8a6", "#f97316"
-    };
 
     /**
      * Half-width of a stacked column when displaying a single data point in a trend graph widget (100px total width).
@@ -3536,9 +3533,13 @@ public class WidgetAggregationService
         final WidgetMetric metric = (config.getMetric() != null) ? config.getMetric() : WidgetMetric.STATUS;
         final WidgetValueFormat format = (config.getValueFormat() != null) ? config.getValueFormat() : WidgetValueFormat.PERCENT;
 
-        if (metric == WidgetMetric.STATUS || metric == WidgetMetric.TAG)
+        if (metric == WidgetMetric.STATUS)
         {
             trendColor = "#10b981";
+        }
+        else if (metric == WidgetMetric.TAG)
+        {
+            trendColor = CategoricalColorPalette.DEFAULT_TREND_COLOR;
         }
         else if (metric == WidgetMetric.BUGS)
         {
@@ -5390,7 +5391,7 @@ public class WidgetAggregationService
             int colorIdx = 0;
             for (final String tagVal : distinctTagValues)
             {
-                tagColorMap.putIfAbsent(tagVal, PALETTE[colorIdx % PALETTE.length]);
+                tagColorMap.putIfAbsent(tagVal, CategoricalColorPalette.colorAt(colorIdx));
                 colorIdx++;
             }
 
@@ -7586,7 +7587,7 @@ public class WidgetAggregationService
                 final double pct = (total > 0) ? ((double) entry.getValue() / total * 100.0) : 0.0;
                 final String color = knownColors.getOrDefault(
                     entry.getKey().trim().toLowerCase(Locale.ROOT),
-                    PALETTE[cIdx % PALETTE.length]
+                    CategoricalColorPalette.colorAt(cIdx)
                 );
                 list.add(new DistributionRatioDto(
                     entry.getKey(), entry.getValue(), pct, color

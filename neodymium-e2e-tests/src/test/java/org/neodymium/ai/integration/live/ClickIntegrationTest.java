@@ -42,7 +42,7 @@ import org.neodymium.util.Neodymium;
 
 /**
  * Live integration test for the CLICK action plugin verifying buttons, anchor links,
- * SVG icons, clickable table rows, custom-styled checkboxes, hidden element fallback,
+ * SVG icons, clickable table rows, custom-styled checkboxes, hidden element error handling,
  * and error handling for missing and disabled elements.
  *
  * @author AI-generated: Gemini 3.8 Flash
@@ -229,25 +229,24 @@ public class ClickIntegrationTest extends BaseAiTest
     }
 
     /**
-     * Verifies that clicking an element with display:none gracefully falls back to JavaScript click.
+     * Verifies that attempting to click an element hidden via display:none raises an exception and leaves page state intact.
      *
      * @param session the thread-isolated AiSession
      */
-    @AiPlaybook("/playbooks/integration/programmatic/ClickIntegrationTest_testClickHiddenElementFallback.yaml")
+    @AiPlaybook("/playbooks/integration/programmatic/ClickIntegrationTest_testClickHiddenElementFailure.yaml")
     @AiMode(ExecutionMode.FORCE_RECORDING)
-    public void testClickHiddenElementFallback(final AiSession session) throws Exception
+    public void testClickHiddenElementFailure(final AiSession session)
     {
-        session.execute( """
-            steps: |
-              Open ${click.test.hidden.url} in the browser
-              Click button #btn-hidden
-            """)
-            .verifyMetrics()
-            .hasStepCount(2)
-            .hasNoSoftFailures()
-            .onLive(m -> m.hasLlmCalls());
+        assertThrows(ConclusiveFailureException.class, () ->
+        {
+            session.execute( """
+                steps: |
+                  Open ${click.test.hidden.url} in the browser
+                  Click button #btn-hidden
+                """);
+        });
 
-        $("#result").shouldHave(exactText("Hidden button clicked!"));
+        $("#result").shouldHave(exactText(""));
     }
 
     /**

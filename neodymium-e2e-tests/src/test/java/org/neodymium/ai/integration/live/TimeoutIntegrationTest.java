@@ -25,6 +25,7 @@ package org.neodymium.ai.integration.live;
 
 import static com.codeborne.selenide.Condition.visible;
 import static com.codeborne.selenide.Selenide.$;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -36,6 +37,7 @@ import org.neodymium.ai.junit.AiLinter;
 import org.neodymium.ai.junit.AiMode;
 import org.neodymium.ai.junit.AiPlaybook;
 import org.neodymium.ai.junit.NeodymiumAiTest;
+import org.neodymium.ai.pipeline.StepTimeoutExceededException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
@@ -80,7 +82,9 @@ public class TimeoutIntegrationTest extends BaseAiTest
     }
 
     /**
-     * Verifies that (timeout:50ms) triggers fast failure on a non-existent element.
+     * Verifies that (timeout:50ms) triggers fast failure on a non-existent element,
+     * enforcing both fast element lookup ({@link AssertionError}) and a 1s step wall-clock
+     * ceiling ({@link StepTimeoutExceededException}).
      *
      * @param session the thread-isolated AiSession
      */
@@ -91,7 +95,7 @@ public class TimeoutIntegrationTest extends BaseAiTest
         session.data().putDynamic("neodymium.ai.visualRca.enabled", false, false);
         final long start = System.currentTimeMillis();
 
-        final AssertionError error = assertThrows(AssertionError.class, () ->
+        final Throwable error = assertThrows(Throwable.class, () ->
         {
             session.execute( """
                 steps: |
@@ -101,9 +105,17 @@ public class TimeoutIntegrationTest extends BaseAiTest
         });
 
         final long duration = System.currentTimeMillis() - start;
+        assertTrue(error instanceof StepTimeoutExceededException || error instanceof AssertionError,
+            "Expected StepTimeoutExceededException (wall-clock step timeout) or AssertionError (fast assertion failure), but got "
+                + error.getClass().getName() + ": " + error.getMessage());
+        if (error instanceof final StepTimeoutExceededException timeoutError)
+        {
+            assertEquals(1, timeoutError.getTimeoutSeconds(),
+                "Step timeout tag (timeout:50ms) should enforce a 1s wall-clock ceiling");
+        }
         assertTrue(error.getMessage() != null && error.getMessage().contains("non-existent-element"),
             "Error message should mention the missing element: " + error.getMessage());
-        assertTrue(duration < 25000, 
+        assertTrue(duration < 25000,
             "Test should fail without hanging, but took " + duration + " ms");
     }
 

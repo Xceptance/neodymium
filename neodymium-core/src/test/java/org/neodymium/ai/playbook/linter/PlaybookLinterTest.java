@@ -589,4 +589,104 @@ public final class PlaybookLinterTest
             AiConfiguration.resetInstance();
         }
     }
+
+    @Test
+    @DisplayName("Verify lintWithResult returns failure and skips context findings when response is truncated")
+    public void testLintWithResultFailsWhenResponseIsTruncated()
+    {
+        System.setProperty("neodymium.ai.linter.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        mockProvider.addResponse(new LlmResponse(
+            "{\"findings\":[{\"stepIndex\":1",
+            new TokenUsage(100, 8192, 8292, 0),
+            "gemini-3.8-flash",
+            List.of(),
+            null,
+            true,
+            "LENGTH"
+        ));
+
+        final LlmRegistry registry = new LlmRegistry();
+        registry.registerProvider(LlmCapability.LINTER, mockProvider);
+        final AiSession session = AiSession.mock(new SessionData(), registry, new ExecutionEventBus(), null);
+        final ExecutionContext context = session.getExecutionContext();
+
+        final PlaybookLinter linter = new PlaybookLinter(session);
+        final PlaybookLinterResult result = linter.lintWithResult(List.of(new PlaybookStep("Click button")), "Truncated");
+
+        assertFalse(result.successful(), "Truncated linter response must not report success with false zero findings.");
+        assertNotNull(result.errorMessage());
+        assertTrue(result.errorMessage().contains("LENGTH"));
+        assertTrue(result.findings().isEmpty());
+        assertNull(context.getTransientData().get(ExecutionContext.KEY_PLAYBOOK_LINTER_FINDINGS),
+            "Failed truncated linter pass must not store empty findings in ExecutionContext.");
+    }
+
+    @Test
+    @DisplayName("Verify lintWithResult returns failure on malformed or mid-finding truncated JSON")
+    public void testLintWithResultFailsOnMalformedAndMidFindingTruncatedJson()
+    {
+        System.setProperty("neodymium.ai.linter.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final String midFindingTruncated = """
+            {
+              "findings": [
+                {
+                  "stepIndex": 1,
+                  "category": "VAGUE_TARGET",
+                  "severity": "WARNING",
+                  "message": "Ambiguous target",
+                  "suggestedRewrite": "Click Submit"
+                },
+                {
+                  "stepIndex": 2,
+                  "category": "TEMPORAL_FLO
+            """;
+
+        for (final String brokenPayload : List.of("{\"findings\":[{\"stepIndex\":1", midFindingTruncated, "plain text", "{\"wrong\":[]}"))
+        {
+            final MockLlmProvider mockProvider = new MockLlmProvider();
+            mockProvider.addResponse(new LlmResponse(brokenPayload, new TokenUsage(50, 20, 70, 0), "mock-linter-model"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.registerProvider(LlmCapability.LINTER, mockProvider);
+            final AiSession session = AiSession.mock(new SessionData(), registry, new ExecutionEventBus(), null);
+            final ExecutionContext context = session.getExecutionContext();
+
+            final PlaybookLinter linter = new PlaybookLinter(session);
+            final PlaybookLinterResult result = linter.lintWithResult(List.of(new PlaybookStep("Click button")), "Broken");
+
+            assertFalse(result.successful(), "Broken payload must produce failure result: " + brokenPayload);
+            assertNotNull(result.errorMessage());
+            assertTrue(result.findings().isEmpty());
+            assertNull(context.getTransientData().get(ExecutionContext.KEY_PLAYBOOK_LINTER_FINDINGS));
+        }
+    }
+
+    @Test
+    @DisplayName("Verify lintWithResult succeeds with empty findings on valid empty findings JSON")
+    public void testLintWithResultSucceedsOnValidEmptyFindingsArray()
+    {
+        System.setProperty("neodymium.ai.linter.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        mockProvider.addResponse(new LlmResponse("{\"findings\": []}", new TokenUsage(50, 10, 60, 0), "mock-linter-model"));
+
+        final LlmRegistry registry = new LlmRegistry();
+        registry.registerProvider(LlmCapability.LINTER, mockProvider);
+        final AiSession session = AiSession.mock(new SessionData(), registry, new ExecutionEventBus(), null);
+        final ExecutionContext context = session.getExecutionContext();
+
+        final PlaybookLinter linter = new PlaybookLinter(session);
+        final PlaybookLinterResult result = linter.lintWithResult(List.of(new PlaybookStep("Click \"Submit\" button")), "Valid");
+
+        assertTrue(result.successful());
+        assertNull(result.errorMessage());
+        assertTrue(result.findings().isEmpty());
+        assertNotNull(context.getTransientData().get(ExecutionContext.KEY_PLAYBOOK_LINTER_FINDINGS));
+    }
 }

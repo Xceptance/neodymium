@@ -88,11 +88,28 @@ public final class GeminiLlmProvider implements LlmProvider
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(GeminiLlmProvider.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    static final int MAX_GEMINI_OUTPUT_TOKENS = 65536;
+
+    /**
+     * Factory seam for constructing underlying LangChain4j {@link ChatModel} instances.
+     */
+    @FunctionalInterface
+    interface ChatModelFactory
+    {
+        ChatModel create(
+            double temperature,
+            int timeoutSeconds,
+            ResponseSchema responseSchema,
+            ReasoningEffort reasoningEffort,
+            int maxOutputTokens
+        );
+    }
 
     private final AiConfiguration config;
     private final String apiKey;
     private final String modelName;
     private final boolean includeThoughts;
+    private final ChatModelFactory modelFactory;
     private final ConcurrentHashMap<String, ChatModel> modelCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> thinkingSignatureCache = new ConcurrentHashMap<>();
 
@@ -114,6 +131,23 @@ public final class GeminiLlmProvider implements LlmProvider
 
         this.modelName = this.config.getProperty("neodymium.ai.gemini.model", this.config.getModel("gemini"));
         this.includeThoughts = this.config.isIncludeThoughts();
+        this.modelFactory = this::buildChatModel;
+    }
+
+    /**
+     * Package-private constructor for hermetic unit testing with an injectable {@link ChatModelFactory}.
+     *
+     * @param config configuration instance to resolve properties from
+     * @param modelName model identifier to expose on returned responses
+     * @param modelFactory factory used to instantiate or supply {@link ChatModel} instances
+     */
+    GeminiLlmProvider(final AiConfiguration config, final String modelName, final ChatModelFactory modelFactory)
+    {
+        this.config = config != null ? config : AiConfiguration.getInstance();
+        this.apiKey = "test-key";
+        this.modelName = modelName;
+        this.includeThoughts = this.config.isIncludeThoughts();
+        this.modelFactory = modelFactory != null ? modelFactory : this::buildChatModel;
     }
 
     /**
@@ -132,16 +166,16 @@ public final class GeminiLlmProvider implements LlmProvider
     }
 
     /**
-     * Builds a GoogleAiGeminiChatModel with specified temperature, timeout, response schema, and reasoning effort.
+     * Builds a GoogleAiGeminiChatModel with specified temperature, timeout, response schema, reasoning effort, and output cap.
      */
     private ChatModel buildChatModel(
         final double temperature,
         final int timeoutSeconds,
         final ResponseSchema responseSchema,
-        final ReasoningEffort reasoningEffort
+        final ReasoningEffort reasoningEffort,
+        final int maxOutputTokens
     )
     {
-        final int maxTokens = ResponseSchema.resolveMaxOutputTokens(responseSchema);
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(responseSchema);
 
         final int effectiveTimeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : this.config.getTimeoutSeconds("execution");
@@ -151,7 +185,7 @@ public final class GeminiLlmProvider implements LlmProvider
             .apiKey(this.apiKey)
             .modelName(this.modelName != null ? this.modelName : "gemini-3.5-flash-lite")
             .temperature(temperature)
-            .maxOutputTokens(maxTokens)
+            .maxOutputTokens(maxOutputTokens)
             .thinkingConfig(buildThinkingConfig(effort, this.includeThoughts))
             .returnThinking(true)
             .sendThinking(true)
@@ -440,13 +474,14 @@ public final class GeminiLlmProvider implements LlmProvider
     }
 
     /**
-     * Resolves appropriate ChatModel for the given temperature, timeout, response schema, and reasoning effort settings.
+     * Resolves appropriate ChatModel for the given temperature, timeout, response schema, reasoning effort, and output cap settings.
      */
     private ChatModel getChatModel(
         final double temperature,
         final int timeoutSeconds,
         final ResponseSchema responseSchema,
-        final ReasoningEffort reasoningEffort
+        final ReasoningEffort reasoningEffort,
+        final int maxOutputTokens
     )
     {
         final double temp = temperature >= 0.0 ? temperature : 0.0;
@@ -454,8 +489,9 @@ public final class GeminiLlmProvider implements LlmProvider
         final ResponseSchema schema = responseSchema != null ? responseSchema : ResponseSchema.TEXT;
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(schema);
         final boolean isLoggingActive = LlmCommunicationLogger.isLoggingActive();
-        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%b", this.modelName, temp, timeout, schema.name(), effort.name(), isLoggingActive);
-        return this.modelCache.computeIfAbsent(cacheKey, k -> buildChatModel(temp, timeout, schema, effort));
+        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%d:%b",
+            this.modelName, temp, timeout, schema.name(), effort.name(), maxOutputTokens, isLoggingActive);
+        return this.modelCache.computeIfAbsent(cacheKey, k -> this.modelFactory.create(temp, timeout, schema, effort, maxOutputTokens));
     }
 
     /**
@@ -606,24 +642,108 @@ public final class GeminiLlmProvider implements LlmProvider
         }
         final ChatRequest chatRequest = requestBuilder.build();
 
+        final ResponseSchema effectiveSchema = request.responseSchema() != null ? request.responseSchema() : ResponseSchema.TEXT;
+        final int initialMaxTokens = this.config.getMaxOutputTokens(effectiveSchema);
+        final ReasoningEffort initialEffort = request.reasoningEffort() != null
+            ? request.reasoningEffort()
+            : ResponseSchema.resolveReasoningEffort(effectiveSchema);
+
+        final int[] firstThoughtsHolder = new int[] { -1 };
+        final LlmResponse firstAttempt = executeSingleChatAttempt(
+            chatRequest,
+            request.temperature(),
+            request.timeoutSeconds(),
+            effectiveSchema,
+            initialEffort,
+            initialMaxTokens,
+            firstThoughtsHolder
+        );
+
+        if (!firstAttempt.isTruncated())
+        {
+            return LlmSanitizerHelper.unmaskResponse(firstAttempt, sanitizedPayload.maskToVariableMap());
+        }
+
+        final int firstThoughts = firstThoughtsHolder[0];
+        LOGGER.warn("⚠️ Gemini response truncated because maxOutputTokens ({}) was reached (finishReason: {}, reasoningEffort: {}, thoughtsTokens: {}). Model: {}, Usage: {}",
+            initialMaxTokens, firstAttempt.finishReason(), initialEffort, firstThoughts >= 0 ? firstThoughts : "unknown",
+            this.modelName, firstAttempt.tokenUsage());
+
+        final int retryMaxTokens = initialMaxTokens >= MAX_GEMINI_OUTPUT_TOKENS
+            ? initialMaxTokens
+            : (int) Math.min((long) initialMaxTokens * 2L, MAX_GEMINI_OUTPUT_TOKENS);
+        final boolean thinkingDominated = firstThoughts >= 0 && firstThoughts >= (initialMaxTokens / 2);
+        final ReasoningEffort retryEffort = (thinkingDominated || retryMaxTokens == initialMaxTokens)
+            ? stepDownReasoningEffort(initialEffort)
+            : initialEffort;
+
+        // If neither maxOutputTokens nor reasoningEffort can be adjusted further, return the truncated response cleanly.
+        if (retryMaxTokens == initialMaxTokens && retryEffort == initialEffort)
+        {
+            LOGGER.warn("⚠️ Gemini truncation recovery skipped: already at maxOutputTokens ({}) and reasoningEffort ({}).",
+                initialMaxTokens, initialEffort);
+            return LlmSanitizerHelper.unmaskResponse(firstAttempt, sanitizedPayload.maskToVariableMap());
+        }
+
+        LOGGER.warn("🔄 Retrying Gemini request once after LENGTH truncation with maxOutputTokens={} (was {}) and reasoningEffort={} (was {}).",
+            retryMaxTokens, initialMaxTokens, retryEffort, initialEffort);
+
+        final int[] retryThoughtsHolder = new int[] { -1 };
+        final LlmResponse retryAttempt = executeSingleChatAttempt(
+            chatRequest,
+            request.temperature(),
+            request.timeoutSeconds(),
+            effectiveSchema,
+            retryEffort,
+            retryMaxTokens,
+            retryThoughtsHolder
+        );
+
+        final TokenUsage combinedUsage = combineTokenUsage(firstAttempt.tokenUsage(), retryAttempt.tokenUsage());
+        final LlmResponse combinedResponse = new LlmResponse(
+            retryAttempt.content(),
+            combinedUsage,
+            retryAttempt.modelName(),
+            retryAttempt.toolCalls(),
+            retryAttempt.thinking(),
+            retryAttempt.truncated(),
+            retryAttempt.finishReason()
+        );
+
+        if (combinedResponse.isTruncated())
+        {
+            LOGGER.warn("⚠️ Gemini retry attempt also truncated at maxOutputTokens ({}) and reasoningEffort ({}) (finishReason: {}, thoughtsTokens: {}).",
+                retryMaxTokens, retryEffort, combinedResponse.finishReason(), retryThoughtsHolder[0] >= 0 ? retryThoughtsHolder[0] : "unknown");
+        }
+
+        return LlmSanitizerHelper.unmaskResponse(combinedResponse, sanitizedPayload.maskToVariableMap());
+    }
+
+    /**
+     * Executes a single chat attempt wrapped with transient error retries without unmasking,
+     * capturing thoughts token count and truncation metadata.
+     */
+    private LlmResponse executeSingleChatAttempt(
+        final ChatRequest chatRequest,
+        final double temperature,
+        final int timeoutSeconds,
+        final ResponseSchema schema,
+        final ReasoningEffort effort,
+        final int maxOutputTokens,
+        final int[] thoughtsTokensOut
+    ) throws IOException
+    {
         return LlmRetryHelper.executeWithRetry(() -> {
             try
             {
-                final ChatModel activeModel = getChatModel(
-                    request.temperature(),
-                    request.timeoutSeconds(),
-                    request.responseSchema(),
-                    request.reasoningEffort()
-                );
+                final ChatModel activeModel = getChatModel(temperature, timeoutSeconds, schema, effort, maxOutputTokens);
                 final ChatResponse response = activeModel.chat(chatRequest);
-                if (response.finishReason() == FinishReason.LENGTH)
-                {
-                    final int maxTokens = ResponseSchema.resolveMaxOutputTokens(request.responseSchema());
-                    LOGGER.warn("⚠️ Gemini response truncated because maxOutputTokens ({}) was reached (finishReason: LENGTH). Model: {}, Usage: {}",
-                        maxTokens, this.modelName, response.tokenUsage());
-                }
+                final FinishReason finishReason = response.finishReason();
+                final boolean truncated = finishReason == FinishReason.LENGTH;
+                final String finishReasonName = finishReason != null ? finishReason.name() : null;
 
                 final var usage = response.tokenUsage();
+                thoughtsTokensOut[0] = extractThoughtsTokens(usage);
 
                 TokenUsage mappedUsage = null;
                 if (usage != null)
@@ -646,7 +766,20 @@ public final class GeminiLlmProvider implements LlmProvider
                         final JsonNode argsNode;
                         if (ter.arguments() != null && !ter.arguments().isBlank())
                         {
-                            argsNode = MAPPER.readTree(ter.arguments());
+                            try
+                            {
+                                argsNode = MAPPER.readTree(ter.arguments());
+                            }
+                            catch (final Exception parseEx)
+                            {
+                                if (truncated)
+                                {
+                                    LOGGER.debug("Skipping partial tool-call arguments on truncated Gemini response for '{}': {}",
+                                        ter.name(), parseEx.getMessage());
+                                    continue;
+                                }
+                                throw parseEx;
+                            }
                         }
                         else
                         {
@@ -655,7 +788,7 @@ public final class GeminiLlmProvider implements LlmProvider
                         final String callId = (ter.id() != null && !ter.id().isBlank())
                             ? ter.id()
                             : (ter.name() + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8));
-                        if (thinkingSig != null)
+                        if (!truncated && thinkingSig != null)
                         {
                             this.thinkingSignatureCache.put(callId, thinkingSig);
                             this.thinkingSignatureCache.put(ter.name(), thinkingSig);
@@ -668,14 +801,82 @@ public final class GeminiLlmProvider implements LlmProvider
                     ? aiMsg.thinking()
                     : null;
                 final String content = (aiMsg != null && aiMsg.text() != null) ? aiMsg.text() : "";
-                final LlmResponse rawResponse = new LlmResponse(content, mappedUsage, this.modelName, toolCalls, thinking);
-                return LlmSanitizerHelper.unmaskResponse(rawResponse, sanitizedPayload.maskToVariableMap());
+                return new LlmResponse(content, mappedUsage, this.modelName, toolCalls, thinking, truncated, finishReasonName);
             }
             catch (final Exception e)
             {
                 throw new IOException("Failed to execute Gemini chat request: " + e.getMessage(), e);
             }
         });
+    }
+
+    /**
+     * Steps down reasoning effort by one tier to reserve output token headroom on truncation retries.
+     */
+    static ReasoningEffort stepDownReasoningEffort(final ReasoningEffort effort)
+    {
+        if (effort == null)
+        {
+            return ReasoningEffort.LOW;
+        }
+        return switch (effort)
+        {
+            case HIGH -> ReasoningEffort.MEDIUM;
+            case MEDIUM -> ReasoningEffort.LOW;
+            case LOW, OFF -> ReasoningEffort.OFF;
+        };
+    }
+
+    /**
+     * Sums token metrics across initial and retry attempts so total billed usage is preserved.
+     */
+    static TokenUsage combineTokenUsage(final TokenUsage first, final TokenUsage second)
+    {
+        if (first == null)
+        {
+            return second;
+        }
+        if (second == null)
+        {
+            return first;
+        }
+        return new TokenUsage(
+            first.inputTokenCount() + second.inputTokenCount(),
+            first.outputTokenCount() + second.outputTokenCount(),
+            first.totalTokenCount() + second.totalTokenCount(),
+            first.cachedTokenCount() + second.cachedTokenCount()
+        );
+    }
+
+    /**
+     * Extracts thinking/thoughts token count from a vendor token usage object when available,
+     * returning {@code -1} if unsupported or unset.
+     */
+    int extractThoughtsTokens(final Object usage)
+    {
+        if (usage == null)
+        {
+            return -1;
+        }
+        if (usage instanceof GoogleAiGeminiTokenUsage geminiUsage)
+        {
+            final Integer thoughts = geminiUsage.thoughtsTokenCount();
+            return thoughts != null ? thoughts.intValue() : -1;
+        }
+        try
+        {
+            final Method method = usage.getClass().getMethod("thoughtsTokenCount");
+            final Object result = method.invoke(usage);
+            if (result instanceof Number number)
+            {
+                return number.intValue();
+            }
+        }
+        catch (final Exception e)
+        {
+            // Silent fallback
+        }
+        return -1;
     }
 
     int extractCachedTokens(final Object usage)

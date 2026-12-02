@@ -25,6 +25,7 @@ package org.neodymium.ai.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -87,5 +88,31 @@ public final class LlmRequestResponseTest
         assertTrue(response.hasToolCalls());
         assertEquals(1, response.toolCalls().size());
         assertEquals("browser_navigate", response.toolCalls().get(0).toolName());
+        assertFalse(response.isTruncated());
+        assertNull(response.finishReason());
+    }
+
+    @Test
+    public void testLlmResponseTruncationConstructorsAndNormalization()
+    {
+        final LlmResponse legacy3Arg = new LlmResponse("ok", new TokenUsage(1, 2, 3), "model");
+        assertFalse(legacy3Arg.isTruncated());
+        assertNull(legacy3Arg.finishReason());
+
+        final LlmResponse legacy5Arg = new LlmResponse("ok", new TokenUsage(1, 2, 3), "model", List.of(), "thoughts");
+        assertFalse(legacy5Arg.isTruncated());
+        assertNull(legacy5Arg.finishReason());
+
+        final LlmResponse truncated6Arg = new LlmResponse("{\"partial\":", new TokenUsage(10, 8192, 8202), "model", List.of(), null, true);
+        assertTrue(truncated6Arg.isTruncated());
+        assertEquals("LENGTH", truncated6Arg.finishReason());
+
+        final LlmResponse normalizedFromReason = new LlmResponse("{\"partial\":", null, "model", List.of(), null, false, "length");
+        assertTrue(normalizedFromReason.isTruncated());
+        assertEquals("length", normalizedFromReason.finishReason());
+
+        final LlmResponse stop7Arg = new LlmResponse("{\"ok\":true}", null, "model", List.of(), null, false, "STOP");
+        assertFalse(stop7Arg.isTruncated());
+        assertEquals("STOP", stop7Arg.finishReason());
     }
 }

@@ -212,99 +212,578 @@ return (function(contextRoot, rawSelector) {
         return normalizeText(el.textContent || '');
     }
 
-    // Helper: Query CSS inside roots with Playwright pseudo-classes support
-    function queryCssSingleRoot(rootNode, cssClause) {
-        // Handle Neodymium automation IDs: #xc... -> [data-ai="xc..."]
-        var transformedCss = cssClause.replace(/#xc([a-zA-Z0-9_\-]+)/g, '[data-ai="xc$1"]');
+    var CUSTOM_FUNCTIONAL_PSEUDOS = {
+        'has-text': true,
+        'has-text*': true,
+        'contains': true,
+        'text-is': true,
+        'exact-text': true,
+        'has-text-is': true,
+        'text': true,
+        'text*': true,
+        'text-matches': true,
+        'has': true,
+        'nth-match': true,
+        'left-of': true,
+        'right-of': true,
+        'above': true,
+        'below': true,
+        'near': true
+    };
 
-        // Extract Playwright custom pseudos if present: :has-text, :text, :contains, :visible, :has, etc.
-        var hasTextMatch = transformedCss.match(/:has-text\((["']?)(.*?)\1\)/i) || transformedCss.match(/:contains\((["']?)(.*?)\1\)/i);
-        var exactTextMatch = transformedCss.match(/:text-is\((["']?)(.*?)\1\)/i) || transformedCss.match(/:exact-text\((["']?)(.*?)\1\)/i) || transformedCss.match(/:has-text-is\((["']?)(.*?)\1\)/i);
-        var textMatch = transformedCss.match(/:text\((["']?)(.*?)\1\)/i);
-        var visibleMatch = /:visible\b/i.test(transformedCss);
+    // Helper: Find matching ')' for '(' at openIdx, respecting quotes, brackets, and escapes
+    function findMatchingParen(str, openIdx) {
+        var depth = 0;
+        var inQuote = null;
+        var bracketDepth = 0;
+        var len = str.length;
 
-        // Extract layout and complex pseudos
-        var hasMatch = transformedCss.match(/:has\((.*?)\)/i);
-        var nthMatch = transformedCss.match(/:nth-match\((.*?),\s*(\d+)\)/i);
-        var layoutMatch = transformedCss.match(/:(left-of|right-of|above|below|near)\((.*?)\)/i);
+        for (var k = openIdx; k < len; k++) {
+            var ch = str.charAt(k);
+            if (ch === '\\' && k + 1 < len) {
+                k++;
+                continue;
+            }
+            if (inQuote) {
+                if (ch === inQuote) inQuote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                inQuote = ch;
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                continue;
+            }
+            if (ch === ']') {
+                if (bracketDepth > 0) bracketDepth--;
+                continue;
+            }
+            if (bracketDepth === 0) {
+                if (ch === '(') {
+                    depth++;
+                } else if (ch === ')') {
+                    depth--;
+                    if (depth === 0) {
+                        return k;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
 
-        // Strip known Playwright pseudos for the native querySelectorAll call
-        var nativeCss = transformedCss
-            .replace(/:has-text-is\((["']?).*?\1\)/gi, '')
-            .replace(/:has-text\((["']?).*?\1\)/gi, '')
-            .replace(/:contains\((["']?).*?\1\)/gi, '')
-            .replace(/:text-is\((["']?).*?\1\)/gi, '')
-            .replace(/:exact-text\((["']?).*?\1\)/gi, '')
-            .replace(/:text\((["']?).*?\1\)/gi, '')
-            .replace(/:visible\b/gi, '')
-            .replace(/:has\((.*?)\)/gi, '')
-            .replace(/:nth-match\((.*?)\)/gi, '')
-            .replace(/:(?:left-of|right-of|above|below|near)\((.*?)\)/gi, '')
-            .trim();
+    // Helper: Find last comma at depth 0 outside quotes, brackets, and parentheses
+    function findLastTopLevelComma(str) {
+        var inQuote = null;
+        var bracketDepth = 0;
+        var parenDepth = 0;
+        var lastComma = -1;
 
-        if (!nativeCss || nativeCss === '') nativeCss = '*';
+        for (var i = 0; i < str.length; i++) {
+            var ch = str.charAt(i);
+            if (ch === '\\' && i + 1 < str.length) {
+                i++;
+                continue;
+            }
+            if (inQuote) {
+                if (ch === inQuote) inQuote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                inQuote = ch;
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                continue;
+            }
+            if (ch === ']') {
+                if (bracketDepth > 0) bracketDepth--;
+                continue;
+            }
+            if (ch === '(') {
+                parenDepth++;
+                continue;
+            }
+            if (ch === ')') {
+                if (parenDepth > 0) parenDepth--;
+                continue;
+            }
+            if (bracketDepth === 0 && parenDepth === 0 && ch === ',') {
+                lastComma = i;
+            }
+        }
+        return lastComma;
+    }
+
+    // Helper: Detect whether a selector argument contains any custom Playwright pseudo-class
+    function containsCustomPseudo(sel) {
+        if (!sel) return false;
+        var inQuote = null;
+        var bracketDepth = 0;
+        var len = sel.length;
+
+        for (var i = 0; i < len; i++) {
+            var ch = sel.charAt(i);
+            if (ch === '\\' && i + 1 < len) {
+                i++;
+                continue;
+            }
+            if (inQuote) {
+                if (ch === inQuote) inQuote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                inQuote = ch;
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                continue;
+            }
+            if (ch === ']') {
+                if (bracketDepth > 0) bracketDepth--;
+                continue;
+            }
+            if (bracketDepth === 0 && ch === ':') {
+                if (i + 1 < len && sel.charAt(i + 1) === ':') {
+                    i++;
+                    continue;
+                }
+                var nameStart = i + 1;
+                var j = nameStart;
+                while (j < len && /[a-zA-Z0-9_\-\*]/.test(sel.charAt(j))) {
+                    j++;
+                }
+                if (j > nameStart) {
+                    var lowerName = sel.substring(nameStart, j).toLowerCase();
+                    var hasParen = j < len && sel.charAt(j) === '(';
+                    if (lowerName === 'visible' && !hasParen) {
+                        return true;
+                    }
+                    if (CUSTOM_FUNCTIONAL_PSEUDOS[lowerName] && hasParen) {
+                        return true;
+                    }
+                }
+                if (j > nameStart) {
+                    i = j - 1;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Helper: Rewrite Neodymium automation IDs (#xc...) outside quotes and attribute brackets
+    function rewriteNeodymiumIds(str) {
+        if (!str || str.indexOf('#xc') === -1) return str;
+        var out = [];
+        var inQuote = null;
+        var bracketDepth = 0;
+        var len = str.length;
+        var i = 0;
+
+        while (i < len) {
+            var ch = str.charAt(i);
+            if (ch === '\\' && i + 1 < len) {
+                out.push(ch + str.charAt(i + 1));
+                i += 2;
+                continue;
+            }
+            if (inQuote) {
+                out.push(ch);
+                if (ch === inQuote) inQuote = null;
+                i++;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                inQuote = ch;
+                out.push(ch);
+                i++;
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                out.push(ch);
+                i++;
+                continue;
+            }
+            if (ch === ']') {
+                if (bracketDepth > 0) bracketDepth--;
+                out.push(ch);
+                i++;
+                continue;
+            }
+            if (bracketDepth === 0 && ch === '#') {
+                var xcMatch = str.substring(i).match(/^#xc([a-zA-Z0-9_\-]+)/);
+                if (xcMatch) {
+                    out.push('[data-ai="xc' + xcMatch[1] + '"]');
+                    i += xcMatch[0].length;
+                    continue;
+                }
+            }
+            out.push(ch);
+            i++;
+        }
+        return out.join('');
+    }
+
+    // Helper: Parse a compound selector using balanced parentheses into native CSS and Playwright pseudos
+    function parseCompoundSelector(compoundCss) {
+        var nativeParts = [];
+        var pseudos = [];
+        var inQuote = null;
+        var bracketDepth = 0;
+        var len = compoundCss.length;
+        var i = 0;
+
+        while (i < len) {
+            var ch = compoundCss.charAt(i);
+            if (ch === '\\' && i + 1 < len) {
+                nativeParts.push(ch + compoundCss.charAt(i + 1));
+                i += 2;
+                continue;
+            }
+            if (inQuote) {
+                nativeParts.push(ch);
+                if (ch === inQuote) inQuote = null;
+                i++;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                inQuote = ch;
+                nativeParts.push(ch);
+                i++;
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                nativeParts.push(ch);
+                i++;
+                continue;
+            }
+            if (ch === ']') {
+                if (bracketDepth > 0) bracketDepth--;
+                nativeParts.push(ch);
+                i++;
+                continue;
+            }
+            if (bracketDepth === 0) {
+                if (ch === '#') {
+                    // Rewrite Neodymium automation IDs outside quotes/brackets: #xc... -> [data-ai="xc..."]
+                    var xcMatch = compoundCss.substring(i).match(/^#xc([a-zA-Z0-9_\-]+)/);
+                    if (xcMatch) {
+                        nativeParts.push('[data-ai="xc' + xcMatch[1] + '"]');
+                        i += xcMatch[0].length;
+                        continue;
+                    }
+                }
+                if (ch === ':') {
+                    if (i + 1 < len && compoundCss.charAt(i + 1) === ':') {
+                        nativeParts.push('::');
+                        i += 2;
+                        continue;
+                    }
+                    var nameStart = i + 1;
+                    var j = nameStart;
+                    while (j < len && /[a-zA-Z0-9_\-\*]/.test(compoundCss.charAt(j))) {
+                        j++;
+                    }
+                    var lowerName = compoundCss.substring(nameStart, j).toLowerCase();
+                    if (lowerName === 'visible' && (j >= len || compoundCss.charAt(j) !== '(')) {
+                        pseudos.push({ name: 'visible', arg: null });
+                        i = j;
+                        continue;
+                    }
+                    if (j < len && compoundCss.charAt(j) === '(') {
+                        var closeIdx = findMatchingParen(compoundCss, j);
+                        if (closeIdx === -1) {
+                            return { nativeCss: '', pseudos: [], invalid: true };
+                        }
+                        var innerArg = compoundCss.substring(j + 1, closeIdx);
+                        if (CUSTOM_FUNCTIONAL_PSEUDOS[lowerName]
+                                || ((lowerName === 'not' || lowerName === 'is' || lowerName === 'where') && containsCustomPseudo(innerArg))) {
+                            pseudos.push({ name: lowerName, arg: innerArg });
+                        } else {
+                            nativeParts.push(compoundCss.substring(i, j + 1) + rewriteNeodymiumIds(innerArg) + ')');
+                        }
+                        i = closeIdx + 1;
+                        continue;
+                    }
+                    nativeParts.push(compoundCss.substring(i, j));
+                    i = j;
+                    continue;
+                }
+            }
+            nativeParts.push(ch);
+            i++;
+        }
+
+        var nativeCss = nativeParts.join('').trim();
+        if (!nativeCss) {
+            nativeCss = '*';
+        }
+        return { nativeCss: nativeCss, pseudos: pseudos, invalid: false };
+    }
+
+    // Helper: Evaluate :text-matches("pattern", "flags") or :text-matches(/pattern/flags)
+    function matchesTextMatches(text, rawArg) {
+        if (!rawArg) return false;
+        var trimmed = rawArg.trim();
+        var commaIdx = findLastTopLevelComma(trimmed);
+        var patternPart = trimmed;
+        var flags = '';
+
+        if (commaIdx !== -1) {
+            patternPart = trimmed.substring(0, commaIdx).trim();
+            flags = unquote(trimmed.substring(commaIdx + 1).trim());
+        } else if (patternPart.startsWith('/') && patternPart.lastIndexOf('/') > 0) {
+            var lastSlash = patternPart.lastIndexOf('/');
+            flags = patternPart.substring(lastSlash + 1);
+            patternPart = patternPart.substring(1, lastSlash);
+        }
+
+        var pattern = unquote(patternPart);
+        try {
+            var re = new RegExp(pattern, flags);
+            return re.test(normalizeText(text));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // Helper: Parse :nth-match(subSelector, index) argument
+    function parseNthMatchArg(rawArg) {
+        var nthArg = (rawArg || '').trim();
+        var nthComma = findLastTopLevelComma(nthArg);
+        if (nthComma === -1) return null;
+        var subSel = nthArg.substring(0, nthComma).trim();
+        var idxStr = nthArg.substring(nthComma + 1).trim();
+        if (!/^\d+$/.test(idxStr)) return null;
+        var targetIdx = parseInt(idxStr, 10) - 1;
+        if (targetIdx < 0) return null;
+        return { subSel: subSel, targetIdx: targetIdx };
+    }
+
+    // Helper: Get parent element in composed DOM tree (crossing open Shadow DOM boundaries)
+    function getComposedParent(el) {
+        if (!el) return null;
+        if (el.parentElement) return el.parentElement;
+        var rootNode = el.getRootNode ? el.getRootNode() : null;
+        if (rootNode && rootNode.host && rootNode.host !== el) {
+            return rootNode.host;
+        }
+        return null;
+    }
+
+    // Helper: Match an element against pre-tokenized CSS branch (supports combinators right-to-left)
+    function matchesBranchTokens(el, tokens) {
+        if (tokens.length === 0 || tokens[0].combinator !== null) {
+            return false;
+        }
+        if (tokens.length === 1) {
+            return matchesCompound(el, tokens[0].selector);
+        }
+
+        var failedAt = [];
+        for (var t = 0; t < tokens.length; t++) {
+            failedAt.push(new Set());
+        }
+
+        function matchFrom(node, idx) {
+            if (!node || node.nodeType !== 1) return false;
+            if (failedAt[idx].has(node)) return false;
+            if (!matchesCompound(node, tokens[idx].selector)) {
+                failedAt[idx].add(node);
+                return false;
+            }
+            if (idx === 0) return true;
+
+            var combinator = tokens[idx].combinator;
+            if (combinator === '>') {
+                if (matchFrom(getComposedParent(node), idx - 1)) return true;
+            } else if (combinator === '+') {
+                if (matchFrom(node.previousElementSibling, idx - 1)) return true;
+            } else if (combinator === '~') {
+                var prevSib = node.previousElementSibling;
+                while (prevSib) {
+                    if (matchFrom(prevSib, idx - 1)) return true;
+                    prevSib = prevSib.previousElementSibling;
+                }
+            } else {
+                var anc = getComposedParent(node);
+                while (anc) {
+                    if (matchFrom(anc, idx - 1)) return true;
+                    anc = getComposedParent(anc);
+                }
+            }
+
+            failedAt[idx].add(node);
+            return false;
+        }
+
+        return matchFrom(el, tokens.length - 1);
+    }
+
+    // Helper: Match an element against a full CSS branch (supports combinators right-to-left)
+    function matchesBranch(el, branch) {
+        return matchesBranchTokens(el, splitCssCombinators(branch));
+    }
+
+    // Helper: Evaluate a single parsed Playwright pseudo-class on an element
+    function matchesElementPseudo(el, pseudo) {
+        var name = pseudo.name;
+        var arg = pseudo.arg;
+
+        if (name === 'has-text' || name === 'has-text*' || name === 'contains') {
+            return createTextMatcher(arg || '', true)(getElementText(el));
+        }
+        if (name === 'text-is' || name === 'exact-text' || name === 'has-text-is') {
+            return normalizeText(getElementText(el)) === unquote(arg || '');
+        }
+        if (name === 'text') {
+            return createTextMatcher(arg || '', false)(getElementText(el));
+        }
+        if (name === 'text*') {
+            return createTextMatcher(arg || '', true)(getElementText(el));
+        }
+        if (name === 'text-matches') {
+            return matchesTextMatches(getElementText(el), arg);
+        }
+        if (name === 'visible') {
+            return isElementVisible(el);
+        }
+        if (name === 'has') {
+            var subSel = (arg || '').trim();
+            return subSel.length > 0 && evaluateCss([el], subSel).length > 0;
+        }
+        if (name === 'not') {
+            var notBranches = splitCssBranches(arg || '');
+            if (notBranches.length === 0) return false;
+            for (var nb = 0; nb < notBranches.length; nb++) {
+                var nbTokens = splitCssCombinators(notBranches[nb]);
+                if (nbTokens.length === 0 || nbTokens[0].combinator !== null) {
+                    return false;
+                }
+                if (matchesBranchTokens(el, nbTokens)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (name === 'is' || name === 'where') {
+            var isBranches = splitCssBranches(arg || '');
+            return isBranches.some(function(b) {
+                return matchesBranch(el, b);
+            });
+        }
+        if (name === 'left-of' || name === 'right-of' || name === 'above' || name === 'below' || name === 'near') {
+            return evaluateLayoutPseudo([el], name, (arg || '').trim()).length > 0;
+        }
+        if (name === 'nth-match') {
+            var nthInfo = parseNthMatchArg(arg);
+            if (!nthInfo || !nthInfo.subSel) return false;
+            var nthRoot = (el.getRootNode && el.getRootNode()) || document;
+            var nthMatches = evaluateCss([nthRoot], nthInfo.subSel);
+            return nthInfo.targetIdx < nthMatches.length && nthMatches[nthInfo.targetIdx] === el;
+        }
+        return false;
+    }
+
+    // Helper: Query a compound selector once across scopeNode and its open Shadow DOM roots
+    function queryCssInComposedScope(scopeNode, compound, excludeSelf) {
+        if (!scopeNode) return [];
+        var parsed = parseCompoundSelector(compound);
+        if (parsed.invalid) return [];
+
+        // If any :nth-match(subSel, N) has a non-empty subSel, resolve it once against scopeNode
+        // to avoid scanning '*' across all roots and prevent duplicate matches across Shadow DOM boundaries.
+        var firstSubNthIdx = -1;
+        var firstSubNthParsed = null;
+        for (var p = 0; p < parsed.pseudos.length; p++) {
+            if (parsed.pseudos[p].name === 'nth-match') {
+                var nthInfo = parseNthMatchArg(parsed.pseudos[p].arg);
+                if (!nthInfo) return [];
+                if (nthInfo.subSel.length > 0) {
+                    firstSubNthIdx = p;
+                    firstSubNthParsed = nthInfo;
+                    break;
+                }
+            }
+        }
 
         var elements = [];
-        try {
-            var rawList = rootNode.querySelectorAll(nativeCss);
-            for (var i = 0; i < rawList.length; i++) {
-                elements.push(rawList[i]);
+        if (firstSubNthIdx !== -1) {
+            var subMatches = evaluateCss([scopeNode], firstSubNthParsed.subSel);
+            if (excludeSelf) {
+                subMatches = subMatches.filter(function(el) {
+                    return el !== scopeNode;
+                });
             }
-        } catch (e) {
-            return [];
+            if (firstSubNthParsed.targetIdx >= subMatches.length) {
+                return [];
+            }
+            var target = subMatches[firstSubNthParsed.targetIdx];
+            if (scopeNode.nodeType === 1 && !composedContains(scopeNode, target)) {
+                return [];
+            }
+            if (parsed.nativeCss !== '*') {
+                try {
+                    if (!target.matches(parsed.nativeCss)) return [];
+                } catch (e) {
+                    return [];
+                }
+            }
+            elements = [target];
+        } else {
+            var roots = collectAllRoots(scopeNode);
+            var seen = new Set();
+            for (var r = 0; r < roots.length; r++) {
+                var rawList;
+                try {
+                    rawList = roots[r].querySelectorAll(parsed.nativeCss);
+                } catch (e) {
+                    continue;
+                }
+                for (var i = 0; i < rawList.length; i++) {
+                    var el = rawList[i];
+                    if (excludeSelf && el === scopeNode) continue;
+                    if (seen.has(el)) continue;
+                    if (scopeNode.nodeType === 1 && !composedContains(scopeNode, el)) continue;
+                    seen.add(el);
+                    elements.push(el);
+                }
+            }
         }
 
-        // Filter by :has-text / :contains (case-insensitive substring match)
-        if (hasTextMatch) {
-            var hasTextArg = hasTextMatch[1] ? (hasTextMatch[1] + hasTextMatch[2] + hasTextMatch[1]) : hasTextMatch[2];
-            var matcher = createTextMatcher(hasTextArg, true);
-            elements = elements.filter(function(el) {
-                return matcher(getElementText(el));
-            });
-        }
+        for (var k = 0; k < parsed.pseudos.length; k++) {
+            if (elements.length === 0) break;
+            if (k === firstSubNthIdx) continue;
+            var pseudo = parsed.pseudos[k];
 
-        // Filter by :text-is / :exact-text / :has-text-is (strict exact text match)
-        if (exactTextMatch) {
-            var exactTarget = unquote(exactTextMatch[2]);
-            var exactMatcher = function(text) {
-                return normalizeText(text) === exactTarget;
-            };
-            elements = elements.filter(function(el) {
-                return exactMatcher(getElementText(el));
-            });
-        }
-
-        // Filter by :text (quoted = exact, unquoted = substring)
-        if (textMatch) {
-            var rawTextArg = textMatch[1] ? (textMatch[1] + textMatch[2] + textMatch[1]) : textMatch[2];
-            var generalMatcher = createTextMatcher(rawTextArg);
-            elements = elements.filter(function(el) {
-                return generalMatcher(getElementText(el));
-            });
-        }
-
-        // Filter by :has(...)
-        if (hasMatch) {
-            var subSel = hasMatch[1].trim();
-            elements = elements.filter(function(el) {
-                return queryCssSingleRoot(el, subSel).length > 0;
-            });
-        }
-
-        // Filter by :nth-match(subSelector, n)
-        if (nthMatch) {
-            var targetIdx = parseInt(nthMatch[2], 10) - 1;
-            elements = targetIdx >= 0 && targetIdx < elements.length ? [elements[targetIdx]] : [];
-        }
-
-        // Filter by :visible
-        if (visibleMatch) {
-            elements = elements.filter(isElementVisible);
-        }
-
-        // Filter by layout pseudos: :left-of, :right-of, :above, :below, :near
-        if (layoutMatch) {
-            elements = evaluateLayoutPseudo(elements, layoutMatch[1].toLowerCase(), layoutMatch[2].trim());
+            if (pseudo.name === 'left-of' || pseudo.name === 'right-of' || pseudo.name === 'above' || pseudo.name === 'below' || pseudo.name === 'near') {
+                elements = evaluateLayoutPseudo(elements, pseudo.name, (pseudo.arg || '').trim());
+            } else if (pseudo.name === 'nth-match') {
+                var nextNth = parseNthMatchArg(pseudo.arg);
+                if (!nextNth) return [];
+                if (nextNth.subSel.length > 0) {
+                    var nextSubMatches = evaluateCss([scopeNode], nextNth.subSel);
+                    if (excludeSelf) {
+                        nextSubMatches = nextSubMatches.filter(function(el) {
+                            return el !== scopeNode;
+                        });
+                    }
+                    var nextTarget = nextNth.targetIdx < nextSubMatches.length ? nextSubMatches[nextNth.targetIdx] : null;
+                    elements = (nextTarget && elements.indexOf(nextTarget) !== -1) ? [nextTarget] : [];
+                } else {
+                    elements = nextNth.targetIdx < elements.length ? [elements[nextNth.targetIdx]] : [];
+                }
+            } else {
+                elements = elements.filter(function(el) {
+                    return matchesElementPseudo(el, pseudo);
+                });
+            }
         }
 
         return elements;
@@ -313,7 +792,7 @@ return (function(contextRoot, rawSelector) {
     // Helper for layout matching
     function evaluateLayoutPseudo(elements, pseudoName, argStr) {
         if (!argStr) return elements;
-        var commaIdx = argStr.lastIndexOf(',');
+        var commaIdx = findLastTopLevelComma(argStr);
         var innerSel = argStr;
         var maxDist = pseudoName === 'near' ? 50 : Infinity;
 
@@ -326,7 +805,7 @@ return (function(contextRoot, rawSelector) {
             }
         }
 
-        var anchors = queryCssSingleRoot(document, innerSel);
+        var anchors = evaluateCss([document], innerSel);
         if (anchors.length === 0) return [];
 
         var scored = [];
@@ -399,62 +878,23 @@ return (function(contextRoot, rawSelector) {
     function matchesCompound(el, compound) {
         if (!el || el.nodeType !== 1) return false;
 
-        // Handle Neodymium automation IDs: #xc... -> [data-ai="xc..."]
-        var transformedCss = compound.replace(/#xc([a-zA-Z0-9_\-]+)/g, '[data-ai="xc$1"]');
+        var parsed = parseCompoundSelector(compound);
+        if (parsed.invalid) {
+            return false;
+        }
 
-        var hasTextMatch = transformedCss.match(/:has-text\((["']?)(.*?)\1\)/i) || transformedCss.match(/:contains\((["']?)(.*?)\1\)/i);
-        var exactTextMatch = transformedCss.match(/:text-is\((["']?)(.*?)\1\)/i) || transformedCss.match(/:exact-text\((["']?)(.*?)\1\)/i) || transformedCss.match(/:has-text-is\((["']?)(.*?)\1\)/i);
-        var textMatch = transformedCss.match(/:text\((["']?)(.*?)\1\)/i);
-        var visibleMatch = /:visible\b/i.test(transformedCss);
-        var hasMatch = transformedCss.match(/:has\((.*?)\)/i);
-
-        var nativeCss = transformedCss
-            .replace(/:has-text-is\((["']?).*?\1\)/gi, '')
-            .replace(/:has-text\((["']?).*?\1\)/gi, '')
-            .replace(/:contains\((["']?).*?\1\)/gi, '')
-            .replace(/:text-is\((["']?).*?\1\)/gi, '')
-            .replace(/:exact-text\((["']?).*?\1\)/gi, '')
-            .replace(/:text\((["']?).*?\1\)/gi, '')
-            .replace(/:visible\b/gi, '')
-            .replace(/:has\((.*?)\)/gi, '')
-            .replace(/:nth-match\((.*?)\)/gi, '')
-            .replace(/:(?:left-of|right-of|above|below|near)\((.*?)\)/gi, '')
-            .trim();
-
-        if (!nativeCss || nativeCss === '') nativeCss = '*';
-
-        if (nativeCss !== '*') {
+        if (parsed.nativeCss !== '*') {
             try {
-                if (!el.matches(nativeCss)) return false;
+                if (!el.matches(parsed.nativeCss)) return false;
             } catch (e) {
                 return false;
             }
         }
 
-        if (hasTextMatch) {
-            var hasTextArg = hasTextMatch[1] ? (hasTextMatch[1] + hasTextMatch[2] + hasTextMatch[1]) : hasTextMatch[2];
-            var matcher = createTextMatcher(hasTextArg, true);
-            if (!matcher(getElementText(el))) return false;
-        }
-
-        if (exactTextMatch) {
-            var exactTarget = unquote(exactTextMatch[2]);
-            if (normalizeText(getElementText(el)) !== exactTarget) return false;
-        }
-
-        if (textMatch) {
-            var rawTextArg = textMatch[1] ? (textMatch[1] + textMatch[2] + textMatch[1]) : textMatch[2];
-            var generalMatcher = createTextMatcher(rawTextArg);
-            if (!generalMatcher(getElementText(el))) return false;
-        }
-
-        if (hasMatch) {
-            var subSel = hasMatch[1].trim();
-            if (evaluateCss([el], subSel).length === 0) return false;
-        }
-
-        if (visibleMatch) {
-            if (!isElementVisible(el)) return false;
+        for (var p = 0; p < parsed.pseudos.length; p++) {
+            if (!matchesElementPseudo(el, parsed.pseudos[p])) {
+                return false;
+            }
         }
 
         return true;
@@ -601,22 +1041,7 @@ return (function(contextRoot, rawSelector) {
 
     // Helper: Find composed descendants of parent matching compound across light and shadow DOM
     function findComposedDescendants(parent, compound) {
-        var matched = [];
-        var seen = new Set();
-        var roots = collectAllRoots(parent);
-        for (var r = 0; r < roots.length; r++) {
-            var elements = queryCssSingleRoot(roots[r], compound);
-            for (var i = 0; i < elements.length; i++) {
-                var el = elements[i];
-                if (el !== parent && !seen.has(el)) {
-                    if (composedContains(parent, el)) {
-                        seen.add(el);
-                        matched.push(el);
-                    }
-                }
-            }
-        }
-        return matched;
+        return queryCssInComposedScope(parent, compound, true);
     }
 
     // Helper: Find direct children of parent in composed tree (light children + shadowRoot children)
@@ -667,22 +1092,28 @@ return (function(contextRoot, rawSelector) {
         var currentElements = [];
         var seen = new Set();
 
-        // Step 0: Initial compound selector
+        // Step 0: Initial compound selector (respecting optional leading relative combinator)
+        var firstCombinator = tokens[0].combinator;
         var firstCompound = tokens[0].selector;
         for (var n = 0; n < startNodes.length; n++) {
             var startNode = startNodes[n];
-            var roots = collectAllRoots(startNode);
-            for (var r = 0; r < roots.length; r++) {
-                var matched = queryCssSingleRoot(roots[r], firstCompound);
-                for (var m = 0; m < matched.length; m++) {
-                    var el = matched[m];
-                    if (!seen.has(el)) {
-                        if (startNode.nodeType === 1 && !composedContains(startNode, el)) {
-                            continue;
-                        }
-                        seen.add(el);
-                        currentElements.push(el);
-                    }
+            var initialMatches = [];
+
+            if (firstCombinator === '>') {
+                initialMatches = startNode ? findComposedChildren(startNode, firstCompound) : [];
+            } else if (firstCombinator === '+') {
+                initialMatches = (startNode && startNode.nodeType === 1) ? findNextSibling(startNode, firstCompound) : [];
+            } else if (firstCombinator === '~') {
+                initialMatches = (startNode && startNode.nodeType === 1) ? findSubsequentSiblings(startNode, firstCompound) : [];
+            } else {
+                initialMatches = queryCssInComposedScope(startNode, firstCompound, false);
+            }
+
+            for (var im = 0; im < initialMatches.length; im++) {
+                var candEl = initialMatches[im];
+                if (!seen.has(candEl)) {
+                    seen.add(candEl);
+                    currentElements.push(candEl);
                 }
             }
         }

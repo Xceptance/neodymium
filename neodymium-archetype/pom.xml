@@ -6,7 +6,7 @@
 	<parent>
 		<groupId>com.xceptance</groupId>
 		<artifactId>neodymium-parent</artifactId>
-		<version>6.0.0-BETA</version>
+		<version>6.0.0-BETA-2-SNAPSHOT</version>
 		<relativePath>../pom.xml</relativePath>
 	</parent>
 
@@ -14,6 +14,7 @@
 	<packaging>maven-archetype</packaging>
 
 	<name>neodymium-archetype</name>
+	<url>https://github.com/Xceptance/neodymium</url>
 	<description>Maven archetype for bootstrapping a Neodymium test automation project.</description>
 
 	<licenses>
@@ -28,6 +29,12 @@
 			<distribution>repo</distribution>
 		</license>
 	</licenses>
+
+	<scm>
+		<connection>scm:git:git://github.com/Xceptance/neodymium.git</connection>
+		<developerConnection>scm:git:ssh://github.com/Xceptance/neodymium.git</developerConnection>
+		<url>https://github.com/Xceptance/neodymium/tree/master</url>
+	</scm>
 
 	<build>
 		<extensions>
@@ -70,6 +77,41 @@
 						<goals>
 							<goal>integration-test</goal>
 						</goals>
+					</execution>
+				</executions>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-source-plugin</artifactId>
+				<version>3.4.0</version>
+				<executions>
+					<execution>
+						<id>attach-sources</id>
+						<phase>package</phase>
+						<goals>
+							<goal>jar-no-fork</goal>
+						</goals>
+					</execution>
+				</executions>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-jar-plugin</artifactId>
+				<version>3.5.1</version>
+				<executions>
+					<execution>
+						<id>attach-javadocs</id>
+						<phase>package</phase>
+						<goals>
+							<goal>jar</goal>
+						</goals>
+						<configuration>
+							<classifier>javadoc</classifier>
+							<classesDirectory>${project.basedir}</classesDirectory>
+							<includes>
+								<include>README.md</include>
+							</includes>
+						</configuration>
 					</execution>
 				</executions>
 			</plugin>

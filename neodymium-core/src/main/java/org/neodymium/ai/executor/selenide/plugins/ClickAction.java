@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.action.Action;
+import org.neodymium.ai.executor.selenide.ClickFallbackGuard;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import com.codeborne.selenide.Condition;
@@ -155,22 +156,21 @@ public final class ClickAction implements BrowserActionPlugin
             final SelenideElement element = SelenideElementFinder.findElement(action);
             SelenideElementFinder.scrollIntoViewIfNeeded(element);
             
-            // Safety net: If the element is an anchor and is visually hidden for accessibility, 
+            // Safety net: If the element is an anchor and is visually hidden for accessibility (and not display:none/visibility:hidden),
             // native clicking it directly often bypasses the parent container's event listeners or navigates away.
             // We simulate a click on its parent container instead to ensure proper bubbling.
-            try
+            if (ClickFallbackGuard.isVisuallyHiddenAccessibilityAnchor(element))
             {
-                final String preTagName = element.getTagName();
-                if ("a".equalsIgnoreCase(preTagName) && (element.has(Condition.cssClass("screen-reader-text")) || element.has(Condition.cssClass("sr-only"))))
+                try
                 {
                     Selenide.executeJavaScript(
                         "if (arguments[0] && arguments[0].parentElement) { arguments[0].parentElement.click(); }",
                         element);
                     return;
                 }
-            }
-            catch (final Throwable ignored)
-            {
+                catch (final Throwable ignored)
+                {
+                }
             }
 
             try
@@ -179,14 +179,7 @@ public final class ClickAction implements BrowserActionPlugin
             }
             catch (final Exception | AssertionError e)
             {
-                try
-                {
-                    SelenideElementFinder.scrollIntoViewIfNeeded(element);
-                    Selenide.executeJavaScript("arguments[0].click();", element);
-                }
-                catch (final Throwable ignored)
-                {
-                }
+                ClickFallbackGuard.executeGuardedJsClickFallback(element, target, e);
             }
             if (WebDriverRunner.hasWebDriverStarted() && !BrowserToolProvider.isAlertPresent(WebDriverRunner.getWebDriver()))
             {
