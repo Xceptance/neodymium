@@ -473,10 +473,18 @@ public final class PostFlightPlaybookLinter
                             this.session.getEventBus().dispatch(new LlmResponseReceivedEvent(request, response, llmDuration, "POST_FLIGHT_LINTER"));
                         }
 
-                        final List<PlaybookLinterFinding> llmFindings = prompt.parseResponse(response.content(), context);
-                        if (!llmFindings.isEmpty())
+                        if (response.isTruncated())
                         {
-                            finalFindings = mergeFindings(deterministicFindings, llmFindings);
+                            LOGGER.warn("⚠️ Post-flight LLM rewrite response was truncated (finishReason: {}); retaining deterministic findings.",
+                                response.finishReason() != null ? response.finishReason() : "LENGTH");
+                        }
+                        else
+                        {
+                            final List<PlaybookLinterFinding> llmFindings = prompt.parseResponse(response.content(), context);
+                            if (!llmFindings.isEmpty())
+                            {
+                                finalFindings = mergeFindings(deterministicFindings, llmFindings);
+                            }
                         }
                     }
                 }

@@ -23,6 +23,7 @@
  */
 package org.neodymium.ai.prompt;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
@@ -161,73 +162,92 @@ public final class PlaybookLinterPrompt implements AiPrompt<List<PlaybookLinterF
         return sb.toString();
     }
 
+    /**
+     * Parses the LLM response JSON and reconciles findings with compiled scenario step metadata.
+     * Validates that a top-level {@code findings} JSON array is present so truncated or malformed
+     * responses fail explicitly instead of silently reporting zero findings.
+     *
+     * @param rawContent raw response content returned by the LLM
+     * @param context active execution context
+     * @return parsed list of advisory linter findings
+     * @throws IllegalArgumentException if the response is empty, contains no valid JSON, is malformed/truncated,
+     *                                  or lacks the required {@code findings} array
+     */
     @Override
     public List<PlaybookLinterFinding> parseResponse(final String rawContent, final ExecutionContext context)
     {
-        final List<PlaybookLinterFinding> findings = new ArrayList<>();
-        final String jsonContent = LlmResponseSanitizer.extractJson(rawContent);
+        if (rawContent == null || rawContent.isBlank())
+        {
+            throw new IllegalArgumentException("Playbook linter received an empty response from the LLM.");
+        }
 
+        final String jsonContent = LlmResponseSanitizer.extractJson(rawContent);
         if (jsonContent.isBlank())
         {
-            return findings;
+            throw new IllegalArgumentException("Playbook linter response did not contain a valid JSON object.");
         }
 
+        final JsonNode root;
         try
         {
-            final JsonNode root = MAPPER.readTree(jsonContent);
-            final JsonNode findingsNode = root.path("findings");
+            root = MAPPER.readTree(jsonContent);
+        }
+        catch (final JsonProcessingException e)
+        {
+            throw new IllegalArgumentException("Failed to parse playbook linter JSON response: " + e.getMessage(), e);
+        }
 
-            if (findingsNode.isArray())
+        if (root == null || !root.isObject() || !root.has("findings") || !root.get("findings").isArray())
+        {
+            throw new IllegalArgumentException("Playbook linter JSON response is missing required 'findings' array.");
+        }
+
+        final List<PlaybookLinterFinding> findings = new ArrayList<>();
+        final JsonNode findingsNode = root.get("findings");
+
+        for (final JsonNode node : findingsNode)
+        {
+            final int stepIndex = node.path("stepIndex").asInt(0);
+            final String categoryStr = node.path("category").asText(null);
+            final String severityStr = node.path("severity").asText("WARNING");
+            final String message = node.path("message").asText("");
+            final String suggestedRewrite = node.path("suggestedRewrite").asText("");
+            final String scope = node.hasNonNull("scope") ? node.path("scope").asText(null) : null;
+
+            final LinterCategory category = LinterCategory.fromCode(categoryStr);
+            final LinterSeverity severity = LinterSeverity.fromCode(severityStr);
+
+            // Find matching StepInfo to extract line number, source file, raw and resolved instruction
+            StepInfo matchedStep = null;
+            for (final StepInfo info : this.steps)
             {
-                for (final JsonNode node : findingsNode)
+                if (info.stepIndex() == stepIndex)
                 {
-                    final int stepIndex = node.path("stepIndex").asInt(0);
-                    final String categoryStr = node.path("category").asText(null);
-                    final String severityStr = node.path("severity").asText("WARNING");
-                    final String message = node.path("message").asText("");
-                    final String suggestedRewrite = node.path("suggestedRewrite").asText("");
-                    final String scope = node.hasNonNull("scope") ? node.path("scope").asText(null) : null;
-
-                    final LinterCategory category = LinterCategory.fromCode(categoryStr);
-                    final LinterSeverity severity = LinterSeverity.fromCode(severityStr);
-
-                    // Find matching StepInfo to extract line number, source file, raw and resolved instruction
-                    StepInfo matchedStep = null;
-                    for (final StepInfo info : this.steps)
-                    {
-                        if (info.stepIndex() == stepIndex)
-                        {
-                            matchedStep = info;
-                            break;
-                        }
-                    }
-
-                    final int lineNumber = matchedStep != null ? matchedStep.lineNumber() : -1;
-                    final String sourceFile = matchedStep != null ? matchedStep.sourceFile() : null;
-                    final String rawInstruction = matchedStep != null ? matchedStep.rawInstruction() : "";
-                    final String resolvedInstruction = matchedStep != null ? matchedStep.resolvedInstruction() : rawInstruction;
-
-                    if (category != null)
-                    {
-                        findings.add(new PlaybookLinterFinding(
-                            stepIndex,
-                            lineNumber,
-                            sourceFile,
-                            rawInstruction,
-                            resolvedInstruction,
-                            category,
-                            severity,
-                            message,
-                            suggestedRewrite,
-                            scope
-                        ));
-                    }
+                    matchedStep = info;
+                    break;
                 }
             }
-        }
-        catch (final Exception ignored)
-        {
-            // Graceful fallback on non-JSON or malformed responses
+
+            final int lineNumber = matchedStep != null ? matchedStep.lineNumber() : -1;
+            final String sourceFile = matchedStep != null ? matchedStep.sourceFile() : null;
+            final String rawInstruction = matchedStep != null ? matchedStep.rawInstruction() : "";
+            final String resolvedInstruction = matchedStep != null ? matchedStep.resolvedInstruction() : rawInstruction;
+
+            if (category != null)
+            {
+                findings.add(new PlaybookLinterFinding(
+                    stepIndex,
+                    lineNumber,
+                    sourceFile,
+                    rawInstruction,
+                    resolvedInstruction,
+                    category,
+                    severity,
+                    message,
+                    suggestedRewrite,
+                    scope
+                ));
+            }
         }
 
         return findings;

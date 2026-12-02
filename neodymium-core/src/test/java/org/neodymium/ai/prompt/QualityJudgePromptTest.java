@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.action.LocatorCandidate;
 import org.neodymium.ai.client.LlmRequest;
+import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.executor.probe.LocatorProbeResult;
 import org.neodymium.ai.executor.probe.ProbeElementSummary;
@@ -62,6 +63,7 @@ public class QualityJudgePromptTest
 
         final LlmRequest req = prompt.compileRequest("Click the submit button", "=== DOM Context ===", action, AiConfiguration.getInstance());
         assertNotNull(req);
+        assertEquals(ResponseSchema.JUDGE, req.responseSchema());
         assertTrue(req.userMessage().contains("Click the submit button"));
         assertTrue(req.userMessage().contains("Candidate 1: locator='#btn-submit', strategy='ID', score=0.95, reasoning='Primary ID'"));
         assertTrue(req.userMessage().contains("Candidate 2: locator='button.btn-primary', strategy='CLASS', score=0.85, reasoning='Class fallback'"));
@@ -163,6 +165,7 @@ public class QualityJudgePromptTest
                 AiConfiguration.getInstance());
 
         assertNotNull(req);
+        assertEquals(ResponseSchema.JUDGE, req.responseSchema());
         assertTrue(req.userMessage().contains("## Live SUT Probe Telemetry (Turn 2 of 3)"));
         assertTrue(req.userMessage().contains("Candidate 1: `.size-btn`"));
         assertTrue(req.userMessage().contains("Status: AMBIGUOUS (5 matches in live DOM)"));

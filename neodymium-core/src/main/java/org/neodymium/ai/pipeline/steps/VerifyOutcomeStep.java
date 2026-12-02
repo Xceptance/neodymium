@@ -23,6 +23,7 @@
  */
 package org.neodymium.ai.pipeline.steps;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import com.codeborne.selenide.Selenide;
@@ -529,7 +530,12 @@ public final class VerifyOutcomeStep implements PipelineStep
             // 9. Parse multi-rubric verification result and log soft warnings on failure
             try
             {
-                final VerificationResult result = prompt.parseResponse(response.content(), context);
+                if (response != null && response.isTruncated())
+                {
+                    throw new IOException("Semantic outcome verification LLM response was truncated (finishReason: "
+                        + (response.finishReason() != null ? response.finishReason() : "LENGTH") + ").");
+                }
+                final VerificationResult result = prompt.parseResponse(response != null ? response.content() : null, context);
                 if (step != null)
                 {
                     step.setVerificationResult(result);

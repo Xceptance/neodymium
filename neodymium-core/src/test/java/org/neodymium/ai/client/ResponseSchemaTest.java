@@ -38,12 +38,12 @@ public class ResponseSchemaTest
     @Test
     public void testResolveMaxOutputTokens()
     {
-        assertEquals(2048, ResponseSchema.resolveMaxOutputTokens(null));
-        assertEquals(2048, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.JUDGE));
-        assertEquals(8192, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.ASSERTION));
-        assertEquals(8192, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.ACTIONS));
-        assertEquals(4096, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.TEXT));
-        assertEquals(8192, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.LINTER));
+        assertEquals(8192, ResponseSchema.resolveMaxOutputTokens(null));
+        assertEquals(8192, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.JUDGE));
+        assertEquals(16384, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.ASSERTION));
+        assertEquals(16384, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.ACTIONS));
+        assertEquals(8192, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.TEXT));
+        assertEquals(16384, ResponseSchema.resolveMaxOutputTokens(ResponseSchema.LINTER));
     }
 
     @Test
