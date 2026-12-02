@@ -287,7 +287,33 @@ public final class PlaybookLinter
                 ));
             }
 
-            final List<PlaybookLinterFinding> findings = prompt.parseResponse(response != null ? response.content() : "", context);
+            if (response == null)
+            {
+                final String msg = "Playbook pre-flight linter received a null response from LLM provider.";
+                LOGGER.warn("⚠️ {}", msg);
+                return PlaybookLinterResult.failure(msg);
+            }
+
+            if (response.isTruncated())
+            {
+                final String reason = response.finishReason() != null ? response.finishReason() : "LENGTH";
+                final String msg = "Playbook pre-flight linter LLM response was truncated (finishReason: " + reason
+                    + "). Consider increasing neodymium.ai.linter.maxOutputTokens / neodymium.ai.maxOutputTokens or lowering neodymium.ai.linter.reasoningEffort.";
+                LOGGER.warn("⚠️ {}", msg);
+                return PlaybookLinterResult.failure(msg);
+            }
+
+            final List<PlaybookLinterFinding> findings;
+            try
+            {
+                findings = prompt.parseResponse(response.content(), context);
+            }
+            catch (final IllegalArgumentException e)
+            {
+                LOGGER.warn("⚠️ Pre-flight playbook linter failed to parse LLM response: {}", e.getMessage());
+                return PlaybookLinterResult.failure(e.getMessage());
+            }
+
             if (findings.isEmpty())
             {
                 LOGGER.info("🔍 Pre-flight playbook linter completed in {} ms: 0 advisory finding(s) detected.", durationMs);

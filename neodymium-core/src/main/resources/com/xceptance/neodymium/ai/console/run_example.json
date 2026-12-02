@@ -62,7 +62,7 @@
         "actions": [
           { "type": "HOVER", "target": "#user-nav-icon", "status": "success" }
         ],
-        "screenshot": "registration_hd.png",
+        "screenshot": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
         "errorMessage": null
       },
       {

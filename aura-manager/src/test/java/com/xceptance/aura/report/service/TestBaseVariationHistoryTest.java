@@ -42,6 +42,7 @@ import com.xceptance.aura.report.repository.TestBaseBugRepository;
 import com.xceptance.aura.report.repository.TestBaseVariationRepository;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.repository.TestRunTagRepository;
+import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -1384,10 +1385,12 @@ public class TestBaseVariationHistoryTest
         // Firefox execution should be excluded from variations
         Assertions.assertEquals(1, result.getLatestVariations().size());
         Assertions.assertEquals("Chrome", result.getLatestVariations().get(0).getBrowser());
-        // Ratio should show only Chrome (100%)
+        // Ratio should show only Chrome (100%) with neutral color
         Assertions.assertEquals(1, result.getBrowserRatios().size());
         Assertions.assertEquals("Chrome", result.getBrowserRatios().get(0).getName());
         Assertions.assertEquals(100.0, result.getBrowserRatios().get(0).getPercentage(), 0.01);
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), result.getBrowserRatios().get(0).getColor());
+        Assertions.assertNotEquals("#10b981", result.getBrowserRatios().get(0).getColor());
     }
 
     @Test
@@ -2469,6 +2472,10 @@ public class TestBaseVariationHistoryTest
         Assertions.assertEquals(1, engRatio.getCount());
         Assertions.assertNotNull(rusRatio, "RUS should be in ratio card");
         Assertions.assertEquals(1, rusRatio.getCount());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(0), localeRatios.get(0).getColor());
+        Assertions.assertEquals(CategoricalColorPalette.colorAt(1), localeRatios.get(1).getColor());
+        Assertions.assertNotEquals("#10b981", engRatio.getColor());
+        Assertions.assertNotEquals("#10b981", rusRatio.getColor());
 
         final List<BatchLatestVariationDto> variations = result.getLatestVariations();
         Assertions.assertEquals(2, variations.size());

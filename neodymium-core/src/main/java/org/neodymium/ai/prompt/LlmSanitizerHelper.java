@@ -300,7 +300,15 @@ public final class LlmSanitizerHelper
             }
         }
 
-        return new LlmResponse(content, response.tokenUsage(), response.modelName(), unmaskedToolCalls, thinking);
+        return new LlmResponse(
+            content,
+            response.tokenUsage(),
+            response.modelName(),
+            unmaskedToolCalls,
+            thinking,
+            response.truncated(),
+            response.finishReason()
+        );
     }
 
     /**

@@ -25,6 +25,7 @@ package org.neodymium.ai.prompt;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -173,13 +174,45 @@ public final class PlaybookLinterPromptTest
     }
 
     @Test
-    @DisplayName("Verify parsing invalid or empty response returns empty list")
-    public void testParseInvalidOrEmptyResponse() throws Exception
+    @DisplayName("Verify parsing valid empty findings JSON array returns empty list")
+    public void testParseValidEmptyFindingsArrayReturnsEmptyList()
     {
         final PlaybookLinterPrompt prompt = new PlaybookLinterPrompt("Empty", List.of(), null);
-        assertTrue(prompt.parseResponse("", null).isEmpty());
-        assertTrue(prompt.parseResponse("Invalid content", null).isEmpty());
         assertTrue(prompt.parseResponse("{\"findings\": []}", null).isEmpty());
+        assertTrue(prompt.parseResponse("```json\n{\"findings\": []}\n```", null).isEmpty());
+    }
+
+    @Test
+    @DisplayName("Verify parsing blank, malformed, truncated, or incomplete linter responses throws IllegalArgumentException")
+    public void testParseResponseRejectsEmptyMalformedAndTruncatedPayloads()
+    {
+        final PlaybookLinterPrompt prompt = new PlaybookLinterPrompt("Scenario", List.of(new PlaybookStep("Click login")), null);
+
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse(null, null));
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse("", null));
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse("   ", null));
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse("Invalid content without json", null));
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse("{\"findings\": [{\"stepIndex\": 1", null));
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse("{\"other\": []}", null));
+
+        // Regression test: LlmResponseSanitizer.findLastValidJson extracts the complete inner finding #1 object
+        // when finding #2 is cut off mid-stream; missing top-level 'findings' array must still be rejected.
+        final String midFindingTruncatedMultiFinding = """
+            ```json
+            {
+              "findings": [
+                {
+                  "stepIndex": 1,
+                  "category": "VAGUE_TARGET",
+                  "severity": "WARNING",
+                  "message": "Complete first finding",
+                  "suggestedRewrite": "Click Login button"
+                },
+                {
+                  "stepIndex": 2,
+                  "cat
+            """;
+        assertThrows(IllegalArgumentException.class, () -> prompt.parseResponse(midFindingTruncatedMultiFinding, null));
     }
 
     @Test
