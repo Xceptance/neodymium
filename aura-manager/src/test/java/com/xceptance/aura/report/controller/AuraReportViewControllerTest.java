@@ -6341,5 +6341,143 @@ public class AuraReportViewControllerTest
             Assertions.assertNotEquals("#f97316", ratio.getColor());
         }
     }
+
+    @Test
+    public void testRunReportTimelineRendersDynamicScaleLanesLabelsAndEmptyState()
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        resolver.setCacheable(false);
+        engine.setTemplateResolver(resolver);
+
+        final StandardLinkBuilder linkBuilder = new StandardLinkBuilder()
+        {
+            @Override
+            protected String computeContextPath(
+                final IExpressionContext expressionContext,
+                final String base,
+                final Map<String, Object> parameters)
+            {
+                return "";
+            }
+        };
+        engine.setLinkBuilder(linkBuilder);
+
+        final long baseTs = 1_790_000_000_000L;
+        final List<TestExecutionDto> executions = new ArrayList<>();
+        for (int i = 0; i < 10; i++)
+        {
+            final String status = (i == 7) ? "ignored" : (i == 8 ? "running" : (i == 9 ? "failed-unknown" : "passed-clean"));
+            final long startOffset = (i == 1) ? 500L : (i * 2000L);
+            final long durMs = (i == 8) ? 0L : 1500L;
+            final TestExecutionDto exec = new TestExecutionDto(
+                "exec-" + i,
+                "RUN-TL-1",
+                "com.xceptance.shop.OrderFlowTest",
+                "stepMethod" + i,
+                "Dataset-" + i,
+                "OrderFlowTest",
+                "",
+                "",
+                status,
+                "Java",
+                "US",
+                "en_US",
+                "Chrome",
+                "NONE",
+                new ArrayList<>(),
+                null,
+                "Default",
+                new ArrayList<>(),
+                Map.of(),
+                Map.of(),
+                null,
+                null,
+                "exec-" + i,
+                "Dataset-" + i,
+                "RECORDING",
+                "RECORDING",
+                null,
+                null,
+                null,
+                baseTs + startOffset,
+                5,
+                i == 9 ? 1 : 0,
+                durMs,
+                durMs + " ms",
+                0,
+                0L,
+                0.0,
+                i == 9 ? "Cart button missing" : "",
+                "",
+                "",
+                "",
+                null,
+                null,
+                "",
+                false,
+                null,
+                null,
+                Collections.emptyMap(),
+                null
+            );
+            exec.setThreadName(i % 2 == 0 ? "worker-A" : "worker-B");
+            executions.add(exec);
+        }
+
+        final RunReportDto report = new RunReportDto(
+            "RUN-TL-1", "TimelineBatch", "2026-12-02", "20.0s",
+            10, 7, 0, 0, 1, 1, 1, executions
+        );
+
+        final Context context = new Context(Locale.US);
+        context.setVariable("runId", "RUN-TL-1");
+        context.setVariable("report", report);
+        context.setVariable("activeSubTab", "runReportSubTabTimeline");
+
+        final String html = engine.process("fragments/run-report", Set.of("runReport"), context);
+        Assertions.assertNotNull(html);
+
+        // Dynamic scale, zoom controls, and no static placeholder 30s/60s/90s/120s or width: 12%
+        Assertions.assertTrue(html.contains("id=\"executionTimelineContainer\""), "Timeline container must render");
+        Assertions.assertTrue(html.contains("id=\"timelineZoomFitBtn\""), "Fit zoom button must render");
+        Assertions.assertTrue(html.contains("id=\"timelineZoomAutoBtn\""), "Auto zoom button must render");
+        Assertions.assertFalse(html.contains("width: 12%;"), "Hardcoded 12% block width must not be present");
+        Assertions.assertFalse(html.contains(">30s</div>"), "Static 30s placeholder tick must not render for a 20s run");
+        Assertions.assertFalse(html.contains(">120s</div>"), "Static 120s placeholder tick must not render for a 20s run");
+
+        // Thread lanes, concise labels, status classes, and side-panel click attributes
+        Assertions.assertTrue(html.contains("worker-A"), "Explicit thread label worker-A must render");
+        Assertions.assertTrue(html.contains("worker-B"), "Explicit thread label worker-B must render");
+        Assertions.assertTrue(html.contains("stepMethod0 [Dataset-0]"), "Concise method + dataset label must render");
+        Assertions.assertFalse(html.contains(">com.xceptance.shop.OrderFlowTest</div>"),
+            "Blocks must not display raw FQCN as block text");
+        Assertions.assertTrue(html.contains("tb-ignored"), "Ignored execution must use tb-ignored styling class");
+        Assertions.assertTrue(html.contains("tb-running"), "Running execution must use tb-running styling class");
+        Assertions.assertTrue(html.contains("data-run-id=\"RUN-TL-1\""), "Timeline blocks must carry data-run-id for side panel");
+        Assertions.assertTrue(html.contains("data-bugs=\"NONE\""), "Timeline blocks must carry data-bugs for side panel");
+        Assertions.assertTrue(html.contains("data-start-offset-ms=\"18000\""), "Timeline blocks must carry data-start-offset-ms");
+        Assertions.assertTrue(html.contains("data-effective-duration-ms="), "Timeline blocks must carry data-effective-duration-ms");
+
+        // Empty run renders clean empty state
+        final RunReportDto emptyReport = new RunReportDto(
+            "RUN-EMPTY", "TimelineBatch", "2026-12-02", "0s",
+            0, 0, 0, 0, 0, 0, 0, List.of()
+        );
+        final Context emptyCtx = new Context(Locale.US);
+        emptyCtx.setVariable("runId", "RUN-EMPTY");
+        emptyCtx.setVariable("report", emptyReport);
+        emptyCtx.setVariable("activeSubTab", "runReportSubTabTimeline");
+
+        final String emptyHtml = engine.process("fragments/run-report", Set.of("runReport"), emptyCtx);
+        Assertions.assertTrue(emptyHtml.contains("No test executions recorded in this run."),
+            "Empty run must display clean timeline empty state");
+        Assertions.assertFalse(emptyHtml.contains("id=\"executionTimelineContainer\""),
+            "Empty run must not render empty timeline track container");
+    }
 }
 
