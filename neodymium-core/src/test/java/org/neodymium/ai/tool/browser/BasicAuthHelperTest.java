@@ -115,10 +115,36 @@ public class BasicAuthHelperTest
                 BasicAuthHelper.resolveAgainstBaseUrl("/protected", "https://staging.example.com/"));
         Assertions.assertEquals("https://staging.example.com/protected",
                 BasicAuthHelper.resolveAgainstBaseUrl("protected", "https://staging.example.com"));
+        Assertions.assertEquals("https://staging.example.com/protected?next=https://app.example.com/home",
+                BasicAuthHelper.resolveAgainstBaseUrl(
+                        "/protected?next=https://app.example.com/home",
+                        "https://staging.example.com"));
+        Assertions.assertEquals("https://staging.example.com/protected?next=https://app.example.com/home",
+                BasicAuthHelper.resolveAgainstBaseUrl(
+                        "protected?next=https://app.example.com/home",
+                        "https://staging.example.com"));
+        Assertions.assertEquals("https://staging.example.com/protected#https://app.example.com",
+                BasicAuthHelper.resolveAgainstBaseUrl(
+                        "/protected#https://app.example.com",
+                        "https://staging.example.com/"));
         Assertions.assertEquals("https://other.example.com/login",
                 BasicAuthHelper.resolveAgainstBaseUrl("https://other.example.com/login", "https://staging.example.com"));
         Assertions.assertEquals("javascript:alert(1)",
                 BasicAuthHelper.resolveAgainstBaseUrl("javascript:alert(1)", "https://staging.example.com"));
+        Assertions.assertEquals("//other.example.com/protected",
+                BasicAuthHelper.resolveAgainstBaseUrl("//other.example.com/protected", "https://staging.example.com"));
+        Assertions.assertEquals("://missing-scheme.example.com/protected",
+                BasicAuthHelper.resolveAgainstBaseUrl("://missing-scheme.example.com/protected", "https://staging.example.com"));
+
+        final BasicAuthHelper.ParsedAuthTarget resolvedQueryTarget = BasicAuthHelper.validateAndSanitizeTarget(
+                BasicAuthHelper.resolveAgainstBaseUrl(
+                        "/protected?next=https://app.example.com/home",
+                        "https://staging.example.com"),
+                "alice",
+                "s3cr3t");
+        Assertions.assertEquals("https://staging.example.com/protected?next=https://app.example.com/home",
+                resolvedQueryTarget.cleanUrl());
+        Assertions.assertEquals("staging.example.com", resolvedQueryTarget.host());
     }
 
     @Test

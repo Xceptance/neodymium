@@ -99,7 +99,8 @@ public final class BasicAuthHelper
     private static final String SELENIDE_AUTH_FILTER_NAME =
             SelenideProxyServer.SELENIDE_PROXY_FILTER_PREFIX + "authentication";
 
-    private static final Pattern URI_SCHEME_PREFIX_PATTERN = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:.*");
+    private static final Pattern URI_SCHEME_PREFIX_PATTERN =
+            Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:.*", Pattern.DOTALL);
 
     /**
      * Per-WebDriver authentication state keyed by the unwrapped driver instance so entries are automatically
@@ -247,8 +248,10 @@ public final class BasicAuthHelper
     }
 
     /**
-     * Resolves a relative URL against {@code Configuration.baseUrl} while leaving empty strings
-     * and scheme-prefixed URLs (including {@code http://}, {@code https://}, and {@code javascript:}) untouched.
+     * Resolves a relative URL against {@code Configuration.baseUrl} while leaving empty strings,
+     * protocol-relative URLs ({@code //...}), malformed {@code ://...} targets, and scheme-prefixed URLs
+     * (including {@code http://}, {@code https://}, and {@code javascript:}) untouched. Relative paths
+     * containing {@code ://} inside query or fragment parameters are still resolved against {@code baseUrl}.
      *
      * @param rawUrl  the raw navigation target
      * @param baseUrl the configured base URL (may be {@code null} or blank)
@@ -261,7 +264,9 @@ public final class BasicAuthHelper
             return rawUrl;
         }
         final String trimmedUrl = rawUrl.trim();
-        if (trimmedUrl.contains("://") || URI_SCHEME_PREFIX_PATTERN.matcher(trimmedUrl).matches())
+        if (trimmedUrl.startsWith("://")
+                || trimmedUrl.startsWith("//")
+                || URI_SCHEME_PREFIX_PATTERN.matcher(trimmedUrl).matches())
         {
             return rawUrl;
         }
