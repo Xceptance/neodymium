@@ -72,6 +72,8 @@ import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.Keys;
 import org.openqa.selenium.NoAlertPresentException;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.OutputType;
 import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.TakesScreenshot;
@@ -101,6 +103,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -118,6 +121,37 @@ public final class BrowserToolProvider
     private static final Logger LOGGER = LoggerFactory.getLogger(BrowserToolProvider.class);
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final long ASSERT_COUNT_POLL_INTERVAL_MS = 100L;
+
+    private static final long ASSERT_COUNT_STALE_RETRY_MS = 25L;
+
+    private static final String COUNT_VISIBLE_ELEMENTS_SCRIPT = """
+            var els = arguments[0];
+            if (!els) return 0;
+            var count = 0;
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (!el || !el.isConnected) continue;
+                var style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                var rects = el.getClientRects();
+                if (rects && rects.length > 0) {
+                    count++;
+                }
+            }
+            return count;
+            """;
+
+    /**
+     * Snapshot of counted elements from a single DOM poll in {@code assert_count}.
+     *
+     * @param actualCount   effective matched count (visible elements when {@code visibleOnly} is true, otherwise total in DOM)
+     * @param totalElements total matched elements in the DOM regardless of visibility
+     */
+    private record CountSnapshot(int actualCount, int totalElements)
+    {
+    }
 
     private BrowserToolProvider()
     {
@@ -3103,182 +3137,289 @@ public final class BrowserToolProvider
                     throw new AssertionError("No active browser window found to assert element count for '" + selector + "'");
                 }
 
-                final boolean visibleOnly = !call.arguments().has("visibleOnly") || call.arguments().path("visibleOnly").asBoolean(true);
-                final boolean negated = call.arguments().path("negated").asBoolean(false)
-                        || call.arguments().path("not").asBoolean(false);
-
-                final ElementsCollection allElements = findElements(selector);
-                int actualCount = 0;
-                int totalElements = 0;
-
-                try
-                {
-                    totalElements = allElements.size();
-                    if (visibleOnly)
-                    {
-                        boolean batchEvaluated = false;
-                        final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
-                        if (driver instanceof JavascriptExecutor js && totalElements > 0)
-                        {
-                            try
-                            {
-                                final List<WebElement> webElements = new ArrayList<>(totalElements);
-                                for (final SelenideElement el : allElements)
-                                {
-                                    webElements.add(el.toWebElement());
-                                }
-                                final String countScript = """
-                                    var els = arguments[0];
-                                    if (!els) return 0;
-                                    var count = 0;
-                                    for (var i = 0; i < els.length; i++) {
-                                        var el = els[i];
-                                        if (!el || !el.isConnected) continue;
-                                        var style = window.getComputedStyle(el);
-                                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-                                        var rects = el.getClientRects();
-                                        if (rects && rects.length > 0) {
-                                            count++;
-                                        }
-                                    }
-                                    return count;
-                                    """;
-                                final Object result = js.executeScript(countScript, webElements);
-                                if (result instanceof Number num)
-                                {
-                                    actualCount = num.intValue();
-                                    batchEvaluated = true;
-                                }
-                            }
-                            catch (final Exception e)
-                            {
-                                LOGGER.debug("Batch visibility count script failed: {}. Falling back to sequential check.", e.getMessage());
-                            }
-                        }
-
-                        if (!batchEvaluated)
-                        {
-                            for (final SelenideElement el : allElements)
-                            {
-                                try
-                                {
-                                    if (el.isDisplayed())
-                                    {
-                                        actualCount++;
-                                    }
-                                }
-                                catch (final Exception ignored)
-                                {
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        actualCount = totalElements;
-                    }
-                }
-                catch (final Exception e)
-                {
-                    LOGGER.warn("Failed retrieving element collection for selector '{}': {}", selector, e.getMessage());
-                }
-
+                final boolean visibleOnly = !args.has("visibleOnly") || args.path("visibleOnly").asBoolean(true);
+                final boolean negated = args.path("negated").asBoolean(false)
+                        || args.path("not").asBoolean(false);
                 final String operator = args.path("operator").asText("EXACT").toUpperCase(Locale.ROOT);
                 final boolean isNotEquals = "NOT_EQUALS".equals(operator) || "NOT_EQUAL".equals(operator) || "NEQ".equals(operator) || negated;
 
-                if (isNotEquals)
+                final long timeoutMs = Math.max(0L, Configuration.timeout);
+                final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+
+                CountSnapshot lastSnapshot = null;
+                String lastFailureMessage = null;
+                Exception lastEvaluationException = null;
+
+                while (true)
                 {
-                    final int targetCount = hasCount ? args.path("count").asInt() : (hasExpected ? args.path("expectedCount").asInt() : 0);
-                    if (actualCount == targetCount)
+                    long sleepIntervalMs = ASSERT_COUNT_POLL_INTERVAL_MS;
+                    try
                     {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected count to not equal %d, but found %d (visible: %d, total in DOM: %d)",
-                                selector, targetCount, actualCount, actualCount, totalElements));
+                        final CountSnapshot snapshot = evaluateElementCount(selector, visibleOnly);
+                        lastSnapshot = snapshot;
+                        lastEvaluationException = null;
+
+                        final String failureMessage = evaluateCountFailure(
+                                selector,
+                                args,
+                                hasCount,
+                                hasExpected,
+                                hasMin,
+                                hasMax,
+                                operator,
+                                isNotEquals,
+                                snapshot.actualCount(),
+                                snapshot.totalElements(),
+                                timeoutMs);
+                        if (failureMessage == null)
+                        {
+                            lastFailureMessage = null;
+                            break;
+                        }
+                        lastFailureMessage = failureMessage;
                     }
+                    catch (final Exception e)
+                    {
+                        lastEvaluationException = e;
+                        if (e instanceof NoSuchWindowException || e instanceof NoSuchSessionException)
+                        {
+                            break;
+                        }
+                        if (isStaleException(e))
+                        {
+                            LOGGER.debug("Transient stale element while counting '{}': {}. Retrying.", selector, e.getMessage());
+                            sleepIntervalMs = ASSERT_COUNT_STALE_RETRY_MS;
+                        }
+                        else
+                        {
+                            LOGGER.debug("Transient failure retrieving element count for '{}': {}", selector, e.getMessage());
+                        }
+                    }
+
+                    final long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0L)
+                    {
+                        break;
+                    }
+                    final long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+                    Selenide.sleep(Math.min(sleepIntervalMs, remainingMs));
                 }
-                else if (hasCount && "MIN".equals(operator))
+
+                if (lastFailureMessage != null)
                 {
-                    final int min = args.path("count").asInt();
-                    if (actualCount < min)
+                    if (lastEvaluationException != null)
                     {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected at least %d elements, but found %d (visible: %d, total in DOM: %d)",
-                                selector, min, actualCount, actualCount, totalElements));
+                        LOGGER.warn("Failed retrieving element collection for selector '{}': {}", selector, lastEvaluationException.getMessage());
                     }
+                    throw new AssertionError(lastFailureMessage);
                 }
-                else if (hasCount && "MAX".equals(operator))
+                if (lastSnapshot == null || lastEvaluationException != null)
                 {
-                    final int max = args.path("count").asInt();
-                    if (actualCount > max)
+                    if (lastEvaluationException != null)
                     {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected at most %d elements, but found %d (visible: %d, total in DOM: %d)",
-                                selector, max, actualCount, actualCount, totalElements));
+                        LOGGER.warn("Failed retrieving element collection for selector '{}': {}", selector, lastEvaluationException.getMessage());
                     }
-                }
-                else if (hasCount)
-                {
-                    final int expected = args.path("count").asInt();
-                    if (actualCount != expected)
-                    {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected exactly %d elements, but found %d (visible: %d, total in DOM: %d)",
-                                selector, expected, actualCount, actualCount, totalElements));
-                    }
-                }
-                else if (hasExpected)
-                {
-                    final int expected = args.path("expectedCount").asInt();
-                    if (actualCount != expected)
-                    {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected exactly %d elements, but found %d (visible: %d, total in DOM: %d)",
-                                selector, expected, actualCount, actualCount, totalElements));
-                    }
-                }
-                if (!hasCount && hasMin)
-                {
-                    final int min = args.path("minCount").asInt();
-                    if (actualCount < min)
-                    {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected at least %d elements, but found %d (visible: %d, total in DOM: %d)",
-                                selector, min, actualCount, actualCount, totalElements));
-                    }
-                }
-                if (!hasCount && hasMax)
-                {
-                    final int max = args.path("maxCount").asInt();
-                    if (actualCount > max)
-                    {
-                        throw new AssertionError(String.format(
-                                "Element count assertion failed for '%s': expected at most %d elements, but found %d (visible: %d, total in DOM: %d)",
-                                selector, max, actualCount, actualCount, totalElements));
-                    }
+                    throw new AssertionError(
+                            String.format(
+                                    "Element count assertion failed for '%s': unable to evaluate element count within %dms (%s)",
+                                    selector,
+                                    timeoutMs,
+                                    lastEvaluationException != null ? lastEvaluationException.getMessage() : "unknown error"),
+                            lastEvaluationException);
                 }
 
                 final ObjectNode res = successNode("assert_count");
                 res.put("target", selector);
-                res.put("actualCount", actualCount);
-                res.put("totalInDom", totalElements);
+                res.put("actualCount", lastSnapshot.actualCount());
+                res.put("totalInDom", lastSnapshot.totalElements());
                 res.put("visibleOnly", visibleOnly);
                 res.put("negated", negated);
                 if (hasExpected)
                 {
-                    res.put("expectedCount", call.arguments().path("expectedCount").asInt());
+                    res.put("expectedCount", args.path("expectedCount").asInt());
                 }
                 if (hasMin)
                 {
-                    res.put("minCount", call.arguments().path("minCount").asInt());
+                    res.put("minCount", args.path("minCount").asInt());
                 }
                 if (hasMax)
                 {
-                    res.put("maxCount", call.arguments().path("maxCount").asInt());
+                    res.put("maxCount", args.path("maxCount").asInt());
                 }
                 res.put("matched", true);
                 return ToolResult.success(call.callId(), res.toString());
             }
         };
+    }
+
+    /**
+     * Evaluates matching element counts for {@code assert_count} using a single {@code findElements} snapshot
+     * and batch JavaScript visibility check when available, re-throwing stale-element errors so callers retry
+     * rather than treating transient DOM mutations as zero elements.
+     *
+     * @param selector    the resolved selector string
+     * @param visibleOnly whether to count only visible elements
+     * @return the element count snapshot
+     */
+    private static CountSnapshot evaluateElementCount(final String selector, final boolean visibleOnly)
+    {
+        if (!WebDriverRunner.hasWebDriverStarted())
+        {
+            throw new AssertionError("No active browser window found to assert element count for '" + selector + "'");
+        }
+
+        final WebDriver driver = WebDriverRunner.getWebDriver();
+        final By by = safeResolveLocator(selector);
+        final List<WebElement> foundElements = driver.findElements(by);
+        final List<WebElement> elements = foundElements != null ? foundElements : Collections.emptyList();
+        final int totalElements = elements.size();
+        if (!visibleOnly || totalElements == 0)
+        {
+            return new CountSnapshot(totalElements, totalElements);
+        }
+
+        if (driver instanceof JavascriptExecutor js)
+        {
+            try
+            {
+                final List<WebElement> webElements = new ArrayList<>(elements);
+                final Object result = js.executeScript(COUNT_VISIBLE_ELEMENTS_SCRIPT, webElements);
+                if (result instanceof Number num)
+                {
+                    return new CountSnapshot(num.intValue(), totalElements);
+                }
+            }
+            catch (final Exception e)
+            {
+                if (isStaleException(e))
+                {
+                    throw e;
+                }
+                LOGGER.debug("Batch visibility count script failed: {}. Falling back to sequential check.", e.getMessage());
+            }
+        }
+
+        int visibleCount = 0;
+        for (final WebElement el : elements)
+        {
+            try
+            {
+                if (el.isDisplayed())
+                {
+                    visibleCount++;
+                }
+            }
+            catch (final Exception e)
+            {
+                if (isStaleException(e))
+                {
+                    throw e;
+                }
+            }
+        }
+        return new CountSnapshot(visibleCount, totalElements);
+    }
+
+    /**
+     * Evaluates {@code assert_count} constraints against a counted snapshot and returns a diagnostic failure
+     * message if any constraint fails, or {@code null} when satisfied.
+     *
+     * @param selector      target selector
+     * @param args          tool arguments node
+     * @param hasCount      whether {@code count} is specified
+     * @param hasExpected   whether {@code count} or {@code expectedCount} is specified
+     * @param hasMin        whether {@code minCount} is specified
+     * @param hasMax        whether {@code maxCount} is specified
+     * @param operator      normalized comparison operator
+     * @param isNotEquals   whether negated / not-equals comparison applies
+     * @param actualCount   effective observed element count
+     * @param totalElements total matched elements in DOM
+     * @param timeoutMs     configured polling timeout in milliseconds
+     * @return failure message string, or {@code null} if the assertion holds
+     */
+    private static String evaluateCountFailure(
+            final String selector,
+            final JsonNode args,
+            final boolean hasCount,
+            final boolean hasExpected,
+            final boolean hasMin,
+            final boolean hasMax,
+            final String operator,
+            final boolean isNotEquals,
+            final int actualCount,
+            final int totalElements,
+            final long timeoutMs)
+    {
+        if (isNotEquals)
+        {
+            final int targetCount = hasCount ? args.path("count").asInt() : (hasExpected ? args.path("expectedCount").asInt() : 0);
+            if (actualCount == targetCount)
+            {
+                return formatCountFailure(selector, "count to not equal " + targetCount, actualCount, totalElements, timeoutMs);
+            }
+        }
+        else if (hasCount && "MIN".equals(operator))
+        {
+            final int min = args.path("count").asInt();
+            if (actualCount < min)
+            {
+                return formatCountFailure(selector, "at least " + min + " elements", actualCount, totalElements, timeoutMs);
+            }
+        }
+        else if (hasCount && "MAX".equals(operator))
+        {
+            final int max = args.path("count").asInt();
+            if (actualCount > max)
+            {
+                return formatCountFailure(selector, "at most " + max + " elements", actualCount, totalElements, timeoutMs);
+            }
+        }
+        else if (hasCount)
+        {
+            final int expected = args.path("count").asInt();
+            if (actualCount != expected)
+            {
+                return formatCountFailure(selector, "exactly " + expected + " elements", actualCount, totalElements, timeoutMs);
+            }
+        }
+        else if (hasExpected)
+        {
+            final int expected = args.path("expectedCount").asInt();
+            if (actualCount != expected)
+            {
+                return formatCountFailure(selector, "exactly " + expected + " elements", actualCount, totalElements, timeoutMs);
+            }
+        }
+
+        if (!hasCount && hasMin)
+        {
+            final int min = args.path("minCount").asInt();
+            if (actualCount < min)
+            {
+                return formatCountFailure(selector, "at least " + min + " elements", actualCount, totalElements, timeoutMs);
+            }
+        }
+        if (!hasCount && hasMax)
+        {
+            final int max = args.path("maxCount").asInt();
+            if (actualCount > max)
+            {
+                return formatCountFailure(selector, "at most " + max + " elements", actualCount, totalElements, timeoutMs);
+            }
+        }
+        return null;
+    }
+
+    private static String formatCountFailure(
+            final String selector,
+            final String expectedClause,
+            final int actualCount,
+            final int totalElements,
+            final long timeoutMs)
+    {
+        return String.format(
+                "Element count assertion failed for '%s': expected %s, but found %d (visible: %d, total in DOM: %d) within %dms",
+                selector, expectedClause, actualCount, actualCount, totalElements, timeoutMs);
     }
 
     /**
