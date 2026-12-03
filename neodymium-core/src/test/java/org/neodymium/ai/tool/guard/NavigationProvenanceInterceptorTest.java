@@ -338,6 +338,77 @@ public class NavigationProvenanceInterceptorTest
     }
 
     @Test
+    public void testTrailingSlashFollowedBySentencePunctuationAndTruncationGuards()
+    {
+        this.activeBrowserUrl.set("https://www.canyon.com/de-de/bikes/");
+
+        // Non-root URL with trailing slash followed by sentence-ending punctuation (., ?, !) at EOF, mid-sentence, or before closing delimiter
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open the Canyon homepage URL https://www.canyon.com/de-de/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de"),
+                newStepContext("Open the Canyon homepage URL https://www.canyon.com/de-de/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/. Then verify the header.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open \"https://www.canyon.com/de-de/.\"")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Did you open https://www.canyon.com/de-de/?")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/!")).isAllowed());
+
+        // Relative path with trailing slash followed by sentence-ending punctuation
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("/de-de/"),
+                newStepContext("Navigate to /de-de/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("/de-de"),
+                newStepContext("Did you open /de-de/?")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("/de-de/"),
+                newStepContext("Open /de-de/!")).isAllowed());
+
+        // Root URL with trailing slash followed by sentence-ending punctuation
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/"),
+                newStepContext("Open https://www.canyon.com/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/"),
+                newStepContext("Did you open https://www.canyon.com/?")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/"),
+                newStepContext("Open https://www.canyon.com/!")).isAllowed());
+
+        // Negative guards: query stripping, parent-path truncation on dot/bang segments, and path escape MUST remain blocked
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/?lang=en")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/.well-known")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/./sub")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/..")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/!promo")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/admin"),
+                newStepContext("Open https://www.canyon.com/de-de/.")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/admin"),
+                newStepContext("Open https://www.canyon.com/.well-known")).isAllowed());
+    }
+
+    @Test
     public void testPercentEncodingUnicodeIdnSpecialQueryCharsAndBaseUrlDoubleSlash()
     {
         this.activeBrowserUrl.set("https://shop.example.de/");
