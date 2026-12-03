@@ -23,7 +23,7 @@
  */
 package org.neodymium.ai.session;
 
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -42,7 +42,6 @@ import org.neodymium.ai.client.LlmProvider;
 import org.neodymium.ai.client.LlmRegistry;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
-import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEvent;
 import org.neodymium.ai.event.ExecutionEventBus;
@@ -60,7 +59,9 @@ import org.neodymium.ai.model.UnresolvableVariableException;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.StepStats;
+import org.neodymium.ai.playbook.YamlPlaybookParser;
 import org.neodymium.ai.report.PreliminaryReportListener;
+import org.neodymium.ai.resources.InMemoryResourceManager;
 import org.neodymium.ai.telemetry.TokenBudgetGuard;
 
 /**
@@ -372,6 +373,255 @@ public class AiSessionTest
             Assertions.assertEquals(1, recording.getStepCount());
             Assertions.assertEquals(PlaybookStepStatus.SUCCESS, recording.getRecordedSteps().get(0).getStatus());
         }
+    }
+
+    @Test
+    @DisplayName("execute(String) in REPLAY_WITH_HEALING replays post-reset FAILED 0-action optional step in 0 LLM calls")
+    public void testExecuteInReplayWithHealingReplaysPostResetFailedOptionalZeroActionStepWithZeroLlmCalls() throws Exception
+    {
+        final Playbook recordedPlaybook = parseRecordedJson("""
+            [
+              {
+                "instruction": "Click the optional button #non-existent-button",
+                "optional": true,
+                "status": "FAILED",
+                "failed": true,
+                "failureReason": "Element #non-existent-button not found",
+                "toolCalls": []
+              }
+            ]
+            """);
+
+        final PlaybookStep postResetStep = recordedPlaybook.getSteps().get(0);
+        Assertions.assertEquals(PlaybookStepStatus.PENDING, postResetStep.getStatus(), "Precondition: resetExecutionState resets status to PENDING");
+        Assertions.assertFalse(postResetStep.isFailed(), "Precondition: resetExecutionState resets failed flag");
+        Assertions.assertNull(postResetStep.getFailureReason(), "Precondition: resetExecutionState clears failureReason");
+        Assertions.assertEquals(PlaybookStepStatus.FAILED, postResetStep.getRecordedStatus(), "Precondition: resetExecutionState preserves recordedStatus");
+        Assertions.assertEquals("Element #non-existent-button not found", postResetStep.getRecordedFailureReason(),
+            "Precondition: resetExecutionState preserves recordedFailureReason");
+
+        final AtomicInteger llmCalls = new AtomicInteger(0);
+        final LlmRegistry registry = createCountingRegistry(llmCalls);
+
+        try (final AiSession session = AiSession.mock(ExecutionMode.REPLAY_WITH_HEALING, new SessionData(), registry, new ExecutionEventBus(), new MockTargetExecutor()))
+        {
+            session.getExecutionContext().getTransientData().put("playbook.steps", new ArrayList<>(recordedPlaybook.getSteps()));
+
+            final PlaybookRecording recording = session.execute("""
+                steps: |
+                  Click the optional button #non-existent-button (optional)
+                """);
+
+            Assertions.assertNotNull(recording);
+            Assertions.assertEquals(0, llmCalls.get(), "REPLAY_WITH_HEALING must not invoke LLM for recorded 0-action FAILED step");
+            Assertions.assertEquals(0, session.getTotalLlmCalls(), "Session metrics must report 0 LLM calls");
+            recording.verifyMetrics()
+                .hasStepCount(1)
+                .hasSoftFailedStepCount(1)
+                .hasNoLlmCalls();
+
+            final PlaybookStep replayedStep = recording.getRecordedSteps().get(0);
+            Assertions.assertEquals(PlaybookStepStatus.FAILED, replayedStep.getStatus());
+            Assertions.assertTrue(replayedStep.isFailed());
+            Assertions.assertEquals(PlaybookStepStatus.FAILED, replayedStep.getRecordedStatus());
+            Assertions.assertEquals("Element #non-existent-button not found", replayedStep.getFailureReason());
+            Assertions.assertEquals("Element #non-existent-button not found", replayedStep.getRecordedFailureReason());
+        }
+    }
+
+    @Test
+    @DisplayName("execute(String) in REPLAY_STRICT replays post-reset FAILED 0-action steps using recordedFailureReason")
+    public void testExecuteInReplayStrictReplaysPostResetFailedZeroActionStepWithRecordedReason() throws Exception
+    {
+        final Playbook optionalRecordedPlaybook = parseRecordedJson("""
+            [
+              {
+                "instruction": "Click the optional button #non-existent-button",
+                "optional": true,
+                "status": "FAILED",
+                "failed": true,
+                "failureReason": "Element #non-existent-button not found",
+                "toolCalls": []
+              }
+            ]
+            """);
+
+        final AtomicInteger optionalLlmCalls = new AtomicInteger(0);
+        try (final AiSession session = AiSession.mock(
+            ExecutionMode.REPLAY_STRICT, new SessionData(), createCountingRegistry(optionalLlmCalls), new ExecutionEventBus(), new MockTargetExecutor()))
+        {
+            session.getExecutionContext().getTransientData().put("playbook.steps", new ArrayList<>(optionalRecordedPlaybook.getSteps()));
+
+            final PlaybookRecording recording = session.execute("""
+                steps: |
+                  Click the optional button #non-existent-button (optional)
+                """);
+
+            Assertions.assertEquals(0, optionalLlmCalls.get());
+            recording.verifyMetrics()
+                .hasStepCount(1)
+                .hasSoftFailedStepCount(1)
+                .hasNoLlmCalls();
+
+            final PlaybookStep replayedStep = recording.getRecordedSteps().get(0);
+            Assertions.assertEquals(PlaybookStepStatus.FAILED, replayedStep.getStatus());
+            Assertions.assertEquals(PlaybookStepStatus.FAILED, replayedStep.getRecordedStatus());
+            Assertions.assertEquals("Element #non-existent-button not found", replayedStep.getFailureReason());
+            Assertions.assertFalse(replayedStep.getFailureReason().contains("No recorded tool calls found"),
+                "Optional replay must report recordedFailureReason instead of unrecorded-step error");
+            Assertions.assertEquals("Element #non-existent-button not found", replayedStep.getRecordedFailureReason());
+        }
+
+        final Playbook requiredRecordedPlaybook = parseRecordedJson("""
+            [
+              {
+                "instruction": "Click missing button",
+                "status": "FAILED",
+                "failed": true,
+                "failureReason": "Target missing in DOM",
+                "toolCalls": []
+              }
+            ]
+            """);
+
+        final AtomicInteger requiredLlmCalls = new AtomicInteger(0);
+        final SessionData requiredData = new SessionData();
+        // Disable post-failure Visual RCA diagnostics so LLM call assertion isolates step replay behavior.
+        requiredData.set("neodymium.ai.visualRca.enabled", "false");
+        try (final AiSession session = AiSession.mock(
+            ExecutionMode.REPLAY_STRICT, requiredData, createCountingRegistry(requiredLlmCalls), new ExecutionEventBus(), new MockTargetExecutor()))
+        {
+            session.getExecutionContext().getTransientData().put("playbook.steps", new ArrayList<>(requiredRecordedPlaybook.getSteps()));
+
+            final ConclusiveFailureException ex = Assertions.assertThrows(
+                ConclusiveFailureException.class,
+                () -> session.execute("""
+                    steps: |
+                      Click missing button
+                    """)
+            );
+
+            Assertions.assertEquals(0, requiredLlmCalls.get());
+            Assertions.assertTrue(ex.getMessage().contains("Target missing in DOM"),
+                "Expected recordedFailureReason in exception message, got: " + ex.getMessage());
+            Assertions.assertFalse(ex.getMessage().contains("No recorded tool calls found"),
+                "Must not treat post-reset recorded FAILED step as unrecorded");
+        }
+    }
+
+    @Test
+    @DisplayName("execute(String) preserves post-reset SUCCESS recordedStatus of 0-action steps in REPLAY_STRICT and REPLAY_WITH_HEALING")
+    public void testExecutePreservesPostResetSuccessStatusOfZeroActionStepInStrictAndHealingReplay() throws Exception
+    {
+        for (final ExecutionMode mode : List.of(ExecutionMode.REPLAY_STRICT, ExecutionMode.REPLAY_WITH_HEALING))
+        {
+            final Playbook recordedPlaybook = parseRecordedJson("""
+                [
+                  {
+                    "instruction": "Skip optional dialog when absent",
+                    "status": "SUCCESS",
+                    "toolCalls": []
+                  }
+                ]
+                """);
+
+            final AtomicInteger llmCalls = new AtomicInteger(0);
+            try (final AiSession session = AiSession.mock(
+                mode, new SessionData(), createCountingRegistry(llmCalls), new ExecutionEventBus(), new MockTargetExecutor()))
+            {
+                session.getExecutionContext().getTransientData().put("playbook.steps", new ArrayList<>(recordedPlaybook.getSteps()));
+
+                final PlaybookRecording recording = session.execute("""
+                    steps: |
+                      Skip optional dialog when absent
+                    """);
+
+                Assertions.assertNotNull(recording);
+                Assertions.assertEquals(0, llmCalls.get(), "Expected 0 LLM calls in mode " + mode);
+                Assertions.assertEquals(0, session.getTotalLlmCalls(), "Expected 0 recorded LLM calls in mode " + mode);
+                Assertions.assertEquals(1, recording.getStepCount());
+                final PlaybookStep replayedStep = recording.getRecordedSteps().get(0);
+                Assertions.assertEquals(PlaybookStepStatus.SUCCESS, replayedStep.getStatus(), "Expected SUCCESS status in mode " + mode);
+                Assertions.assertEquals(PlaybookStepStatus.SUCCESS, replayedStep.getRecordedStatus(), "Expected SUCCESS recordedStatus in mode " + mode);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("execute(String) does not pollute recordedStatus with PENDING and falls back from stale PENDING recordedStatus")
+    public void testExecuteDoesNotPolluteRecordedStatusWithPendingAndFallsBackFromStalePending() throws Exception
+    {
+        try (final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT))
+        {
+            final PlaybookStep unrecorded = new PlaybookStep("Unrecorded step");
+            session.getExecutionContext().getTransientData().put("playbook.steps", new ArrayList<>(List.of(unrecorded)));
+
+            final ConclusiveFailureException ex = Assertions.assertThrows(
+                ConclusiveFailureException.class,
+                () -> session.execute("Unrecorded step")
+            );
+            Assertions.assertTrue(ex.getMessage().contains("No recorded tool calls found"));
+
+            @SuppressWarnings("unchecked")
+            final List<PlaybookStep> mergedSteps = (List<PlaybookStep>) session.getExecutionContext().getTransientData().get("playbook.steps");
+            Assertions.assertNotNull(mergedSteps);
+            Assertions.assertNull(mergedSteps.get(0).getRecordedStatus(),
+                "Unrecorded PENDING step must not pollute merged step with recordedStatus=PENDING");
+        }
+
+        final AtomicInteger llmCalls = new AtomicInteger(0);
+        try (final AiSession session = AiSession.mock(
+            ExecutionMode.REPLAY_WITH_HEALING, new SessionData(), createCountingRegistry(llmCalls), new ExecutionEventBus(), new MockTargetExecutor()))
+        {
+            final PlaybookStep stale = new PlaybookStep("Legacy step");
+            stale.setOptional(true);
+            stale.setStatus(PlaybookStepStatus.FAILED);
+            stale.setRecordedStatus(PlaybookStepStatus.PENDING);
+            stale.setFailureReason("Legacy failure");
+            session.getExecutionContext().getTransientData().put("playbook.steps", new ArrayList<>(List.of(stale)));
+
+            final PlaybookRecording recording = session.execute("""
+                steps: |
+                  Legacy step (optional)
+                """);
+
+            Assertions.assertEquals(0, llmCalls.get());
+            final PlaybookStep replayedStep = recording.getRecordedSteps().get(0);
+            Assertions.assertEquals(PlaybookStepStatus.FAILED, replayedStep.getRecordedStatus());
+            Assertions.assertEquals("Legacy failure", replayedStep.getFailureReason());
+            Assertions.assertEquals("Legacy failure", replayedStep.getRecordedFailureReason());
+        }
+    }
+
+    private static Playbook parseRecordedJson(final String jsonContent) throws Exception
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        manager.write("recorded.json", jsonContent);
+        return new YamlPlaybookParser().parse("recorded.json", manager);
+    }
+
+    private static LlmRegistry createCountingRegistry(final AtomicInteger llmCallCount)
+    {
+        final LlmProvider delegate = AiSession.createMockLlmProvider();
+        final LlmProvider countingProvider = new LlmProvider()
+        {
+            @Override
+            public LlmResponse chat(final LlmRequest request) throws IOException
+            {
+                llmCallCount.incrementAndGet();
+                return delegate.chat(request);
+            }
+
+            @Override
+            public Set<LlmCapability> getCapabilities()
+            {
+                return delegate.getCapabilities();
+            }
+        };
+        final LlmRegistry registry = new LlmRegistry();
+        registry.registerProvider(countingProvider);
+        registry.setDefaultProvider(countingProvider);
+        return registry;
     }
 
     @Test

@@ -199,11 +199,13 @@ public final class YamlPlaybookParser implements PlaybookParser
         {
             for (final PlaybookStep step : steps)
             {
-                if (step.getRecordedStatus() == null && step.getStatus() != null && step.getStatus() != PlaybookStepStatus.PENDING)
+                if ((step.getRecordedStatus() == null || step.getRecordedStatus() == PlaybookStepStatus.PENDING)
+                    && step.getStatus() != null && step.getStatus() != PlaybookStepStatus.PENDING)
                 {
                     step.setRecordedStatus(step.getStatus());
                 }
-                if (step.getRecordedFailureReason() == null && step.getFailureReason() != null)
+                if ((step.getRecordedFailureReason() == null || step.getRecordedFailureReason().isBlank())
+                    && step.getFailureReason() != null && !step.getFailureReason().isBlank())
                 {
                     step.setRecordedFailureReason(step.getFailureReason());
                 }
