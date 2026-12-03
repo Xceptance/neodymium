@@ -376,13 +376,14 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
             // If the instruction explicitly attached a non-root path, query, or fragment onto this host
             // (e.g. https://shop.de/cart or https://shop.de/?lang=en), require the candidate's path/query to match as well
-            // so https://shop.de/admin cannot slip through.
-            final boolean instructionHasExplicitPathAfterHost = afterHost + 1 < text.length()
+            // so https://shop.de/admin cannot slip through. Ignore a bare trailing slash followed only by sentence punctuation
+            // (e.g. "Open https://shop.de/.").
+            final boolean instructionHasExplicitPathAfterHost = afterHost < text.length()
                     && (text.charAt(afterHost) == '/'
                             || text.charAt(afterHost) == '?'
                             || text.charAt(afterHost) == '#')
-                    && !Character.isWhitespace(text.charAt(afterHost + 1))
-                    && !isClosingDelimiterOrQuote(text.charAt(afterHost + 1));
+                    && !isTerminalBoundary(text, afterHost + 1)
+                    && !(text.charAt(afterHost) == '/' && isSentenceEndingPunctuation(text, afterHost + 1));
 
             if (!instructionHasExplicitPathAfterHost || matchesRelativeProvenance(text, parsed))
             {
@@ -570,26 +571,42 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
     private static boolean hasValidRelativeRightBoundary(final String text, final int end)
     {
-        if (end >= text.length())
+        if (isTerminalBoundary(text, end))
         {
             return true;
         }
         final char next = text.charAt(end);
-        if (Character.isWhitespace(next) || isClosingDelimiterOrQuote(next))
-        {
-            return true;
-        }
         if (next == '.')
         {
             return end + 1 >= text.length() || !Character.isLetterOrDigit(text.charAt(end + 1));
         }
-        if (next == '/' || next == '?' || next == '!')
+        if (next == '?' || next == '!')
         {
-            return end + 1 >= text.length()
-                    || Character.isWhitespace(text.charAt(end + 1))
-                    || isClosingDelimiterOrQuote(text.charAt(end + 1));
+            return isTerminalBoundary(text, end + 1);
+        }
+        if (next == '/')
+        {
+            return isTerminalBoundary(text, end + 1)
+                    || isSentenceEndingPunctuation(text, end + 1);
         }
         return false;
+    }
+
+    private static boolean isTerminalBoundary(final String text, final int pos)
+    {
+        return pos >= text.length()
+                || Character.isWhitespace(text.charAt(pos))
+                || isClosingDelimiterOrQuote(text.charAt(pos));
+    }
+
+    private static boolean isSentenceEndingPunctuation(final String text, final int pos)
+    {
+        if (pos >= text.length())
+        {
+            return false;
+        }
+        final char c = text.charAt(pos);
+        return (c == '.' || c == '?' || c == '!') && isTerminalBoundary(text, pos + 1);
     }
 
     private static boolean isOpeningDelimiterOrQuote(final char c)
