@@ -1093,6 +1093,39 @@ public class YamlPlaybookParserTest
     }
 
     @Test
+    public void testJsonRecordedStepsOverwriteStalePendingRecordedStatusOnReset() throws IOException
+    {
+        final String jsonContent = """
+            [
+              {
+                "instruction": "Step 1: Legacy failing step",
+                "status": "FAILED",
+                "failed": true,
+                "failureReason": "Missing element",
+                "recordedStatus": "PENDING",
+                "recordedFailureReason": "   "
+              }
+            ]
+            """;
+
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        manager.write("stale-recorded-status.json", jsonContent);
+
+        final YamlPlaybookParser parser = new YamlPlaybookParser();
+        final Playbook playbook = parser.parse("stale-recorded-status.json", manager);
+
+        assertNotNull(playbook);
+        assertEquals(1, playbook.getSteps().size());
+
+        final PlaybookStep s1 = playbook.getSteps().get(0);
+        assertEquals(PlaybookStepStatus.PENDING, s1.getStatus(), "Status must be reset to PENDING for new execution");
+        assertFalse(s1.isFailed(), "Failed flag must be reset to false for new execution");
+        assertNull(s1.getFailureReason(), "Failure reason must be reset to null for new execution");
+        assertEquals(PlaybookStepStatus.FAILED, s1.getRecordedStatus(), "Stale recordedStatus=PENDING must be replaced by terminal status");
+        assertEquals("Missing element", s1.getRecordedFailureReason(), "Blank recordedFailureReason must be replaced by failureReason");
+    }
+
+    @Test
     public void testParsePlaybookWithFoldedBlockScalarSteps() throws IOException
     {
         final String yamlContent = """
