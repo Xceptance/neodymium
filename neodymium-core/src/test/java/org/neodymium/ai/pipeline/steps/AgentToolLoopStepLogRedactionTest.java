@@ -23,6 +23,10 @@
  */
 package org.neodymium.ai.pipeline.steps;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -35,6 +39,8 @@ import org.junit.jupiter.api.Test;
  */
 public class AgentToolLoopStepLogRedactionTest
 {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     @Test
     public void testLiteralPasswordIsMaskedWhilePlaceholderAndNormalArgsRemainVisible()
     {
@@ -50,5 +56,35 @@ public class AgentToolLoopStepLogRedactionTest
                 AgentToolLoopStep.formatToolCallArgForLog("url", TextNode.valueOf("https://example.com")));
         Assertions.assertEquals("\"\"",
                 AgentToolLoopStep.formatToolCallArgForLog("password", TextNode.valueOf("")));
+    }
+
+    @Test
+    public void testEmbeddedUrlCredentialsAndNestedContainersAreMaskedRecursively()
+    {
+        Assertions.assertEquals("\"https://***@example.com/secure?email=a@b.com\"",
+                AgentToolLoopStep.formatToolCallArgForLog("url",
+                        TextNode.valueOf("https://alice:topSecret99@example.com/secure?email=a@b.com")));
+        Assertions.assertEquals("\"https://${basicUser}:${basicPass}@example.com/secure\"",
+                AgentToolLoopStep.formatToolCallArgForLog("url",
+                        TextNode.valueOf("https://${basicUser}:${basicPass}@example.com/secure")));
+
+        final ObjectNode root = MAPPER.createObjectNode();
+        root.put("url", "https://bob:nestedSecret@staging.example.com/app");
+        final ObjectNode nestedAuth = root.putObject("auth");
+        nestedAuth.put("password", "nestedSecretVal");
+        nestedAuth.put("placeholder", "${basicPass}");
+        final ArrayNode entries = root.putArray("entries");
+        entries.addObject().put("api_key", "key_live_123").put("name", "item-1");
+        entries.add("https://carol:arrSecret@example.com/path");
+
+        final JsonNode redacted = AgentToolLoopStep.redactSensitiveArgsForLog(root);
+        Assertions.assertEquals("https://***@staging.example.com/app", redacted.path("url").asText());
+        Assertions.assertEquals("***", redacted.path("auth").path("password").asText());
+        Assertions.assertEquals("${basicPass}", redacted.path("auth").path("placeholder").asText());
+        Assertions.assertEquals("***", redacted.path("entries").get(0).path("api_key").asText());
+        Assertions.assertEquals("item-1", redacted.path("entries").get(0).path("name").asText());
+        Assertions.assertEquals("https://***@example.com/path", redacted.path("entries").get(1).asText());
+        // Original tree must remain unmutated
+        Assertions.assertEquals("nestedSecretVal", root.path("auth").path("password").asText());
     }
 }

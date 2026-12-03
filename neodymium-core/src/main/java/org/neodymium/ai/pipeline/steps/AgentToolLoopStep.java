@@ -27,6 +27,7 @@ import com.codeborne.selenide.WebDriverRunner;
 import com.codeborne.selenide.ex.ElementNotFound;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.neodymium.ai.action.Action;
@@ -4605,6 +4606,10 @@ public final class AgentToolLoopStep implements PipelineStep
     private static final Set<String> SENSITIVE_LOG_ARG_KEYS = Set.of(
             "password", "pass", "secret", "token", "apikey", "api_key", "authorization");
 
+    private static final Pattern EMBEDDED_URL_CREDENTIALS_PATTERN = Pattern.compile(
+            "(https?://)([^/?#@\\s]+)@",
+            Pattern.CASE_INSENSITIVE);
+
     private static void logToolCall(final ToolCall call)
     {
         final String toolName = call.toolName();
@@ -4639,8 +4644,9 @@ public final class AgentToolLoopStep implements PipelineStep
     }
 
     /**
-     * Formats a single tool-call argument value for console logging, masking sensitive keys
-     * unless the value is already a {@code ${...}} variable placeholder.
+     * Formats a single tool-call argument value for console logging, masking sensitive keys,
+     * nested sensitive values, and embedded URL {@code userInfo} unless the value is a
+     * {@code ${...}} variable placeholder.
      *
      * @param key argument name
      * @param val argument JSON value
@@ -4648,39 +4654,101 @@ public final class AgentToolLoopStep implements PipelineStep
      */
     static String formatToolCallArgForLog(final String key, final JsonNode val)
     {
-        if (isSensitiveLogArgKey(key) && val != null && val.isTextual())
+        if (val != null && val.isTextual())
         {
             final String text = val.asText();
-            if (!text.isBlank() && !isPureVariablePlaceholder(text))
+            if (isSensitiveLogArgKey(key) && !text.isBlank() && !isPureVariablePlaceholder(text))
             {
                 return "\"***\"";
             }
+            return "\"" + redactEmbeddedUrlCredentials(text) + "\"";
+        }
+        if (val != null && (val.isObject() || val.isArray()))
+        {
+            return formatJsonValue(redactSensitiveArgsForLog(val));
         }
         return formatJsonValue(val);
     }
 
-    private static JsonNode redactSensitiveArgsForLog(final JsonNode args)
+    /**
+     * Recursively clones a JSON argument tree while masking sensitive string fields and
+     * embedded URL {@code userInfo} credentials, keeping {@code ${...}} placeholders visible.
+     *
+     * @param args JSON arguments node
+     * @return secret-safe JSON node for logging
+     */
+    static JsonNode redactSensitiveArgsForLog(final JsonNode args)
     {
-        if (args == null || !args.isObject())
+        if (args == null)
         {
-            return args;
+            return null;
         }
-        final ObjectNode copy = MAPPER.createObjectNode();
-        for (final Map.Entry<String, JsonNode> entry : args.properties())
+        if (args.isObject())
         {
-            final String key = entry.getKey();
-            final JsonNode value = entry.getValue();
-            if (isSensitiveLogArgKey(key) && value != null && value.isTextual()
-                    && !value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))
+            final ObjectNode copy = MAPPER.createObjectNode();
+            for (final Map.Entry<String, JsonNode> entry : args.properties())
             {
-                copy.put(key, "***");
+                final String key = entry.getKey();
+                final JsonNode value = entry.getValue();
+                if (isSensitiveLogArgKey(key) && value != null && value.isTextual()
+                        && !value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))
+                {
+                    copy.put(key, "***");
+                }
+                else
+                {
+                    copy.set(key, redactSensitiveArgsForLog(value));
+                }
             }
-            else
-            {
-                copy.set(key, value);
-            }
+            return copy;
         }
-        return copy;
+        if (args.isArray())
+        {
+            final ArrayNode copy = MAPPER.createArrayNode();
+            for (final JsonNode element : args)
+            {
+                copy.add(redactSensitiveArgsForLog(element));
+            }
+            return copy;
+        }
+        if (args.isTextual())
+        {
+            final String text = args.asText();
+            final String redacted = redactEmbeddedUrlCredentials(text);
+            return redacted.equals(text) ? args : MAPPER.getNodeFactory().textNode(redacted);
+        }
+        return args;
+    }
+
+    static String redactEmbeddedUrlCredentials(final String text)
+    {
+        if (text == null || !text.contains("://") || !text.contains("@") || isPureVariablePlaceholder(text))
+        {
+            return text;
+        }
+        final Matcher matcher = EMBEDDED_URL_CREDENTIALS_PATTERN.matcher(text);
+        if (!matcher.find())
+        {
+            return text;
+        }
+        matcher.reset();
+        final StringBuilder sb = new StringBuilder(text.length());
+        while (matcher.find())
+        {
+            final String userInfo = matcher.group(2);
+            final String replacement = containsOnlyPlaceholders(userInfo)
+                    ? matcher.group(0)
+                    : matcher.group(1) + "***@";
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static boolean containsOnlyPlaceholders(final String userInfo)
+    {
+        final String withoutPlaceholders = userInfo.replaceAll("\\$\\{[^}]+}", "");
+        return withoutPlaceholders.isEmpty() || ":".equals(withoutPlaceholders);
     }
 
     private static boolean isSensitiveLogArgKey(final String key)

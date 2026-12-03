@@ -23,6 +23,8 @@
  */
 package org.neodymium.ai.tool.browser;
 
+import com.codeborne.selenide.SelenideConfig;
+import com.codeborne.selenide.proxy.SelenideProxyServer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -33,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
@@ -114,7 +117,7 @@ public class BasicAuthHelperTest
 
         final BasicAuthHelper.AuthTransport transport = BasicAuthHelper.registerForDriver(
                 driver,
-                "protected.example.com",
+                BasicAuthHelper.AuthOrigin.of("https", "protected.example.com", -1),
                 "alice",
                 "pass1",
                 d -> d,
@@ -127,7 +130,7 @@ public class BasicAuthHelperTest
         Assertions.assertEquals(List.of("onAuthRequired", "addAuthIntercept"), network.callOrder,
                 "Listener must be subscribed before enabling AUTH_REQUIRED intercept");
 
-        // 1. Matching host (case-insensitive) -> continueWithAuth
+        // 1. Matching origin (case-insensitive, default port 443) -> continueWithAuth
         network.fireAuthRequired("req-1", "https://PROTECTED.example.com/dashboard");
         Assertions.assertEquals("alice", network.submittedAuth.get("req-1").username());
         Assertions.assertEquals("pass1", network.submittedAuth.get("req-1").password());
@@ -136,15 +139,15 @@ public class BasicAuthHelperTest
         network.fireAuthRequired("req-1", "https://protected.example.com/dashboard");
         Assertions.assertTrue(network.cancelledRequests.contains("req-1"));
 
-        // 3. Third-party host -> continueWithAuthNoCredentials (never leaks credentials)
+        // 3. Third-party host -> cancelAuth (never leaks credentials and avoids blocking native prompts)
         network.fireAuthRequired("req-2", "https://cdn.thirdparty.org/script.js");
-        Assertions.assertTrue(network.noCredentialRequests.contains("req-2"));
+        Assertions.assertTrue(network.cancelledRequests.contains("req-2"));
         Assertions.assertFalse(network.submittedAuth.containsKey("req-2"));
 
         // 4. Credential rotation updates in place without re-registering listener
         BasicAuthHelper.registerForDriver(
                 driver,
-                "protected.example.com",
+                BasicAuthHelper.AuthOrigin.of("https", "protected.example.com", -1),
                 "bob",
                 "pass2",
                 d -> d,
@@ -169,10 +172,11 @@ public class BasicAuthHelperTest
         final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
         final WebDriver rawRemote = createPlainDriverProxy();
         final WebDriver augmented = createBiDiAndAuthDriverProxy(cdpRegisterCalls, predRef, suppRef);
+        final AtomicLong clock = new AtomicLong(1_000L);
 
         final BasicAuthHelper.AuthTransport transport = BasicAuthHelper.registerForDriver(
                 rawRemote,
-                "staging.example.com",
+                BasicAuthHelper.AuthOrigin.of("https", "staging.example.com", -1),
                 "alice",
                 "pass1",
                 d ->
@@ -180,7 +184,8 @@ public class BasicAuthHelperTest
                     augmenterCalls.incrementAndGet();
                     return augmented;
                 },
-                d -> null);
+                d -> null,
+                clock::get);
 
         Assertions.assertEquals(BasicAuthHelper.AuthTransport.CDP, transport);
         Assertions.assertEquals(1, cdpRegisterCalls.get());
@@ -189,7 +194,7 @@ public class BasicAuthHelperTest
         final Predicate<URI> predicate = predRef.get();
         final Supplier<Credentials> supplier = suppRef.get();
 
-        // Matching host (case-insensitive)
+        // Matching origin (case-insensitive)
         Assertions.assertTrue(predicate.test(URI.create("https://STAGING.EXAMPLE.COM/home")));
         final UsernameAndPassword firstCreds = (UsernameAndPassword) supplier.get();
         Assertions.assertEquals("alice", firstCreds.username());
@@ -202,14 +207,18 @@ public class BasicAuthHelperTest
         Assertions.assertFalse(predicate.test(URI.create("about:blank")));
         Assertions.assertFalse(predicate.test(null));
 
-        // Repeated challenges on exact same URI stop after MAX_CDP_ATTEMPTS_PER_URI
-        Assertions.assertTrue(predicate.test(URI.create("https://STAGING.EXAMPLE.COM/home")));
-        Assertions.assertFalse(predicate.test(URI.create("https://STAGING.EXAMPLE.COM/home")));
+        // Rapid bursts exceeding MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW within window are stopped
+        for (int i = 1; i < BasicAuthHelper.MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW; i++)
+        {
+            Assertions.assertTrue(predicate.test(URI.create("https://STAGING.EXAMPLE.COM")));
+            Assertions.assertNotNull(supplier.get());
+        }
+        Assertions.assertFalse(predicate.test(URI.create("https://STAGING.EXAMPLE.COM")));
 
         // Credential rotation replaces credentials in place, resets counter, and skips re-registering/re-augmenting
         BasicAuthHelper.registerForDriver(
                 rawRemote,
-                "staging.example.com",
+                BasicAuthHelper.AuthOrigin.of("https", "staging.example.com", -1),
                 "bob",
                 "pass2",
                 d ->
@@ -217,7 +226,8 @@ public class BasicAuthHelperTest
                     augmenterCalls.incrementAndGet();
                     return augmented;
                 },
-                d -> null);
+                d -> null,
+                clock::get);
         Assertions.assertEquals(1, cdpRegisterCalls.get());
         Assertions.assertEquals(1, augmenterCalls.get(), "Already-registered CDP driver must not be re-augmented");
 
@@ -225,6 +235,226 @@ public class BasicAuthHelperTest
         final UsernameAndPassword rotated = (UsernameAndPassword) supplier.get();
         Assertions.assertEquals("bob", rotated.username());
         Assertions.assertEquals("pass2", rotated.password());
+    }
+
+    @Test
+    public void testShouldUseSelenideProxyFallsBackWhenGetProxyThrowsIllegalStateException()
+    {
+        Assertions.assertFalse(BasicAuthHelper.shouldUseSelenideProxy(
+                () -> false,
+                () -> false,
+                () -> null));
+
+        Assertions.assertTrue(BasicAuthHelper.shouldUseSelenideProxy(
+                () -> true,
+                () -> false,
+                () -> null));
+
+        Assertions.assertFalse(BasicAuthHelper.shouldUseSelenideProxy(
+                () -> true,
+                () -> true,
+                () ->
+                {
+                    throw new IllegalStateException("proxy server is not created");
+                }));
+
+        final SelenideProxyServer unstartedProxy = new SelenideProxyServer(new SelenideConfig(), null);
+        Assertions.assertFalse(BasicAuthHelper.shouldUseSelenideProxy(
+                () -> true,
+                () -> true,
+                () -> unstartedProxy));
+
+        final SelenideProxyServer startedProxy = new SelenideProxyServer(new SelenideConfig(), null)
+        {
+            @Override
+            public boolean isStarted()
+            {
+                return true;
+            }
+        };
+        Assertions.assertTrue(BasicAuthHelper.shouldUseSelenideProxy(
+                () -> true,
+                () -> true,
+                () -> startedProxy));
+    }
+
+    @Test
+    public void testBiDiSetupFailureRollsBackAndFallsBackToCdp()
+    {
+        final AtomicInteger cdpRegisterCalls = new AtomicInteger();
+        final AtomicReference<Predicate<URI>> predRef = new AtomicReference<>();
+        final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
+        final WebDriver driver = createBiDiAndAuthDriverProxy(cdpRegisterCalls, predRef, suppRef);
+        final FakeBidiNetworkAdapter failingNetwork = new FakeBidiNetworkAdapter();
+        failingNetwork.throwOnAddIntercept = true;
+
+        final BasicAuthHelper.AuthTransport transport = BasicAuthHelper.registerForDriver(
+                driver,
+                BasicAuthHelper.AuthOrigin.of("https", "bidi-fallback.example.com", -1),
+                "alice",
+                "pass1",
+                d -> d,
+                d -> failingNetwork);
+
+        Assertions.assertEquals(BasicAuthHelper.AuthTransport.CDP, transport);
+        Assertions.assertTrue(failingNetwork.closed, "Failing BiDi adapter must be closed on rollback");
+        Assertions.assertEquals(1, cdpRegisterCalls.get());
+        Assertions.assertTrue(predRef.get().test(URI.create("https://bidi-fallback.example.com")));
+        final UsernameAndPassword creds = (UsernameAndPassword) suppRef.get().get();
+        Assertions.assertEquals("alice", creds.username());
+        Assertions.assertEquals("pass1", creds.password());
+    }
+
+    @Test
+    public void testOriginScopingPreventsHttpsToHttpDowngradeAndCrossPortLeakage()
+    {
+        // BiDi origin scoping
+        final WebDriver bidiDriver = createBiDiAndAuthDriverProxy(new AtomicInteger(), null, null);
+        final FakeBidiNetworkAdapter network = new FakeBidiNetworkAdapter();
+        BasicAuthHelper.registerForDriver(
+                bidiDriver,
+                BasicAuthHelper.AuthOrigin.of("https", "Example.COM", -1),
+                "alice",
+                "pass1",
+                d -> d,
+                d -> network);
+
+        network.fireAuthRequired("bidi-match-port", "https://example.com:443/dashboard");
+        Assertions.assertTrue(network.submittedAuth.containsKey("bidi-match-port"));
+
+        network.fireAuthRequired("bidi-downgrade", "http://example.com/dashboard");
+        Assertions.assertTrue(network.cancelledRequests.contains("bidi-downgrade"));
+        Assertions.assertFalse(network.submittedAuth.containsKey("bidi-downgrade"));
+
+        network.fireAuthRequired("bidi-wrong-port", "https://example.com:8443/dashboard");
+        Assertions.assertTrue(network.cancelledRequests.contains("bidi-wrong-port"));
+        Assertions.assertFalse(network.submittedAuth.containsKey("bidi-wrong-port"));
+
+        // CDP origin scoping (HTTP localhost:8542 must not match localhost:9000 or https://localhost:8542)
+        final AtomicReference<Predicate<URI>> predRef = new AtomicReference<>();
+        final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
+        final WebDriver cdpDriver = createBiDiAndAuthDriverProxy(new AtomicInteger(), predRef, suppRef);
+        BasicAuthHelper.registerForDriver(
+                cdpDriver,
+                BasicAuthHelper.AuthOrigin.of("http", "localhost", 8542),
+                "bob",
+                "pass2",
+                d -> d,
+                d -> null);
+
+        final Predicate<URI> predicate = predRef.get();
+        Assertions.assertTrue(predicate.test(URI.create("http://LOCALHOST:8542")));
+        Assertions.assertNotNull(suppRef.get().get());
+        Assertions.assertFalse(predicate.test(URI.create("http://localhost:9000")));
+        Assertions.assertFalse(predicate.test(URI.create("https://localhost:8542")));
+    }
+
+    @Test
+    public void testCdpOriginOnlyLoopGuardAllowsBurstAndResetsAfterQuietWindow()
+    {
+        final AtomicReference<Predicate<URI>> predRef = new AtomicReference<>();
+        final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
+        final WebDriver driver = createBiDiAndAuthDriverProxy(new AtomicInteger(), predRef, suppRef);
+        final AtomicLong clock = new AtomicLong(10_000L);
+
+        BasicAuthHelper.registerForDriver(
+                driver,
+                BasicAuthHelper.AuthOrigin.of("https", "staging.example.com", -1),
+                "alice",
+                "pass1",
+                d -> d,
+                d -> null,
+                clock::get);
+
+        final Predicate<URI> predicate = predRef.get();
+        final Supplier<Credentials> supplier = suppRef.get();
+        final URI originOnlyUri = URI.create("https://staging.example.com");
+
+        // Multi-subresource burst up to MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW is permitted
+        for (int i = 0; i < BasicAuthHelper.MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW; i++)
+        {
+            clock.addAndGet(50L);
+            Assertions.assertTrue(predicate.test(originOnlyUri), "Challenge " + i + " within burst cap must pass");
+            Assertions.assertNotNull(supplier.get());
+        }
+
+        // Next rapid challenge inside window trips 401 loop breaker
+        clock.addAndGet(10L);
+        Assertions.assertFalse(predicate.test(originOnlyUri), "Rapid challenge exceeding window cap must stop");
+
+        // Advancing past CDP_LOOP_WINDOW_MS resets the sliding window
+        clock.addAndGet(BasicAuthHelper.CDP_LOOP_WINDOW_MS + 100L);
+        Assertions.assertTrue(predicate.test(originOnlyUri), "Challenge after quiet window must succeed again");
+        Assertions.assertNotNull(supplier.get());
+    }
+
+    @Test
+    public void testClearForDriverClearsBiDiAndCdpCredentialsWithoutStackingCdpHandlers()
+    {
+        // BiDi cleanup removes intercept, closes adapter, and allows fresh re-registration on next call
+        final WebDriver bidiDriver = createBiDiAndAuthDriverProxy(new AtomicInteger(), null, null);
+        final FakeBidiNetworkAdapter network1 = new FakeBidiNetworkAdapter();
+        final FakeBidiNetworkAdapter network2 = new FakeBidiNetworkAdapter();
+        BasicAuthHelper.registerForDriver(
+                bidiDriver,
+                BasicAuthHelper.AuthOrigin.of("https", "example.com", -1),
+                "alice",
+                "pass1",
+                d -> d,
+                d -> network1);
+
+        BasicAuthHelper.clearForDriver(bidiDriver);
+        Assertions.assertEquals(List.of("fake-intercept-1"), network1.removedIntercepts);
+        Assertions.assertTrue(network1.closed);
+
+        // Old BiDi listener sees cleared credentials if an event arrives late
+        network1.fireAuthRequired("late-req", "https://example.com/page");
+        Assertions.assertTrue(network1.cancelledRequests.contains("late-req"));
+
+        // Re-registering on the cleared BiDi driver creates a clean new intercept
+        BasicAuthHelper.registerForDriver(
+                bidiDriver,
+                BasicAuthHelper.AuthOrigin.of("https", "example.com", -1),
+                "bob",
+                "pass2",
+                d -> d,
+                d -> network2);
+        Assertions.assertEquals(1, network2.interceptCalls);
+
+        // CDP cleanup clears credentials without re-registering duplicate HasAuthentication handlers
+        final AtomicInteger cdpRegisterCalls = new AtomicInteger();
+        final AtomicReference<Predicate<URI>> predRef = new AtomicReference<>();
+        final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
+        final WebDriver cdpDriver = createBiDiAndAuthDriverProxy(cdpRegisterCalls, predRef, suppRef);
+
+        BasicAuthHelper.registerForDriver(
+                cdpDriver,
+                BasicAuthHelper.AuthOrigin.of("https", "example.com", -1),
+                "alice",
+                "pass1",
+                d -> d,
+                d -> null);
+        Assertions.assertEquals(1, cdpRegisterCalls.get());
+        Assertions.assertTrue(predRef.get().test(URI.create("https://example.com")));
+        Assertions.assertNotNull(suppRef.get().get());
+
+        BasicAuthHelper.clearForDriver(cdpDriver);
+        Assertions.assertFalse(predRef.get().test(URI.create("https://example.com")),
+                "Cleared CDP driver must not supply old credentials to next test");
+        Assertions.assertNull(suppRef.get().get());
+
+        BasicAuthHelper.registerForDriver(
+                cdpDriver,
+                BasicAuthHelper.AuthOrigin.of("https", "example.com", -1),
+                "charlie",
+                "pass3",
+                d -> d,
+                d -> null);
+        Assertions.assertEquals(1, cdpRegisterCalls.get(), "Reused CDP driver must not stack HasAuthentication listeners");
+        Assertions.assertTrue(predRef.get().test(URI.create("https://example.com")));
+        final UsernameAndPassword newCreds = (UsernameAndPassword) suppRef.get().get();
+        Assertions.assertEquals("charlie", newCreds.username());
+        Assertions.assertEquals("pass3", newCreds.password());
     }
 
     @Test
@@ -236,7 +466,7 @@ public class BasicAuthHelperTest
         final IllegalStateException ex = Assertions.assertThrows(IllegalStateException.class,
                 () -> BasicAuthHelper.registerForDriver(
                         unsupported,
-                        "example.com",
+                        BasicAuthHelper.AuthOrigin.of("https", "example.com", -1),
                         "alice",
                         secret,
                         d -> d,
@@ -357,21 +587,42 @@ public class BasicAuthHelperTest
 
         private boolean throwOnContinue;
 
+        private boolean throwOnAddIntercept;
+
+        private boolean closed;
+
         private final List<String> callOrder = new ArrayList<>();
 
         private BiConsumer<String, String> listener;
 
         private final Map<String, UsernameAndPassword> submittedAuth = new LinkedHashMap<>();
 
-        private final List<String> noCredentialRequests = new ArrayList<>();
-
         private final List<String> cancelledRequests = new ArrayList<>();
 
+        private final List<String> removedIntercepts = new ArrayList<>();
+
         @Override
-        public void addAuthIntercept()
+        public String addAuthIntercept()
         {
             this.interceptCalls++;
             this.callOrder.add("addAuthIntercept");
+            if (this.throwOnAddIntercept)
+            {
+                throw new IllegalStateException("BiDi intercept unsupported");
+            }
+            return "fake-intercept-" + this.interceptCalls;
+        }
+
+        @Override
+        public void removeIntercept(final String interceptId)
+        {
+            this.removedIntercepts.add(interceptId);
+        }
+
+        @Override
+        public void close()
+        {
+            this.closed = true;
         }
 
         @Override
@@ -395,7 +646,7 @@ public class BasicAuthHelperTest
         @Override
         public void continueWithAuthNoCredentials(final String requestId)
         {
-            this.noCredentialRequests.add(requestId);
+            // No-op in fake adapter
         }
 
         @Override

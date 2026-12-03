@@ -89,6 +89,10 @@ public final class ActionFixturesApp
         app.head("/action-test-pages.html", controller::handleActionIndex);
 
         app.get("/basic-auth/protected", controller::handleBasicAuthProtected);
+        app.get("/basic-auth/protected-with-assets", controller::handleBasicAuthProtectedWithAssets);
+        app.get("/basic-auth/assets/style.css", controller::handleBasicAuthProtectedAsset);
+        app.get("/basic-auth/assets/app.js", controller::handleBasicAuthProtectedAsset);
+        app.get("/basic-auth/assets/data.json", controller::handleBasicAuthProtectedAsset);
         app.get("/basic-auth/public", controller::handleBasicAuthPublic);
         app.get("/basic-auth/forgot-password", controller::handleBasicAuthPublic);
     }

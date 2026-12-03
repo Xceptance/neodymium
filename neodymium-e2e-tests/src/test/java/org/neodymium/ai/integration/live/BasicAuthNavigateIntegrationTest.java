@@ -33,6 +33,7 @@ import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.WebDriverRunner;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.junit.AiMode;
 import org.neodymium.ai.junit.AiPlaybook;
@@ -192,6 +193,7 @@ public class BasicAuthNavigateIntegrationTest extends BaseAiTest
     @Browser("Chrome_headless")
     @AiPlaybook("/playbooks/integration/programmatic/BasicAuthNavigateIntegrationTest_selenideProxy.yaml")
     @AiMode(ExecutionMode.FORCE_RECORDING)
+    @ResourceLock("selenide-global-config")
     public void testNavigateWithBasicAuthViaSelenideProxy(final AiSession session) throws Exception
     {
         final boolean prevProxyEnabled = Configuration.proxyEnabled;

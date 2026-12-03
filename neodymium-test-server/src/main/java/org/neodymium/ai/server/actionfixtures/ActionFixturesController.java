@@ -172,6 +172,86 @@ public final class ActionFixturesController
     public void handleBasicAuthProtected(final Context ctx)
     {
         ctx.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        final String user = validateBasicAuthHeader(ctx);
+        if (user != null)
+        {
+            ctx.status(HttpStatus.OK)
+                    .contentType(ContentType.HTML)
+                    .result("<!DOCTYPE html><html><head><title>Basic Auth Protected</title></head>"
+                            + "<body><h1>Basic Auth Success</h1>"
+                            + "<p id=\"auth-user\">Authenticated as: " + user + "</p>"
+                            + "</body></html>");
+            return;
+        }
+        sendBasicAuthUnauthorized(ctx);
+    }
+
+    /**
+     * Handles a multi-subresource HTTP Basic Auth protected HTML fixture ({@code /basic-auth/protected-with-assets})
+     * that loads protected CSS, JS, and JSON assets on the same origin.
+     *
+     * @param ctx the Javalin context
+     */
+    public void handleBasicAuthProtectedWithAssets(final Context ctx)
+    {
+        ctx.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        final String user = validateBasicAuthHeader(ctx);
+        if (user != null)
+        {
+            ctx.status(HttpStatus.OK)
+                    .contentType(ContentType.HTML)
+                    .result("<!DOCTYPE html><html><head><title>Basic Auth Protected Assets</title>"
+                            + "<link rel=\"icon\" href=\"data:,\">"
+                            + "<link rel=\"stylesheet\" href=\"/basic-auth/assets/style.css\">"
+                            + "</head><body>"
+                            + "<h1>Basic Auth Success</h1>"
+                            + "<p id=\"auth-user\">Authenticated as: " + user + "</p>"
+                            + "<p id=\"asset-status\">LOADING</p>"
+                            + "<script src=\"/basic-auth/assets/app.js\"></script>"
+                            + "</body></html>");
+            return;
+        }
+        sendBasicAuthUnauthorized(ctx);
+    }
+
+    /**
+     * Serves protected CSS, JS, and JSON subresources under {@code /basic-auth/assets/*}.
+     *
+     * @param ctx the Javalin context
+     */
+    public void handleBasicAuthProtectedAsset(final Context ctx)
+    {
+        ctx.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        if (validateBasicAuthHeader(ctx) == null)
+        {
+            sendBasicAuthUnauthorized(ctx);
+            return;
+        }
+        final String path = ctx.path();
+        if (path.endsWith(".css"))
+        {
+            ctx.status(HttpStatus.OK)
+                    .contentType("text/css; charset=utf-8")
+                    .result("#asset-status { color: rgb(0, 128, 0); }\n");
+            return;
+        }
+        if (path.endsWith(".js"))
+        {
+            ctx.status(HttpStatus.OK)
+                    .contentType("application/javascript; charset=utf-8")
+                    .result("(function() { fetch('/basic-auth/assets/data.json', { credentials: 'same-origin' })"
+                            + ".then(function(r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })"
+                            + ".then(function(d) { document.getElementById('asset-status').textContent = d.status; })"
+                            + ".catch(function(e) { document.getElementById('asset-status').textContent = 'ASSET_ERROR:' + e.message; }); })();\n");
+            return;
+        }
+        ctx.status(HttpStatus.OK)
+                .contentType(ContentType.JSON)
+                .result("{\"status\":\"ASSETS_LOADED\"}");
+    }
+
+    private String validateBasicAuthHeader(final Context ctx)
+    {
         final String authHeader = ctx.header("Authorization");
         if (authHeader != null && authHeader.startsWith("Basic "))
         {
@@ -187,13 +267,7 @@ public final class ActionFixturesController
                     final String pass = decoded.substring(colon + 1);
                     if (BASIC_AUTH_EXPECTED_USER.equals(user) && BASIC_AUTH_EXPECTED_PASSWORD.equals(pass))
                     {
-                        ctx.status(HttpStatus.OK)
-                                .contentType(ContentType.HTML)
-                                .result("<!DOCTYPE html><html><head><title>Basic Auth Protected</title></head>"
-                                        + "<body><h1>Basic Auth Success</h1>"
-                                        + "<p id=\"auth-user\">Authenticated as: " + user + "</p>"
-                                        + "</body></html>");
-                        return;
+                        return user;
                     }
                 }
             }
@@ -202,7 +276,11 @@ public final class ActionFixturesController
                 // Malformed Base64 header -> fall through to 401
             }
         }
+        return null;
+    }
 
+    private void sendBasicAuthUnauthorized(final Context ctx)
+    {
         ctx.status(HttpStatus.UNAUTHORIZED)
                 .header("WWW-Authenticate", "Basic realm=\"NeodymiumTest\"")
                 .contentType(ContentType.HTML)

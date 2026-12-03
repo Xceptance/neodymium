@@ -25,6 +25,7 @@ package org.neodymium.common.browser;
 
 import com.browserup.bup.BrowserUpProxy;
 import com.google.common.collect.ImmutableMap;
+import org.neodymium.ai.tool.browser.BasicAuthHelper;
 import org.neodymium.common.ScreenshotWriter;
 import org.neodymium.common.browser.configuration.BrowserConfiguration;
 import org.neodymium.common.browser.configuration.MultibrowserConfiguration;
@@ -222,6 +223,7 @@ public class BrowserRunner
         else if (canReuse(preventReuse, webDriverStateContainer))
         {
             LOGGER.debug("Put browser into cache");
+            BasicAuthHelper.clearForDriver(webDriverStateContainer.getWebDriver());
             webDriverStateContainer.incrementUsedCount();
             WebDriverCache.instance.putWebDriverStateContainer(browserMethodData.getBrowserTag(), webDriverStateContainer);
         }
@@ -230,6 +232,7 @@ public class BrowserRunner
         {
             LOGGER.debug("Teardown browser");
             WebDriver webDriver = webDriverStateContainer.getWebDriver();
+            BasicAuthHelper.clearForDriver(webDriver);
             if (webDriver != null)
             {
                 webDriver.quit();

@@ -441,6 +441,23 @@ public class NavigationProvenanceInterceptorTest
         Assertions.assertFalse(this.interceptor.intercept(
                 navAuthCall("https://example.com/error", "admin", "SUPER_SECRET_42"),
                 newStepContext("Open https://example.com/error and verify 401 status")).isAllowed());
+
+        // URL path segments or common words must NOT bypass Basic Auth provenance
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/admin", "admin", "secret"),
+                newStepContext("Open https://example.com/admin")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/test", "test", "123"),
+                newStepContext("Open https://example.com/test")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com", "user", "password"),
+                newStepContext("Open https://example.com and check the user profile")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/credentials", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/credentials")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com and verify credentials are not required")).isAllowed());
     }
 
     @Test
@@ -450,18 +467,29 @@ public class NavigationProvenanceInterceptorTest
         this.executionContext.getSessionData().putDynamic("basicUser", "alice", false);
         this.executionContext.getSessionData().putDynamic("basicPass", "hunter2", true);
 
-        // Allowed when step references credential placeholders
+        // Allowed when step references credential placeholders (including non-English instructions)
         Assertions.assertTrue(this.interceptor.intercept(
                 navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
                 newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Öffne https://staging.example.com mit ${basicUser} und ${basicPass}")).isAllowed());
 
-        // Allowed when step explicitly mentions HTTP Basic Auth or credentials
+        // Allowed when tool args use unbracketed $var placeholders and step references ${var} or $var
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "$basicUser", "$basicPass"),
+                newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "$basicUser", "$basicPass"),
+                newStepContext("Open https://staging.example.com with $basicUser and $basicPass")).isAllowed());
+
+        // Allowed when step explicitly mentions protocol-specific HTTP Basic Auth cue
         Assertions.assertTrue(this.interceptor.intercept(
                 navAuthCall("https://staging.example.com", "alice", "hunter2"),
                 newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
         Assertions.assertTrue(this.interceptor.intercept(
                 navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
-                newStepContext("Open https://staging.example.com with credentials")).isAllowed());
+                newStepContext("Open https://staging.example.com with WWW-Authenticate")).isAllowed());
 
         // Host provenance is still enforced on active page even when credentials are present
         this.activeBrowserUrl.set("https://shop.example.com/");
