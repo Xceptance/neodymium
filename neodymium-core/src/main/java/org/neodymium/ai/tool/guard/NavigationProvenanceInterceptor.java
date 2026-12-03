@@ -95,7 +95,12 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             Pattern.CASE_INSENSITIVE);
 
     private static final Pattern NEGATED_BASIC_AUTH_CUE_PATTERN = Pattern.compile(
-            "\\b(?:without|no|not|skip|disable|omit|avoid)\\s+(?:using\\s+|any\\s+|sending\\s+)?(?:http\\s+)?(?:basic\\s*auth(?:entication)?|http\\s*auth(?:entication)?|www-authenticate)\\b",
+            "(?:\\b(?:without|no|not|never|don't|do\\s+not|skip|disable|omit|avoid|ohne|kein(?:e|en|em|er)?|nicht|sans|sin|senza|zonder)\\s+"
+                    + "(?:(?:using|use|sending|send|providing|provide|passing|pass|applying|apply|attaching|attach|including|include|any)\\s+)?"
+                    + "(?:http\\s+)?(?:basic\\s*auth(?:entication)?|http\\s*auth(?:entication)?|www-authenticate)\\b)"
+                    + "|(?:\\b(?:basic\\s*auth(?:entication)?|http\\s*auth(?:entication)?|www-authenticate)\\s+"
+                    + "(?:(?:is|are|must\\s+be|should\\s+be)\\s+)?"
+                    + "(?:not\\s+(?:used|required|needed|enabled|sent)|disabled|omitted|skipped|off)\\b)",
             Pattern.CASE_INSENSITIVE);
 
     private static final Pattern URL_TOKEN_PATTERN = Pattern.compile(
@@ -199,11 +204,12 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
         final String currentUrl = safeGetCurrentUrl();
         final boolean browserIsBlank = isBlankBrowserUrl(currentUrl);
-        final String instructionLower = buildEffectiveInstructionLower(execContext);
+        final String rawInstructionLower = buildRawEffectiveInstructionLower(execContext);
+        final String instructionLower = decodePercentEncoded(rawInstructionLower);
 
         // Credential provenance guard: never allow Basic Auth parameters when the step has no credentials
         final InterceptionVerdict credentialVerdict =
-                validateBasicAuthProvenance(call, context, sessionData, instructionLower);
+                validateBasicAuthProvenance(call, context, sessionData, rawInstructionLower);
         if (credentialVerdict != null)
         {
             return credentialVerdict;
@@ -280,7 +286,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             final ToolCall call,
             final ToolContext context,
             final SessionData sessionData,
-            final String instructionLower)
+            final String rawInstructionLower)
     {
         final JsonNode args = call.arguments();
         if (args == null || !args.isObject())
@@ -293,12 +299,13 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         {
             return null;
         }
-        if (instructionLower == null || instructionLower.isBlank())
+        if (rawInstructionLower == null || rawInstructionLower.isBlank())
         {
             return null;
         }
 
-        final String nonUrlInstructionLower = stripUrls(instructionLower);
+        // Strip URLs before percent-decoding so %20 inside authority userInfo (https://u:p%20w@host) is preserved
+        final String nonUrlInstructionLower = decodePercentEncoded(stripUrls(rawInstructionLower));
         if (BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find()
                 && !NEGATED_BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find())
         {
@@ -371,7 +378,10 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         if (normalizedCred.contains("${"))
         {
             final Set<String> varNames = sessionData.extractVariableNames(normalizedCred);
-            if (!varNames.isEmpty() && varNames.stream().allMatch(name -> sessionData.getEntry(name) != null))
+            final boolean purePlaceholders = normalizedCred.replaceAll("\\$\\{[^}]+}", "").isEmpty();
+            if (purePlaceholders
+                    && !varNames.isEmpty()
+                    && varNames.stream().allMatch(name -> sessionData.getEntry(name) != null))
             {
                 return true;
             }
@@ -445,11 +455,20 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         if (sessionData != null && normalizedCred.contains("${"))
         {
             final String resolved = sessionData.resolveAvailableVariables(normalizedCred).trim();
-            if (!resolved.isEmpty()
-                    && !resolved.equals(normalizedCred)
-                    && containsBoundedToken(nonUrlInstructionLower, resolved.toLowerCase(Locale.ROOT)))
+            if (!resolved.isEmpty() && !resolved.equals(normalizedCred))
             {
-                return true;
+                if (containsBoundedToken(nonUrlInstructionLower, resolved.toLowerCase(Locale.ROOT)))
+                {
+                    return true;
+                }
+                if (resolved.contains("%"))
+                {
+                    final String decodedResolvedLower = decodePercentEncoded(resolved).toLowerCase(Locale.ROOT);
+                    if (containsBoundedToken(nonUrlInstructionLower, decodedResolvedLower))
+                    {
+                        return true;
+                    }
+                }
             }
         }
         return false;
@@ -1302,7 +1321,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         return ExecutionContext.getActiveContext();
     }
 
-    private static String buildEffectiveInstructionLower(final ExecutionContext execContext)
+    private static String buildRawEffectiveInstructionLower(final ExecutionContext execContext)
     {
         if (execContext == null)
         {
@@ -1334,7 +1353,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             }
         }
 
-        return decodePercentEncoded(sb.toString()).toLowerCase(Locale.ROOT);
+        return sb.toString().toLowerCase(Locale.ROOT);
     }
 
     private static void appendResolved(final StringBuilder sb, final String text, final SessionData sessionData)

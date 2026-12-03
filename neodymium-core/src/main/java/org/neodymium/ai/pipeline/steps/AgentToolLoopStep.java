@@ -1986,9 +1986,7 @@ public final class AgentToolLoopStep implements PipelineStep
 
             if (consecutiveIdenticalCalls == 2 && lastEffectiveCall != null)
             {
-                final String warn = "WARNING: Exact same tool call was executed twice in a row. Do NOT repeat tool '"
-                        + lastEffectiveCall.toolName() + "' with arguments " + lastEffectiveCall.arguments()
-                        + " again, or the step will terminate with a thrashing failure. Change your strategy or selector.";
+                final String warn = buildThrashingWarningMessage(lastEffectiveCall);
                 conversation.add(ChatMessage.user(warn));
                 LOGGER.warn(warn);
             }
@@ -4644,6 +4642,21 @@ public final class AgentToolLoopStep implements PipelineStep
         }
 
         LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(redactSensitiveArgsForLog(args)), "   "));
+    }
+
+    /**
+     * Builds a secret-safe thrashing warning message for two consecutive identical tool calls by masking
+     * sensitive arguments and embedded URL {@code userInfo}.
+     *
+     * @param call the repeated tool call
+     * @return formatted warning message safe for console logs and conversation history
+     */
+    static String buildThrashingWarningMessage(final ToolCall call)
+    {
+        final JsonNode redactedArgs = redactSensitiveArgsForLog(call.arguments());
+        return "WARNING: Exact same tool call was executed twice in a row. Do NOT repeat tool '"
+                + call.toolName() + "' with arguments " + redactedArgs
+                + " again, or the step will terminate with a thrashing failure. Change your strategy or selector.";
     }
 
     /**

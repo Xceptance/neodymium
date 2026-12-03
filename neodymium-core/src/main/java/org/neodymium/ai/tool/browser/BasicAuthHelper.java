@@ -73,9 +73,11 @@ import org.slf4j.LoggerFactory;
  *       is active.</li>
  * </ol>
  *
- * <p>Credentials are strictly scoped to the target origin ({@code scheme}, {@code host}, effective {@code port}),
- * rotated in place per {@link WebDriver} without stacking duplicate listeners, and protected against
- * infinite 401 retry loops on invalid credentials.
+ * <p>WebDriver BiDi (Layer 2) and CDP {@link HasAuthentication} (Layer 3) strictly scope credentials to the
+ * target origin ({@code scheme}, {@code host}, effective {@code port}), while Selenide Proxy (Layer 1)
+ * delegates to Selenide's host-scoped {@link BasicAuthCredentials}. Credentials are rotated in place per
+ * {@link WebDriver} without stacking duplicate listeners and protected against infinite 401 retry loops on
+ * invalid credentials.
  *
  * @author AI-generated: Gemini 4 Neon
  * @author Xceptance GmbH 2026
@@ -94,7 +96,8 @@ public final class BasicAuthHelper
 
     static final int MAX_CDP_TOTAL_CHALLENGES_PER_ORIGIN = 12;
 
-    private static final String SELENIDE_AUTH_FILTER_NAME = "selenide.proxy.filter.authentication";
+    private static final String SELENIDE_AUTH_FILTER_NAME =
+            SelenideProxyServer.SELENIDE_PROXY_FILTER_PREFIX + "authentication";
 
     private static final Pattern URI_SCHEME_PREFIX_PATTERN = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:.*");
 
@@ -210,20 +213,13 @@ public final class BasicAuthHelper
         // Layer 1: Reuse Selenide Proxy ONLY if the user/test has already enabled it and attached a started proxy
         if (shouldUseSelenideProxy())
         {
-            Selenide.open(
-                    target.cleanUrl(),
-                    AuthenticationType.BASIC,
-                    new BasicAuthCredentials(target.host(), username, password));
-            try
-            {
-                if (WebDriverRunner.hasWebDriverStarted())
-                {
-                    markAuthenticatedDriver(WebDriverRunner.getWebDriver());
-                }
-            }
-            catch (final RuntimeException ignored)
-            {
-            }
+            openWithSelenideProxy(
+                    () -> Selenide.open(
+                            target.cleanUrl(),
+                            AuthenticationType.BASIC,
+                            new BasicAuthCredentials(target.host(), username, password)),
+                    WebDriverRunner::hasWebDriverStarted,
+                    WebDriverRunner::getWebDriver);
             return new BasicAuthResult(target.cleanUrl(), target.host(), AuthTransport.SELENIDE_PROXY);
         }
 
@@ -279,6 +275,38 @@ public final class BasicAuthHelper
             return trimmedBase + "/" + trimmedUrl;
         }
         return trimmedBase + trimmedUrl;
+    }
+
+    /**
+     * Executes Layer 1 Selenide Proxy navigation and always marks any started driver as authenticated
+     * so reuse stays disabled even if {@code Selenide.open} fails after attaching proxy credentials.
+     *
+     * @param opener                action opening the URL with Selenide Proxy credentials
+     * @param driverStartedSupplier supplier indicating whether a WebDriver session is active
+     * @param activeDriverSupplier  supplier returning the active WebDriver
+     */
+    static void openWithSelenideProxy(
+            final Runnable opener,
+            final BooleanSupplier driverStartedSupplier,
+            final Supplier<WebDriver> activeDriverSupplier)
+    {
+        try
+        {
+            opener.run();
+        }
+        finally
+        {
+            try
+            {
+                if (driverStartedSupplier.getAsBoolean())
+                {
+                    markAuthenticatedDriver(activeDriverSupplier.get());
+                }
+            }
+            catch (final RuntimeException ignored)
+            {
+            }
+        }
     }
 
     /**
@@ -531,12 +559,21 @@ public final class BasicAuthHelper
                             targetOrigin.scheme(), targetOrigin.host(), targetOrigin.port());
                     return AuthTransport.BIDI;
                 }
+                final UsernameAndPassword previousCreds = state.getCredentials(targetOrigin);
                 state.setCredentials(targetOrigin, creds);
                 if (!state.cdpRegistered)
                 {
-                    hasAuth.register(
-                            state::shouldAnswerCdpChallenge,
-                            state::currentCdpCredentials);
+                    try
+                    {
+                        hasAuth.register(
+                                state::shouldAnswerCdpChallenge,
+                                state::currentCdpCredentials);
+                    }
+                    catch (final RuntimeException e)
+                    {
+                        state.restoreCredentials(targetOrigin, previousCreds);
+                        throw e;
+                    }
                     state.cdpRegistered = true;
                     state.cdpWindowHandle = safeGetWindowHandle(unwrapped);
                 }
@@ -653,18 +690,35 @@ public final class BasicAuthHelper
 
     private static void clearSelenideProxyAuthIfMatchingDriver(final WebDriver unwrappedTarget)
     {
+        clearSelenideProxyAuthIfMatchingDriver(
+                unwrappedTarget,
+                WebDriverRunner::hasWebDriverStarted,
+                WebDriverRunner::getWebDriver,
+                WebDriverRunner::getSelenideProxy);
+    }
+
+    static void clearSelenideProxyAuthIfMatchingDriver(
+            final WebDriver unwrappedTarget,
+            final BooleanSupplier driverStartedSupplier,
+            final Supplier<WebDriver> activeDriverSupplier,
+            final Supplier<SelenideProxyServer> proxySupplier)
+    {
+        if (unwrappedTarget == null)
+        {
+            return;
+        }
         try
         {
-            if (!WebDriverRunner.hasWebDriverStarted())
+            if (!driverStartedSupplier.getAsBoolean())
             {
                 return;
             }
-            final WebDriver activeDriver = WebDriverRunner.getWebDriver();
+            final WebDriver activeDriver = activeDriverSupplier.get();
             if (activeDriver == null || unwrapDriver(activeDriver) != unwrappedTarget)
             {
                 return;
             }
-            final SelenideProxyServer proxy = WebDriverRunner.getSelenideProxy();
+            final SelenideProxyServer proxy = proxySupplier.get();
             if (proxy == null || !proxy.isStarted())
             {
                 return;

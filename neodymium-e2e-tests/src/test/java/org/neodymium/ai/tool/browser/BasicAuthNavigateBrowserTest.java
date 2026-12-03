@@ -27,6 +27,7 @@ import static com.codeborne.selenide.Condition.exactText;
 import static com.codeborne.selenide.Selenide.$;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.Selenide;
@@ -176,11 +177,16 @@ public class BasicAuthNavigateBrowserTest extends BaseAiTest
             assertEquals("SUCCESS", json.path("status").asText());
             assertEquals("SELENIDE_PROXY", json.path("basicAuthTransport").asText());
             assertNotNull(WebDriverRunner.getSelenideProxy());
+            assertTrue(BasicAuthHelper.hasAuthenticatedDriver(WebDriverRunner.getWebDriver()));
             $("h1").shouldHave(exactText("Basic Auth Success"));
             $("#auth-user").shouldHave(exactText("Authenticated as: " + ActionFixturesController.BASIC_AUTH_EXPECTED_USER));
         }
         finally
         {
+            if (WebDriverRunner.hasWebDriverStarted())
+            {
+                BasicAuthHelper.clearForDriver(WebDriverRunner.getWebDriver());
+            }
             Selenide.closeWebDriver();
             Configuration.proxyEnabled = prevProxyEnabled;
             Configuration.browser = prevBrowser;

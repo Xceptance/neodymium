@@ -31,6 +31,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.tool.ToolCall;
 
 /**
  * Unit tests verifying sensitive tool-call argument masking in {@link AgentToolLoopStep}.
@@ -95,5 +96,33 @@ public class AgentToolLoopStepLogRedactionTest
         // Original tree must remain unmutated
         Assertions.assertEquals("nestedSecretVal", root.path("auth").path("password").asText());
         Assertions.assertEquals(987654, root.path("auth").path("pass").asInt());
+    }
+
+    @Test
+    public void testThrashingWarningRedactsSensitiveArgsAndEmbeddedUrlCredentials()
+    {
+        final ObjectNode literalArgs = MAPPER.createObjectNode();
+        literalArgs.put("url", "https://alice:topSecret@example.com/secure");
+        literalArgs.put("username", "alice");
+        literalArgs.put("password", "myLiteralSecret42");
+
+        final String warning = AgentToolLoopStep.buildThrashingWarningMessage(
+                new ToolCall("c1", "navigate", literalArgs));
+        Assertions.assertFalse(warning.contains("topSecret"), "Embedded URL password must be redacted in warning");
+        Assertions.assertFalse(warning.contains("myLiteralSecret42"), "Literal password arg must be redacted in warning");
+        Assertions.assertTrue(warning.contains("https://***@example.com/secure"));
+        Assertions.assertTrue(warning.contains("\"password\":\"***\""));
+        // Original ToolCall arguments must remain unmutated
+        Assertions.assertEquals("myLiteralSecret42", literalArgs.path("password").asText());
+
+        final ObjectNode placeholderArgs = MAPPER.createObjectNode();
+        placeholderArgs.put("url", "https://example.com/secure");
+        placeholderArgs.put("username", "${basicUser}");
+        placeholderArgs.put("password", "${basicPass}");
+
+        final String placeholderWarning = AgentToolLoopStep.buildThrashingWarningMessage(
+                new ToolCall("c2", "navigate", placeholderArgs));
+        Assertions.assertTrue(placeholderWarning.contains("\"${basicPass}\""),
+                "Variable placeholder password should remain visible in thrashing warning");
     }
 }

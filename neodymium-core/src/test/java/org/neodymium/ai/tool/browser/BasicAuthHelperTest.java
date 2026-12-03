@@ -23,7 +23,9 @@
  */
 package org.neodymium.ai.tool.browser;
 
+import com.browserup.bup.filters.RequestFilter;
 import com.codeborne.selenide.SelenideConfig;
+import com.codeborne.selenide.proxy.AuthenticationFilter;
 import com.codeborne.selenide.proxy.SelenideProxyServer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -632,6 +634,146 @@ public class BasicAuthHelperTest
                 new SimpleToolContext(registry));
         Assertions.assertEquals(ToolResult.Status.ERROR, passOnlyResult.status());
         Assertions.assertFalse(passOnlyResult.content().contains("MY_SECRET_PW"));
+    }
+
+    @Test
+    public void testSelenideProxyMarksDriverAuthenticatedEvenWhenOpenThrows()
+    {
+        final WebDriver proxyDriver = createPlainDriverProxy();
+        Assertions.assertFalse(BasicAuthHelper.hasAuthenticatedDriver(proxyDriver));
+
+        final IllegalStateException thrown = Assertions.assertThrows(IllegalStateException.class,
+                () -> BasicAuthHelper.openWithSelenideProxy(
+                        () ->
+                        {
+                            throw new IllegalStateException("navigation timeout");
+                        },
+                        () -> true,
+                        () -> proxyDriver));
+
+        Assertions.assertEquals("navigation timeout", thrown.getMessage());
+        Assertions.assertTrue(BasicAuthHelper.hasAuthenticatedDriver(proxyDriver),
+                "Started driver must be marked authenticated in finally block even if Selenide.open throws");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testCdpRegistrationFailureRollsBackCredentialsAndDoesNotMarkAuthenticated()
+    {
+        final AtomicInteger attempts = new AtomicInteger();
+        final AtomicReference<Predicate<URI>> predRef = new AtomicReference<>();
+        final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
+        final WebDriver driver = (WebDriver) Proxy.newProxyInstance(
+                BasicAuthHelperTest.class.getClassLoader(),
+                new Class<?>[] { WebDriver.class, HasAuthentication.class },
+                (proxy, method, args) ->
+                {
+                    if ("register".equals(method.getName()) && args != null && args.length == 2)
+                    {
+                        if (attempts.incrementAndGet() == 1)
+                        {
+                            throw new IllegalStateException("CDP handshake failed");
+                        }
+                        predRef.set((Predicate<URI>) args[0]);
+                        suppRef.set((Supplier<Credentials>) args[1]);
+                        return null;
+                    }
+                    return handleObjectMethod(proxy, method.getName(), args);
+                });
+
+        final BasicAuthHelper.AuthOrigin origin = BasicAuthHelper.AuthOrigin.of("https", "cdp-rollback.example.com", -1);
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> BasicAuthHelper.registerForDriver(
+                        driver,
+                        origin,
+                        "alice",
+                        "wrongFirst",
+                        d -> d,
+                        d -> null));
+
+        Assertions.assertFalse(BasicAuthHelper.hasAuthenticatedDriver(driver),
+                "Failed CDP registration must not mark driver as authenticated");
+
+        final BasicAuthHelper.AuthTransport transport = BasicAuthHelper.registerForDriver(
+                driver,
+                origin,
+                "bob",
+                "pass2",
+                d -> d,
+                d -> null);
+        Assertions.assertEquals(BasicAuthHelper.AuthTransport.CDP, transport);
+        Assertions.assertTrue(BasicAuthHelper.hasAuthenticatedDriver(driver));
+        Assertions.assertTrue(predRef.get().test(URI.create("https://cdp-rollback.example.com")));
+        final UsernameAndPassword creds = (UsernameAndPassword) suppRef.get().get();
+        Assertions.assertEquals("bob", creds.username());
+        Assertions.assertEquals("pass2", creds.password());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testClearSelenideProxyAuthRemovesFilterOnlyForMatchingStartedProxy()
+    {
+        final WebDriver targetDriver = createPlainDriverProxy();
+        final WebDriver wrappedTargetDriver = createWrapperDriverProxy(targetDriver);
+        final WebDriver otherDriver = createPlainDriverProxy();
+        final AtomicInteger removeCalls = new AtomicInteger();
+        final AuthenticationFilter countingFilter = new AuthenticationFilter()
+        {
+            @Override
+            public void removeAuthentication()
+            {
+                removeCalls.incrementAndGet();
+                super.removeAuthentication();
+            }
+        };
+
+        final SelenideProxyServer unstartedProxy = new SelenideProxyServer(new SelenideConfig(), null)
+        {
+            @Override
+            public <T extends RequestFilter> T requestFilter(final String name)
+            {
+                return (T) countingFilter;
+            }
+        };
+        final SelenideProxyServer startedProxy = new SelenideProxyServer(new SelenideConfig(), null)
+        {
+            @Override
+            public boolean isStarted()
+            {
+                return true;
+            }
+
+            @Override
+            public <T extends RequestFilter> T requestFilter(final String name)
+            {
+                final String expectedFilterName = SelenideProxyServer.SELENIDE_PROXY_FILTER_PREFIX + "authentication";
+                return expectedFilterName.equals(name) ? (T) countingFilter : null;
+            }
+        };
+
+        // Different active driver -> do not touch proxy auth filter
+        BasicAuthHelper.clearSelenideProxyAuthIfMatchingDriver(
+                targetDriver,
+                () -> true,
+                () -> otherDriver,
+                () -> startedProxy);
+        Assertions.assertEquals(0, removeCalls.get());
+
+        // Unstarted proxy -> do not touch proxy auth filter
+        BasicAuthHelper.clearSelenideProxyAuthIfMatchingDriver(
+                targetDriver,
+                () -> true,
+                () -> wrappedTargetDriver,
+                () -> unstartedProxy);
+        Assertions.assertEquals(0, removeCalls.get());
+
+        // Matching unwrapped driver + started proxy -> clears filter once
+        BasicAuthHelper.clearSelenideProxyAuthIfMatchingDriver(
+                targetDriver,
+                () -> true,
+                () -> wrappedTargetDriver,
+                () -> startedProxy);
+        Assertions.assertEquals(1, removeCalls.get());
     }
 
     private static WebDriver createPlainDriverProxy()
