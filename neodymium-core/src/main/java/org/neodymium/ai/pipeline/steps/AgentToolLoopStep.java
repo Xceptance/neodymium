@@ -4602,6 +4602,9 @@ public final class AgentToolLoopStep implements PipelineStep
         return trimmed;
     }
 
+    private static final Set<String> SENSITIVE_LOG_ARG_KEYS = Set.of(
+            "password", "pass", "secret", "token", "apikey", "api_key", "authorization");
+
     private static void logToolCall(final ToolCall call)
     {
         final String toolName = call.toolName();
@@ -4616,7 +4619,7 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             final String key = args.fieldNames().next();
             final JsonNode val = args.get(key);
-            final String valStr = formatJsonValue(val);
+            final String valStr = formatToolCallArgForLog(key, val);
             LOGGER.info("🔧 Tool Call: {}({}={})", toolName, key, valStr);
             return;
         }
@@ -4626,13 +4629,69 @@ public final class AgentToolLoopStep implements PipelineStep
             LOGGER.info("🔧 Tool Call: {}", toolName);
             for (final Map.Entry<String, JsonNode> entry : args.properties())
             {
-                final String valStr = formatJsonValue(entry.getValue());
+                final String valStr = formatToolCallArgForLog(entry.getKey(), entry.getValue());
                 LOGGER.info("   • {}: {}", entry.getKey(), valStr);
             }
             return;
         }
 
-        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(args), "   "));
+        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(redactSensitiveArgsForLog(args)), "   "));
+    }
+
+    /**
+     * Formats a single tool-call argument value for console logging, masking sensitive keys
+     * unless the value is already a {@code ${...}} variable placeholder.
+     *
+     * @param key argument name
+     * @param val argument JSON value
+     * @return formatted, secret-safe string for logging
+     */
+    static String formatToolCallArgForLog(final String key, final JsonNode val)
+    {
+        if (isSensitiveLogArgKey(key) && val != null && val.isTextual())
+        {
+            final String text = val.asText();
+            if (!text.isBlank() && !isPureVariablePlaceholder(text))
+            {
+                return "\"***\"";
+            }
+        }
+        return formatJsonValue(val);
+    }
+
+    private static JsonNode redactSensitiveArgsForLog(final JsonNode args)
+    {
+        if (args == null || !args.isObject())
+        {
+            return args;
+        }
+        final ObjectNode copy = MAPPER.createObjectNode();
+        for (final Map.Entry<String, JsonNode> entry : args.properties())
+        {
+            final String key = entry.getKey();
+            final JsonNode value = entry.getValue();
+            if (isSensitiveLogArgKey(key) && value != null && value.isTextual()
+                    && !value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))
+            {
+                copy.put(key, "***");
+            }
+            else
+            {
+                copy.set(key, value);
+            }
+        }
+        return copy;
+    }
+
+    private static boolean isSensitiveLogArgKey(final String key)
+    {
+        return key != null && SENSITIVE_LOG_ARG_KEYS.contains(key.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean isPureVariablePlaceholder(final String text)
+    {
+        final String trimmed = text.trim();
+        return trimmed.startsWith("${") && trimmed.endsWith("}") && trimmed.indexOf('}') == trimmed.length() - 1;
     }
 
     private static String formatJsonValue(final JsonNode val)

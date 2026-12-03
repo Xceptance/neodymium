@@ -83,6 +83,14 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             "Provide a valid URL matching the target specified in the step instruction, or use on-page UI elements if no URL "
                     + "navigation was requested.";
 
+    private static final String UNCOMMANDED_AUTH_RECOMMENDATION =
+            "Call 'navigate' with only 'url' and omit 'username' and 'password' unless the step instruction explicitly "
+                    + "provides HTTP Basic Auth credentials.";
+
+    private static final Pattern BASIC_AUTH_CUE_PATTERN = Pattern.compile(
+            "\\b(basic\\s*auth|http\\s*auth|www-authenticate|credentials?)\\b",
+            Pattern.CASE_INSENSITIVE);
+
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
     private final AiConfiguration explicitConfig;
@@ -178,6 +186,14 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         final boolean browserIsBlank = isBlankBrowserUrl(currentUrl);
         final String instructionLower = buildEffectiveInstructionLower(execContext);
 
+        // Credential provenance guard: never allow Basic Auth parameters when the step has no credentials
+        final InterceptionVerdict credentialVerdict =
+                validateBasicAuthProvenance(call, context, sessionData, instructionLower);
+        if (credentialVerdict != null)
+        {
+            return credentialVerdict;
+        }
+
         // Handle explicit about:blank target: prevent mid-test self-blanking unless step asked for about:blank
         if (targetLower.startsWith("about:blank"))
         {
@@ -243,6 +259,68 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 "Navigation to '" + safeTarget
                         + "' was blocked because that exact URL, host, or path does not match the current step instruction.",
                 PROVENANCE_RECOMMENDATION);
+    }
+
+    private static InterceptionVerdict validateBasicAuthProvenance(
+            final ToolCall call,
+            final ToolContext context,
+            final SessionData sessionData,
+            final String instructionLower)
+    {
+        final JsonNode args = call.arguments();
+        if (args == null || !args.isObject())
+        {
+            return null;
+        }
+        final String rawUsername = args.hasNonNull("username") ? args.path("username").asText().trim() : "";
+        final String rawPassword = args.hasNonNull("password") ? args.path("password").asText().trim() : "";
+        if (rawUsername.isEmpty() && rawPassword.isEmpty())
+        {
+            return null;
+        }
+        if (instructionLower == null || instructionLower.isBlank())
+        {
+            return null;
+        }
+
+        if (credentialMentionedInInstruction(rawUsername, sessionData, instructionLower)
+                || credentialMentionedInInstruction(rawPassword, sessionData, instructionLower)
+                || BASIC_AUTH_CUE_PATTERN.matcher(instructionLower).find())
+        {
+            return null;
+        }
+
+        return blockOrEscalate(
+                call,
+                context,
+                sessionData,
+                "HTTP Basic Auth parameters ('username'/'password') were supplied even though the current step "
+                        + "instruction does not specify any credentials.",
+                UNCOMMANDED_AUTH_RECOMMENDATION);
+    }
+
+    private static boolean credentialMentionedInInstruction(
+            final String rawCredential,
+            final SessionData sessionData,
+            final String instructionLower)
+    {
+        if (rawCredential == null || rawCredential.isBlank())
+        {
+            return false;
+        }
+        if (instructionLower.contains(rawCredential.toLowerCase(Locale.ROOT)))
+        {
+            return true;
+        }
+        if (sessionData != null && rawCredential.contains("${"))
+        {
+            final String resolved = sessionData.resolveAvailableVariables(rawCredential).trim();
+            if (!resolved.isEmpty() && instructionLower.contains(resolved.toLowerCase(Locale.ROOT)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static InterceptionVerdict blockOrEscalate(

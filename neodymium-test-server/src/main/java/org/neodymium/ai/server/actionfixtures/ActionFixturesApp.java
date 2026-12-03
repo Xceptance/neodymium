@@ -87,6 +87,10 @@ public final class ActionFixturesApp
 
         app.get("/action-test-pages.html", controller::handleActionIndex);
         app.head("/action-test-pages.html", controller::handleActionIndex);
+
+        app.get("/basic-auth/protected", controller::handleBasicAuthProtected);
+        app.get("/basic-auth/public", controller::handleBasicAuthPublic);
+        app.get("/basic-auth/forgot-password", controller::handleBasicAuthPublic);
     }
 
     public ActionFixturesController getController()

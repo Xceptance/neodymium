@@ -415,6 +415,62 @@ public class NavigationProvenanceInterceptorTest
                 navCall("https://unlisted.example.org"), newStepContext("Click button")).isAllowed());
     }
 
+    @Test
+    public void testBasicAuthBlockedWhenStepHasNoCredentialsEvenOnBlankTab()
+    {
+        this.activeBrowserUrl.set(null);
+        final ToolContext ctx = newStepContext("Open https://example.com");
+
+        final InterceptionVerdict blocked = this.interceptor.intercept(
+                navAuthCall("https://example.com", "admin", "SUPER_SECRET_42"), ctx);
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, blocked.decision());
+        Assertions.assertFalse(blocked.reason().contains("SUPER_SECRET_42"),
+                "Blocked reason must never leak password");
+        Assertions.assertFalse(blocked.reason().contains("admin"),
+                "Blocked reason must never leak username");
+
+        // Blank optional username/password strings are treated as no auth and allowed
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://example.com", "", ""),
+                newStepContext("Open https://example.com")).isAllowed());
+
+        // URL paths containing 'password' or '401' without real credentials must NOT trigger auth allowance
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/forgot-password", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/forgot-password")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/error", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/error and verify 401 status")).isAllowed());
+    }
+
+    @Test
+    public void testBasicAuthAllowedWhenStepReferencesCredentialsAndStillEnforcesHostProvenance()
+    {
+        this.activeBrowserUrl.set(null);
+        this.executionContext.getSessionData().putDynamic("basicUser", "alice", false);
+        this.executionContext.getSessionData().putDynamic("basicPass", "hunter2", true);
+
+        // Allowed when step references credential placeholders
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}")).isAllowed());
+
+        // Allowed when step explicitly mentions HTTP Basic Auth or credentials
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://staging.example.com with credentials")).isAllowed());
+
+        // Host provenance is still enforced on active page even when credentials are present
+        this.activeBrowserUrl.set("https://shop.example.com/");
+        final InterceptionVerdict wrongHost = this.interceptor.intercept(
+                navAuthCall("https://evil.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}"));
+        Assertions.assertFalse(wrongHost.isAllowed());
+    }
+
     private void setInstruction(final String instruction)
     {
         this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, instruction);
@@ -433,5 +489,20 @@ public class NavigationProvenanceInterceptorTest
         final ObjectNode args = MAPPER.createObjectNode();
         args.put("url", url);
         return new ToolCall("nav-1", "navigate", args);
+    }
+
+    private static ToolCall navAuthCall(final String url, final String username, final String password)
+    {
+        final ObjectNode args = MAPPER.createObjectNode();
+        args.put("url", url);
+        if (username != null)
+        {
+            args.put("username", username);
+        }
+        if (password != null)
+        {
+            args.put("password", password);
+        }
+        return new ToolCall("nav-auth-1", "navigate", args);
     }
 }

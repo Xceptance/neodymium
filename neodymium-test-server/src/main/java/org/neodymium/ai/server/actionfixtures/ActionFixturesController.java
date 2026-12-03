@@ -24,6 +24,8 @@
 package org.neodymium.ai.server.actionfixtures;
 
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Set;
 
@@ -154,5 +156,80 @@ public final class ActionFixturesController
             LOG.error("Failed to render action index template '{}'", templatePath, e);
             ctx.status(HttpStatus.INTERNAL_SERVER_ERROR).result("Internal Server Error");
         }
+    }
+
+    public static final String BASIC_AUTH_EXPECTED_USER = "neodymium";
+
+    public static final String BASIC_AUTH_EXPECTED_PASSWORD = "s3cr3tPass!";
+
+    /**
+     * Handles HTTP Basic Auth protected fixture endpoint ({@code /basic-auth/protected}).
+     * Returns {@code 401 Unauthorized} with a {@code WWW-Authenticate} challenge when credentials are
+     * missing or invalid, and {@code 200 OK} HTML when valid credentials are supplied.
+     *
+     * @param ctx the Javalin context
+     */
+    public void handleBasicAuthProtected(final Context ctx)
+    {
+        ctx.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        final String authHeader = ctx.header("Authorization");
+        if (authHeader != null && authHeader.startsWith("Basic "))
+        {
+            try
+            {
+                final String decoded = new String(
+                        Base64.getDecoder().decode(authHeader.substring("Basic ".length()).trim()),
+                        StandardCharsets.UTF_8);
+                final int colon = decoded.indexOf(':');
+                if (colon > 0)
+                {
+                    final String user = decoded.substring(0, colon);
+                    final String pass = decoded.substring(colon + 1);
+                    if (BASIC_AUTH_EXPECTED_USER.equals(user) && BASIC_AUTH_EXPECTED_PASSWORD.equals(pass))
+                    {
+                        ctx.status(HttpStatus.OK)
+                                .contentType(ContentType.HTML)
+                                .result("<!DOCTYPE html><html><head><title>Basic Auth Protected</title></head>"
+                                        + "<body><h1>Basic Auth Success</h1>"
+                                        + "<p id=\"auth-user\">Authenticated as: " + user + "</p>"
+                                        + "</body></html>");
+                        return;
+                    }
+                }
+            }
+            catch (final IllegalArgumentException ignored)
+            {
+                // Malformed Base64 header -> fall through to 401
+            }
+        }
+
+        ctx.status(HttpStatus.UNAUTHORIZED)
+                .header("WWW-Authenticate", "Basic realm=\"NeodymiumTest\"")
+                .contentType(ContentType.HTML)
+                .result("<!DOCTYPE html><html><head><title>Unauthorized</title></head>"
+                        + "<body><h1>401 Unauthorized</h1>"
+                        + "<p id=\"auth-status\">Authentication required</p>"
+                        + "</body></html>");
+    }
+
+    /**
+     * Handles unauthenticated fixture pages ({@code /basic-auth/public} and {@code /basic-auth/forgot-password})
+     * that report whether an unexpected {@code Authorization} header was sent.
+     *
+     * @param ctx the Javalin context
+     */
+    public void handleBasicAuthPublic(final Context ctx)
+    {
+        final String authHeader = ctx.header("Authorization");
+        final String status = (authHeader == null || authHeader.isBlank())
+                ? "NO_AUTH_HEADER"
+                : "UNEXPECTED_AUTH_HEADER";
+        ctx.status(HttpStatus.OK)
+                .header("Cache-Control", "no-cache, no-store, must-revalidate")
+                .contentType(ContentType.HTML)
+                .result("<!DOCTYPE html><html><head><title>Public Page</title></head>"
+                        + "<body><h1 id=\"page-title\">Public Page</h1>"
+                        + "<p id=\"auth-header-status\">" + status + "</p>"
+                        + "</body></html>");
     }
 }
