@@ -458,6 +458,21 @@ public class NavigationProvenanceInterceptorTest
         Assertions.assertFalse(this.interceptor.intercept(
                 navAuthCall("https://example.com", "admin", "SUPER_SECRET_42"),
                 newStepContext("Open https://example.com and verify credentials are not required")).isAllowed());
+
+        // Query parameters containing '@' must NOT be treated as authority userInfo
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/login?email=alice@example.com", "alice", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/login?email=alice@example.com")).isAllowed());
+
+        // Negated Basic Auth cues must NOT bypass credential provenance
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com without HTTP Basic Auth and verify 401")).isAllowed());
+
+        // Basic Auth cue without credentials in instruction or sessionData must reject hallucinated values
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "ghost", "wrong999"),
+                newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
     }
 
     @Test
@@ -483,7 +498,20 @@ public class NavigationProvenanceInterceptorTest
                 navAuthCall("https://staging.example.com", "$basicUser", "$basicPass"),
                 newStepContext("Open https://staging.example.com with $basicUser and $basicPass")).isAllowed());
 
-        // Allowed when step explicitly mentions protocol-specific HTTP Basic Auth cue
+        // Allowed when credentials are extracted from an instruction URL with embedded userInfo
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/protected", "alice", "hunter2"),
+                newStepContext("Open https://alice:hunter2@staging.example.com/protected")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/protected", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://${basicUser}:${basicPass}@staging.example.com/protected")).isAllowed());
+
+        // Allowed when literal password contains percent-encoded characters (e.g. %20)
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "abc%20def"),
+                newStepContext("Open https://staging.example.com with alice and abc%20def")).isAllowed());
+
+        // Allowed when step explicitly mentions protocol-specific HTTP Basic Auth cue with known session credentials
         Assertions.assertTrue(this.interceptor.intercept(
                 navAuthCall("https://staging.example.com", "alice", "hunter2"),
                 newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
@@ -497,6 +525,12 @@ public class NavigationProvenanceInterceptorTest
                 navAuthCall("https://evil.example.com", "${basicUser}", "${basicPass}"),
                 newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}"));
         Assertions.assertFalse(wrongHost.isAllowed());
+
+        // Negated cue remains blocked even when credentials exist in sessionData
+        this.activeBrowserUrl.set(null);
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com without HTTP Basic Auth and verify 401")).isAllowed());
     }
 
     private void setInstruction(final String instruction)

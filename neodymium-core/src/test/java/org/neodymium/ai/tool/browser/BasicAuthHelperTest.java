@@ -96,6 +96,27 @@ public class BasicAuthHelperTest
 
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> BasicAuthHelper.validateAndSanitizeTarget("https://example.com", "user", null));
+
+        final IllegalArgumentException invalidSyntax = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> BasicAuthHelper.validateAndSanitizeTarget("https://alice:" + secret + "@bad host/path", "alice", secret));
+        Assertions.assertNull(invalidSyntax.getCause(),
+                "Invalid URL exception must not retain URI syntax cause containing embedded credentials");
+        Assertions.assertFalse(invalidSyntax.getMessage().contains(secret));
+    }
+
+    @Test
+    public void testResolveAgainstBaseUrlHandlesRelativeAndLeavesSchemesUntouched()
+    {
+        Assertions.assertEquals("https://staging.example.com/protected",
+                BasicAuthHelper.resolveAgainstBaseUrl("/protected", "https://staging.example.com"));
+        Assertions.assertEquals("https://staging.example.com/protected",
+                BasicAuthHelper.resolveAgainstBaseUrl("/protected", "https://staging.example.com/"));
+        Assertions.assertEquals("https://staging.example.com/protected",
+                BasicAuthHelper.resolveAgainstBaseUrl("protected", "https://staging.example.com"));
+        Assertions.assertEquals("https://other.example.com/login",
+                BasicAuthHelper.resolveAgainstBaseUrl("https://other.example.com/login", "https://staging.example.com"));
+        Assertions.assertEquals("javascript:alert(1)",
+                BasicAuthHelper.resolveAgainstBaseUrl("javascript:alert(1)", "https://staging.example.com"));
     }
 
     @Test
@@ -389,6 +410,108 @@ public class BasicAuthHelperTest
     }
 
     @Test
+    public void testCdpLoopGuardStopsSlowRttAndExceedsTotalBudgetAcrossQuietWindows()
+    {
+        final AtomicReference<Predicate<URI>> predRef = new AtomicReference<>();
+        final AtomicReference<Supplier<Credentials>> suppRef = new AtomicReference<>();
+        final WebDriver driver = createBiDiAndAuthDriverProxy(new AtomicInteger(), predRef, suppRef);
+        final AtomicLong clock = new AtomicLong(1_000L);
+
+        BasicAuthHelper.registerForDriver(
+                driver,
+                BasicAuthHelper.AuthOrigin.of("https", "slow-staging.example.com", -1),
+                "alice",
+                "wrong",
+                d -> d,
+                d -> null,
+                clock::get);
+
+        final Predicate<URI> predicate = predRef.get();
+        final Supplier<Credentials> supplier = suppRef.get();
+        final URI originOnlyUri = URI.create("https://slow-staging.example.com");
+
+        // 1. Slow RTT (400 ms per 401 round-trip) must still trip within the sliding window
+        for (int i = 0; i < BasicAuthHelper.MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW; i++)
+        {
+            clock.addAndGet(400L);
+            Assertions.assertTrue(predicate.test(originOnlyUri), "Slow challenge " + i + " within burst cap must pass");
+            Assertions.assertNotNull(supplier.get());
+        }
+        clock.addAndGet(400L);
+        Assertions.assertFalse(predicate.test(originOnlyUri), "Slow-RTT 401 retry loop must still trip window cap");
+
+        // 2. Arbitrarily high RTT (5_000 ms) that spans past the sliding window still stops at MAX_CDP_TOTAL_CHALLENGES_PER_ORIGIN
+        BasicAuthHelper.registerForDriver(
+                driver,
+                BasicAuthHelper.AuthOrigin.of("https", "slow-staging.example.com", -1),
+                "alice",
+                "stillWrong",
+                d -> d,
+                d -> null,
+                clock::get);
+        for (int i = 0; i < BasicAuthHelper.MAX_CDP_TOTAL_CHALLENGES_PER_ORIGIN; i++)
+        {
+            clock.addAndGet(5_000L);
+            Assertions.assertTrue(predicate.test(originOnlyUri), "Spaced challenge " + i + " within total cap must pass");
+            Assertions.assertNotNull(supplier.get());
+        }
+        clock.addAndGet(5_000L);
+        Assertions.assertFalse(predicate.test(originOnlyUri), "Total budget cap must terminate high-RTT retry loops");
+
+        // 3. Rotating credentials resets both window and total challenge counters
+        BasicAuthHelper.registerForDriver(
+                driver,
+                BasicAuthHelper.AuthOrigin.of("https", "slow-staging.example.com", -1),
+                "alice",
+                "correctPass",
+                d -> d,
+                d -> null,
+                clock::get);
+        Assertions.assertTrue(predicate.test(originOnlyUri));
+        Assertions.assertEquals("correctPass", ((UsernameAndPassword) supplier.get()).password());
+    }
+
+    @Test
+    public void testHasAuthenticatedDriverPersistsAfterClearAndClearHandlesThrowingWrapper()
+    {
+        Assertions.assertFalse(BasicAuthHelper.hasAuthenticatedDriver(null));
+
+        final WebDriver untouched = createPlainDriverProxy();
+        Assertions.assertFalse(BasicAuthHelper.hasAuthenticatedDriver(untouched));
+
+        final WebDriver innerCdp = createBiDiAndAuthDriverProxy(new AtomicInteger(), null, null);
+        final WebDriver wrappedCdp = createWrapperDriverProxy(innerCdp);
+        BasicAuthHelper.registerForDriver(
+                wrappedCdp,
+                BasicAuthHelper.AuthOrigin.of("https", "example.com", -1),
+                "alice",
+                "pass1",
+                d -> d,
+                d -> null);
+
+        Assertions.assertTrue(BasicAuthHelper.hasAuthenticatedDriver(innerCdp));
+        Assertions.assertTrue(BasicAuthHelper.hasAuthenticatedDriver(wrappedCdp));
+
+        BasicAuthHelper.clearForDriver(wrappedCdp);
+        Assertions.assertTrue(BasicAuthHelper.hasAuthenticatedDriver(innerCdp),
+                "Authenticated driver tracking must persist after clearForDriver so DriverCache reuse stays disabled");
+
+        final WebDriver throwingWrapper = (WebDriver) Proxy.newProxyInstance(
+                BasicAuthHelperTest.class.getClassLoader(),
+                new Class<?>[] { WebDriver.class, WrapsDriver.class },
+                (proxy, method, args) ->
+                {
+                    if ("getWrappedDriver".equals(method.getName()))
+                    {
+                        throw new IllegalStateException("Session already closed");
+                    }
+                    return handleObjectMethod(proxy, method.getName(), args);
+                });
+        Assertions.assertDoesNotThrow(() -> BasicAuthHelper.clearForDriver(throwingWrapper));
+        Assertions.assertFalse(BasicAuthHelper.hasAuthenticatedDriver(throwingWrapper));
+    }
+
+    @Test
     public void testClearForDriverClearsBiDiAndCdpCredentialsWithoutStackingCdpHandlers()
     {
         // BiDi cleanup removes intercept, closes adapter, and allows fresh re-registration on next call
@@ -641,12 +764,6 @@ public class BasicAuthHelperTest
                 throw new IllegalStateException("Request already aborted");
             }
             this.submittedAuth.put(requestId, credentials);
-        }
-
-        @Override
-        public void continueWithAuthNoCredentials(final String requestId)
-        {
-            // No-op in fake adapter
         }
 
         @Override

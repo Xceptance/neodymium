@@ -1196,7 +1196,10 @@ public final class AgentToolLoopStep implements PipelineStep
                     consecutiveIdenticalCalls++;
                     if (consecutiveIdenticalCalls >= 3)
                     {
-                        throw new AgentThrashingException(currentCall.toolName(), currentCall.arguments(), consecutiveIdenticalCalls);
+                        throw new AgentThrashingException(
+                                currentCall.toolName(),
+                                redactSensitiveArgsForLog(currentCall.arguments()),
+                                consecutiveIdenticalCalls);
                     }
                 }
                 else
@@ -4607,7 +4610,7 @@ public final class AgentToolLoopStep implements PipelineStep
             "password", "pass", "secret", "token", "apikey", "api_key", "authorization");
 
     private static final Pattern EMBEDDED_URL_CREDENTIALS_PATTERN = Pattern.compile(
-            "(https?://)([^/?#@\\s]+)@",
+            "(https?://)([^/?#\\s]+)@",
             Pattern.CASE_INSENSITIVE);
 
     private static void logToolCall(final ToolCall call)
@@ -4663,6 +4666,10 @@ public final class AgentToolLoopStep implements PipelineStep
             }
             return "\"" + redactEmbeddedUrlCredentials(text) + "\"";
         }
+        if (isSensitiveLogArgKey(key) && val != null && !val.isNull() && !val.isContainerNode())
+        {
+            return "\"***\"";
+        }
         if (val != null && (val.isObject() || val.isArray()))
         {
             return formatJsonValue(redactSensitiveArgsForLog(val));
@@ -4671,8 +4678,8 @@ public final class AgentToolLoopStep implements PipelineStep
     }
 
     /**
-     * Recursively clones a JSON argument tree while masking sensitive string fields and
-     * embedded URL {@code userInfo} credentials, keeping {@code ${...}} placeholders visible.
+     * Recursively clones a JSON argument tree while masking sensitive string and primitive fields
+     * and embedded URL {@code userInfo} credentials, keeping {@code ${...}} placeholders visible.
      *
      * @param args JSON arguments node
      * @return secret-safe JSON node for logging
@@ -4690,8 +4697,8 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 final String key = entry.getKey();
                 final JsonNode value = entry.getValue();
-                if (isSensitiveLogArgKey(key) && value != null && value.isTextual()
-                        && !value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))
+                if (isSensitiveLogArgKey(key) && value != null && !value.isNull() && !value.isContainerNode()
+                        && (!value.isTextual() || (!value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))))
                 {
                     copy.put(key, "***");
                 }

@@ -35,6 +35,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.neodymium.ai.server.actionfixtures.ActionFixturesController;
 import org.neodymium.ai.testing.BaseAiTest;
@@ -61,7 +62,7 @@ public class BasicAuthNavigateBrowserTest extends BaseAiTest
 
     @NeodymiumTest
     @Browser("Chrome_headless")
-    @ResourceLock("selenide-global-config")
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ_WRITE)
     public void testChromeCdpBasicAuthWithMultiSubresourcesAndProxyFallback() throws Exception
     {
         final String protectedAssetsUrl =
@@ -97,6 +98,7 @@ public class BasicAuthNavigateBrowserTest extends BaseAiTest
 
     @NeodymiumTest
     @Browser("Chrome_headless")
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testChromeCdpWrongCredentialsFailFast() throws Exception
     {
         final String protectedUrl =
@@ -113,6 +115,7 @@ public class BasicAuthNavigateBrowserTest extends BaseAiTest
 
     @NeodymiumTest
     @Browser("FF_headless")
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testFirefoxBiDiBasicAuthMultiSubresourcesAndClearForDriver() throws Exception
     {
         final String protectedAssetsUrl =
@@ -133,6 +136,7 @@ public class BasicAuthNavigateBrowserTest extends BaseAiTest
 
     @NeodymiumTest
     @Browser("FF_headless")
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testFirefoxBiDiWrongCredentialsFailFast() throws Exception
     {
         final String protectedUrl =
@@ -149,7 +153,7 @@ public class BasicAuthNavigateBrowserTest extends BaseAiTest
 
     @NeodymiumTest
     @Browser("Chrome_headless")
-    @ResourceLock("selenide-global-config")
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ_WRITE)
     public void testSelenideProxyBasicAuth() throws Exception
     {
         final boolean prevProxyEnabled = Configuration.proxyEnabled;

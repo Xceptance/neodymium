@@ -28,6 +28,7 @@ import com.codeborne.selenide.BasicAuthCredentials;
 import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.WebDriverRunner;
+import com.codeborne.selenide.proxy.AuthenticationFilter;
 import com.codeborne.selenide.proxy.SelenideProxyServer;
 import java.net.URI;
 import java.util.ArrayDeque;
@@ -35,6 +36,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -42,12 +44,14 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import org.openqa.selenium.Credentials;
 import org.openqa.selenium.HasAuthentication;
 import org.openqa.selenium.UsernameAndPassword;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WrapsDriver;
 import org.openqa.selenium.bidi.HasBiDi;
+import org.openqa.selenium.bidi.Module;
 import org.openqa.selenium.bidi.module.Network;
 import org.openqa.selenium.bidi.network.AddInterceptParameters;
 import org.openqa.selenium.bidi.network.InterceptPhase;
@@ -84,9 +88,15 @@ public final class BasicAuthHelper
 
     static final int MAX_BIDI_ATTEMPTS_PER_REQUEST = 1;
 
-    static final long CDP_LOOP_WINDOW_MS = 2_000L;
+    static final long CDP_LOOP_WINDOW_MS = 15_000L;
 
-    static final int MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW = 6;
+    static final int MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW = 4;
+
+    static final int MAX_CDP_TOTAL_CHALLENGES_PER_ORIGIN = 12;
+
+    private static final String SELENIDE_AUTH_FILTER_NAME = "selenide.proxy.filter.authentication";
+
+    private static final Pattern URI_SCHEME_PREFIX_PATTERN = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]*:.*");
 
     /**
      * Per-WebDriver authentication state keyed by the unwrapped driver instance so entries are automatically
@@ -94,6 +104,13 @@ public final class BasicAuthHelper
      */
     private static final Map<WebDriver, DriverAuthState> DRIVER_STATES =
             Collections.synchronizedMap(new WeakHashMap<>());
+
+    /**
+     * Weak set of unwrapped {@link WebDriver} instances that have performed HTTP Basic Auth so driver reuse
+     * can prevent cross-test browser auth-cache leakage even after {@link #clearForDriver(WebDriver)} runs.
+     */
+    private static final Set<WebDriver> AUTHENTICATED_DRIVERS =
+            Collections.newSetFromMap(Collections.synchronizedMap(new WeakHashMap<>()));
 
     private BasicAuthHelper()
     {
@@ -187,7 +204,8 @@ public final class BasicAuthHelper
             final String username,
             final String password)
     {
-        final ParsedAuthTarget target = validateAndSanitizeTarget(rawUrl, username, password);
+        final String effectiveUrl = resolveAgainstBaseUrl(rawUrl, Configuration.baseUrl);
+        final ParsedAuthTarget target = validateAndSanitizeTarget(effectiveUrl, username, password);
 
         // Layer 1: Reuse Selenide Proxy ONLY if the user/test has already enabled it and attached a started proxy
         if (shouldUseSelenideProxy())
@@ -196,6 +214,16 @@ public final class BasicAuthHelper
                     target.cleanUrl(),
                     AuthenticationType.BASIC,
                     new BasicAuthCredentials(target.host(), username, password));
+            try
+            {
+                if (WebDriverRunner.hasWebDriverStarted())
+                {
+                    markAuthenticatedDriver(WebDriverRunner.getWebDriver());
+                }
+            }
+            catch (final RuntimeException ignored)
+            {
+            }
             return new BasicAuthResult(target.cleanUrl(), target.host(), AuthTransport.SELENIDE_PROXY);
         }
 
@@ -220,6 +248,37 @@ public final class BasicAuthHelper
             Selenide.open(target.cleanUrl());
         }
         return new BasicAuthResult(target.cleanUrl(), target.host(), transport);
+    }
+
+    /**
+     * Resolves a relative URL against {@code Configuration.baseUrl} while leaving empty strings
+     * and scheme-prefixed URLs (including {@code http://}, {@code https://}, and {@code javascript:}) untouched.
+     *
+     * @param rawUrl  the raw navigation target
+     * @param baseUrl the configured base URL (may be {@code null} or blank)
+     * @return resolved URL string
+     */
+    static String resolveAgainstBaseUrl(final String rawUrl, final String baseUrl)
+    {
+        if (rawUrl == null || rawUrl.isBlank() || baseUrl == null || baseUrl.isBlank())
+        {
+            return rawUrl;
+        }
+        final String trimmedUrl = rawUrl.trim();
+        if (trimmedUrl.contains("://") || URI_SCHEME_PREFIX_PATTERN.matcher(trimmedUrl).matches())
+        {
+            return rawUrl;
+        }
+        final String trimmedBase = baseUrl.trim();
+        if (trimmedBase.endsWith("/") && trimmedUrl.startsWith("/"))
+        {
+            return trimmedBase.substring(0, trimmedBase.length() - 1) + trimmedUrl;
+        }
+        if (!trimmedBase.endsWith("/") && !trimmedUrl.startsWith("/"))
+        {
+            return trimmedBase + "/" + trimmedUrl;
+        }
+        return trimmedBase + trimmedUrl;
     }
 
     /**
@@ -297,7 +356,8 @@ public final class BasicAuthHelper
         }
         catch (final IllegalArgumentException e)
         {
-            throw new IllegalArgumentException("Invalid URL for HTTP Basic Auth navigation.", e);
+            // Omit raw exception cause because URI.create includes the raw URL (and any embedded credentials)
+            throw new IllegalArgumentException("Invalid URL for HTTP Basic Auth navigation.");
         }
 
         final String scheme = parsedUri.getScheme();
@@ -433,6 +493,7 @@ public final class BasicAuthHelper
                     state.bidiNetwork = network;
                     state.bidiInterceptId = interceptId;
                     state.bidiRegistered = true;
+                    markAuthenticatedDriver(unwrapped);
                     LOGGER.debug("Registered BiDi HTTP Basic Auth for origin '{}://{}:{}'",
                             targetOrigin.scheme(), targetOrigin.host(), targetOrigin.port());
                     return AuthTransport.BIDI;
@@ -462,6 +523,14 @@ public final class BasicAuthHelper
         {
             synchronized (state)
             {
+                if (state.bidiRegistered)
+                {
+                    state.setCredentials(targetOrigin, creds);
+                    markAuthenticatedDriver(unwrapped);
+                    LOGGER.debug("Updated BiDi HTTP Basic Auth for origin '{}://{}:{}'",
+                            targetOrigin.scheme(), targetOrigin.host(), targetOrigin.port());
+                    return AuthTransport.BIDI;
+                }
                 state.setCredentials(targetOrigin, creds);
                 if (!state.cdpRegistered)
                 {
@@ -475,6 +544,7 @@ public final class BasicAuthHelper
                 {
                     warnIfCdpTabChanged(state, unwrapped);
                 }
+                markAuthenticatedDriver(unwrapped);
             }
             LOGGER.debug("Registered CDP HasAuthentication HTTP Basic Auth for origin '{}://{}:{}'",
                     targetOrigin.scheme(), targetOrigin.host(), targetOrigin.port());
@@ -488,8 +558,32 @@ public final class BasicAuthHelper
     }
 
     /**
-     * Clears stored Basic Auth credentials, retry state, and BiDi intercept listeners associated with
-     * the given {@link WebDriver} so reused drivers never leak credentials across tests.
+     * Checks whether the given {@link WebDriver} (or its unwrapped underlying driver) has executed
+     * HTTP Basic Authentication during its lifetime.
+     *
+     * @param driver the WebDriver instance to check (may be {@code null})
+     * @return {@code true} if Basic Auth was used on this driver instance
+     */
+    public static boolean hasAuthenticatedDriver(final WebDriver driver)
+    {
+        if (driver == null)
+        {
+            return false;
+        }
+        try
+        {
+            return AUTHENTICATED_DRIVERS.contains(unwrapDriver(driver));
+        }
+        catch (final RuntimeException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Clears stored Basic Auth credentials, retry state, BiDi intercept listeners, and active Selenide Proxy
+     * authentication filters associated with the given {@link WebDriver} so reused drivers never leak credentials
+     * across tests. Safe to call unconditionally during teardown.
      *
      * @param driver the WebDriver instance to clear (ignored if {@code null})
      */
@@ -499,7 +593,17 @@ public final class BasicAuthHelper
         {
             return;
         }
-        final WebDriver unwrapped = unwrapDriver(driver);
+        final WebDriver unwrapped;
+        try
+        {
+            unwrapped = unwrapDriver(driver);
+        }
+        catch (final RuntimeException e)
+        {
+            LOGGER.debug("Failed to unwrap WebDriver during Basic Auth cleanup: {}", e.getMessage());
+            return;
+        }
+        clearSelenideProxyAuthIfMatchingDriver(unwrapped);
         final DriverAuthState state;
         synchronized (DRIVER_STATES)
         {
@@ -529,6 +633,50 @@ public final class BasicAuthHelper
             {
                 DRIVER_STATES.remove(unwrapped, state);
             }
+        }
+    }
+
+    private static void markAuthenticatedDriver(final WebDriver driver)
+    {
+        if (driver == null)
+        {
+            return;
+        }
+        try
+        {
+            AUTHENTICATED_DRIVERS.add(unwrapDriver(driver));
+        }
+        catch (final RuntimeException ignored)
+        {
+        }
+    }
+
+    private static void clearSelenideProxyAuthIfMatchingDriver(final WebDriver unwrappedTarget)
+    {
+        try
+        {
+            if (!WebDriverRunner.hasWebDriverStarted())
+            {
+                return;
+            }
+            final WebDriver activeDriver = WebDriverRunner.getWebDriver();
+            if (activeDriver == null || unwrapDriver(activeDriver) != unwrappedTarget)
+            {
+                return;
+            }
+            final SelenideProxyServer proxy = WebDriverRunner.getSelenideProxy();
+            if (proxy == null || !proxy.isStarted())
+            {
+                return;
+            }
+            final AuthenticationFilter authFilter = proxy.requestFilter(SELENIDE_AUTH_FILTER_NAME);
+            if (authFilter != null)
+            {
+                authFilter.removeAuthentication();
+            }
+        }
+        catch (final RuntimeException ignored)
+        {
         }
     }
 
@@ -656,17 +804,18 @@ public final class BasicAuthHelper
 
         void continueWithAuth(String requestId, UsernameAndPassword credentials);
 
-        void continueWithAuthNoCredentials(String requestId);
-
         void cancelAuth(String requestId);
     }
 
-    private static final class SeleniumBidiNetworkAdapter implements BidiNetworkAdapter
+    private static final class SeleniumBidiNetworkAdapter extends Module implements BidiNetworkAdapter
     {
         private final Network network;
 
+        private volatile String authListenerId;
+
         private SeleniumBidiNetworkAdapter(final WebDriver driver)
         {
+            super(driver);
             this.network = new Network(driver);
         }
 
@@ -688,13 +837,19 @@ public final class BasicAuthHelper
         @Override
         public void close()
         {
-            this.network.close();
+            // Unsubscribe only our authRequired listener instead of Network.close(), which clears all network events globally
+            final String listenerId = this.authListenerId;
+            this.authListenerId = null;
+            if (listenerId != null && !listenerId.isBlank())
+            {
+                this.unsubscribe(listenerId);
+            }
         }
 
         @Override
         public void onAuthRequired(final BiConsumer<String, String> listener)
         {
-            this.network.onAuthRequired(details ->
+            this.authListenerId = this.network.onAuthRequired(details ->
             {
                 if (details != null && details.getRequest() != null)
                 {
@@ -707,12 +862,6 @@ public final class BasicAuthHelper
         public void continueWithAuth(final String requestId, final UsernameAndPassword credentials)
         {
             this.network.continueWithAuth(requestId, credentials);
-        }
-
-        @Override
-        public void continueWithAuthNoCredentials(final String requestId)
-        {
-            this.network.continueWithAuthNoCredentials(requestId);
         }
 
         @Override
@@ -801,6 +950,8 @@ public final class BasicAuthHelper
 
         private final Map<AuthOrigin, Deque<Long>> cdpOriginChallengeTimestamps = new ConcurrentHashMap<>();
 
+        private final Map<AuthOrigin, Integer> cdpOriginTotalChallenges = new ConcurrentHashMap<>();
+
         private final ThreadLocal<Credentials> lastMatchedCdpCredentials = new ThreadLocal<>();
 
         private BidiNetworkAdapter bidiNetwork;
@@ -825,6 +976,7 @@ public final class BasicAuthHelper
             synchronized (this.cdpOriginChallengeTimestamps)
             {
                 this.cdpOriginChallengeTimestamps.clear();
+                this.cdpOriginTotalChallenges.clear();
             }
             this.bidiRequestAttempts.clear();
             this.lastMatchedCdpCredentials.remove();
@@ -843,6 +995,7 @@ public final class BasicAuthHelper
             synchronized (this.cdpOriginChallengeTimestamps)
             {
                 this.cdpOriginChallengeTimestamps.clear();
+                this.cdpOriginTotalChallenges.clear();
             }
             this.bidiRequestAttempts.clear();
             this.lastMatchedCdpCredentials.remove();
@@ -854,6 +1007,7 @@ public final class BasicAuthHelper
             synchronized (this.cdpOriginChallengeTimestamps)
             {
                 this.cdpOriginChallengeTimestamps.clear();
+                this.cdpOriginTotalChallenges.clear();
             }
             this.bidiRequestAttempts.clear();
             this.lastMatchedCdpCredentials.remove();
@@ -890,6 +1044,16 @@ public final class BasicAuthHelper
 
             synchronized (this.cdpOriginChallengeTimestamps)
             {
+                final int totalForOrigin = this.cdpOriginTotalChallenges.getOrDefault(origin, 0);
+                if (totalForOrigin >= MAX_CDP_TOTAL_CHALLENGES_PER_ORIGIN)
+                {
+                    LOGGER.warn("Stopping repeated CDP HTTP Basic Auth challenge for origin '{}://{}:{}' "
+                                    + "(total attempt budget exceeded)",
+                            origin.scheme(), origin.host(), origin.port());
+                    this.lastMatchedCdpCredentials.remove();
+                    return false;
+                }
+
                 final Deque<Long> timestamps =
                         this.cdpOriginChallengeTimestamps.computeIfAbsent(origin, ignored -> new ArrayDeque<>());
                 final long now = this.clockMillis.getAsLong();
@@ -899,12 +1063,14 @@ public final class BasicAuthHelper
                 }
                 if (timestamps.size() >= MAX_CDP_CHALLENGES_PER_ORIGIN_IN_WINDOW)
                 {
-                    LOGGER.warn("Stopping repeated CDP HTTP Basic Auth challenge for origin '{}://{}:{}' (possible invalid credentials)",
+                    LOGGER.warn("Stopping repeated CDP HTTP Basic Auth challenge for origin '{}://{}:{}' "
+                                    + "(possible invalid credentials)",
                             origin.scheme(), origin.host(), origin.port());
                     this.lastMatchedCdpCredentials.remove();
                     return false;
                 }
                 timestamps.addLast(now);
+                this.cdpOriginTotalChallenges.put(origin, totalForOrigin + 1);
             }
 
             this.lastMatchedCdpCredentials.set(creds);

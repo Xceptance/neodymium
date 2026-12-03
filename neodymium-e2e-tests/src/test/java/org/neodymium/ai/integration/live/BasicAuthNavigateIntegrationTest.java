@@ -33,6 +33,7 @@ import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.WebDriverRunner;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.junit.AiMode;
@@ -91,6 +92,7 @@ public class BasicAuthNavigateIntegrationTest extends BaseAiTest
     @Browser("Chrome_headless")
     @AiPlaybook("/playbooks/integration/programmatic/BasicAuthNavigateIntegrationTest_noAuth.yaml")
     @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT})
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testNavigateWithoutBasicAuthDoesNotSendCredentials(final AiSession session) throws Exception
     {
         final PlaybookRecording recording = session.execute("""
@@ -139,6 +141,7 @@ public class BasicAuthNavigateIntegrationTest extends BaseAiTest
     @Browser("Chrome_headless")
     @AiPlaybook("/playbooks/integration/programmatic/BasicAuthNavigateIntegrationTest_cdpChrome.yaml")
     @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT})
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testNavigateWithBasicAuthViaCdp(final AiSession session) throws Exception
     {
         final PlaybookRecording recording = session.execute("""
@@ -166,6 +169,7 @@ public class BasicAuthNavigateIntegrationTest extends BaseAiTest
     @Browser("FF_headless")
     @AiPlaybook("/playbooks/integration/programmatic/BasicAuthNavigateIntegrationTest_bidiFirefox.yaml")
     @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT})
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testNavigateWithBasicAuthViaBiDi(final AiSession session) throws Exception
     {
         final PlaybookRecording recording = session.execute("""
@@ -193,7 +197,7 @@ public class BasicAuthNavigateIntegrationTest extends BaseAiTest
     @Browser("Chrome_headless")
     @AiPlaybook("/playbooks/integration/programmatic/BasicAuthNavigateIntegrationTest_selenideProxy.yaml")
     @AiMode(ExecutionMode.FORCE_RECORDING)
-    @ResourceLock("selenide-global-config")
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ_WRITE)
     public void testNavigateWithBasicAuthViaSelenideProxy(final AiSession session) throws Exception
     {
         final boolean prevProxyEnabled = Configuration.proxyEnabled;
@@ -241,6 +245,7 @@ public class BasicAuthNavigateIntegrationTest extends BaseAiTest
     @Browser("Chrome_headless")
     @AiPlaybook("/playbooks/integration/programmatic/BasicAuthNavigateIntegrationTest_wrongCredentials.yaml")
     @AiMode(ExecutionMode.FORCE_RECORDING)
+    @ResourceLock(value = "selenide-global-config", mode = ResourceAccessMode.READ)
     public void testNavigateWithWrongBasicAuthFailsFast(final AiSession session) throws Exception
     {
         final PlaybookRecording recording = session.execute("""

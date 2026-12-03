@@ -266,6 +266,15 @@ public class BrowserRunner
 
     private boolean canReuse(boolean preventReuse, WebDriverStateContainer webDriverStateContainer)
     {
+        if (webDriverStateContainer == null)
+        {
+            return false;
+        }
+        if (BasicAuthHelper.hasAuthenticatedDriver(webDriverStateContainer.getWebDriver()))
+        {
+            LOGGER.debug("Disabling WebDriver reuse for session that performed HTTP Basic Authentication");
+            return false;
+        }
         boolean maxReuseReached = (Neodymium.configuration().maxWebDriverReuse() > 0)
             && (webDriverStateContainer.getUsedCount() >= Neodymium.configuration().maxWebDriverReuse());
         return Neodymium.configuration().reuseWebDriver() && !preventReuse && !maxReuseReached && isWebDriverStillOpen(webDriverStateContainer.getWebDriver());

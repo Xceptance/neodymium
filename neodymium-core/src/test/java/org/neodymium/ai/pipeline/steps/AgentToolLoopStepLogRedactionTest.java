@@ -26,6 +26,7 @@ package org.neodymium.ai.pipeline.steps;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.IntNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 import org.junit.jupiter.api.Assertions;
@@ -56,6 +57,8 @@ public class AgentToolLoopStepLogRedactionTest
                 AgentToolLoopStep.formatToolCallArgForLog("url", TextNode.valueOf("https://example.com")));
         Assertions.assertEquals("\"\"",
                 AgentToolLoopStep.formatToolCallArgForLog("password", TextNode.valueOf("")));
+        Assertions.assertEquals("\"***\"",
+                AgentToolLoopStep.formatToolCallArgForLog("password", IntNode.valueOf(123456)));
     }
 
     @Test
@@ -64,6 +67,9 @@ public class AgentToolLoopStepLogRedactionTest
         Assertions.assertEquals("\"https://***@example.com/secure?email=a@b.com\"",
                 AgentToolLoopStep.formatToolCallArgForLog("url",
                         TextNode.valueOf("https://alice:topSecret99@example.com/secure?email=a@b.com")));
+        Assertions.assertEquals("\"https://***@example.com/secure?email=a@b.com\"",
+                AgentToolLoopStep.formatToolCallArgForLog("url",
+                        TextNode.valueOf("https://alice:p@ssword@example.com/secure?email=a@b.com")));
         Assertions.assertEquals("\"https://${basicUser}:${basicPass}@example.com/secure\"",
                 AgentToolLoopStep.formatToolCallArgForLog("url",
                         TextNode.valueOf("https://${basicUser}:${basicPass}@example.com/secure")));
@@ -72,6 +78,7 @@ public class AgentToolLoopStepLogRedactionTest
         root.put("url", "https://bob:nestedSecret@staging.example.com/app");
         final ObjectNode nestedAuth = root.putObject("auth");
         nestedAuth.put("password", "nestedSecretVal");
+        nestedAuth.put("pass", 987654);
         nestedAuth.put("placeholder", "${basicPass}");
         final ArrayNode entries = root.putArray("entries");
         entries.addObject().put("api_key", "key_live_123").put("name", "item-1");
@@ -80,11 +87,13 @@ public class AgentToolLoopStepLogRedactionTest
         final JsonNode redacted = AgentToolLoopStep.redactSensitiveArgsForLog(root);
         Assertions.assertEquals("https://***@staging.example.com/app", redacted.path("url").asText());
         Assertions.assertEquals("***", redacted.path("auth").path("password").asText());
+        Assertions.assertEquals("***", redacted.path("auth").path("pass").asText());
         Assertions.assertEquals("${basicPass}", redacted.path("auth").path("placeholder").asText());
         Assertions.assertEquals("***", redacted.path("entries").get(0).path("api_key").asText());
         Assertions.assertEquals("item-1", redacted.path("entries").get(0).path("name").asText());
         Assertions.assertEquals("https://***@example.com/path", redacted.path("entries").get(1).asText());
         // Original tree must remain unmutated
         Assertions.assertEquals("nestedSecretVal", root.path("auth").path("password").asText());
+        Assertions.assertEquals(987654, root.path("auth").path("pass").asInt());
     }
 }
