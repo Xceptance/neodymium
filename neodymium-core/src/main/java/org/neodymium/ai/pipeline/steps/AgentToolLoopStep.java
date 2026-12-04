@@ -27,6 +27,7 @@ import com.codeborne.selenide.WebDriverRunner;
 import com.codeborne.selenide.ex.ElementNotFound;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.neodymium.ai.action.Action;
@@ -1195,7 +1196,10 @@ public final class AgentToolLoopStep implements PipelineStep
                     consecutiveIdenticalCalls++;
                     if (consecutiveIdenticalCalls >= 3)
                     {
-                        throw new AgentThrashingException(currentCall.toolName(), currentCall.arguments(), consecutiveIdenticalCalls);
+                        throw new AgentThrashingException(
+                                currentCall.toolName(),
+                                redactSensitiveArgsForLog(currentCall.arguments()),
+                                consecutiveIdenticalCalls);
                     }
                 }
                 else
@@ -1982,9 +1986,7 @@ public final class AgentToolLoopStep implements PipelineStep
 
             if (consecutiveIdenticalCalls == 2 && lastEffectiveCall != null)
             {
-                final String warn = "WARNING: Exact same tool call was executed twice in a row. Do NOT repeat tool '"
-                        + lastEffectiveCall.toolName() + "' with arguments " + lastEffectiveCall.arguments()
-                        + " again, or the step will terminate with a thrashing failure. Change your strategy or selector.";
+                final String warn = buildThrashingWarningMessage(lastEffectiveCall);
                 conversation.add(ChatMessage.user(warn));
                 LOGGER.warn(warn);
             }
@@ -4602,6 +4604,13 @@ public final class AgentToolLoopStep implements PipelineStep
         return trimmed;
     }
 
+    private static final Set<String> SENSITIVE_LOG_ARG_KEYS = Set.of(
+            "password", "pass", "secret", "token", "apikey", "api_key", "authorization");
+
+    private static final Pattern EMBEDDED_URL_CREDENTIALS_PATTERN = Pattern.compile(
+            "(https?://)([^/?#\\s]+)@",
+            Pattern.CASE_INSENSITIVE);
+
     private static void logToolCall(final ToolCall call)
     {
         final String toolName = call.toolName();
@@ -4616,7 +4625,7 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             final String key = args.fieldNames().next();
             final JsonNode val = args.get(key);
-            final String valStr = formatJsonValue(val);
+            final String valStr = formatToolCallArgForLog(key, val);
             LOGGER.info("🔧 Tool Call: {}({}={})", toolName, key, valStr);
             return;
         }
@@ -4626,13 +4635,151 @@ public final class AgentToolLoopStep implements PipelineStep
             LOGGER.info("🔧 Tool Call: {}", toolName);
             for (final Map.Entry<String, JsonNode> entry : args.properties())
             {
-                final String valStr = formatJsonValue(entry.getValue());
+                final String valStr = formatToolCallArgForLog(entry.getKey(), entry.getValue());
                 LOGGER.info("   • {}: {}", entry.getKey(), valStr);
             }
             return;
         }
 
-        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(args), "   "));
+        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(redactSensitiveArgsForLog(args)), "   "));
+    }
+
+    /**
+     * Builds a secret-safe thrashing warning message for two consecutive identical tool calls by masking
+     * sensitive arguments and embedded URL {@code userInfo}.
+     *
+     * @param call the repeated tool call
+     * @return formatted warning message safe for console logs and conversation history
+     */
+    static String buildThrashingWarningMessage(final ToolCall call)
+    {
+        final JsonNode redactedArgs = redactSensitiveArgsForLog(call.arguments());
+        return "WARNING: Exact same tool call was executed twice in a row. Do NOT repeat tool '"
+                + call.toolName() + "' with arguments " + redactedArgs
+                + " again, or the step will terminate with a thrashing failure. Change your strategy or selector.";
+    }
+
+    /**
+     * Formats a single tool-call argument value for console logging, masking sensitive keys,
+     * nested sensitive values, and embedded URL {@code userInfo} unless the value is a
+     * {@code ${...}} variable placeholder.
+     *
+     * @param key argument name
+     * @param val argument JSON value
+     * @return formatted, secret-safe string for logging
+     */
+    static String formatToolCallArgForLog(final String key, final JsonNode val)
+    {
+        if (val != null && val.isTextual())
+        {
+            final String text = val.asText();
+            if (isSensitiveLogArgKey(key) && !text.isBlank() && !isPureVariablePlaceholder(text))
+            {
+                return "\"***\"";
+            }
+            return "\"" + redactEmbeddedUrlCredentials(text) + "\"";
+        }
+        if (isSensitiveLogArgKey(key) && val != null && !val.isNull() && !val.isContainerNode())
+        {
+            return "\"***\"";
+        }
+        if (val != null && (val.isObject() || val.isArray()))
+        {
+            return formatJsonValue(redactSensitiveArgsForLog(val));
+        }
+        return formatJsonValue(val);
+    }
+
+    /**
+     * Recursively clones a JSON argument tree while masking sensitive string and primitive fields
+     * and embedded URL {@code userInfo} credentials, keeping {@code ${...}} placeholders visible.
+     *
+     * @param args JSON arguments node
+     * @return secret-safe JSON node for logging
+     */
+    static JsonNode redactSensitiveArgsForLog(final JsonNode args)
+    {
+        if (args == null)
+        {
+            return null;
+        }
+        if (args.isObject())
+        {
+            final ObjectNode copy = MAPPER.createObjectNode();
+            for (final Map.Entry<String, JsonNode> entry : args.properties())
+            {
+                final String key = entry.getKey();
+                final JsonNode value = entry.getValue();
+                if (isSensitiveLogArgKey(key) && value != null && !value.isNull() && !value.isContainerNode()
+                        && (!value.isTextual() || (!value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))))
+                {
+                    copy.put(key, "***");
+                }
+                else
+                {
+                    copy.set(key, redactSensitiveArgsForLog(value));
+                }
+            }
+            return copy;
+        }
+        if (args.isArray())
+        {
+            final ArrayNode copy = MAPPER.createArrayNode();
+            for (final JsonNode element : args)
+            {
+                copy.add(redactSensitiveArgsForLog(element));
+            }
+            return copy;
+        }
+        if (args.isTextual())
+        {
+            final String text = args.asText();
+            final String redacted = redactEmbeddedUrlCredentials(text);
+            return redacted.equals(text) ? args : MAPPER.getNodeFactory().textNode(redacted);
+        }
+        return args;
+    }
+
+    static String redactEmbeddedUrlCredentials(final String text)
+    {
+        if (text == null || !text.contains("://") || !text.contains("@") || isPureVariablePlaceholder(text))
+        {
+            return text;
+        }
+        final Matcher matcher = EMBEDDED_URL_CREDENTIALS_PATTERN.matcher(text);
+        if (!matcher.find())
+        {
+            return text;
+        }
+        matcher.reset();
+        final StringBuilder sb = new StringBuilder(text.length());
+        while (matcher.find())
+        {
+            final String userInfo = matcher.group(2);
+            final String replacement = containsOnlyPlaceholders(userInfo)
+                    ? matcher.group(0)
+                    : matcher.group(1) + "***@";
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static boolean containsOnlyPlaceholders(final String userInfo)
+    {
+        final String withoutPlaceholders = userInfo.replaceAll("\\$\\{[^}]+}", "");
+        return withoutPlaceholders.isEmpty() || ":".equals(withoutPlaceholders);
+    }
+
+    private static boolean isSensitiveLogArgKey(final String key)
+    {
+        return key != null && SENSITIVE_LOG_ARG_KEYS.contains(key.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean isPureVariablePlaceholder(final String text)
+    {
+        final String trimmed = text.trim();
+        return trimmed.startsWith("${") && trimmed.endsWith("}") && trimmed.indexOf('}') == trimmed.length() - 1;
     }
 
     private static String formatJsonValue(final JsonNode val)
