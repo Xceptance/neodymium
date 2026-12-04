@@ -55,6 +55,8 @@ import org.neodymium.ai.tool.ToolDefinition;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
 import org.neodymium.ai.executor.selenide.selector.PlaywrightBy;
+import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.pipeline.ExecutionContext;
 import org.openqa.selenium.By;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.WebDriver;
@@ -3450,6 +3452,297 @@ public class BrowserToolProviderStabilityTest
         Assertions.assertFalse(BrowserToolProvider.matchesElementText(populatedInput, "", false, false));
         Assertions.assertTrue(BrowserToolProvider.matchesElementText(populatedInput, "^john_doe$", true, false));
         Assertions.assertTrue(BrowserToolProvider.matchesElementText(populatedInput, "john", false, false));
+    }
+
+    @Test
+    public void testAssertTextReturnsRecoverableErrorWhenOnlyHiddenElementsMatch() throws Exception
+    {
+        final WebElement hiddenEl = (WebElement) Proxy.newProxyInstance(
+                BrowserToolProviderStabilityTest.class.getClassLoader(),
+                new Class<?>[]{WebElement.class},
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("isDisplayed".equals(name))
+                    {
+                        return false;
+                    }
+                    if ("getTagName".equals(name))
+                    {
+                        return "span";
+                    }
+                    if ("getText".equals(name))
+                    {
+                        return "";
+                    }
+                    if ("getAttribute".equals(name))
+                    {
+                        final String attr = (String) args[0];
+                        if ("textContent".equals(attr))
+                        {
+                            return "Stale Value";
+                        }
+                        return null;
+                    }
+                    if ("findElements".equals(name))
+                    {
+                        return Collections.emptyList();
+                    }
+                    return null;
+                }
+        );
+
+        final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("findElements".equals(name))
+                    {
+                        return List.of(hiddenEl);
+                    }
+                    if ("findElement".equals(name))
+                    {
+                        return hiddenEl;
+                    }
+                    return null;
+                }
+        );
+        WebDriverRunner.setWebDriver(mockDriver);
+
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 50;
+        try
+        {
+            final AiTool tool = this.registry.getTool("assert_text").orElseThrow();
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "#hidden-stale-span");
+            args.put("expectedText", "Updated Value");
+
+            final ToolResult result = tool.execute(new ToolCall("call-assert-hidden-only", "assert_text", args), null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, result.status());
+            Assertions.assertTrue(result.content().contains("displayed=false"),
+                    "Error result must indicate that matched element(s) are hidden: " + result.content());
+            Assertions.assertTrue(result.content().contains("Stale Value"),
+                    "Error result must include hidden textContent preview: " + result.content());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testStoreRejectsHiddenElementWithEmptyTextAndAllowsVisibleEmptyOrHiddenWithValue() throws Exception
+    {
+        final AtomicBoolean displayed = new AtomicBoolean(false);
+        final AtomicReference<String> textRef = new AtomicReference<>("");
+        final AtomicReference<String> valueAttrRef = new AtomicReference<>(null);
+        final AtomicReference<String> tagRef = new AtomicReference<>("span");
+
+        final WebElement mockEl = (WebElement) Proxy.newProxyInstance(
+                BrowserToolProviderStabilityTest.class.getClassLoader(),
+                new Class<?>[]{WebElement.class},
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("isDisplayed".equals(name))
+                    {
+                        return displayed.get();
+                    }
+                    if ("getTagName".equals(name))
+                    {
+                        return tagRef.get();
+                    }
+                    if ("getText".equals(name))
+                    {
+                        return textRef.get();
+                    }
+                    if ("getAttribute".equals(name))
+                    {
+                        final String attr = (String) args[0];
+                        if ("value".equals(attr))
+                        {
+                            return valueAttrRef.get();
+                        }
+                        return null;
+                    }
+                    if ("findElements".equals(name))
+                    {
+                        return Collections.emptyList();
+                    }
+                    return null;
+                }
+        );
+
+        final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("findElements".equals(name))
+                    {
+                        return List.of(mockEl);
+                    }
+                    if ("findElement".equals(name))
+                    {
+                        return mockEl;
+                    }
+                    return null;
+                }
+        );
+        WebDriverRunner.setWebDriver(mockDriver);
+
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 50;
+        final ExecutionContext execCtx = new ExecutionContext(new SessionData());
+        ExecutionContext.setActiveContext(execCtx);
+        try
+        {
+            final AiTool storeTool = this.registry.getTool("store").orElseThrow();
+
+            // 1. Hidden element returning empty text must be rejected and NOT poison SessionData
+            final ObjectNode hiddenArgs = MAPPER.createObjectNode();
+            hiddenArgs.put("variableName", "captured");
+            hiddenArgs.put("selector", "#hidden-span");
+            final ToolResult hiddenRes = storeTool.execute(new ToolCall("call-store-hidden-empty", "store", hiddenArgs), null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, hiddenRes.status());
+            Assertions.assertTrue(hiddenRes.content().contains("displayed=false"),
+                    "Expected hidden element error details: " + hiddenRes.content());
+            Assertions.assertNull(execCtx.getSessionData().getDynamicEntry("captured"),
+                    "Rejected hidden capture must not write empty value into SessionData");
+
+            // 2. Visible element with empty value remains allowed
+            displayed.set(true);
+            tagRef.set("input");
+            valueAttrRef.set("");
+            final ObjectNode visibleEmptyArgs = MAPPER.createObjectNode();
+            visibleEmptyArgs.put("variableName", "emptyField");
+            visibleEmptyArgs.put("selector", "#visible-empty-input");
+            final ToolResult visibleEmptyRes = storeTool.execute(new ToolCall("call-store-visible-empty", "store", visibleEmptyArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, visibleEmptyRes.status());
+            Assertions.assertEquals("", execCtx.getSessionData().get("emptyField"));
+
+            // 3. Hidden input carrying a non-empty value remains allowed
+            displayed.set(false);
+            tagRef.set("input");
+            valueAttrRef.set("secret-token");
+            final ObjectNode hiddenValArgs = MAPPER.createObjectNode();
+            hiddenValArgs.put("variableName", "hiddenToken");
+            hiddenValArgs.put("selector", "#hidden-token-input");
+            final ToolResult hiddenValRes = storeTool.execute(new ToolCall("call-store-hidden-val", "store", hiddenValArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, hiddenValRes.status());
+            Assertions.assertEquals("secret-token", execCtx.getSessionData().get("hiddenToken"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertTextFailureMessagePrefersFirstVisibleElementPreview() throws Exception
+    {
+        final WebElement hiddenEl = (WebElement) Proxy.newProxyInstance(
+                BrowserToolProviderStabilityTest.class.getClassLoader(),
+                new Class<?>[]{WebElement.class},
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("isDisplayed".equals(name))
+                    {
+                        return false;
+                    }
+                    if ("getTagName".equals(name))
+                    {
+                        return "span";
+                    }
+                    if ("getText".equals(name))
+                    {
+                        return "";
+                    }
+                    if ("getAttribute".equals(name))
+                    {
+                        final String attr = (String) args[0];
+                        if ("textContent".equals(attr))
+                        {
+                            return "Hidden";
+                        }
+                        return null;
+                    }
+                    if ("findElements".equals(name))
+                    {
+                        return Collections.emptyList();
+                    }
+                    return null;
+                }
+        );
+
+        final WebElement visibleEl = (WebElement) Proxy.newProxyInstance(
+                BrowserToolProviderStabilityTest.class.getClassLoader(),
+                new Class<?>[]{WebElement.class},
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("isDisplayed".equals(name))
+                    {
+                        return true;
+                    }
+                    if ("getTagName".equals(name))
+                    {
+                        return "span";
+                    }
+                    if ("getText".equals(name))
+                    {
+                        return "Visible Actual";
+                    }
+                    if ("findElements".equals(name))
+                    {
+                        return Collections.emptyList();
+                    }
+                    return null;
+                }
+        );
+
+        final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("findElements".equals(name))
+                    {
+                        return List.of(hiddenEl, visibleEl);
+                    }
+                    if ("findElement".equals(name))
+                    {
+                        return hiddenEl;
+                    }
+                    return null;
+                }
+        );
+        WebDriverRunner.setWebDriver(mockDriver);
+
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 50;
+        try
+        {
+            final AiTool tool = this.registry.getTool("assert_text").orElseThrow();
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", ".summary-value");
+            args.put("expectedText", "Expected Different");
+
+            final AssertionError error = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> tool.execute(new ToolCall("call-assert-mixed-preview", "assert_text", args), null)
+            );
+            Assertions.assertTrue(error.getMessage().contains("(Actual element text: \"Visible Actual\")"),
+                    "Error message must preview first visible element text, but was: " + error.getMessage());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
     }
 }
 
