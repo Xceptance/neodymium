@@ -1765,5 +1765,66 @@ public class YamlPlaybookParserTest
         assertEquals("Already quoted step [data-test='btn']", playbook.getSteps().get(3).getInstruction());
         assertEquals("Click submit", playbook.getSteps().get(4).getInstruction());
     }
+
+    @Test
+    public void testBackfillMissingSourcePathsDisambiguatesDuplicateBasenames() throws IOException
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        manager.write("suite/main.yaml", """
+            steps:
+              - _include: auth/common.steps
+              - _include: checkout/common.steps
+            """);
+        manager.write("suite/auth/common.steps", """
+            - Click Login
+            - Duplicate line step
+            """);
+        manager.write("suite/checkout/common.steps", """
+            - If voucher, _include: voucher.steps
+            - Duplicate line step
+            """);
+        manager.write("suite/main.json", """
+            [
+              {"instruction":"Click Login","sourceFile":"common.steps","lineNumber":1,"block":"steps"},
+              {"instruction":"If voucher, _include: voucher.steps","sourceFile":"common.steps","lineNumber":1,"block":"steps"},
+              {"instruction":"Duplicate line step","sourceFile":"common.steps","lineNumber":2,"block":"steps"}
+            ]
+            """);
+
+        final Playbook merged = new YamlPlaybookParser().parse("suite/main.json", manager);
+        assertEquals(3, merged.getSteps().size());
+
+        assertEquals("suite/auth/common.steps", merged.getSteps().get(0).getSourcePath(),
+            "First fragment step should resolve to auth/common.steps");
+        assertEquals("suite/checkout/common.steps", merged.getSteps().get(1).getSourcePath(),
+            "Line-1 collision with distinct instruction must disambiguate to checkout/common.steps");
+        assertNull(merged.getSteps().get(2).getSourcePath(),
+            "Truly ambiguous step (same basename, line, and instruction) must remain null rather than mis-attributing");
+    }
+
+    @Test
+    public void testLegacyActionListJsonSourcePathHandling() throws IOException
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        manager.write("suite/legacy-actions.json", """
+            [
+              {"type":"CLICK","target":"#a","stepInstruction":"Root step","stepLine":1},
+              {"type":"CLICK","target":"#b","stepInstruction":"Path step","stepFile":"fragments\\\\win.steps","stepLine":2},
+              {"type":"CLICK","target":"#c","stepInstruction":"Basename fragment","stepFile":"frag.steps","stepLine":3}
+            ]
+            """);
+
+        final Playbook playbook = new YamlPlaybookParser().parse("suite/legacy-actions.json", manager);
+        assertEquals(3, playbook.getSteps().size());
+
+        assertEquals("legacy-actions.json", playbook.getSteps().get(0).getSourceFile());
+        assertEquals("suite/legacy-actions.json", playbook.getSteps().get(0).getSourcePath());
+
+        assertEquals("fragments\\win.steps", playbook.getSteps().get(1).getSourceFile());
+        assertEquals("fragments/win.steps", playbook.getSteps().get(1).getSourcePath());
+
+        assertEquals("frag.steps", playbook.getSteps().get(2).getSourceFile());
+        assertNull(playbook.getSteps().get(2).getSourcePath());
+    }
 }
 

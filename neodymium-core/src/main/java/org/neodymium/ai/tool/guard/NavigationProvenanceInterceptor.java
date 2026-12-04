@@ -32,7 +32,9 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.model.PlaybookStep;
@@ -40,6 +42,7 @@ import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.tool.ToolCall;
+import org.neodymium.ai.tool.ToolCallVariableResolver;
 import org.neodymium.ai.tool.ToolContext;
 import org.openqa.selenium.WebDriver;
 
@@ -82,6 +85,31 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
     private static final String MALFORMED_URL_RECOMMENDATION =
             "Provide a valid URL matching the target specified in the step instruction, or use on-page UI elements if no URL "
                     + "navigation was requested.";
+
+    private static final String UNCOMMANDED_AUTH_RECOMMENDATION =
+            "Call 'navigate' with only 'url' and omit 'username' and 'password' unless the step instruction explicitly "
+                    + "provides HTTP Basic Auth credentials.";
+
+    private static final Pattern BASIC_AUTH_CUE_PATTERN = Pattern.compile(
+            "\\b(basic\\s*auth(?:entication)?|http\\s*auth(?:entication)?|www-authenticate)\\b",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern NEGATED_BASIC_AUTH_CUE_PATTERN = Pattern.compile(
+            "(?:\\b(?:without|no|not|never|don't|do\\s+not|skip|disable|omit|avoid|ohne|kein(?:e|en|em|er)?|nicht|sans|sin|senza|zonder)\\s+"
+                    + "(?:(?:using|use|sending|send|providing|provide|passing|pass|applying|apply|attaching|attach|including|include|any)\\s+)?"
+                    + "(?:http\\s+)?(?:basic\\s*auth(?:entication)?|http\\s*auth(?:entication)?|www-authenticate)\\b)"
+                    + "|(?:\\b(?:basic\\s*auth(?:entication)?|http\\s*auth(?:entication)?|www-authenticate)\\s+"
+                    + "(?:(?:is|are|must\\s+be|should\\s+be)\\s+)?"
+                    + "(?:not\\s+(?:used|required|needed|enabled|sent)|disabled|omitted|skipped|off)\\b)",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern URL_TOKEN_PATTERN = Pattern.compile(
+            "https?://\\S+",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern URL_AUTHORITY_USERINFO_PATTERN = Pattern.compile(
+            "^https?://([^/?#\\s]+)@.*",
+            Pattern.CASE_INSENSITIVE);
 
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
@@ -176,7 +204,16 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
         final String currentUrl = safeGetCurrentUrl();
         final boolean browserIsBlank = isBlankBrowserUrl(currentUrl);
-        final String instructionLower = buildEffectiveInstructionLower(execContext);
+        final String rawInstructionLower = buildRawEffectiveInstructionLower(execContext);
+        final String instructionLower = decodePercentEncoded(rawInstructionLower);
+
+        // Credential provenance guard: never allow Basic Auth parameters when the step has no credentials
+        final InterceptionVerdict credentialVerdict =
+                validateBasicAuthProvenance(call, context, sessionData, rawInstructionLower);
+        if (credentialVerdict != null)
+        {
+            return credentialVerdict;
+        }
 
         // Handle explicit about:blank target: prevent mid-test self-blanking unless step asked for about:blank
         if (targetLower.startsWith("about:blank"))
@@ -243,6 +280,229 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 "Navigation to '" + safeTarget
                         + "' was blocked because that exact URL, host, or path does not match the current step instruction.",
                 PROVENANCE_RECOMMENDATION);
+    }
+
+    private static InterceptionVerdict validateBasicAuthProvenance(
+            final ToolCall call,
+            final ToolContext context,
+            final SessionData sessionData,
+            final String rawInstructionLower)
+    {
+        final JsonNode args = call.arguments();
+        if (args == null || !args.isObject())
+        {
+            return null;
+        }
+        final String rawUsername = args.hasNonNull("username") ? args.path("username").asText().trim() : "";
+        final String rawPassword = args.hasNonNull("password") ? args.path("password").asText().trim() : "";
+        if (rawUsername.isEmpty() && rawPassword.isEmpty())
+        {
+            return null;
+        }
+        if (rawInstructionLower == null || rawInstructionLower.isBlank())
+        {
+            return null;
+        }
+
+        // Strip URLs before percent-decoding so %20 inside authority userInfo (https://u:p%20w@host) is preserved
+        final String nonUrlInstructionLower = decodePercentEncoded(stripUrls(rawInstructionLower));
+        if (BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find()
+                && !NEGATED_BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find())
+        {
+            final boolean cueUserOk = rawUsername.isEmpty()
+                    || credentialMentionedInInstruction(rawUsername, sessionData, nonUrlInstructionLower)
+                    || credentialKnownInSessionData(rawUsername, sessionData);
+            final boolean cuePassOk = rawPassword.isEmpty()
+                    || credentialMentionedInInstruction(rawPassword, sessionData, nonUrlInstructionLower)
+                    || credentialKnownInSessionData(rawPassword, sessionData);
+            if (cueUserOk && cuePassOk)
+            {
+                return null;
+            }
+        }
+
+        final boolean usernameOk = rawUsername.isEmpty()
+                || credentialMentionedInInstruction(rawUsername, sessionData, nonUrlInstructionLower);
+        final boolean passwordOk = rawPassword.isEmpty()
+                || credentialMentionedInInstruction(rawPassword, sessionData, nonUrlInstructionLower);
+        if (usernameOk && passwordOk)
+        {
+            return null;
+        }
+
+        return blockOrEscalate(
+                call,
+                context,
+                sessionData,
+                "HTTP Basic Auth parameters ('username'/'password') were supplied even though the current step "
+                        + "instruction does not specify any credentials.",
+                UNCOMMANDED_AUTH_RECOMMENDATION);
+    }
+
+    private static String stripUrls(final String instructionLower)
+    {
+        final Matcher urlMatcher = URL_TOKEN_PATTERN.matcher(instructionLower);
+        if (!urlMatcher.find())
+        {
+            return instructionLower;
+        }
+        urlMatcher.reset();
+        final StringBuilder sb = new StringBuilder(instructionLower.length());
+        while (urlMatcher.find())
+        {
+            // Strip host/path/query/fragment (preventing /admin or ?email= leaks) while preserving explicit authority userInfo
+            final Matcher userInfoMatcher = URL_AUTHORITY_USERINFO_PATTERN.matcher(urlMatcher.group());
+            final String replacement = userInfoMatcher.matches()
+                    ? " " + userInfoMatcher.group(1) + " "
+                    : " ";
+            urlMatcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        urlMatcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static boolean credentialKnownInSessionData(
+            final String rawCredential,
+            final SessionData sessionData)
+    {
+        if (rawCredential == null || rawCredential.isBlank() || sessionData == null)
+        {
+            return false;
+        }
+        final String trimmedRaw = rawCredential.trim();
+        final String normalizedCred = ToolCallVariableResolver.normalizeUnbracketedVariables(trimmedRaw, sessionData).trim();
+        if (normalizedCred.isEmpty())
+        {
+            return false;
+        }
+        if (normalizedCred.contains("${"))
+        {
+            final Set<String> varNames = sessionData.extractVariableNames(normalizedCred);
+            final boolean purePlaceholders = normalizedCred.replaceAll("\\$\\{[^}]+}", "").isEmpty();
+            if (purePlaceholders
+                    && !varNames.isEmpty()
+                    && varNames.stream().allMatch(name -> sessionData.getEntry(name) != null))
+            {
+                return true;
+            }
+            final String resolved = sessionData.resolveAvailableVariables(normalizedCred).trim();
+            return !resolved.isEmpty() && !resolved.equals(normalizedCred)
+                    && matchesSessionDataValue(resolved, sessionData);
+        }
+        return matchesSessionDataValue(normalizedCred, sessionData);
+    }
+
+    private static boolean matchesSessionDataValue(final String candidate, final SessionData sessionData)
+    {
+        if (sessionData.getRawSensitiveData().containsValue(candidate)
+                || sessionData.getStaticDataVariables().containsValue(candidate))
+        {
+            return true;
+        }
+        for (final Object rawValue : sessionData.getAllRawDataMap().values())
+        {
+            if (rawValue != null && candidate.equals(String.valueOf(rawValue)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean credentialMentionedInInstruction(
+            final String rawCredential,
+            final SessionData sessionData,
+            final String nonUrlInstructionLower)
+    {
+        if (rawCredential == null || rawCredential.isBlank())
+        {
+            return false;
+        }
+        final String trimmedRaw = rawCredential.trim();
+        final String normalizedCred = sessionData != null
+                ? ToolCallVariableResolver.normalizeUnbracketedVariables(trimmedRaw, sessionData).trim()
+                : trimmedRaw;
+        if (normalizedCred.isEmpty())
+        {
+            return false;
+        }
+
+        if (normalizedCred.contains("${")
+                && nonUrlInstructionLower.contains(normalizedCred.toLowerCase(Locale.ROOT)))
+        {
+            return true;
+        }
+        if (!normalizedCred.equals(trimmedRaw) && trimmedRaw.contains("$")
+                && containsBoundedToken(nonUrlInstructionLower, trimmedRaw.toLowerCase(Locale.ROOT)))
+        {
+            return true;
+        }
+        if (!normalizedCred.contains("${"))
+        {
+            if (containsBoundedToken(nonUrlInstructionLower, normalizedCred.toLowerCase(Locale.ROOT)))
+            {
+                return true;
+            }
+            if (normalizedCred.contains("%"))
+            {
+                final String decodedLower = decodePercentEncoded(normalizedCred).toLowerCase(Locale.ROOT);
+                if (containsBoundedToken(nonUrlInstructionLower, decodedLower))
+                {
+                    return true;
+                }
+            }
+        }
+        if (sessionData != null && normalizedCred.contains("${"))
+        {
+            final String resolved = sessionData.resolveAvailableVariables(normalizedCred).trim();
+            if (!resolved.isEmpty() && !resolved.equals(normalizedCred))
+            {
+                if (containsBoundedToken(nonUrlInstructionLower, resolved.toLowerCase(Locale.ROOT)))
+                {
+                    return true;
+                }
+                if (resolved.contains("%"))
+                {
+                    final String decodedResolvedLower = decodePercentEncoded(resolved).toLowerCase(Locale.ROOT);
+                    if (containsBoundedToken(nonUrlInstructionLower, decodedResolvedLower))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsBoundedToken(final String text, final String token)
+    {
+        if (text == null || token == null || token.isEmpty())
+        {
+            return false;
+        }
+        int fromIndex = 0;
+        while (fromIndex <= text.length() - token.length())
+        {
+            final int idx = text.indexOf(token, fromIndex);
+            if (idx < 0)
+            {
+                return false;
+            }
+            final int end = idx + token.length();
+            final boolean leftValid = idx == 0 || !isCredentialWordChar(text.charAt(idx - 1));
+            final boolean rightValid = end == text.length() || !isCredentialWordChar(text.charAt(end));
+            if (leftValid && rightValid)
+            {
+                return true;
+            }
+            fromIndex = idx + 1;
+        }
+        return false;
+    }
+
+    private static boolean isCredentialWordChar(final char c)
+    {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '-';
     }
 
     private static InterceptionVerdict blockOrEscalate(
@@ -1078,7 +1338,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         return ExecutionContext.getActiveContext();
     }
 
-    private static String buildEffectiveInstructionLower(final ExecutionContext execContext)
+    private static String buildRawEffectiveInstructionLower(final ExecutionContext execContext)
     {
         if (execContext == null)
         {
@@ -1110,7 +1370,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             }
         }
 
-        return decodePercentEncoded(sb.toString()).toLowerCase(Locale.ROOT);
+        return sb.toString().toLowerCase(Locale.ROOT);
     }
 
     private static void appendResolved(final StringBuilder sb, final String text, final SessionData sessionData)

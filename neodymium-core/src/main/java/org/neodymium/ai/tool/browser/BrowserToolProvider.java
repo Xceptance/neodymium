@@ -1534,10 +1534,22 @@ public final class BrowserToolProvider
     {
         final ObjectNode schema = MAPPER.createObjectNode();
         schema.put("type", "object");
-        schema.putObject("properties").putObject("url").put("type", "string").put("description", "Target URL to navigate to");
+        final ObjectNode props = schema.putObject("properties");
+        props.putObject("url")
+                .put("type", "string")
+                .put("description", "Target URL to navigate to");
+        props.putObject("username")
+                .put("type", "string")
+                .put("description", "Optional HTTP Basic Auth username ONLY (for browser 401/WWW-Authenticate prompts, NOT for HTML web login forms). Omit unless credentials are explicitly provided.");
+        props.putObject("password")
+                .put("type", "string")
+                .put("description", "Optional HTTP Basic Auth password ONLY (for browser 401/WWW-Authenticate prompts, NOT for HTML web login forms). Omit unless credentials are explicitly provided.");
         schema.putArray("required").add("url");
 
-        final ToolDefinition def = new ToolDefinition("navigate", "Navigates the browser to the specified URL", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "navigate",
+                "Navigates the browser to the specified URL. Only when HTTP Basic Auth credentials are explicitly provided for a browser 401 prompt, pass 'username' and 'password' instead of embedding credentials in the URL; omit them for normal navigation and HTML login forms.",
+                schema);
         return new AiTool()
         {
             @Override
@@ -1549,14 +1561,51 @@ public final class BrowserToolProvider
             @Override
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
-                final String url = resolveUrl(call.arguments());
-                Selenide.open(url);
+                final JsonNode args = call.arguments();
+                final String url = resolveUrl(args);
+                final String username = args != null && args.hasNonNull("username") ? args.path("username").asText() : null;
+                final String password = args != null && args.hasNonNull("password") ? args.path("password").asText() : null;
+                final boolean hasUsername = username != null && !username.isBlank();
+                final boolean hasPasswordText = password != null && !password.isBlank();
+
+                // Never touch HTTP Basic Auth unless credentials are actually provided
+                if (!hasUsername && !hasPasswordText)
+                {
+                    Selenide.open(url);
+                    DomQuiescenceWatcher.installTracker();
+                    DomQuiescenceWatcher.waitForDomQuiet();
+                    final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
+                    final ObjectNode res = successNode("navigate");
+                    res.put("url", driver != null ? getSafeUrl(driver) : url);
+                    res.put("title", driver != null ? getSafeTitle(driver) : "");
+                    return ToolResult.success(call.callId(), res.toString());
+                }
+
+                if (!hasUsername || password == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Both 'username' and 'password' must be provided for HTTP Basic Auth navigation.").toString());
+                }
+
+                final BasicAuthHelper.BasicAuthResult authResult;
+                try
+                {
+                    authResult = BasicAuthHelper.openWithBasicAuth(url, username, password);
+                }
+                catch (final IllegalArgumentException | IllegalStateException e)
+                {
+                    return ToolResult.error(call.callId(), errorNode(e.getMessage()).toString());
+                }
+
                 DomQuiescenceWatcher.installTracker();
                 DomQuiescenceWatcher.waitForDomQuiet();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("navigate");
-                res.put("url", driver != null ? getSafeUrl(driver) : url);
+                res.put("url", driver != null ? getSafeUrl(driver) : authResult.cleanUrl());
                 res.put("title", driver != null ? getSafeTitle(driver) : "");
+                res.put("basicAuthHost", authResult.targetHost());
+                res.put("basicAuthTransport", authResult.transport().name());
                 return ToolResult.success(call.callId(), res.toString());
             }
         };

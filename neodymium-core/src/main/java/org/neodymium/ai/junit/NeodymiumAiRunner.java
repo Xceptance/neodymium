@@ -77,6 +77,7 @@ import org.neodymium.ai.resources.ClasspathResourceManager;
 import org.neodymium.ai.resources.PlaybookResourceManager;
 import org.neodymium.ai.runner.StateMachineRunner;
 import org.neodymium.ai.session.AiSession;
+import org.neodymium.ai.tool.browser.BasicAuthHelper;
 import org.neodymium.common.browser.BrowserData;
 import org.neodymium.common.browser.BrowserMethodData;
 import org.neodymium.common.browser.WebDriverCache;
@@ -1388,6 +1389,24 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             String yamlHash = null;
             if (this.effectiveMode.isReplay() && !isProgrammatic)
             {
+                if (resolvedPlaybookPath != null && resolvedPlaybookPath.endsWith(".json")
+                    && companionYamlPath != null && !companionYamlPath.endsWith(".json")
+                    && !companionYamlPath.equals(resolvedPlaybookPath)
+                    && YamlPlaybookParser.hasMissingSourcePath(playbook.getAllSteps()))
+                {
+                    try
+                    {
+                        final Playbook companionYamlPlaybook = parser.parse(companionYamlPath, manager);
+                        if (companionYamlPlaybook != null)
+                        {
+                            YamlPlaybookParser.backfillMissingSourcePaths(playbook.getAllSteps(), companionYamlPlaybook.getAllSteps());
+                        }
+                    }
+                    catch (final Exception e)
+                    {
+                        LOGGER.debug("Skipping sourcePath backfill from companion YAML '{}': {}", companionYamlPath, e.getMessage());
+                    }
+                }
                 yamlHash = computeResourceSha256(manager, companionYamlPath);
                 if (yamlHash == null && companionYamlPath.endsWith(".json"))
                 {
@@ -1937,7 +1956,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                     }
                 }
                 FrameContextManager.resetActiveFramePath();
-                if (!Neodymium.hasDriver() && WebDriverRunner.hasWebDriverStarted())
+                if (WebDriverRunner.hasWebDriverStarted())
                 {
                     WebDriver currentDriver = null;
                     try
@@ -1947,31 +1966,41 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                     catch (final Exception ignored)
                     {
                     }
-
-                    final boolean isCached = currentDriver != null && WebDriverCache.instance.containsWebDriver(currentDriver);
-
-                    if (isCached)
+                    try
                     {
-                        // Driver is safely stored in WebDriverCache. Detach Selenide's ThreadLocal reference
-                        // without quitting the driver, preventing ghost-driver leaks and subsequent session crashes.
-                        WebDriverRunner.resetWebDriver();
+                        BasicAuthHelper.clearForDriver(currentDriver);
                     }
-                    else if (this.browser == null)
+                    catch (final Exception ignored)
                     {
-                        // Standalone unmanaged AI test: close the unmanaged browser so it doesn't leak.
-                        try
-                        {
-                            WebDriverRunner.closeWebDriver();
-                        }
-                        catch (final Exception ignored)
-                        {
-                        }
                     }
-                    else
+
+                    if (!Neodymium.hasDriver())
                     {
-                        // Managed test whose driver was already handled by BrowserRunner (either kept open or quit).
-                        // Detach Selenide's ThreadLocal without re-quitting.
-                        WebDriverRunner.resetWebDriver();
+                        final boolean isCached = currentDriver != null && WebDriverCache.instance.containsWebDriver(currentDriver);
+
+                        if (isCached)
+                        {
+                            // Driver is safely stored in WebDriverCache. Detach Selenide's ThreadLocal reference
+                            // without quitting the driver, preventing ghost-driver leaks and subsequent session crashes.
+                            WebDriverRunner.resetWebDriver();
+                        }
+                        else if (this.browser == null)
+                        {
+                            // Standalone unmanaged AI test: close the unmanaged browser so it doesn't leak.
+                            try
+                            {
+                                WebDriverRunner.closeWebDriver();
+                            }
+                            catch (final Exception ignored)
+                            {
+                            }
+                        }
+                        else
+                        {
+                            // Managed test whose driver was already handled by BrowserRunner (either kept open or quit).
+                            // Detach Selenide's ThreadLocal without re-quitting.
+                            WebDriverRunner.resetWebDriver();
+                        }
                     }
                 }
                 final boolean hasExecutionError = (context == null

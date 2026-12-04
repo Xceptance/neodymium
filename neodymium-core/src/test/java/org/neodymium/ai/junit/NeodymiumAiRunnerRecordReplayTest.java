@@ -53,6 +53,8 @@ import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
+import org.neodymium.ai.model.PlaybookStep;
+import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.report.PreliminaryReportListener;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.session.AiSession;
@@ -130,6 +132,18 @@ public class NeodymiumAiRunnerRecordReplayTest
         }
     }
 
+    /** YAML test with a static fragment include replaying a legacy recording lacking {@code sourcePath}. */
+    public static class LegacyFragmentReplayClass
+    {
+        @Test
+        @AiMode(ExecutionMode.REPLAY_WITH_HEALING)
+        @AiInlinePlaybook("steps:\n  - _include: com/xceptance/neodymium/ai/integration/fragments/nestedFirst.steps\n")
+        @AiPlaybook(recordingFileName = "e2e_legacy_backfill")
+        public void testRun()
+        {
+        }
+    }
+
     /**
      * Outcome of one simulated JUnit lifecycle run.
      *
@@ -202,6 +216,53 @@ public class NeodymiumAiRunnerRecordReplayTest
             final RunResult replayed = runLifecycle(CompositeReplayClass.class, Collections.emptyList(), Collections.emptyList());
             Assertions.assertTrue(replayed.report().isSuccess(), "Replay of a recording with a composite step must succeed");
             Assertions.assertEquals(0, replayed.llmCalls(), "Strict replay must not fall back to live LLM calls");
+        });
+    }
+
+    /**
+     * Goal: When replaying a standard {@link NeodymiumAiRunner} recording whose filename differs from its
+     * companion YAML playbook and lacks {@code sourcePath}, {@code sourcePath} must be backfilled from the YAML.
+     */
+    @Test
+    public void testLegacyRecordingWithDifferentBasenameBackfillsSourcePathFromCompanionYaml(@TempDir final Path tempDir) throws Throwable
+    {
+        withRecordingDirectory(tempDir, () -> {
+            Files.writeString(
+                tempDir.resolve("e2e_legacy_backfill.json"),
+                "[{\"instruction\":\"Click button A\",\"sourceFile\":\"nestedFirst.steps\",\"lineNumber\":1,\"block\":\"steps\","
+                    + "\"toolCalls\":[{\"callId\":\"c1\",\"toolName\":\"wait\",\"arguments\":{\"durationMs\":1}}]}]"
+            );
+
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final Method method = LegacyFragmentReplayClass.class.getMethod("testRun");
+            final ExtensionContext extensionContext = createMockExtensionContext(LegacyFragmentReplayClass.class, method);
+
+            final List<TestTemplateInvocationContext> invocations = runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertFalse(invocations.isEmpty());
+
+            final List<Extension> extensions = invocations.get(0).getAdditionalExtensions();
+            final BeforeEachCallback beforeEach = (BeforeEachCallback) extensions.stream().filter(e -> e instanceof BeforeEachCallback).findFirst().orElseThrow();
+            final AfterEachCallback afterEach = (AfterEachCallback) extensions.stream().filter(e -> e instanceof AfterEachCallback).findFirst().orElseThrow();
+
+            beforeEach.beforeEach(extensionContext);
+            try
+            {
+                final ExecutionContext execCtx = (ExecutionContext) extensionContext.getStore(null).get(ExecutionContext.class);
+                Assertions.assertNotNull(execCtx);
+
+                @SuppressWarnings("unchecked")
+                final List<PlaybookStep> mainSteps = (List<PlaybookStep>) execCtx.getTransientData().get("playbook.mainSteps");
+                Assertions.assertNotNull(mainSteps);
+                Assertions.assertEquals(1, mainSteps.size());
+
+                final PlaybookStep loadedStep = mainSteps.get(0);
+                Assertions.assertEquals("nestedFirst.steps", loadedStep.getSourceFile());
+                Assertions.assertEquals("com/xceptance/neodymium/ai/integration/fragments/nestedFirst.steps", loadedStep.getSourcePath());
+            }
+            finally
+            {
+                afterEach.afterEach(extensionContext);
+            }
         });
     }
 
