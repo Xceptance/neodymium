@@ -1389,6 +1389,24 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             String yamlHash = null;
             if (this.effectiveMode.isReplay() && !isProgrammatic)
             {
+                if (resolvedPlaybookPath != null && resolvedPlaybookPath.endsWith(".json")
+                    && companionYamlPath != null && !companionYamlPath.endsWith(".json")
+                    && !companionYamlPath.equals(resolvedPlaybookPath)
+                    && YamlPlaybookParser.hasMissingSourcePath(playbook.getAllSteps()))
+                {
+                    try
+                    {
+                        final Playbook companionYamlPlaybook = parser.parse(companionYamlPath, manager);
+                        if (companionYamlPlaybook != null)
+                        {
+                            YamlPlaybookParser.backfillMissingSourcePaths(playbook.getAllSteps(), companionYamlPlaybook.getAllSteps());
+                        }
+                    }
+                    catch (final Exception e)
+                    {
+                        LOGGER.debug("Skipping sourcePath backfill from companion YAML '{}': {}", companionYamlPath, e.getMessage());
+                    }
+                }
                 yamlHash = computeResourceSha256(manager, companionYamlPath);
                 if (yamlHash == null && companionYamlPath.endsWith(".json"))
                 {
