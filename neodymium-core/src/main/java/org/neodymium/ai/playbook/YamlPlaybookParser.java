@@ -391,7 +391,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                         }
                     }
 
-                    if (parsedSteps != null)
+                    if (parsedSteps != null && !isLegacyActionList(content, parsedSteps))
                     {
                         if (!allowEmptySteps && parsedSteps.isEmpty())
                         {
@@ -467,9 +467,9 @@ public final class YamlPlaybookParser implements PlaybookParser
                                 currentStep.setBlock("steps");
                                 currentStep.getActions().add(action);
                                 currentStep.setSourceFile(stepFile);
-                                if (stepFile != null && stepFile.contains("/"))
+                                if (stepFile != null && (stepFile.contains("/") || stepFile.contains("\\")))
                                 {
-                                    currentStep.setSourcePath(stepFile);
+                                    currentStep.setSourcePath(stepFile.replace('\\', '/'));
                                 }
                                 else if (action.getStepFile() == null || action.getStepFile().trim().isEmpty() || Objects.equals(stepFile, fileName))
                                 {
@@ -1523,7 +1523,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                         }
                     }
 
-                    if (jsonSteps != null)
+                    if (jsonSteps != null && !isLegacyActionList(content, jsonSteps))
                     {
                         backfillMissingSourcePaths(jsonSteps, allYamlSteps);
                         final List<PlaybookStep> jBefore = new ArrayList<>();
@@ -1624,6 +1624,38 @@ public final class YamlPlaybookParser implements PlaybookParser
     }
 
     /**
+     * Checks whether any step or nested sub-step has a non-blank {@code sourceFile}
+     * while missing {@code sourcePath}.
+     *
+     * @param steps the steps to inspect
+     * @return {@code true} if at least one step needs {@code sourcePath} backfill
+     */
+    public static boolean hasMissingSourcePath(final List<PlaybookStep> steps)
+    {
+        if (steps == null || steps.isEmpty())
+        {
+            return false;
+        }
+        for (final PlaybookStep step : steps)
+        {
+            if (step == null)
+            {
+                continue;
+            }
+            if ((step.getSourcePath() == null || step.getSourcePath().isBlank())
+                && step.getSourceFile() != null && !step.getSourceFile().isBlank())
+            {
+                return true;
+            }
+            if (step.hasSubSteps() && hasMissingSourcePath(step.getSubSteps()))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Hydrates missing {@code sourcePath} values on deserialized JSON recording steps from their companion parsed YAML steps.
      * Ensures pre-existing JSON recordings (created before {@code sourcePath} was persisted) still resolve relative
      * runtime {@code _include:} paths against statically included fragment directories.
@@ -1631,25 +1663,27 @@ public final class YamlPlaybookParser implements PlaybookParser
      * @param jsonSteps deserialized steps from the JSON recording
      * @param yamlSteps parsed steps from the companion YAML playbook
      */
-    private void backfillMissingSourcePaths(final List<PlaybookStep> jsonSteps, final List<PlaybookStep> yamlSteps)
+    public static void backfillMissingSourcePaths(final List<PlaybookStep> jsonSteps, final List<PlaybookStep> yamlSteps)
     {
         if (jsonSteps == null || jsonSteps.isEmpty() || yamlSteps == null || yamlSteps.isEmpty())
         {
             return;
         }
 
-        final Map<String, String> byFileAndLine = new HashMap<>();
-        final Map<String, String> byFileAndInstruction = new HashMap<>();
+        final Map<String, Set<String>> byFileLineAndInstruction = new HashMap<>();
+        final Map<String, Set<String>> byFileAndInstruction = new HashMap<>();
+        final Map<String, Set<String>> byFileAndLine = new HashMap<>();
         final Map<String, Set<String>> pathsByFile = new HashMap<>();
-        indexYamlSourcePaths(yamlSteps, byFileAndLine, byFileAndInstruction, pathsByFile);
+        indexYamlSourcePaths(yamlSteps, byFileLineAndInstruction, byFileAndInstruction, byFileAndLine, pathsByFile);
 
-        applyMissingSourcePaths(jsonSteps, byFileAndLine, byFileAndInstruction, pathsByFile);
+        applyMissingSourcePaths(jsonSteps, byFileLineAndInstruction, byFileAndInstruction, byFileAndLine, pathsByFile);
     }
 
-    private void indexYamlSourcePaths(
+    private static void indexYamlSourcePaths(
         final List<PlaybookStep> steps,
-        final Map<String, String> byFileAndLine,
-        final Map<String, String> byFileAndInstruction,
+        final Map<String, Set<String>> byFileLineAndInstruction,
+        final Map<String, Set<String>> byFileAndInstruction,
+        final Map<String, Set<String>> byFileAndLine,
         final Map<String, Set<String>> pathsByFile)
     {
         if (steps == null)
@@ -1666,27 +1700,37 @@ public final class YamlPlaybookParser implements PlaybookParser
             final String sp = step.getSourcePath();
             if (sf != null && !sf.isBlank() && sp != null && !sp.isBlank())
             {
-                if (step.getLineNumber() > 0)
+                final int line = step.getLineNumber();
+                final String instr = step.getInstruction();
+                final boolean hasInstr = instr != null && !instr.isBlank();
+                final String normalizedInstr = hasInstr ? instr.trim() : null;
+
+                if (line > 0 && hasInstr)
                 {
-                    byFileAndLine.putIfAbsent(sf + ":" + step.getLineNumber(), sp);
+                    byFileLineAndInstruction.computeIfAbsent(sf + ":" + line + "\0" + normalizedInstr, k -> new HashSet<>()).add(sp);
                 }
-                if (step.getInstruction() != null && !step.getInstruction().isBlank())
+                if (hasInstr)
                 {
-                    byFileAndInstruction.putIfAbsent(sf + "\0" + step.getInstruction().trim(), sp);
+                    byFileAndInstruction.computeIfAbsent(sf + "\0" + normalizedInstr, k -> new HashSet<>()).add(sp);
+                }
+                if (line > 0)
+                {
+                    byFileAndLine.computeIfAbsent(sf + ":" + line, k -> new HashSet<>()).add(sp);
                 }
                 pathsByFile.computeIfAbsent(sf, k -> new HashSet<>()).add(sp);
             }
             if (step.hasSubSteps())
             {
-                indexYamlSourcePaths(step.getSubSteps(), byFileAndLine, byFileAndInstruction, pathsByFile);
+                indexYamlSourcePaths(step.getSubSteps(), byFileLineAndInstruction, byFileAndInstruction, byFileAndLine, pathsByFile);
             }
         }
     }
 
-    private void applyMissingSourcePaths(
+    private static void applyMissingSourcePaths(
         final List<PlaybookStep> steps,
-        final Map<String, String> byFileAndLine,
-        final Map<String, String> byFileAndInstruction,
+        final Map<String, Set<String>> byFileLineAndInstruction,
+        final Map<String, Set<String>> byFileAndInstruction,
+        final Map<String, Set<String>> byFileAndLine,
         final Map<String, Set<String>> pathsByFile)
     {
         if (steps == null)
@@ -1704,28 +1748,33 @@ public final class YamlPlaybookParser implements PlaybookParser
                 final String sf = step.getSourceFile();
                 if (sf != null && !sf.isBlank())
                 {
-                    if (sf.contains("/"))
+                    if (sf.contains("/") || sf.contains("\\"))
                     {
-                        step.setSourcePath(sf);
+                        step.setSourcePath(sf.replace('\\', '/'));
                     }
                     else
                     {
+                        final int line = step.getLineNumber();
+                        final String instr = step.getInstruction();
+                        final boolean hasInstr = instr != null && !instr.isBlank();
+                        final String normalizedInstr = hasInstr ? instr.trim() : null;
+
                         String resolved = null;
-                        if (step.getLineNumber() > 0)
+                        if (line > 0 && hasInstr)
                         {
-                            resolved = byFileAndLine.get(sf + ":" + step.getLineNumber());
+                            resolved = resolveUnique(byFileLineAndInstruction, sf + ":" + line + "\0" + normalizedInstr);
                         }
-                        if (resolved == null && step.getInstruction() != null && !step.getInstruction().isBlank())
+                        if (resolved == null && hasInstr)
                         {
-                            resolved = byFileAndInstruction.get(sf + "\0" + step.getInstruction().trim());
+                            resolved = resolveUnique(byFileAndInstruction, sf + "\0" + normalizedInstr);
+                        }
+                        if (resolved == null && line > 0)
+                        {
+                            resolved = resolveUnique(byFileAndLine, sf + ":" + line);
                         }
                         if (resolved == null)
                         {
-                            final Set<String> candidates = pathsByFile.get(sf);
-                            if (candidates != null && candidates.size() == 1)
-                            {
-                                resolved = candidates.iterator().next();
-                            }
+                            resolved = resolveUnique(pathsByFile, sf);
                         }
                         if (resolved != null)
                         {
@@ -1736,8 +1785,54 @@ public final class YamlPlaybookParser implements PlaybookParser
             }
             if (step.hasSubSteps())
             {
-                applyMissingSourcePaths(step.getSubSteps(), byFileAndLine, byFileAndInstruction, pathsByFile);
+                applyMissingSourcePaths(step.getSubSteps(), byFileLineAndInstruction, byFileAndInstruction, byFileAndLine, pathsByFile);
             }
+        }
+    }
+
+    private static String resolveUnique(final Map<String, Set<String>> index, final String key)
+    {
+        final Set<String> candidates = index.get(key);
+        if (candidates != null && candidates.size() == 1)
+        {
+            return candidates.iterator().next();
+        }
+        return null;
+    }
+
+    private static boolean isLegacyActionList(final String content, final List<PlaybookStep> parsedSteps)
+    {
+        if (parsedSteps == null || parsedSteps.isEmpty() || content == null || !content.startsWith("["))
+        {
+            return false;
+        }
+        for (final PlaybookStep s : parsedSteps)
+        {
+            if (s != null && ((s.getInstruction() != null && !s.getInstruction().isBlank())
+                || !s.getActions().isEmpty() || !s.getToolCalls().isEmpty() || s.hasSubSteps()))
+            {
+                return false;
+            }
+        }
+        try
+        {
+            final JsonNode root = MAPPER.readTree(content);
+            if (!root.isArray() || root.isEmpty())
+            {
+                return false;
+            }
+            final JsonNode first = root.get(0);
+            if (!first.isObject())
+            {
+                return false;
+            }
+            final boolean hasStepField = first.has("instruction") || first.has("promptLine") || first.has("step") || first.has("prompt");
+            final boolean hasActionField = first.has("type") || first.has("stepInstruction") || first.has("stepFile");
+            return !hasStepField && hasActionField;
+        }
+        catch (final Exception ignored)
+        {
+            return false;
         }
     }
 

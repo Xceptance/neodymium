@@ -158,6 +158,8 @@ public final class IncludeActionTest
         assertEquals(2, fragmentStep.getSubSteps().size());
         assertEquals("Click button B", fragmentStep.getSubSteps().get(0).getInstruction());
         assertEquals("Click non-existent button", fragmentStep.getSubSteps().get(1).getInstruction());
+        assertEquals("nestedSecond.steps", fragmentStep.getSubSteps().get(0).getSourceFile(),
+            "Runtime include must preserve short sourceFile basename");
         assertEquals("com/xceptance/neodymium/ai/integration/fragments/nestedSecond.steps",
             fragmentStep.getSubSteps().get(0).getSourcePath());
     }
@@ -189,5 +191,90 @@ public final class IncludeActionTest
 
         assertEquals(2, recordedFragmentStep.getSubSteps().size());
         assertEquals("Click button B", recordedFragmentStep.getSubSteps().get(0).getInstruction());
+    }
+
+    @Test
+    @DisplayName("Verify dynamic include preserves inner static fragment sourceFile basename and honors KEY_RESOURCE_MANAGER")
+    public void testDynamicIncludePreservesInnerStaticFragmentSourceFileAndUsesContextManager() throws Exception
+    {
+        final InMemoryResourceManager resourceManager = new InMemoryResourceManager();
+        resourceManager.write("suite/fragments/outer.steps", "- _include: sub/leaf.steps\n");
+        resourceManager.write("suite/fragments/sub/leaf.steps", "- Leaf step action\n");
+
+        this.context.getTransientData().put(ExecutionContext.KEY_RESOURCE_MANAGER, resourceManager);
+        this.context.getTransientData().put("playbookFile", "suite/main.yaml");
+
+        final Action includeOuter = new Action("INCLUDE", "fragments/outer.steps", "Include outer fragment");
+        this.actionPlugin.execute(includeOuter);
+
+        assertEquals(1, this.parentStep.getSubSteps().size());
+        final PlaybookStep leafStep = this.parentStep.getSubSteps().get(0);
+        assertEquals("Leaf step action", leafStep.getInstruction());
+        assertEquals("leaf.steps", leafStep.getSourceFile(),
+            "Inner static fragment sourceFile basename must not be overwritten with outer resolvedPath");
+        assertEquals("suite/fragments/sub/leaf.steps", leafStep.getSourcePath());
+    }
+
+    @Test
+    @DisplayName("Verify runtime include from fragment falls back to root playbookFile directory for root-relative target")
+    public void testRuntimeIncludeFromFragmentFallsBackToRootPlaybookDirectory() throws Exception
+    {
+        final InMemoryResourceManager resourceManager = new InMemoryResourceManager();
+        resourceManager.write("suite/root.yaml", "steps:\n  - _include: fragments/entry.steps\n");
+        resourceManager.write("suite/fragments/entry.steps", "- Entry fragment step\n");
+        resourceManager.write("suite/shared/common.steps", "- Shared root-relative step\n");
+
+        final Playbook rootPlaybook = new YamlPlaybookParser().parse("suite/root.yaml", resourceManager);
+        final PlaybookStep fragmentStep = rootPlaybook.getSteps().get(0);
+
+        this.context.getTransientData().put(ExecutionContext.KEY_RESOURCE_MANAGER, resourceManager);
+        this.context.getTransientData().put("playbookFile", "suite/root.yaml");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, fragmentStep);
+
+        final Action rootRelativeInclude = new Action("INCLUDE", "shared/common.steps", "Include root-relative shared fragment");
+        this.actionPlugin.execute(rootRelativeInclude);
+
+        assertEquals(1, fragmentStep.getSubSteps().size());
+        assertEquals("Shared root-relative step", fragmentStep.getSubSteps().get(0).getInstruction());
+        assertEquals("common.steps", fragmentStep.getSubSteps().get(0).getSourceFile());
+        assertEquals("suite/shared/common.steps", fragmentStep.getSubSteps().get(0).getSourcePath());
+    }
+
+    @Test
+    @DisplayName("Verify multi-level ancestor sourcePath walking and cyclic parent guard in resolveIncludePath")
+    public void testMultiLevelAncestorSourcePathAndCycleGuard() throws Exception
+    {
+        final InMemoryResourceManager resourceManager = new InMemoryResourceManager();
+        resourceManager.write("suite/nested/target.steps", "- Target via grandparent\n");
+
+        final PlaybookStep grandparent = new PlaybookStep("Grandparent");
+        grandparent.setSourceFile("origin.steps");
+        grandparent.setSourcePath("suite/nested/origin.steps");
+
+        final PlaybookStep parent = new PlaybookStep("Parent");
+        parent.setParent(grandparent);
+
+        final PlaybookStep child = new PlaybookStep("Child");
+        child.setParent(parent);
+
+        this.context.getTransientData().put(ExecutionContext.KEY_RESOURCE_MANAGER, resourceManager);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, child);
+
+        final Action action = new Action("INCLUDE", "target.steps", "Include resolved from grandparent");
+        this.actionPlugin.execute(action);
+
+        assertEquals(1, child.getSubSteps().size());
+        assertEquals("Target via grandparent", child.getSubSteps().get(0).getInstruction());
+        assertEquals("suite/nested/target.steps", child.getSubSteps().get(0).getSourcePath());
+
+        // Introduce a parent cycle and verify resolveIncludePath terminates without infinite looping
+        final PlaybookStep cycleA = new PlaybookStep("Cycle A");
+        final PlaybookStep cycleB = new PlaybookStep("Cycle B");
+        cycleA.setParent(cycleB);
+        cycleB.setParent(cycleA);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, cycleA);
+
+        final Action missingAction = new Action("INCLUDE", "nonexistent-cyclic.steps", "Missing cyclic include");
+        assertThrows(IOException.class, () -> this.actionPlugin.execute(missingAction));
     }
 }

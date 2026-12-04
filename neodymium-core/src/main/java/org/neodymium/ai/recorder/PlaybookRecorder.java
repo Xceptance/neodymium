@@ -23,8 +23,10 @@
  */
 package org.neodymium.ai.recorder;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -181,7 +183,10 @@ public final class PlaybookRecorder implements ExecutionListener
             final String candidateJson = mapper.writeValueAsString(stepsToWrite);
 
             final String existingJson = readAsString(this.recordingPath);
-            if (existingJson != null && normalizeJson(existingJson).equals(normalizeJson(candidateJson)))
+            final boolean unchanged = existingJson != null
+                && (normalizeJson(existingJson).equals(normalizeJson(candidateJson))
+                    || (!this.executionMode.isRecording() && isEqualIgnoringStepSourcePath(mapper, existingJson, candidateJson)));
+            if (unchanged)
             {
                 LOGGER.info("Session finished with success and 0 step changes. Skipping playbook recording write to {}", this.recordingPath);
                 return;
@@ -245,6 +250,53 @@ public final class PlaybookRecorder implements ExecutionListener
             if (step.hasSubSteps())
             {
                 sanitizePlaybookSteps(step.getSubSteps(), sessionData);
+            }
+        }
+    }
+
+    private static boolean isEqualIgnoringStepSourcePath(final ObjectMapper mapper, final String existingJson, final String candidateJson)
+    {
+        try
+        {
+            final JsonNode existingTree = mapper.readTree(existingJson);
+            final JsonNode candidateTree = mapper.readTree(candidateJson);
+            if (existingTree == null || candidateTree == null)
+            {
+                return false;
+            }
+            stripStepSourcePath(existingTree);
+            stripStepSourcePath(candidateTree);
+            return existingTree.equals(candidateTree);
+        }
+        catch (final Exception ignored)
+        {
+            return false;
+        }
+    }
+
+    private static void stripStepSourcePath(final JsonNode node)
+    {
+        if (node == null)
+        {
+            return;
+        }
+        if (node.isArray())
+        {
+            for (final JsonNode element : node)
+            {
+                stripStepSourcePath(element);
+            }
+        }
+        else if (node instanceof final ObjectNode obj)
+        {
+            obj.remove("sourcePath");
+            for (final String nestedKey : List.of("subSteps", "steps", "_steps", "recordedSteps"))
+            {
+                final JsonNode nested = obj.get(nestedKey);
+                if (nested != null && nested.isArray())
+                {
+                    stripStepSourcePath(nested);
+                }
             }
         }
     }
