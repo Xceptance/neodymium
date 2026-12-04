@@ -31,22 +31,29 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.codeborne.selenide.WebDriverRunner;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import javax.imageio.ImageIO;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.SutAttachment;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.executor.MockSutState;
 import org.neodymium.ai.executor.MockTargetExecutor;
 import org.neodymium.ai.model.ContextLevel;
+import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.DivergenceException;
@@ -54,6 +61,9 @@ import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.HealingRequiredException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.util.ScreenshotHasher;
+import org.neodymium.util.Neodymium;
+import org.openqa.selenium.JavascriptExecutor;
+import org.openqa.selenium.WebDriver;
 
 /**
  * Unit tests for {@link VisualBaselineGateStep}.
@@ -63,6 +73,25 @@ import org.neodymium.ai.util.ScreenshotHasher;
  */
 public class VisualBaselineGateStepTest
 {
+    @AfterEach
+    public void tearDown()
+    {
+        try
+        {
+            if (WebDriverRunner.hasWebDriverStarted())
+            {
+                WebDriverRunner.closeWebDriver();
+            }
+        }
+        finally
+        {
+            System.clearProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE);
+            ExecutionContext.setActiveContext(null);
+            Neodymium.clearThreadContext();
+            AiConfiguration.resetInstance();
+        }
+    }
+
     @Test
     public void testNonReplayModeBypassesCheck()
     {
@@ -909,6 +938,319 @@ public class VisualBaselineGateStepTest
         assertEquals(List.of(ContextLevel.VISUAL), executor.getCapturedContextLevels());
         assertNotNull(step.getSsimScore());
         assertTrue(step.getSsimScore() >= 0.99);
+    }
+
+    @Test
+    public void testMarkerCoordinateStepWithStrongDomIdentity_allowsHoverTintAndRejectsSevereDivergence() throws IOException
+    {
+        final String baselinePng = createSolidPng(250, 250, 250);
+        final String hoverTintedPng = createSolidPng(172, 172, 172);
+        final String divergedPng = createSolidPng(102, 102, 102);
+
+        final String tileHash = ScreenshotHasher.computeTileSsimMatrix(baselinePng, 100, 100, 32);
+        final String hoverTile = ScreenshotHasher.computeTileSsimMatrix(hoverTintedPng, 100, 100, 32);
+        final String divergedTile = ScreenshotHasher.computeTileSsimMatrix(divergedPng, 100, 100, 32);
+        final double hoverSsim = ScreenshotHasher.calculateSsim(tileHash, hoverTile);
+        final double divergedSsim = ScreenshotHasher.calculateSsim(tileHash, divergedTile);
+        assertTrue(hoverSsim >= 0.91 && hoverSsim < 0.95,
+            "Expected hover-tinted SSIM in [0.91, 0.95), got " + hoverSsim);
+        assertTrue(divergedSsim < 0.85, "Expected diverged SSIM < 0.85, got " + divergedSsim);
+
+        WebDriverRunner.setWebDriver(createMockPointDriver(Map.of(
+            "selector", ".add-btn",
+            "tagName", "div",
+            "text", "Add",
+            "relX", 15,
+            "relY", 15
+        )));
+
+        final DomFeatureVector recordedAddBtn = new DomFeatureVector(
+            "div",
+            "Add",
+            Set.of("add-btn"),
+            Map.of(),
+            "",
+            "Add",
+            "div",
+            2
+        );
+
+        final MockTargetExecutor hoverExecutor = createRepeatingExecutor(hoverTintedPng, 4);
+        final AiSession hoverSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), hoverExecutor);
+        final ExecutionContext hoverContext = hoverSession.getExecutionContext();
+        hoverContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        hoverContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, hoverExecutor);
+
+        final PlaybookStep hoverStep = new PlaybookStep("Click first product Add button (marker)");
+        hoverStep.setMarker(true);
+        hoverStep.setScreenshotHash(tileHash);
+        hoverStep.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        final Action hoverAction = new Action("CLICK", "coord:100,100", null);
+        hoverAction.setDomFeatureVector(recordedAddBtn);
+        hoverStep.getActions().add(hoverAction);
+
+        final VisualBaselineGateStep hoverGate = new VisualBaselineGateStep(hoverStep, hoverSession);
+        final boolean bypassed = assertDoesNotThrow(() -> hoverGate.executeGate(hoverContext));
+        assertFalse(bypassed);
+        assertNotNull(hoverStep.getSsimScore());
+        assertTrue(hoverStep.getSsimScore() >= 0.90 && hoverStep.getSsimScore() < 0.95);
+        assertNull(hoverStep.getSsimMinScore(), "Unconfigured step ssimMinScore must remain null");
+
+        final MockTargetExecutor divergedExecutor = createRepeatingExecutor(divergedPng, 6);
+        final AiSession divergedSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), divergedExecutor);
+        final ExecutionContext divergedContext = divergedSession.getExecutionContext();
+        divergedContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        divergedContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, divergedExecutor);
+
+        final PlaybookStep divergedStep = new PlaybookStep("Click first product Add button (marker)");
+        divergedStep.setMarker(true);
+        divergedStep.setScreenshotHash(tileHash);
+        divergedStep.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        final Action divergedAction = new Action("CLICK", "coord:100,100", null);
+        divergedAction.setDomFeatureVector(recordedAddBtn);
+        divergedStep.getActions().add(divergedAction);
+
+        final VisualBaselineGateStep divergedGate = new VisualBaselineGateStep(divergedStep, divergedSession);
+        final DivergenceException ex = assertThrows(DivergenceException.class, () -> divergedGate.executeGate(divergedContext));
+        assertTrue(ex.getMessage().contains("< 0.90"), ex.getMessage());
+    }
+
+    @Test
+    public void testMarkerCoordinateStepWithoutStrongDomIdentity_enforcesStrictThreshold() throws IOException
+    {
+        final String baselinePng = createSolidPng(250, 250, 250);
+        final String hoverTintedPng = createSolidPng(172, 172, 172);
+        final String tileHash = ScreenshotHasher.computeTileSsimMatrix(baselinePng, 100, 100, 32);
+
+        // Case A: Textless icon button must stay at strict 0.95
+        WebDriverRunner.setWebDriver(createMockPointDriver(Map.of(
+            "selector", "button.icon-btn",
+            "tagName", "button",
+            "text", "",
+            "attributes", Map.of("aria-label", "Edit", "data-graphic-sig", "svg:0 0 24 24|p:M3 17"),
+            "accessibleName", "Edit",
+            "parentTag", "div",
+            "siblingIndex", 0,
+            "relX", 15,
+            "relY", 15
+        )));
+        final DomFeatureVector recordedIcon = new DomFeatureVector(
+            "button",
+            "",
+            Set.of("icon-btn"),
+            Map.of("aria-label", "Edit", "data-graphic-sig", "svg:0 0 24 24|p:M3 17"),
+            "button",
+            "Edit",
+            "div",
+            0
+        );
+        final MockTargetExecutor iconExecutor = createRepeatingExecutor(hoverTintedPng, 6);
+        final AiSession iconSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), iconExecutor);
+        final ExecutionContext iconContext = iconSession.getExecutionContext();
+        iconContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        iconContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, iconExecutor);
+
+        final PlaybookStep iconStep = new PlaybookStep("Click icon button (marker)");
+        iconStep.setMarker(true);
+        iconStep.setScreenshotHash(tileHash);
+        iconStep.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        final Action iconAction = new Action("CLICK", "coord:100,100", null);
+        iconAction.setDomFeatureVector(recordedIcon);
+        iconStep.getActions().add(iconAction);
+
+        final VisualBaselineGateStep iconGate = new VisualBaselineGateStep(iconStep, iconSession);
+        final DivergenceException iconEx = assertThrows(DivergenceException.class, () -> iconGate.executeGate(iconContext));
+        assertTrue(iconEx.getMessage().contains("< 0.95"), iconEx.getMessage());
+
+        // Case B: Canvas element even with fallback text must stay at strict 0.95
+        WebDriverRunner.setWebDriver(createMockPointDriver(Map.of(
+            "selector", "#chart-canvas",
+            "tagName", "canvas",
+            "text", "Canvas Fallback",
+            "attributes", Map.of("id", "chart-canvas"),
+            "relX", 20,
+            "relY", 20
+        )));
+        final DomFeatureVector recordedCanvas = new DomFeatureVector(
+            "canvas",
+            "Canvas Fallback",
+            Set.of(),
+            Map.of("id", "chart-canvas"),
+            "img",
+            "Canvas Fallback",
+            "div",
+            0
+        );
+        final MockTargetExecutor canvasExecutor = createRepeatingExecutor(hoverTintedPng, 6);
+        final AiSession canvasSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), canvasExecutor);
+        final ExecutionContext canvasContext = canvasSession.getExecutionContext();
+        canvasContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        canvasContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, canvasExecutor);
+
+        final PlaybookStep canvasStep = new PlaybookStep("Click canvas chart (marker)");
+        canvasStep.setMarker(true);
+        canvasStep.setScreenshotHash(tileHash);
+        canvasStep.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        final Action canvasAction = new Action("CLICK", "coord:100,100", null);
+        canvasAction.setDomFeatureVector(recordedCanvas);
+        canvasStep.getActions().add(canvasAction);
+
+        final VisualBaselineGateStep canvasGate = new VisualBaselineGateStep(canvasStep, canvasSession);
+        final DivergenceException canvasEx = assertThrows(DivergenceException.class, () -> canvasGate.executeGate(canvasContext));
+        assertTrue(canvasEx.getMessage().contains("< 0.95"), canvasEx.getMessage());
+
+        // Case C: Missing DomFeatureVector without WebDriver must fall back to strict 0.95
+        WebDriverRunner.closeWebDriver();
+        final MockTargetExecutor noVecExecutor = createRepeatingExecutor(hoverTintedPng, 6);
+        final AiSession noVecSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), noVecExecutor);
+        final ExecutionContext noVecContext = noVecSession.getExecutionContext();
+        noVecContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        noVecContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, noVecExecutor);
+
+        final PlaybookStep noVecStep = new PlaybookStep("Click coordinate without vector (marker)");
+        noVecStep.setMarker(true);
+        noVecStep.setScreenshotHash(tileHash);
+        noVecStep.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        noVecStep.getActions().add(new Action("CLICK", "coord:100,100", null));
+
+        final VisualBaselineGateStep noVecGate = new VisualBaselineGateStep(noVecStep, noVecSession);
+        final DivergenceException noVecEx = assertThrows(DivergenceException.class, () -> noVecGate.executeGate(noVecContext));
+        assertTrue(noVecEx.getMessage().contains("< 0.95"), noVecEx.getMessage());
+    }
+
+    @Test
+    public void testCoordinateSsimPropertyOverrideHonoredInPreAndPostActionChecks() throws IOException
+    {
+        final String baselinePng = createSolidPng(250, 250, 250);
+        final String hoverTintedPng = createSolidPng(172, 172, 172);
+        final String tileHash = ScreenshotHasher.computeTileSsimMatrix(baselinePng, 100, 100, 32);
+
+        WebDriverRunner.setWebDriver(createMockPointDriver(Map.of(
+            "selector", ".add-btn",
+            "tagName", "div",
+            "text", "Add",
+            "relX", 15,
+            "relY", 15
+        )));
+        final DomFeatureVector recordedAddBtn = new DomFeatureVector(
+            "div",
+            "Add",
+            Set.of("add-btn"),
+            Map.of(),
+            "",
+            "Add",
+            "div",
+            2
+        );
+
+        System.setProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, "0.97");
+        AiConfiguration.resetInstance();
+        final MockTargetExecutor preExecutor = createRepeatingExecutor(hoverTintedPng, 6);
+        final AiSession preSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), preExecutor);
+        final ExecutionContext preContext = preSession.getExecutionContext();
+        preContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        preContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, preExecutor);
+
+        final PlaybookStep preStep = new PlaybookStep("Click Add button with strict override (marker)");
+        preStep.setMarker(true);
+        preStep.setScreenshotHash(tileHash);
+        preStep.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        final Action preAction = new Action("CLICK", "coord:100,100", null);
+        preAction.setDomFeatureVector(recordedAddBtn);
+        preStep.getActions().add(preAction);
+
+        final VisualBaselineGateStep preGate = new VisualBaselineGateStep(preStep, preSession);
+        final DivergenceException preEx = assertThrows(DivergenceException.class, () -> preGate.executeGate(preContext));
+        assertTrue(preEx.getMessage().contains("< 0.97"), preEx.getMessage());
+
+        // Post-action check defaults to strict 0.95 for coordinate targets, then honors lower override 0.90
+        System.clearProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE);
+        AiConfiguration.resetInstance();
+
+        final MockSutState postState = new MockSutState(
+            "<html></html>",
+            List.of(new SutAttachment("image/png", "screenshot.png", hoverTintedPng)),
+            "post_hash");
+
+        final MockTargetExecutor postExecutor = new MockTargetExecutor();
+        final AiSession postSession = AiSession.mock(new SessionData(), null, new ExecutionEventBus(), postExecutor);
+        final ExecutionContext postContext = postSession.getExecutionContext();
+        postContext.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        postContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, postExecutor);
+        postContext.getTransientData().put(ExecutionContext.KEY_POST_ACTION_STATE, postState);
+
+        final PlaybookStep postStepStrict = new PlaybookStep("Click coordinate and verify visually (visual)");
+        postStepStrict.setScreenshotHash(tileHash);
+        postStepStrict.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        postStepStrict.getActions().add(new Action("CLICK", "coord:100,100", null));
+
+        final VisualBaselineGateStep postGateStrict = new VisualBaselineGateStep(postStepStrict, postSession);
+        final DivergenceException postEx = assertThrows(
+            DivergenceException.class,
+            () -> postGateStrict.executePostActionCheck(postContext));
+        assertTrue(postEx.getMessage().contains("< 0.95"), postEx.getMessage());
+
+        System.setProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, "0.90");
+        AiConfiguration.resetInstance();
+
+        final PlaybookStep postStepRelaxed = new PlaybookStep("Click coordinate and verify visually (visual)");
+        postStepRelaxed.setScreenshotHash(tileHash);
+        postStepRelaxed.setScreenshotHashDim(ScreenshotHasher.TILE_SSIM_MATRIX_DIM);
+        postStepRelaxed.getActions().add(new Action("CLICK", "coord:100,100", null));
+
+        final VisualBaselineGateStep postGateRelaxed = new VisualBaselineGateStep(postStepRelaxed, postSession);
+        assertDoesNotThrow(() -> postGateRelaxed.executePostActionCheck(postContext));
+    }
+
+    private static MockTargetExecutor createRepeatingExecutor(final String base64Png, final int count)
+    {
+        final MockTargetExecutor executor = new MockTargetExecutor();
+        final MockSutState state = new MockSutState(
+            "<html></html>",
+            List.of(new SutAttachment("image/png", "screenshot.png", base64Png)),
+            "content_hash");
+        for (int i = 0; i < count; i++)
+        {
+            executor.enqueueState(state);
+        }
+        return executor;
+    }
+
+    private static WebDriver createMockPointDriver(final Map<String, Object> scriptResult)
+    {
+        return (WebDriver) Proxy.newProxyInstance(
+            VisualBaselineGateStepTest.class.getClassLoader(),
+            new Class<?>[] { WebDriver.class, JavascriptExecutor.class },
+            (proxy, method, args) -> {
+                if ("equals".equals(method.getName()))
+                {
+                    return args != null && args.length == 1 && proxy == args[0];
+                }
+                if ("hashCode".equals(method.getName()))
+                {
+                    return System.identityHashCode(proxy);
+                }
+                if ("toString".equals(method.getName()))
+                {
+                    return "MockPointWebDriver";
+                }
+                if ("executeScript".equals(method.getName()))
+                {
+                    return scriptResult;
+                }
+                return null;
+            }
+        );
+    }
+
+    private static String createSolidPng(final int red, final int green, final int blue) throws IOException
+    {
+        final BufferedImage img = new BufferedImage(200, 200, BufferedImage.TYPE_INT_RGB);
+        final Graphics2D g = img.createGraphics();
+        g.setColor(new Color(red, green, blue));
+        g.fillRect(0, 0, 200, 200);
+        g.dispose();
+        return encodeToBase64(img);
     }
 
     private static String encodeToBase64(final BufferedImage image) throws IOException
