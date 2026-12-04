@@ -230,6 +230,12 @@ public final class PlaybookStep
     private String sourceFile;
 
     /**
+     * The full resolved resource path where this step is defined (preserved for relative include resolution).
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String sourcePath;
+
+    /**
      * The SHA-256 hash of the source YAML playbook from which this recording step was generated.
      */
     private String sourceYamlHash;
@@ -380,6 +386,26 @@ public final class PlaybookStep
     public void setSourceFile(final String sourceFile)
     {
         this.sourceFile = sourceFile;
+    }
+
+    /**
+     * Returns the full resolved resource path where this step is defined.
+     *
+     * @return the full source resource path, or null if unknown
+     */
+    public String getSourcePath()
+    {
+        return this.sourcePath;
+    }
+
+    /**
+     * Sets the full resolved resource path where this step is defined.
+     *
+     * @param sourcePath the full source resource path to set
+     */
+    public void setSourcePath(final String sourcePath)
+    {
+        this.sourcePath = sourcePath;
     }
 
     /**

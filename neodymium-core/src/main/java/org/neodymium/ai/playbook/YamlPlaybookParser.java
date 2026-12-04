@@ -31,11 +31,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.action.Action;
@@ -465,6 +467,14 @@ public final class YamlPlaybookParser implements PlaybookParser
                                 currentStep.setBlock("steps");
                                 currentStep.getActions().add(action);
                                 currentStep.setSourceFile(stepFile);
+                                if (stepFile != null && stepFile.contains("/"))
+                                {
+                                    currentStep.setSourcePath(stepFile);
+                                }
+                                else if (action.getStepFile() == null || action.getStepFile().trim().isEmpty() || Objects.equals(stepFile, fileName))
+                                {
+                                    currentStep.setSourcePath(identifier);
+                                }
                                 if (stepLine != -1)
                                 {
                                     currentStep.setLineNumber(stepLine);
@@ -772,7 +782,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                             final String parentInstruction = resolveParentInstruction(fileContent, str, (searchOffset != null && searchOffset.length > 0) ? searchOffset[0] : 0, firstPrompt);
                             final PlaybookStep parentStep = new PlaybookStep(parentInstruction);
                             parentStep.setBlock(effBlock);
-                            initStepLocation(parentStep, fileName, fileContent, parentInstruction, searchOffset);
+                            initStepLocation(parentStep, identifier, fileName, fileContent, parentInstruction, searchOffset);
 
                             for (final String subLine : subLines)
                             {
@@ -791,7 +801,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                                 final PlaybookStep childStep = new PlaybookStep(unbulleted);
                                 childStep.setBlock(effBlock);
                                 childStep.setParent(parentStep);
-                                initStepLocation(childStep, fileName, fileContent, unbulleted, searchOffset);
+                                initStepLocation(childStep, identifier, fileName, fileContent, unbulleted, searchOffset);
                                 parentStep.getSubSteps().add(childStep);
                             }
 
@@ -817,7 +827,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                     {
                         final PlaybookStep step = new PlaybookStep(str);
                         step.setBlock(effBlock);
-                        initStepLocation(step, fileName, fileContent, str, searchOffset);
+                        initStepLocation(step, identifier, fileName, fileContent, str, searchOffset);
                         outSteps.add(step);
                     }
                 }
@@ -839,7 +849,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                             : (mapStep.containsKey("promptLine") ? String.valueOf(mapStep.get("promptLine")) : String.valueOf(mapStep.get("step")));
                         final PlaybookStep step = new PlaybookStep(instruction);
                         step.setBlock(effBlock);
-                        initStepLocation(step, fileName, fileContent, instruction, searchOffset);
+                        initStepLocation(step, identifier, fileName, fileContent, instruction, searchOffset);
 
                         final Object rawActions = mapStep.get("actions");
                         if (rawActions instanceof List)
@@ -882,7 +892,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                             }
                             final PlaybookStep step = new PlaybookStep(parentInstruction);
                             step.setBlock(effBlock);
-                            initStepLocation(step, fileName, fileContent, String.valueOf(entry.getKey()), searchOffset);
+                            initStepLocation(step, identifier, fileName, fileContent, String.valueOf(entry.getKey()), searchOffset);
 
                             if (val != null)
                             {
@@ -908,7 +918,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                             {
                                 final PlaybookStep step = new PlaybookStep(fullText);
                                 step.setBlock(effBlock);
-                                initStepLocation(step, fileName, fileContent, keyStr, searchOffset);
+                                initStepLocation(step, identifier, fileName, fileContent, keyStr, searchOffset);
                                 outSteps.add(step);
                             }
                         }
@@ -1006,7 +1016,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                             final PlaybookStep childStep = new PlaybookStep(unbulleted);
                             childStep.setBlock(effBlock);
                             childStep.setParent(arrowParentStep);
-                            initStepLocation(childStep, fileName, fileContent, unbulleted, searchOffset);
+                            initStepLocation(childStep, identifier, fileName, fileContent, unbulleted, searchOffset);
                             arrowParentStep.getSubSteps().add(childStep);
                             if (arrowParentNeedsName)
                             {
@@ -1076,7 +1086,7 @@ public final class YamlPlaybookParser implements PlaybookParser
 
                     final PlaybookStep parentStep = new PlaybookStep(parentInstruction);
                     parentStep.setBlock(effBlock);
-                    initStepLocation(parentStep, fileName, fileContent, parentInstruction, searchOffset);
+                    initStepLocation(parentStep, identifier, fileName, fileContent, parentInstruction, searchOffset);
                     outSteps.add(parentStep);
                     currentParentStep = parentStep;
                     arrowParentStep = parentStep;
@@ -1103,7 +1113,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                         final PlaybookStep childStep = new PlaybookStep(inline);
                         childStep.setBlock(effBlock);
                         childStep.setParent(parentStep);
-                        initStepLocation(childStep, fileName, fileContent, inline, searchOffset);
+                        initStepLocation(childStep, identifier, fileName, fileContent, inline, searchOffset);
                         parentStep.getSubSteps().add(childStep);
                         if (arrowParentNeedsName)
                         {
@@ -1117,7 +1127,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                     final String parentInstruction = resolveParentInstruction(fileContent, trimmed, (searchOffset != null && searchOffset.length > 0) ? searchOffset[0] : 0);
                     final PlaybookStep parentStep = new PlaybookStep(parentInstruction);
                     parentStep.setBlock(effBlock);
-                    initStepLocation(parentStep, fileName, fileContent, parentInstruction, searchOffset);
+                    initStepLocation(parentStep, identifier, fileName, fileContent, parentInstruction, searchOffset);
                     outSteps.add(parentStep);
                     currentParentStep = parentStep;
                     arrowParentStep = null;
@@ -1141,7 +1151,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                         final PlaybookStep childStep = new PlaybookStep(inline);
                         childStep.setBlock(effBlock);
                         childStep.setParent(parentStep);
-                        initStepLocation(childStep, fileName, fileContent, inline, searchOffset);
+                        initStepLocation(childStep, identifier, fileName, fileContent, inline, searchOffset);
                         parentStep.getSubSteps().add(childStep);
                     }
                 }
@@ -1152,7 +1162,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                         final PlaybookStep childStep = new PlaybookStep(unbulleted);
                         childStep.setBlock(effBlock);
                         childStep.setParent(currentParentStep);
-                        initStepLocation(childStep, fileName, fileContent, line, searchOffset);
+                        initStepLocation(childStep, identifier, fileName, fileContent, line, searchOffset);
                         currentParentStep.getSubSteps().add(childStep);
                     }
                     else
@@ -1164,7 +1174,7 @@ public final class YamlPlaybookParser implements PlaybookParser
                         }
                         final PlaybookStep step = new PlaybookStep(parentInstruction);
                         step.setBlock(effBlock);
-                        initStepLocation(step, fileName, fileContent, line, searchOffset);
+                        initStepLocation(step, identifier, fileName, fileContent, line, searchOffset);
                         outSteps.add(step);
                         currentParentStep = step;
                         arrowParentStep = null;
@@ -1415,11 +1425,12 @@ public final class YamlPlaybookParser implements PlaybookParser
     }
 
     /**
-     * Helper to initialize the step's source file and approximate line number.
+     * Helper to initialize the step's source file, full resource path, and approximate line number.
      */
-    private void initStepLocation(final PlaybookStep step, final String fileName, final String fileContent, final String searchStr, final int[] searchOffset)
+    private void initStepLocation(final PlaybookStep step, final String sourcePath, final String fileName, final String fileContent, final String searchStr, final int[] searchOffset)
     {
         step.setSourceFile(fileName);
+        step.setSourcePath(sourcePath);
         if (fileContent != null && searchStr != null && !searchStr.isEmpty())
         {
             final int fromIndex = (searchOffset != null && searchOffset.length > 0) ? searchOffset[0] : 0;
@@ -1514,6 +1525,7 @@ public final class YamlPlaybookParser implements PlaybookParser
 
                     if (jsonSteps != null)
                     {
+                        backfillMissingSourcePaths(jsonSteps, allYamlSteps);
                         final List<PlaybookStep> jBefore = new ArrayList<>();
                         final List<PlaybookStep> jSteps = new ArrayList<>();
                         final List<PlaybookStep> jAfter = new ArrayList<>();
@@ -1609,6 +1621,124 @@ public final class YamlPlaybookParser implements PlaybookParser
         }
 
         return yamlPlaybook;
+    }
+
+    /**
+     * Hydrates missing {@code sourcePath} values on deserialized JSON recording steps from their companion parsed YAML steps.
+     * Ensures pre-existing JSON recordings (created before {@code sourcePath} was persisted) still resolve relative
+     * runtime {@code _include:} paths against statically included fragment directories.
+     *
+     * @param jsonSteps deserialized steps from the JSON recording
+     * @param yamlSteps parsed steps from the companion YAML playbook
+     */
+    private void backfillMissingSourcePaths(final List<PlaybookStep> jsonSteps, final List<PlaybookStep> yamlSteps)
+    {
+        if (jsonSteps == null || jsonSteps.isEmpty() || yamlSteps == null || yamlSteps.isEmpty())
+        {
+            return;
+        }
+
+        final Map<String, String> byFileAndLine = new HashMap<>();
+        final Map<String, String> byFileAndInstruction = new HashMap<>();
+        final Map<String, Set<String>> pathsByFile = new HashMap<>();
+        indexYamlSourcePaths(yamlSteps, byFileAndLine, byFileAndInstruction, pathsByFile);
+
+        applyMissingSourcePaths(jsonSteps, byFileAndLine, byFileAndInstruction, pathsByFile);
+    }
+
+    private void indexYamlSourcePaths(
+        final List<PlaybookStep> steps,
+        final Map<String, String> byFileAndLine,
+        final Map<String, String> byFileAndInstruction,
+        final Map<String, Set<String>> pathsByFile)
+    {
+        if (steps == null)
+        {
+            return;
+        }
+        for (final PlaybookStep step : steps)
+        {
+            if (step == null)
+            {
+                continue;
+            }
+            final String sf = step.getSourceFile();
+            final String sp = step.getSourcePath();
+            if (sf != null && !sf.isBlank() && sp != null && !sp.isBlank())
+            {
+                if (step.getLineNumber() > 0)
+                {
+                    byFileAndLine.putIfAbsent(sf + ":" + step.getLineNumber(), sp);
+                }
+                if (step.getInstruction() != null && !step.getInstruction().isBlank())
+                {
+                    byFileAndInstruction.putIfAbsent(sf + "\0" + step.getInstruction().trim(), sp);
+                }
+                pathsByFile.computeIfAbsent(sf, k -> new HashSet<>()).add(sp);
+            }
+            if (step.hasSubSteps())
+            {
+                indexYamlSourcePaths(step.getSubSteps(), byFileAndLine, byFileAndInstruction, pathsByFile);
+            }
+        }
+    }
+
+    private void applyMissingSourcePaths(
+        final List<PlaybookStep> steps,
+        final Map<String, String> byFileAndLine,
+        final Map<String, String> byFileAndInstruction,
+        final Map<String, Set<String>> pathsByFile)
+    {
+        if (steps == null)
+        {
+            return;
+        }
+        for (final PlaybookStep step : steps)
+        {
+            if (step == null)
+            {
+                continue;
+            }
+            if (step.getSourcePath() == null || step.getSourcePath().isBlank())
+            {
+                final String sf = step.getSourceFile();
+                if (sf != null && !sf.isBlank())
+                {
+                    if (sf.contains("/"))
+                    {
+                        step.setSourcePath(sf);
+                    }
+                    else
+                    {
+                        String resolved = null;
+                        if (step.getLineNumber() > 0)
+                        {
+                            resolved = byFileAndLine.get(sf + ":" + step.getLineNumber());
+                        }
+                        if (resolved == null && step.getInstruction() != null && !step.getInstruction().isBlank())
+                        {
+                            resolved = byFileAndInstruction.get(sf + "\0" + step.getInstruction().trim());
+                        }
+                        if (resolved == null)
+                        {
+                            final Set<String> candidates = pathsByFile.get(sf);
+                            if (candidates != null && candidates.size() == 1)
+                            {
+                                resolved = candidates.iterator().next();
+                            }
+                        }
+                        if (resolved != null)
+                        {
+                            step.setSourcePath(resolved);
+                        }
+                    }
+                }
+            }
+            if (step.hasSubSteps())
+            {
+                applyMissingSourcePaths(step.getSubSteps(), byFileAndLine, byFileAndInstruction, pathsByFile);
+            }
+        }
     }
 
     private void parseDatasetRow(

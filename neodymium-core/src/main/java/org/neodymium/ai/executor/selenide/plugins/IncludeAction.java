@@ -26,7 +26,10 @@ package org.neodymium.ai.executor.selenide.plugins;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import org.neodymium.util.Neodymium;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.model.Playbook;
@@ -122,6 +125,10 @@ public final class IncludeAction implements BrowserActionPlugin
                     {
                         subStep.setSourceFile(resolvedPath);
                     }
+                    if (subStep.getSourcePath() == null || subStep.getSourcePath().isBlank())
+                    {
+                        subStep.setSourcePath(resolvedPath);
+                    }
                     if (!currentStep.getSubSteps().contains(subStep))
                     {
                         currentStep.getSubSteps().add(subStep);
@@ -162,15 +169,16 @@ public final class IncludeAction implements BrowserActionPlugin
         }
 
         final PlaybookStep currentStep = (PlaybookStep) this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
-        if (currentStep != null)
+        final Set<PlaybookStep> visitedSteps = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (PlaybookStep stepCursor = currentStep; stepCursor != null && visitedSteps.add(stepCursor); stepCursor = stepCursor.getParent())
         {
-            if (currentStep.getSourceFile() != null && !currentStep.getSourceFile().isBlank())
+            if (stepCursor.getSourcePath() != null && !stepCursor.getSourcePath().isBlank())
             {
-                candidateParents.add(currentStep.getSourceFile());
+                candidateParents.add(stepCursor.getSourcePath());
             }
-            if (currentStep.getParent() != null && currentStep.getParent().getSourceFile() != null && !currentStep.getParent().getSourceFile().isBlank())
+            if (stepCursor.getSourceFile() != null && !stepCursor.getSourceFile().isBlank())
             {
-                candidateParents.add(currentStep.getParent().getSourceFile());
+                candidateParents.add(stepCursor.getSourceFile());
             }
         }
 

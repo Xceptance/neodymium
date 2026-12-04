@@ -34,9 +34,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
+import org.neodymium.ai.model.Playbook;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.ai.playbook.YamlPlaybookParser;
+import org.neodymium.ai.resources.ClasspathResourceManager;
+import org.neodymium.ai.resources.InMemoryResourceManager;
 import org.neodymium.ai.session.AiSession;
 
 /**
@@ -127,5 +131,63 @@ public final class IncludeActionTest
     {
         final Action emptyAction = new Action("INCLUDE", "", "Empty include");
         assertThrows(IllegalArgumentException.class, () -> this.actionPlugin.execute(emptyAction));
+    }
+
+    @Test
+    @DisplayName("Verify relative sibling _include inside a statically included fragment resolves against fragment directory")
+    public void testRelativeSiblingIncludeInsideStaticallyIncludedFragment() throws Exception
+    {
+        final InMemoryResourceManager resourceManager = new InMemoryResourceManager(new ClasspathResourceManager());
+        final String rootPlaybookPath = "com/xceptance/neodymium/ai/integration/syntheticRoot.yaml";
+        resourceManager.write(rootPlaybookPath, "steps:\n  - _include: fragments/nestedFirst.steps\n");
+
+        final Playbook rootPlaybook = new YamlPlaybookParser().parse(rootPlaybookPath, resourceManager);
+        assertFalse(rootPlaybook.getSteps().isEmpty(), "Root playbook should contain statically included steps");
+
+        final PlaybookStep fragmentStep = rootPlaybook.getSteps().get(0);
+        assertEquals("nestedFirst.steps", fragmentStep.getSourceFile(), "sourceFile should preserve short basename");
+        assertEquals("com/xceptance/neodymium/ai/integration/fragments/nestedFirst.steps", fragmentStep.getSourcePath(),
+            "sourcePath should preserve full resolved resource path");
+
+        this.context.getTransientData().put("playbookFile", rootPlaybookPath);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, fragmentStep);
+
+        final Action siblingIncludeAction = new Action("INCLUDE", "nestedSecond.steps", "Include sibling fragment");
+        this.actionPlugin.execute(siblingIncludeAction);
+
+        assertEquals(2, fragmentStep.getSubSteps().size());
+        assertEquals("Click button B", fragmentStep.getSubSteps().get(0).getInstruction());
+        assertEquals("Click non-existent button", fragmentStep.getSubSteps().get(1).getInstruction());
+        assertEquals("com/xceptance/neodymium/ai/integration/fragments/nestedSecond.steps",
+            fragmentStep.getSubSteps().get(0).getSourcePath());
+    }
+
+    @Test
+    @DisplayName("Verify companion JSON recording without sourcePath backfills fragment path from YAML for runtime sibling _include")
+    public void testRelativeSiblingIncludeFromCompanionJsonRecording() throws Exception
+    {
+        final InMemoryResourceManager resourceManager = new InMemoryResourceManager(new ClasspathResourceManager());
+        final String rootYamlPath = "com/xceptance/neodymium/ai/integration/syntheticRecordedRoot.yaml";
+        final String rootJsonPath = "com/xceptance/neodymium/ai/integration/syntheticRecordedRoot.json";
+        resourceManager.write(rootYamlPath, "steps:\n  - _include: fragments/nestedFirst.steps\n");
+        resourceManager.write(rootJsonPath,
+            "[{\"instruction\":\"Click button A\",\"sourceFile\":\"nestedFirst.steps\",\"lineNumber\":1,\"block\":\"steps\"}]");
+
+        final Playbook mergedPlaybook = new YamlPlaybookParser().parse(rootJsonPath, resourceManager);
+        assertEquals(1, mergedPlaybook.getSteps().size());
+
+        final PlaybookStep recordedFragmentStep = mergedPlaybook.getSteps().get(0);
+        assertEquals("nestedFirst.steps", recordedFragmentStep.getSourceFile());
+        assertEquals("com/xceptance/neodymium/ai/integration/fragments/nestedFirst.steps", recordedFragmentStep.getSourcePath(),
+            "parseAndMerge should backfill sourcePath from companion YAML for legacy JSON recordings");
+
+        this.context.getTransientData().put("playbookFile", rootJsonPath);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, recordedFragmentStep);
+
+        final Action siblingIncludeAction = new Action("INCLUDE", "nestedSecond.steps", "Include sibling fragment");
+        this.actionPlugin.execute(siblingIncludeAction);
+
+        assertEquals(2, recordedFragmentStep.getSubSteps().size());
+        assertEquals("Click button B", recordedFragmentStep.getSubSteps().get(0).getInstruction());
     }
 }
