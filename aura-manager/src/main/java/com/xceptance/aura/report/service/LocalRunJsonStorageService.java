@@ -27,13 +27,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.dto.RunReportDto;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -51,7 +51,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -67,13 +67,32 @@ public class LocalRunJsonStorageService
     private static final Logger LOG = LoggerFactory.getLogger(LocalRunJsonStorageService.class);
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final AuraManagerProperties properties;
 
-    @Value("${aura.report.storage.runs.base-dir:storage/runs/}")
-    private String baseDir;
+    public LocalRunJsonStorageService()
+    {
+        this(new AuraManagerProperties());
+    }
+
+    @Autowired
+    public LocalRunJsonStorageService(final AuraManagerProperties properties)
+    {
+        this.properties = properties != null ? properties : new AuraManagerProperties();
+    }
+
+    /**
+     * Returns the configured base directory for run storage.
+     *
+     * @return normalized path to the runs base directory
+     */
+    public Path getBaseDirPath()
+    {
+        return properties.resolveRunsDir();
+    }
 
     public Path getRunDir(final String runId)
     {
-        return Paths.get(baseDir, runId);
+        return getBaseDirPath().resolve(runId);
     }
 
     /**
@@ -85,7 +104,8 @@ public class LocalRunJsonStorageService
      */
     public boolean hasRunJsonFile(final String runId)
     {
-        return Files.exists(Paths.get(baseDir, runId, "run.json")) || Files.exists(Paths.get(baseDir, "run-" + runId + ".json"));
+        final Path base = getBaseDirPath();
+        return Files.exists(base.resolve(runId).resolve("run.json")) || Files.exists(base.resolve("run-" + runId + ".json"));
     }
 
     /**
@@ -111,8 +131,8 @@ public class LocalRunJsonStorageService
             return false;
         }
 
-        final Path nestedRunJson = Paths.get(baseDir, runId, "run.json");
-        final Path flatRunJson = Paths.get(baseDir, "run-" + runId + ".json");
+        final Path nestedRunJson = runDir.resolve("run.json");
+        final Path flatRunJson = getBaseDirPath().resolve("run-" + runId + ".json");
         final Path runJsonPath = Files.exists(nestedRunJson) ? nestedRunJson : (Files.exists(flatRunJson) ? flatRunJson : null);
 
         final List<File> candidateFiles = new ArrayList<>();
@@ -268,12 +288,13 @@ public class LocalRunJsonStorageService
 
     public Path getRunJsonPath(final String runId)
     {
-        final Path dirPath = Paths.get(baseDir, runId, "run.json");
+        final Path base = getBaseDirPath();
+        final Path dirPath = base.resolve(runId).resolve("run.json");
         if (Files.exists(dirPath))
         {
             return dirPath;
         }
-        return Paths.get(baseDir, "run-" + runId + ".json");
+        return base.resolve("run-" + runId + ".json");
     }
 
     public void writeRunJson(final String runId, final String jsonContent) throws IOException
@@ -288,15 +309,109 @@ public class LocalRunJsonStorageService
         LOG.info("Saved run JSON to disk: {}", path.toAbsolutePath());
     }
 
+    /**
+     * Persists a single test execution JSON payload into the run directory using idempotent atomic replacement.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category folder name
+     * @param testClass optional test class folder name
+     * @param executionId unique execution identifier within the run
+     * @param jsonContent serialized JSON content of the execution
+     * @return the path of the written execution JSON file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeExecutionJson(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String executionId,
+        final String jsonContent) throws IOException
+    {
+        final String safeRunId = sanitizePathSegment(runId, "runId");
+        final String safeExecId = sanitizePathSegment(
+            (executionId != null && !executionId.isBlank()) ? executionId : "execution",
+            "executionId"
+        );
+        final Path base = getBaseDirPath().toAbsolutePath().normalize();
+        Path targetDir = base.resolve(safeRunId);
+        if (areaName != null && !areaName.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(areaName, "areaName"));
+        }
+        if (testClass != null && !testClass.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(testClass, "testClass"));
+        }
+        final String fileName = safeExecId.endsWith(".json") ? safeExecId : safeExecId + ".json";
+        final Path targetFile = targetDir.resolve(fileName).normalize();
+        if (!targetFile.startsWith(base.resolve(safeRunId)))
+        {
+            throw new IOException("Execution JSON path escapes run directory for runId: " + runId);
+        }
+        Files.createDirectories(targetFile.getParent());
+        AtomicFileUtils.writeStringAtomic(targetFile, jsonContent != null ? jsonContent : "{}");
+        return targetFile;
+    }
+
+    /**
+     * Persists a binary or text attachment (screenshot, video, execution.log) inside the run directory
+     * so it can be served directly by report views.
+     *
+     * @param runId the unique run identifier
+     * @param testClass optional test class subfolder name
+     * @param filename attachment file name
+     * @param content attachment bytes
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String testClass,
+        final String filename,
+        final byte[] content) throws IOException
+    {
+        final String safeRunId = sanitizePathSegment(runId, "runId");
+        final String safeFilename = sanitizePathSegment(filename, "filename");
+        final Path base = getBaseDirPath().toAbsolutePath().normalize();
+        Path targetDir = base.resolve(safeRunId);
+        if (testClass != null && !testClass.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(testClass, "testClass"));
+        }
+        final Path targetFile = targetDir.resolve(safeFilename).normalize();
+        if (!targetFile.startsWith(base.resolve(safeRunId)))
+        {
+            throw new IOException("Attachment path escapes run directory for runId: " + runId);
+        }
+        Files.createDirectories(targetFile.getParent());
+        Files.write(targetFile, content != null ? content : new byte[0]);
+        return targetFile;
+    }
+
+    private static String sanitizePathSegment(final String raw, final String fieldName) throws IOException
+    {
+        if (raw == null || raw.isBlank())
+        {
+            throw new IOException("Missing required path segment: " + fieldName);
+        }
+        final String trimmed = raw.trim();
+        if (trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\"))
+        {
+            throw new IOException("Unsafe path segment for " + fieldName + ": " + raw);
+        }
+        return trimmed;
+    }
+
     public Optional<String> readRunJson(final String runId)
     {
-        final Path runDir = Paths.get(baseDir, runId);
+        final Path base = getBaseDirPath();
+        final Path runDir = base.resolve(runId);
         if (runDir != null && Files.exists(runDir) && Files.isDirectory(runDir) && isRunJsonStale(runId))
         {
             buildRunJsonContent(runDir.toFile(), runId, true);
         }
 
-        final Path nestedRunJson = Paths.get(baseDir, runId, "run.json");
+        final Path nestedRunJson = runDir.resolve("run.json");
 
         if (Files.exists(nestedRunJson))
         {
@@ -310,7 +425,7 @@ public class LocalRunJsonStorageService
             }
         }
 
-        final Path flatRunJson = Paths.get(baseDir, "run-" + runId + ".json");
+        final Path flatRunJson = base.resolve("run-" + runId + ".json");
         if (Files.exists(flatRunJson))
         {
             try
@@ -2157,7 +2272,7 @@ public class LocalRunJsonStorageService
                 LOG.info("Deleted nested run directory from disk: {}", dirPath.toAbsolutePath());
             }
 
-            final Path flatPath = Paths.get(baseDir, "run-" + runId + ".json");
+            final Path flatPath = getBaseDirPath().resolve("run-" + runId + ".json");
             if (Files.exists(flatPath))
             {
                 Files.delete(flatPath);
@@ -2259,7 +2374,7 @@ public class LocalRunJsonStorageService
             }
         }
 
-        final Path flatRunJson = Paths.get(baseDir, "run-" + runId + ".json");
+        final Path flatRunJson = getBaseDirPath().resolve("run-" + runId + ".json");
         final boolean flatUpdated = updateRunJsonFile(flatRunJson, rowId, updater);
         if (flatUpdated)
         {

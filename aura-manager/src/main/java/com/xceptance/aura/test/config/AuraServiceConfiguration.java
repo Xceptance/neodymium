@@ -25,6 +25,7 @@ package com.xceptance.aura.test.config;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
@@ -56,15 +57,15 @@ public class AuraServiceConfiguration
     private static final Logger LOGGER = LoggerFactory.getLogger(AuraServiceConfiguration.class);
 
     @Bean
-    public AuraFileService auraFileService()
+    public AuraFileService auraFileService(final AuraManagerProperties properties)
     {
-        return new AuraFileService();
+        return new AuraFileService(properties.resolveTestsDir().toFile());
     }
 
     @Bean
-    public AuraSettingsService auraSettingsService()
+    public AuraSettingsService auraSettingsService(final AuraManagerProperties properties)
     {
-        return new AuraSettingsService();
+        return new AuraSettingsService(properties.resolveConfigDir());
     }
 
     @Bean

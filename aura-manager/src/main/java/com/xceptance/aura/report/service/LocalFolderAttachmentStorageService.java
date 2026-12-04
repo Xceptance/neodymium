@@ -23,19 +23,21 @@
  */
 package com.xceptance.aura.report.service;
 
+import com.xceptance.aura.config.AuraManagerProperties;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.util.Optional;
+import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 /**
- * Pluggable implementation mocking bucket storage using a local disk folder.
+ * Pluggable implementation storing attachments in a configurable local disk folder.
  *
  * @author Xceptance GmbH 2026
  */
@@ -45,46 +47,125 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
 {
     private static final Logger LOG = LoggerFactory.getLogger(LocalFolderAttachmentStorageService.class);
 
-    @Value("${aura.report.storage.attachments.local.base-dir:storage/attachments/}")
-    private String baseDir;
+    private final AuraManagerProperties properties;
+
+    public LocalFolderAttachmentStorageService()
+    {
+        this(new AuraManagerProperties());
+    }
+
+    @Autowired
+    public LocalFolderAttachmentStorageService(final AuraManagerProperties properties)
+    {
+        this.properties = properties != null ? properties : new AuraManagerProperties();
+    }
 
     @Override
     public String storeAttachment(final String runId, final String filename, final byte[] content, final String contentType)
     {
         try
         {
-            final Path runDir = Paths.get(baseDir, "runs", runId);
-            Files.createDirectories(runDir);
-            final Path file = runDir.resolve(filename);
+            final Path file = resolveSafeAttachmentPath(runId, filename);
+            if (file == null)
+            {
+                LOG.warn("Rejected unsafe attachment path for run {}: {}", runId, filename);
+                return "";
+            }
+            Files.createDirectories(file.getParent());
             Files.write(file, content);
-            LOG.info("Saved local mock attachment for run {}: {}", runId, file.toAbsolutePath());
+            LOG.info("Saved local attachment for run {}: {}", runId, file.toAbsolutePath());
             return "/runs/" + runId + "/" + filename;
         }
         catch (final IOException e)
         {
-            LOG.error("Failed to store local mock attachment for run {}: {}", runId, e.getMessage(), e);
+            LOG.error("Failed to store local attachment for run {}: {}", runId, e.getMessage(), e);
             return "";
         }
     }
 
     @Override
-    public void deleteRunAttachments(final String runId)
+    public Optional<byte[]> readAttachment(final String runId, final String filename)
     {
+        final Path file = resolveSafeAttachmentPath(runId, filename);
+        if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file))
+        {
+            return Optional.empty();
+        }
         try
         {
-            final Path runDir = Paths.get(baseDir, "runs", runId);
+            return Optional.of(Files.readAllBytes(file));
+        }
+        catch (final IOException e)
+        {
+            LOG.warn("Failed to read local attachment for run {} ({}): {}", runId, filename, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private Path resolveSafeAttachmentPath(final String runId, final String filename)
+    {
+        if (runId == null || runId.isBlank() || filename == null || filename.isBlank())
+        {
+            return null;
+        }
+        if (runId.contains("..") || runId.contains("/") || runId.contains("\\") || filename.contains(".."))
+        {
+            return null;
+        }
+        final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+        final Path runDir = runsRoot.resolve(runId).normalize();
+        if (!runDir.startsWith(runsRoot))
+        {
+            return null;
+        }
+        final Path resolved = runDir.resolve(filename).normalize();
+        if (!resolved.startsWith(runDir))
+        {
+            return null;
+        }
+        return resolved;
+    }
+
+    @Override
+    public void deleteRunAttachments(final String runId)
+    {
+        final Path runDir = resolveSafeRunDir(runId);
+        if (runDir == null)
+        {
+            LOG.warn("Rejected unsafe runId for attachment deletion: {}", runId);
+            return;
+        }
+        try
+        {
             if (Files.exists(runDir))
             {
-                Files.walk(runDir)
-                    .map(Path::toFile)
-                    .sorted((o1, o2) -> -o1.compareTo(o2))
-                    .forEach(File::delete);
-                LOG.info("Deleted local mock attachment folder for run {}", runId);
+                try (final Stream<Path> walk = Files.walk(runDir))
+                {
+                    walk.map(Path::toFile)
+                        .sorted((o1, o2) -> -o1.compareTo(o2))
+                        .forEach(File::delete);
+                }
+                LOG.info("Deleted local attachment folder for run {}", runId);
             }
         }
         catch (final IOException e)
         {
-            LOG.warn("Failed to delete local mock attachments for run {}: {}", runId, e.getMessage());
+            LOG.warn("Failed to delete local attachments for run {}: {}", runId, e.getMessage());
         }
+    }
+
+    private Path resolveSafeRunDir(final String runId)
+    {
+        if (runId == null || runId.isBlank() || runId.contains("..") || runId.contains("/") || runId.contains("\\"))
+        {
+            return null;
+        }
+        final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+        final Path runDir = runsRoot.resolve(runId).normalize();
+        if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
+        {
+            return null;
+        }
+        return runDir;
     }
 }

@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.controller;
 
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.dto.AreaRunPointDto;
 import com.xceptance.aura.report.dto.AreaSummaryDto;
 import com.xceptance.aura.report.dto.BatchAreaTrendDto;
@@ -141,6 +142,9 @@ public class AuraReportViewController
     private final WidgetAggregationService widgetAggregationService;
     private final DashboardEvaluationService dashboardEvaluationService;
     private final ObjectMapper objectMapper;
+
+    @Autowired(required = false)
+    private AuraManagerProperties auraManagerProperties;
 
     @Value("${aura.report.storage.runs.base-dir:storage/runs}")
     private String runsBaseDir = "storage/runs";
@@ -5295,8 +5299,16 @@ public class AuraReportViewController
 
     private Path resolveRunFilePath(final String runId, final String testClass, final String filename)
     {
-        final String effectiveBaseDir = (runsBaseDir != null && !runsBaseDir.isBlank()) ? runsBaseDir : "storage/runs";
-        final Path baseStoragePath = Paths.get(effectiveBaseDir).toAbsolutePath().normalize();
+        final Path baseStoragePath;
+        if (auraManagerProperties != null)
+        {
+            baseStoragePath = auraManagerProperties.resolveRunsDir().toAbsolutePath().normalize();
+        }
+        else
+        {
+            final String effectiveBaseDir = (runsBaseDir != null && !runsBaseDir.isBlank()) ? runsBaseDir : "storage/runs";
+            baseStoragePath = Paths.get(effectiveBaseDir).toAbsolutePath().normalize();
+        }
 
         Path candidate = resolveSafePath(baseStoragePath, runId, testClass, filename);
         if (candidate != null)

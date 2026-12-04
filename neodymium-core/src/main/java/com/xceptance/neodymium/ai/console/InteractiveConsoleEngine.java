@@ -35,6 +35,7 @@ import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -54,6 +55,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.report.upload.RemoteResultUploadDispatcher;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -798,6 +800,23 @@ public final class InteractiveConsoleEngine {
                         }
                     }
                 }
+                final String execStatus = (parsedState.has("status") && !parsedState.get("status").isJsonNull())
+                    ? parsedState.get("status").getAsString().trim()
+                    : "";
+                final boolean isTerminalStatus = !execStatus.isEmpty()
+                    && !"running".equalsIgnoreCase(execStatus)
+                    && !"in_progress".equalsIgnoreCase(execStatus)
+                    && !"executing".equalsIgnoreCase(execStatus)
+                    && !"pending".equalsIgnoreCase(execStatus);
+                final RemoteResultUploadDispatcher uploadDispatcher = RemoteResultUploadDispatcher.getInstance();
+                if (isTerminalStatus && uploadDispatcher.hasConfiguredEndpoints())
+                {
+                    final String uploadLine = uploadDispatcher.describeUploadStatus();
+                    if (!uploadLine.isEmpty())
+                    {
+                        logText = (logText == null || logText.isBlank()) ? uploadLine : (logText + "\n" + uploadLine);
+                    }
+                }
                 if (logText != null && !logText.isBlank())
                 {
                     final String indexedLogName = "execution-" + index + ".log";
@@ -980,6 +999,24 @@ public final class InteractiveConsoleEngine {
                 {
                     final File auraStructuredJson = new File(auraStructuredDir, "console-execution-" + index + ".json");
                     tryWriteAtomic(auraStructuredJson, contentToSave);
+                    if (isTerminalStatus && uploadDispatcher.hasConfiguredEndpoints())
+                    {
+                        final List<Path> uploadAttachments = new ArrayList<>();
+                        for (final JsonElement attEl : attachmentsArray)
+                        {
+                            if (attEl != null && attEl.isJsonObject() && attEl.getAsJsonObject().has("path"))
+                            {
+                                final String attPathStr = attEl.getAsJsonObject().get("path").getAsString();
+                                final File attFile = new File(auraStructuredDir, attPathStr);
+                                if (attFile.isFile())
+                                {
+                                    uploadAttachments.add(attFile.toPath());
+                                }
+                            }
+                        }
+                        final String label = testClassFolder + "#" + index;
+                        uploadDispatcher.enqueueExecution(runFolder, testClassFolder, label, auraStructuredJson.toPath(), uploadAttachments);
+                    }
                 }
             }
             catch (final Exception e)

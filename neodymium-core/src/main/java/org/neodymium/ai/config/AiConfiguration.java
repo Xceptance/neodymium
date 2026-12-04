@@ -1576,6 +1576,57 @@ public final class AiConfiguration
     }
 
     /**
+     * Gets the list of remote Aura Manager base URLs to stream test results to asynchronously.
+     * Configured via comma-separated property {@code neodymium.ai.report.endpoints}.
+     * Empty by default (remote uploading disabled).
+     *
+     * @return immutable list of trimmed non-empty endpoint base URLs
+     */
+    public List<String> getReportUploadEndpoints()
+    {
+        final String raw = getProperty("neodymium.ai.report.endpoints", "");
+        if (raw == null || raw.isBlank())
+        {
+            return List.of();
+        }
+        final List<String> endpoints = new ArrayList<>();
+        for (final String part : raw.split(","))
+        {
+            final String trimmed = part.trim();
+            if (!trimmed.isEmpty())
+            {
+                endpoints.add(trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed);
+            }
+        }
+        return List.copyOf(endpoints);
+    }
+
+    public int getReportUploadConnectTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.connectTimeoutMs", 3000);
+    }
+
+    public int getReportUploadRequestTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.requestTimeoutMs", 15000);
+    }
+
+    public long getReportUploadIdleDrainTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.idleDrainTimeoutMs", 30000);
+    }
+
+    public long getReportUploadMaxDrainTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.maxDrainTimeoutMs", 180000);
+    }
+
+    public int getReportUploadQueueCapacity()
+    {
+        return getInt("neodymium.ai.report.upload.queueCapacity", 500);
+    }
+
+    /**
      * Checks whether falling back to capturing the global {@code target/neodymium-ai.log} file
      * into per-test {@code execution.log} files is enabled when structured log content is not yet set.
      * Defaults to {@code false} to avoid per-step disk I/O overhead and cross-test log pollution.

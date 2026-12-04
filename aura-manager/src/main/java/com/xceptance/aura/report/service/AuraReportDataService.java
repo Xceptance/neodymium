@@ -5820,6 +5820,15 @@ public class AuraReportDataService
     public String startRun(final String runId, final String batchName, final String environment, final String triggerSource)
     {
         final String effectiveRunId = (runId != null && !runId.isBlank()) ? runId : String.valueOf(System.currentTimeMillis() / 1000);
+        final Optional<TestRunEntity> existingOpt = runRepository.findById(effectiveRunId);
+        if (existingOpt.isPresent())
+        {
+            liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+            runReportCache.remove(effectiveRunId);
+            LOG.debug("Run already initialized (idempotent start): runId={}", effectiveRunId);
+            return effectiveRunId;
+        }
+
         final String timestampLabel = "Just Now";
 
         final TestRunEntity newRun = new TestRunEntity(
@@ -5883,6 +5892,12 @@ public class AuraReportDataService
 
     @Transactional
     public void ingestExecution(final String runId, final Map<String, Object> payload)
+    {
+        ingestExecution(runId, payload, false);
+    }
+
+    @Transactional
+    public void ingestExecution(final String runId, final Map<String, Object> payload, final boolean persistToDisk)
     {
         try
         {
@@ -5959,7 +5974,12 @@ public class AuraReportDataService
                 variationRepository.save(var);
             }
 
-            final Optional<TestRunEntity> runOpt = runRepository.findById(runId);
+            Optional<TestRunEntity> runOpt = runRepository.findById(runId);
+            if (runOpt.isEmpty() && persistToDisk && runId != null && !runId.isBlank())
+            {
+                startRun(runId, "Default", "Default", "remote");
+                runOpt = runRepository.findById(runId);
+            }
             if (runOpt.isPresent())
             {
                 final TestRunEntity run = runOpt.get();
@@ -6136,6 +6156,23 @@ public class AuraReportDataService
             }
 
             LOG.info("Ingested test execution for runId={}: title={}, status={}", runId, dto.getTitle(), dto.getStatus());
+            if (persistToDisk && localRunJsonStorageService != null && runId != null && !runId.isBlank())
+            {
+                try
+                {
+                    final String execArea = (dto.getAreaName() != null && !dto.getAreaName().isBlank()) ? dto.getAreaName() : null;
+                    final String execClass = (dto.getTestClass() != null && !dto.getTestClass().isBlank()) ? dto.getTestClass() : "DefaultClass";
+                    final String effectiveExecId = (execId != null && !execId.isBlank())
+                        ? execId
+                        : ((varId != null && !varId.isBlank()) ? varId : "exec-" + list.size());
+                    final String rawJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload);
+                    localRunJsonStorageService.writeExecutionJson(runId, execArea, execClass, effectiveExecId, rawJson);
+                }
+                catch (final Exception ioEx)
+                {
+                    LOG.warn("Could not persist ingested execution JSON for runId {}: {}", runId, ioEx.getMessage());
+                }
+            }
             runReportCache.remove(runId);
         }
         catch (final Exception e)
@@ -6202,7 +6239,7 @@ public class AuraReportDataService
             try
             {
                 run.setRunningCount(0);
-                run.setRunJsonPath("storage/runs/" + runId);
+                run.setRunJsonPath(runId);
                 runRepository.save(run);
 
                 final Path runDir = localRunJsonStorageService.getRunDir(runId);
@@ -6215,6 +6252,10 @@ public class AuraReportDataService
                     batchNode.put("environment", run.getEnvironment() != null ? run.getEnvironment() : "Default");
                     Files.createDirectories(batchJsonPath.getParent());
                     objectMapper.writerWithDefaultPrettyPrinter().writeValue(batchJsonPath.toFile(), batchNode);
+                }
+                if (Files.isDirectory(runDir))
+                {
+                    localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), runId, true, false);
                 }
             }
             catch (final Exception e)

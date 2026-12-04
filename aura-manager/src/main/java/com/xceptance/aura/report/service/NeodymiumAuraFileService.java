@@ -23,21 +23,23 @@
  */
 package com.xceptance.aura.report.service;
 
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.dto.TestClassInfoDto;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Paths;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
- * Service managing native test data file browsing, reading, saving, and detecting Java test classes inside src/test/java.
+ * Service managing native test data file browsing, reading, saving, and detecting Java test classes inside the configured workspace.
  *
  * @author Xceptance GmbH 2026
  */
@@ -45,15 +47,32 @@ import org.springframework.stereotype.Service;
 public class NeodymiumAuraFileService
 {
     private static final Logger LOG = LoggerFactory.getLogger(NeodymiumAuraFileService.class);
-    private static final String DATA_DIR = Paths.get("").toAbsolutePath().resolve("src/main/resources/com/xceptance/neodymium/aura/data").toString();
+
+    private final AuraManagerProperties properties;
+
+    public NeodymiumAuraFileService()
+    {
+        this(new AuraManagerProperties());
+    }
+
+    @Autowired
+    public NeodymiumAuraFileService(final AuraManagerProperties properties)
+    {
+        this.properties = properties != null ? properties : new AuraManagerProperties();
+    }
+
+    private File getDataRootDir()
+    {
+        return properties.resolveDataDir().toAbsolutePath().normalize().toFile();
+    }
 
     public List<String> listTestDataFiles()
     {
         final List<String> fileList = new ArrayList<>();
-        final File rootDir = new File(DATA_DIR);
+        final File rootDir = getDataRootDir();
         if (rootDir.exists() && rootDir.isDirectory())
         {
-            scanDirectory(rootDir, fileList);
+            scanDirectory(rootDir, rootDir, fileList);
         }
         return fileList;
     }
@@ -61,17 +80,10 @@ public class NeodymiumAuraFileService
     public List<TestClassInfoDto> detectTestClasses()
     {
         final List<TestClassInfoDto> results = new ArrayList<>();
-        final List<File> testRoots = List.of(
-            Paths.get("").toAbsolutePath().resolve("src/test/java").toFile(),
-            new File("./src/test/java")
-        );
-
-        for (final File root : testRoots)
+        final File root = properties.resolveJavaTestsDir().toAbsolutePath().normalize().toFile();
+        if (root.exists() && root.isDirectory())
         {
-            if (root.exists() && root.isDirectory())
-            {
-                scanJavaTestFiles(root, root, results);
-            }
+            scanJavaTestFiles(root, root, results);
         }
 
         results.sort(Comparator.comparing(TestClassInfoDto::getSimpleName));
@@ -125,23 +137,34 @@ public class NeodymiumAuraFileService
             return null;
         }
         final String cleanPath = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
-        return new File(DATA_DIR, cleanPath);
+        final Path basePath = getDataRootDir().toPath().toAbsolutePath().normalize();
+        final Path resolved = basePath.resolve(cleanPath).normalize();
+        if (!resolved.startsWith(basePath))
+        {
+            LOG.warn("Rejected path traversal attempt outside data directory: {}", relativePath);
+            return null;
+        }
+        return resolved.toFile();
     }
 
-    private void scanDirectory(final File dir, final List<String> results)
+    private void scanDirectory(final File rootDir, final File dir, final List<String> results)
     {
         final File[] files = dir.listFiles();
-        if (files == null) return;
+        if (files == null)
+        {
+            return;
+        }
 
+        final String rootAbsPath = rootDir.getAbsolutePath();
         for (final File f : files)
         {
             if (f.isDirectory())
             {
-                scanDirectory(f, results);
+                scanDirectory(rootDir, f, results);
             }
             else if (f.getName().endsWith(".yaml") || f.getName().endsWith(".yml") || f.getName().endsWith(".json"))
             {
-                final String rel = f.getAbsolutePath().substring(new File(DATA_DIR).getAbsolutePath().length());
+                final String rel = f.getAbsolutePath().substring(rootAbsPath.length()).replace('\\', '/');
                 results.add(rel.startsWith("/") ? rel.substring(1) : rel);
             }
         }
