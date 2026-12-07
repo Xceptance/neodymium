@@ -430,8 +430,12 @@ public final class StaticResourceSyntaxTest
             "index.html must reference report-manager.js with cache buster ?v=1.1.10"
         );
         Assertions.assertTrue(
-            indexContent.contains("dashboard-styles.css?v=1.2.8"),
-            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.8"
+            indexContent.contains("dashboard-styles.css?v=1.2.9"),
+            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.9"
+        );
+        Assertions.assertTrue(
+            indexContent.contains("dashboard-chat.js?v=1.2.9"),
+            "index.html must reference dashboard-chat.js with cache buster ?v=1.2.9"
         );
         Assertions.assertTrue(
             indexContent.contains("report-manager.css?v=1.1.16"),
@@ -5922,6 +5926,58 @@ public final class StaticResourceSyntaxTest
             "assert.ok(!b2.classList.contains('selected-timeline-block'), 'closeSidePanelInspector must clear timeline block selection');\n";
 
         runNodeScript(nodeTestScript, "Execution timeline JS behavioral test failed");
+    }
+
+    @Test
+    public void testChatMarkdownTableContainmentCssRules() throws Exception
+    {
+        final Path cssPath = Paths.get("src/main/resources/static/dashboard-styles.css");
+        Assertions.assertTrue(Files.exists(cssPath), "dashboard-styles.css must exist: " + cssPath.toAbsolutePath());
+        final String cssContent = Files.readString(cssPath, StandardCharsets.UTF_8);
+
+        final int tableWrapperIdx = cssContent.indexOf(".chat-markdown .chat-table-wrapper {");
+        Assertions.assertTrue(tableWrapperIdx >= 0, "CSS must define .chat-markdown .chat-table-wrapper");
+        final String tableWrapperRule = cssContent.substring(tableWrapperIdx, cssContent.indexOf('}', tableWrapperIdx));
+        Assertions.assertTrue(tableWrapperRule.contains("overflow-x: auto"), ".chat-table-wrapper must scope horizontal scrolling via overflow-x: auto");
+        Assertions.assertTrue(tableWrapperRule.contains("max-width: 100%"), ".chat-table-wrapper must constrain max-width: 100%");
+
+        final int nestedTableIdx = cssContent.indexOf(".chat-markdown .chat-table-wrapper > table {");
+        Assertions.assertTrue(nestedTableIdx >= 0, "CSS must define .chat-markdown .chat-table-wrapper > table");
+        final String nestedTableRule = cssContent.substring(nestedTableIdx, cssContent.indexOf('}', nestedTableIdx));
+        Assertions.assertTrue(nestedTableRule.contains("margin: 0"), ".chat-table-wrapper > table must reset margin to 0");
+
+        final int chatMsgIdx = cssContent.indexOf(".chat-message {");
+        Assertions.assertTrue(chatMsgIdx >= 0, "CSS must define .chat-message");
+        final String chatMsgRule = cssContent.substring(chatMsgIdx, cssContent.indexOf('}', chatMsgIdx));
+        Assertions.assertTrue(chatMsgRule.contains("min-width: 0"), ".chat-message must set min-width: 0 for flex containment");
+
+        final int chatMsgTextIdx = cssContent.indexOf(".chat-message .text {");
+        Assertions.assertTrue(chatMsgTextIdx >= 0, "CSS must define .chat-message .text");
+        final String chatMsgTextRule = cssContent.substring(chatMsgTextIdx, cssContent.indexOf('}', chatMsgTextIdx));
+        Assertions.assertTrue(chatMsgTextRule.contains("min-width: 0"), ".chat-message .text must set min-width: 0");
+        Assertions.assertTrue(chatMsgTextRule.contains("max-width: 100%"), ".chat-message .text must set max-width: 100%");
+        Assertions.assertTrue(chatMsgTextRule.contains("overflow-wrap: break-word"), ".chat-message .text must set overflow-wrap: break-word");
+
+        final int chatMessagesIdx = cssContent.indexOf(".chat-messages {");
+        Assertions.assertTrue(chatMessagesIdx >= 0, "CSS must define .chat-messages");
+        final String chatMessagesRule = cssContent.substring(chatMessagesIdx, cssContent.indexOf('}', chatMessagesIdx));
+        Assertions.assertTrue(chatMessagesRule.contains("overflow-x: hidden"), ".chat-messages must set overflow-x: hidden");
+
+        final int overlayMessagesIdx = cssContent.indexOf(".aura-chat-overlay-card .chat-messages {");
+        Assertions.assertTrue(overlayMessagesIdx >= 0, "CSS must define .aura-chat-overlay-card .chat-messages");
+        final String overlayMessagesRule = cssContent.substring(overlayMessagesIdx, cssContent.indexOf('}', overlayMessagesIdx));
+        Assertions.assertTrue(overlayMessagesRule.contains("overflow-x: hidden"), ".aura-chat-overlay-card .chat-messages must set overflow-x: hidden");
+
+        final int preIdx = cssContent.indexOf(".chat-markdown pre {");
+        Assertions.assertTrue(preIdx >= 0, "CSS must define .chat-markdown pre");
+        final String preRule = cssContent.substring(preIdx, cssContent.indexOf('}', preIdx));
+        Assertions.assertTrue(preRule.contains("max-width: 100%"), ".chat-markdown pre must set max-width: 100%");
+
+        final int blockquoteIdx = cssContent.indexOf(".chat-markdown blockquote {");
+        Assertions.assertTrue(blockquoteIdx >= 0, "CSS must define .chat-markdown blockquote");
+        final String blockquoteRule = cssContent.substring(blockquoteIdx, cssContent.indexOf('}', blockquoteIdx));
+        Assertions.assertTrue(blockquoteRule.contains("min-width: 0"), ".chat-markdown blockquote must set min-width: 0");
+        Assertions.assertTrue(blockquoteRule.contains("max-width: 100%"), ".chat-markdown blockquote must set max-width: 100%");
     }
 }
 
