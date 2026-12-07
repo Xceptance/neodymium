@@ -25,6 +25,7 @@ package org.neodymium.ai.integration.live;
 
 import static com.codeborne.selenide.Condition.exactText;
 import static com.codeborne.selenide.Selenide.$;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -34,6 +35,7 @@ import org.neodymium.ai.junit.AiLinter;
 import org.neodymium.ai.junit.AiMode;
 import org.neodymium.ai.junit.AiPlaybook;
 import org.neodymium.ai.junit.NeodymiumAiTest;
+import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
@@ -41,7 +43,7 @@ import org.neodymium.common.browser.Browser;
 /**
  * Live integration test suite verifying natural language ordinal and content-row selection
  * across generic lists, first/last indexing, legacy cards, CSS grids, autocomplete suggestions,
- * cart drawers, and fuzzy row lookups.
+ * cart drawers, exact-match negative boundaries, and intent-based lookups.
  *
  * @author AI-generated: Gemini
  * @author Xceptance GmbH 2026
@@ -339,27 +341,152 @@ public class OrdinalComponentIntegrationTest extends BaseAiTest
     }
 
     /**
-     * Verifies clicking an action button in a row identified by content with an intentional typo ('Alica' instead of 'Alice').
+     * Verifies that requesting an exact match for a misspelled row name ('Alica') fails fast
+     * with {@link ConclusiveFailureException} instead of guessing a nearby user name.
+     *
+     * @param session the thread-isolated AiSession
+     */
+    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickEditButtonInRowWithExactTypoNameFails.yaml")
+    @AiMode(ExecutionMode.FORCE_RECORDING)
+    @AiJudge(false)
+    public void testClickEditButtonInRowWithExactTypoNameFails(final AiSession session)
+    {
+        assertSemanticStepFails(session, "Click the edit button in the row with the exact name 'Alica'");
+    }
+
+    /**
+     * Verifies that the agent interprets role and action synonyms ('modify button', 'administrator user')
+     * to click the 'Edit' button in the 'Admin' row.
      *
      * @param session the thread-isolated AiSession
      * @throws Exception if execution fails
      */
-    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickEditButtonInRowWithAlicaTypo.yaml")
+    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickModifyButtonForAdministratorUser.yaml")
     @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT, ExecutionMode.REPLAY_WITH_HEALING})
-    public void testClickEditButtonInRowWithAlicaTypo(final AiSession session) throws Exception
+    public void testClickModifyButtonForAdministratorUser(final AiSession session) throws Exception
     {
-        session.execute("""
+        executeAndVerifySemanticIntentStep(
+            session,
+            "Click the modify button for the administrator user",
+            "Alice Smith edited");
+    }
+
+    /**
+     * Verifies that the agent resolves a conceptual intent description ('payments and invoices')
+     * to the matching catalog entry ('Billing and Subscriptions').
+     *
+     * @param session the thread-isolated AiSession
+     * @throws Exception if execution fails
+     */
+    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickCatalogFeatureByIntent.yaml")
+    @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT, ExecutionMode.REPLAY_WITH_HEALING})
+    public void testClickCatalogFeatureByIntent(final AiSession session) throws Exception
+    {
+        executeAndVerifySemanticIntentStep(
+            session,
+            "Click the feature related to payments and invoices in catalog-list",
+            "Item 5 clicked: Billing and Subscriptions");
+    }
+
+    /**
+     * Verifies that explicitly approximate phrasing ('similar to \'Alica\'') allows resolving the
+     * intended 'Alice Smith' row while strict exact-match phrasing rejects the typo.
+     *
+     * @param session the thread-isolated AiSession
+     * @throws Exception if execution fails
+     */
+    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickEditButtonInRowWithApproximateName.yaml")
+    @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT, ExecutionMode.REPLAY_WITH_HEALING})
+    public void testClickEditButtonInRowWithApproximateName(final AiSession session) throws Exception
+    {
+        executeAndVerifySemanticIntentStep(
+            session,
+            "Click the edit button in the row for the user whose name is similar to 'Alica'",
+            "Alice Smith edited");
+    }
+
+    /**
+     * Verifies that an intent description unrelated to any catalog item fails fast instead of
+     * clicking an arbitrary entry.
+     *
+     * @param session the thread-isolated AiSession
+     */
+    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickCatalogFeatureWithUnmatchedIntentFails.yaml")
+    @AiMode(ExecutionMode.FORCE_RECORDING)
+    @AiJudge(false)
+    public void testClickCatalogFeatureWithUnmatchedIntentFails(final AiSession session)
+    {
+        assertSemanticStepFails(
+            session,
+            "Click the feature related to shipping and warehouse logistics in catalog-list");
+    }
+
+    /**
+     * Verifies that requesting an absent action ('delete button') on a valid user row ('administrator user')
+     * fails fast rather than clicking the unrelated 'Edit' button.
+     *
+     * @param session the thread-isolated AiSession
+     */
+    @AiPlaybook("/playbooks/integration/programmatic/OrdinalIntegrationTest_testClickDeleteButtonForAdministratorUserFails.yaml")
+    @AiMode(ExecutionMode.FORCE_RECORDING)
+    @AiJudge(false)
+    public void testClickDeleteButtonForAdministratorUserFails(final AiSession session)
+    {
+        assertSemanticStepFails(session, "Click the delete button for the administrator user");
+    }
+
+    /**
+     * Executes a two-step semantic page action and asserts full live/replay metrics and status text.
+     *
+     * @param session the thread-isolated AiSession
+     * @param actionInstruction second step instruction targeting {@code testOrdinalSemantic.html}
+     * @param expectedStatus expected {@code #status-message} text after execution
+     * @throws Exception if execution fails
+     */
+    private void executeAndVerifySemanticIntentStep(
+        final AiSession session,
+        final String actionInstruction,
+        final String expectedStatus) throws Exception
+    {
+        final String playbook = """
             steps: |
               Open ${ordinal.test.semantic.url} in the browser
-              Click the edit button in the row with Alica as name
-            """)
+              %s
+            """.formatted(actionInstruction);
+
+        session.execute(playbook)
             .verifyMetrics()
             .hasStepCount(2)
             .hasNoSoftFailures()
             .onLive(m -> m.hasLlmCalls())
             .onReplay(m -> m.hasNoLlmCalls().wasNotHealed().hasAllStepsReplayed());
 
-        $("#status-message").shouldHave(exactText("Alice Smith edited"));
+        $("#status-message").shouldHave(exactText(expectedStatus));
+    }
+
+    /**
+     * Executes a two-step negative semantic boundary case with Visual RCA disabled and asserts
+     * fail-fast {@link ConclusiveFailureException} with an untouched page status.
+     *
+     * @param session the thread-isolated AiSession
+     * @param failingInstruction second step instruction expected to fail
+     */
+    private void assertSemanticStepFails(final AiSession session, final String failingInstruction)
+    {
+        // Disable Visual RCA on intentional negative tests to avoid extra diagnostic LLM calls.
+        session.data().putDynamic("neodymium.ai.visualRca.enabled", false, false);
+        final String playbook = """
+            steps: |
+              Open ${ordinal.test.semantic.url} in the browser
+              %s
+            """.formatted(failingInstruction);
+
+        assertThrows(ConclusiveFailureException.class, () ->
+        {
+            session.execute(playbook);
+        });
+
+        $("#status-message").shouldHave(exactText("Ready"));
     }
 
     /**
