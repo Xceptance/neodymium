@@ -155,6 +155,7 @@ public final class AuraManagerEditorUiTest
         $("#newTestName").shouldBe(Condition.visible).setValue("New Interactive Aura Test");
         $("#submitCreateTestBtn").shouldBe(Condition.visible).click();
         $("#createTestModal").shouldNotBe(Condition.visible);
+        $("#editorPanel").shouldBe(Condition.visible);
 
         // Close editor to return to test selection view
         Selenide.executeJavaScript("closeEditor(true);");
@@ -2171,6 +2172,7 @@ public final class AuraManagerEditorUiTest
         $("#newTestName").shouldBe(Condition.visible).setValue("New Interactive Aura Test");
         $("#submitCreateTestBtn").shouldBe(Condition.visible).click();
         $("#createTestModal").shouldNotBe(Condition.visible);
+        $("#editorPanel").shouldBe(Condition.visible);
 
         // Close editor to return to test selection view
         Selenide.executeJavaScript("closeEditor(true);");
