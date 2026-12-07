@@ -561,4 +561,26 @@ public class PlaybookStepTest
         Assertions.assertEquals("Click the icon", deserialized.getInstruction());
         Assertions.assertEquals("Click the icon (marker)", deserialized.getRawInstruction());
     }
+
+    @Test
+    public void testSourcePathSerialization() throws Exception
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+
+        final PlaybookStep withoutSourcePath = new PlaybookStep("Step without path");
+        withoutSourcePath.setSourceFile("root.yaml");
+        final String jsonWithoutPath = mapper.writeValueAsString(withoutSourcePath);
+        Assertions.assertFalse(jsonWithoutPath.contains("\"sourcePath\""),
+            "Null sourcePath should be omitted by @JsonInclude(NON_NULL)");
+
+        final PlaybookStep withSourcePath = new PlaybookStep("Step with path");
+        withSourcePath.setSourceFile("fragment.steps");
+        withSourcePath.setSourcePath("suite/fragments/fragment.steps");
+        final String jsonWithPath = mapper.writeValueAsString(withSourcePath);
+        Assertions.assertTrue(jsonWithPath.contains("\"sourcePath\":\"suite/fragments/fragment.steps\""));
+
+        final PlaybookStep deserialized = mapper.readValue(jsonWithPath, PlaybookStep.class);
+        Assertions.assertEquals("fragment.steps", deserialized.getSourceFile());
+        Assertions.assertEquals("suite/fragments/fragment.steps", deserialized.getSourcePath());
+    }
 }

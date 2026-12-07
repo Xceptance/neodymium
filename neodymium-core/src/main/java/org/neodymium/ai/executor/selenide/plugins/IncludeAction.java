@@ -26,7 +26,10 @@ package org.neodymium.ai.executor.selenide.plugins;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import org.neodymium.util.Neodymium;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.model.Playbook;
@@ -84,7 +87,10 @@ public final class IncludeAction implements BrowserActionPlugin
             throw new IllegalArgumentException("INCLUDE action target path is null or empty");
         }
 
-        final PlaybookResourceManager manager = new ClasspathResourceManager();
+        final Object ctxManager = this.context.getTransientData().get(ExecutionContext.KEY_RESOURCE_MANAGER);
+        final PlaybookResourceManager manager = (ctxManager instanceof final PlaybookResourceManager rm)
+            ? rm
+            : new ClasspathResourceManager();
         final List<String> stack = RUNTIME_INCLUDE_STACK.get();
         final String resolvedPath = resolveIncludePath(rawPath, manager, stack);
 
@@ -115,13 +121,13 @@ public final class IncludeAction implements BrowserActionPlugin
             final PlaybookStep currentStep = (PlaybookStep) this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
             if (currentStep != null && playbookSteps != null)
             {
+                final String normalizedResolved = resolvedPath.replace('\\', '/');
+                final int lastSlash = normalizedResolved.lastIndexOf('/');
+                final String resolvedFileName = lastSlash >= 0 ? normalizedResolved.substring(lastSlash + 1) : normalizedResolved;
                 for (final PlaybookStep subStep : playbookSteps)
                 {
                     subStep.setParent(currentStep);
-                    if (subStep.getSourceFile() == null || !subStep.getSourceFile().contains("/"))
-                    {
-                        subStep.setSourceFile(resolvedPath);
-                    }
+                    populateMissingSourceMetadata(subStep, normalizedResolved, resolvedFileName);
                     if (!currentStep.getSubSteps().contains(subStep))
                     {
                         currentStep.getSubSteps().add(subStep);
@@ -162,15 +168,16 @@ public final class IncludeAction implements BrowserActionPlugin
         }
 
         final PlaybookStep currentStep = (PlaybookStep) this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
-        if (currentStep != null)
+        final Set<PlaybookStep> visitedSteps = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (PlaybookStep stepCursor = currentStep; stepCursor != null && visitedSteps.add(stepCursor); stepCursor = stepCursor.getParent())
         {
-            if (currentStep.getSourceFile() != null && !currentStep.getSourceFile().isBlank())
+            if (stepCursor.getSourcePath() != null && !stepCursor.getSourcePath().isBlank())
             {
-                candidateParents.add(currentStep.getSourceFile());
+                candidateParents.add(stepCursor.getSourcePath());
             }
-            if (currentStep.getParent() != null && currentStep.getParent().getSourceFile() != null && !currentStep.getParent().getSourceFile().isBlank())
+            if (stepCursor.getSourceFile() != null && !stepCursor.getSourceFile().isBlank())
             {
-                candidateParents.add(currentStep.getParent().getSourceFile());
+                candidateParents.add(stepCursor.getSourceFile());
             }
         }
 
@@ -214,6 +221,29 @@ public final class IncludeAction implements BrowserActionPlugin
         }
 
         return path;
+    }
+
+    private static void populateMissingSourceMetadata(final PlaybookStep step, final String resolvedPath, final String resolvedFileName)
+    {
+        if (step == null)
+        {
+            return;
+        }
+        if (step.getSourceFile() == null || step.getSourceFile().isBlank())
+        {
+            step.setSourceFile(resolvedFileName);
+        }
+        if (step.getSourcePath() == null || step.getSourcePath().isBlank())
+        {
+            step.setSourcePath(resolvedPath);
+        }
+        if (step.hasSubSteps())
+        {
+            for (final PlaybookStep nested : step.getSubSteps())
+            {
+                populateMissingSourceMetadata(nested, resolvedPath, resolvedFileName);
+            }
+        }
     }
 
     private boolean resourceExists(final String identifier, final PlaybookResourceManager manager)

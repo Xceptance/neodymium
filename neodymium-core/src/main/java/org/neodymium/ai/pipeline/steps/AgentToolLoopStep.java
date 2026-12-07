@@ -27,6 +27,7 @@ import com.codeborne.selenide.WebDriverRunner;
 import com.codeborne.selenide.ex.ElementNotFound;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.neodymium.ai.action.Action;
@@ -51,6 +52,7 @@ import org.neodymium.ai.event.structural.StepFinishedEvent;
 import org.neodymium.ai.executor.SutState;
 import org.neodymium.ai.executor.TargetExecutor;
 import org.neodymium.ai.executor.selenide.BrowserSutState;
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
@@ -141,6 +143,8 @@ public final class AgentToolLoopStep implements PipelineStep
 
     private static final Pattern HINT_SELECTOR_PATTERN = Pattern.compile("(?i)\\(\\s*hint\\s*:\\s*([^)]+)\\)");
     private static final Pattern IF_IS_VISIBLE_PATTERN = Pattern.compile("(?i)\\bif\\s+is\\s+visible\\b");
+    private static final int COMPOUND_TOKEN_BUDGET_INCREMENT_DIVISOR = 4;
+    private static final int COMPOUND_TOKEN_BUDGET_MAX_MULTIPLIER = 2;
 
     private final ToolRegistry toolRegistry;
     private final boolean defaultToolRegistry;
@@ -229,6 +233,29 @@ public final class AgentToolLoopStep implements PipelineStep
         return this.maxTokens;
     }
 
+    /**
+     * Calculates the effective cumulative token budget for a step, proportionally scaling
+     * multi-milestone compound steps (+25% of {@code baseMaxTokens} per extra milestone beyond
+     * the first, capped at 2x {@code baseMaxTokens}) while keeping single steps unchanged.
+     *
+     * @param baseMaxTokens configured base step token budget
+     * @param milestones    parsed compound-step milestones, or {@code null} for single steps
+     * @return effective cumulative token budget for the step
+     */
+    static int calculateEffectiveMaxTokens(final int baseMaxTokens, final List<String> milestones)
+    {
+        if (baseMaxTokens <= 0 || milestones == null || milestones.size() <= 1)
+        {
+            return baseMaxTokens;
+        }
+        final long base = baseMaxTokens;
+        final long extraMilestones = milestones.size() - 1L;
+        final long perMilestoneBonus = Math.max(1L, base / COMPOUND_TOKEN_BUDGET_INCREMENT_DIVISOR);
+        final long cap = base * COMPOUND_TOKEN_BUDGET_MAX_MULTIPLIER;
+        final long scaled = Math.min(cap, base + (perMilestoneBonus * extraMilestones));
+        return (int) Math.min(Integer.MAX_VALUE, scaled);
+    }
+
     @Override
     public void execute(final ExecutionContext context) throws PipelineException
     {
@@ -280,6 +307,7 @@ public final class AgentToolLoopStep implements PipelineStep
         final int effectiveMaxTurns = (milestones != null && !milestones.isEmpty())
                 ? this.maxTurns + (milestones.size() * 3)
                 : this.maxTurns;
+        final int effectiveMaxTokens = calculateEffectiveMaxTokens(this.maxTokens, milestones);
         Set<String> previousElementSignatures = new HashSet<>();
         String lastSeenUrl = null;
         String lastSeenWindowHandle = null;
@@ -500,7 +528,7 @@ public final class AgentToolLoopStep implements PipelineStep
         systemPrompt.append("You are a deterministic QA test automation executor, not an exploratory browsing assistant. Execute only what the test instruction specifies using available tools.\n\n");
         systemPrompt.append("### OPERATING RULES:\n");
         systemPrompt.append("1. SCOPE & FAIL-FAST DISCIPLINE: Execute only the explicit action or assertion described in the instruction or milestones. Do not anticipate subsequent steps, invent off-script 'navigate' URLs, or click unrelated menus/links when a target is missing. If the page displays an error (e.g. 404/500) or active CAPTCHA/bot challenge: execute normally if the instructed target or check is present on that page; otherwise, if the target is missing or blocked (ignoring passive footer badges), invoke 'fail_step' with a clear QA reason.\n");
-        systemPrompt.append("2. GROUNDING & EXECUTION: Selectors are evaluated via Selenide (standard CSS, XPath, or text matching). Selenide auto-scrolls elements into view during actions; use 'scroll' only to trigger lazy-loaded content or to reposition elements for visual verification. To inspect DOM, use 'query_dom'. Prior DOM snapshots are pruned after Turn 1 to minimize token context; if you need DOM details or element selectors in subsequent turns, invoke 'query_dom' (for specific element subtrees) or 'request_context' (for a fresh DOM snapshot). When querying DOM with 'query_dom', specify distinctive multi-word phrases or specific selectors from the instruction (rather than generic single words) to locate the exact target element directly. When targeting an element specified by an ordinal or position (e.g. 'the first item', 'second row', '3rd element', 'nth element', 'the last row', or checking order after sorting), you MUST preserve that positional targeting using parent-scoped positional selectors (prefer 0-based Playwright indexing on the item or data-row selector, such as `ul >> li >> nth=2` or `#table .data-row >> nth=2 >> button`; avoid `.row-class:nth-of-type(N)` or `:nth-child(N)` in `<div>`-based tables/grids with header or mixed sibling elements, since CSS `:nth-of-type`/`:nth-child` count by HTML tag rather than class) rather than substituting an ID, text, or class of the element found at that position during recording. When targeting an element described by a dynamic name or parameter in a container (e.g. 'table row with item name X', 'the card for product Y'), you MUST scope the selector to the matching container (e.g. `tr[title=\"X\"] td.price` or `tr:has-text(\"X\") >> td.price`) rather than using an un-scoped selector (such as bare `tr td.price`) that matches multiple rows or relies on accidental row ordering. NEVER click interactive controls via generic wrapper tags with `:has-text(...)` (such as `div:has-text(\"...\")` or `div:has-text(\"...\") >> nth=0`), because `:has-text(...)` matches enclosing ancestor `<div>` wrappers; prefer specific classes, attributes, roles, or exact-text `:text-is(\"...\")` targeting the interactive leaf element. If target elements lack distinctive text, IDs, or stable classes (e.g. icon-only buttons, SVG/canvas controls, or CSS-in-JS obfuscated soup), invoke 'mark_elements' to overlay visual markers and target by marker index (e.g. click(target: \"marker:3\")). Never propose the exact same failing tool call without changing selector or state.\n");
+        systemPrompt.append("2. GROUNDING & EXECUTION: Selectors are evaluated via Selenide (standard CSS, XPath, or text matching). Selenide auto-scrolls elements into view during actions; use 'scroll' only to trigger lazy-loaded content or to reposition elements for visual verification. To inspect DOM, use 'query_dom'. Prior DOM snapshots are pruned after Turn 1 to minimize token context; if you need DOM details or element selectors in subsequent turns, invoke 'query_dom' (for specific element subtrees) or 'request_context' (for a fresh DOM snapshot). When querying DOM with 'query_dom', specify distinctive multi-word phrases or specific selectors from the instruction (rather than generic single words) to locate the exact target element directly. When targeting an element specified by an ordinal or position (e.g. 'the first item', 'second row', '3rd element', 'nth element', 'the last row', or checking order after sorting), you MUST preserve that positional targeting using parent-scoped positional selectors (prefer 0-based Playwright indexing on the item or data-row selector, such as `ul >> li >> nth=2` or `#table .data-row >> nth=2 >> button`; avoid `.row-class:nth-of-type(N)` or `:nth-child(N)` in `<div>`-based tables/grids with header or mixed sibling elements, since CSS `:nth-of-type`/`:nth-child` count by HTML tag rather than class) rather than substituting an ID, text, or class of the element found at that position during recording. When targeting an element described by a dynamic name or parameter in a container (e.g. 'table row with item name X', 'the card for product Y'), you MUST scope the selector to the matching container (e.g. `tr[title=\"X\"] td.price` or `tr:has-text(\"X\") >> td.price`) rather than using an un-scoped selector (such as bare `tr td.price`) that matches multiple rows or relies on accidental row ordering. NEVER click interactive controls via generic wrapper tags with `:has-text(...)` (such as `div:has-text(\"...\")` or `div:has-text(\"...\") >> nth=0`), because `:has-text(...)` matches enclosing ancestor `<div>` wrappers; prefer specific classes, attributes, roles, or exact-text `:text-is(\"...\")` targeting the interactive leaf element. Remember that Playwright '>> nth=N' indexes across ALL matches in DOM order (including hidden elements such as closed header menus/drawers) and flattens descendants across all matched containers; when chaining '>> nth=N' after a generic container selector, scope to a unique visible ancestor or append ':visible' before '>> nth=N' (e.g. 'div:has(> span:text-is(\"...\")):visible >> span >> nth=1'). If target elements lack distinctive text, IDs, or stable classes (e.g. icon-only buttons, SVG/canvas controls, or CSS-in-JS obfuscated soup), invoke 'mark_elements' to overlay visual markers and target by marker index (e.g. click(target: \"marker:3\")). Never propose the exact same failing tool call without changing selector or state.\n");
         systemPrompt.append("3. ACTION STEPS: For action instructions (such as clicking buttons or links, filling fields, selecting dropdowns, checking checkboxes/radios, or navigating), once all actions and field values explicitly requested by the instruction are executed, the step goal is completely satisfied. When interacting with form controls, use 'fill' for text inputs, 'select' for dropdown menus, and 'check' for checkboxes and radio buttons (which is idempotent and sets the target state) rather than 'click'. Propose [action, complete_step] in the same turn if only a single action was requested, or call 'complete_step' once all requested actions have succeeded. DO NOT execute uncommanded assertions, probe unrelated elements, or verify downstream side-effects that belong to subsequent steps. If the target element is missing (including when 'query_dom' returns 0 matches) or an action fails (e.g., target element is disabled, missing, or non-interactable), DO NOT substitute uncommanded assertions (such as 'assert_element_state') and DO NOT call 'complete_step' to skip the step; invoke 'fail_step' instead (even if the wording calls the target optional—only explicit conditional clauses under Rule 6 may complete without acting). Cohesive multi-field operations: When an instruction commands setting multiple form fields or values (e.g. entering card number, expiry date, and CVV), you may propose the sequential [fill/type, ..., complete_step] calls in the same turn to execute all requested fields cohesively. Do not batch actions across navigation or state-changing page transitions.\n");
         systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively.\n");
         if (isVisual)
@@ -672,7 +700,7 @@ public final class AgentToolLoopStep implements PipelineStep
             }
 
             // Stop Criterion 5: Step Token Budget Enforcement (with 20% grace for completing turns)
-            if (this.maxTokens > 0 && stepCumulativeTokens > this.maxTokens)
+            if (effectiveMaxTokens > 0 && stepCumulativeTokens > effectiveMaxTokens)
             {
                 final boolean proposesCompletion = isSingleShotAction
                         || (proposedCalls != null && !proposedCalls.isEmpty() && (
@@ -682,17 +710,17 @@ public final class AgentToolLoopStep implements PipelineStep
                                 || (proposedCalls.size() == 2 && ("complete_step".equals(proposedCalls.get(1).toolName()) || "fail_step".equals(proposedCalls.get(1).toolName())))
                                 || (isCohesiveBatch(proposedCalls) && "complete_step".equals(proposedCalls.get(proposedCalls.size() - 1).toolName()))
                         ));
-                final long graceLimit = (long) (this.maxTokens * 1.20);
+                final long graceLimit = (long) (effectiveMaxTokens * 1.20);
                 if (!proposesCompletion || stepCumulativeTokens > graceLimit)
                 {
                     throw new TokenBudgetExceededException(
                             TokenBudgetExceededException.BudgetType.TOTAL,
                             stepCumulativeTokens,
-                            this.maxTokens
+                            effectiveMaxTokens
                     );
                 }
                 LOGGER.warn("⚠️ Turn #{} exceeded token budget ({} / {} tokens), but proposes step completion. Granting grace completion execution (grace limit: {}).",
-                        turn, stepCumulativeTokens, this.maxTokens, graceLimit);
+                        turn, stepCumulativeTokens, effectiveMaxTokens, graceLimit);
             }
 
             // If no tool call could be parsed
@@ -1195,7 +1223,10 @@ public final class AgentToolLoopStep implements PipelineStep
                     consecutiveIdenticalCalls++;
                     if (consecutiveIdenticalCalls >= 3)
                     {
-                        throw new AgentThrashingException(currentCall.toolName(), currentCall.arguments(), consecutiveIdenticalCalls);
+                        throw new AgentThrashingException(
+                                currentCall.toolName(),
+                                redactSensitiveArgsForLog(currentCall.arguments()),
+                                consecutiveIdenticalCalls);
                     }
                 }
                 else
@@ -1246,12 +1277,12 @@ public final class AgentToolLoopStep implements PipelineStep
                                     + "(do NOT call 'complete_step' to skip an optional or missing target—the runner handles (optional) soft failures). "
                                     + "Only invoke 'complete_step' again if this instruction contains an explicit conditional clause whose condition evaluated to false with no else branch.";
                             LOGGER.warn("Rejecting premature complete_step on optional step '{}' with 0 executed actions.", instruction);
-                            if (this.maxTokens > 0 && stepCumulativeTokens > this.maxTokens)
+                            if (effectiveMaxTokens > 0 && stepCumulativeTokens > effectiveMaxTokens)
                             {
                                 throw new TokenBudgetExceededException(
                                         TokenBudgetExceededException.BudgetType.TOTAL,
                                         stepCumulativeTokens,
-                                        this.maxTokens
+                                        effectiveMaxTokens
                                 );
                             }
                             conversation.add(ChatMessage.tool(currentCall.callId(), currentCall.toolName(), rejectMsg));
@@ -1273,12 +1304,12 @@ public final class AgentToolLoopStep implements PipelineStep
                                     + "(If all milestones have genuinely been achieved already, invoke complete_step again to confirm.)";
                             LOGGER.warn("Rejecting premature complete_step: compound instruction has {} milestones but only {} tool calls executed.",
                                     milestones.size(), executedCalls.size());
-                            if (this.maxTokens > 0 && stepCumulativeTokens > this.maxTokens)
+                            if (effectiveMaxTokens > 0 && stepCumulativeTokens > effectiveMaxTokens)
                             {
                                 throw new TokenBudgetExceededException(
                                         TokenBudgetExceededException.BudgetType.TOTAL,
                                         stepCumulativeTokens,
-                                        this.maxTokens
+                                        effectiveMaxTokens
                                 );
                             }
                             conversation.add(ChatMessage.tool(currentCall.callId(), currentCall.toolName(), rejectMsg));
@@ -1982,9 +2013,7 @@ public final class AgentToolLoopStep implements PipelineStep
 
             if (consecutiveIdenticalCalls == 2 && lastEffectiveCall != null)
             {
-                final String warn = "WARNING: Exact same tool call was executed twice in a row. Do NOT repeat tool '"
-                        + lastEffectiveCall.toolName() + "' with arguments " + lastEffectiveCall.arguments()
-                        + " again, or the step will terminate with a thrashing failure. Change your strategy or selector.";
+                final String warn = buildThrashingWarningMessage(lastEffectiveCall);
                 conversation.add(ChatMessage.user(warn));
                 LOGGER.warn(warn);
             }
@@ -2003,12 +2032,12 @@ public final class AgentToolLoopStep implements PipelineStep
                         tu.inputTokenCount(), tu.cachedTokenCount(), tu.outputTokenCount(), tu.totalTokenCount(), turn);
             }
 
-            if (this.maxTokens > 0 && stepCumulativeTokens > this.maxTokens)
+            if (effectiveMaxTokens > 0 && stepCumulativeTokens > effectiveMaxTokens)
             {
                 throw new TokenBudgetExceededException(
                         TokenBudgetExceededException.BudgetType.TOTAL,
                         stepCumulativeTokens,
-                        this.maxTokens
+                        effectiveMaxTokens
                 );
             }
 
@@ -2241,6 +2270,7 @@ public final class AgentToolLoopStep implements PipelineStep
     }
     finally
     {
+        HoverStateManager.clear();
         finalizeStepExecution(context, executedCalls, null);
     }
     }
@@ -4602,6 +4632,13 @@ public final class AgentToolLoopStep implements PipelineStep
         return trimmed;
     }
 
+    private static final Set<String> SENSITIVE_LOG_ARG_KEYS = Set.of(
+            "password", "pass", "secret", "token", "apikey", "api_key", "authorization");
+
+    private static final Pattern EMBEDDED_URL_CREDENTIALS_PATTERN = Pattern.compile(
+            "(https?://)([^/?#\\s]+)@",
+            Pattern.CASE_INSENSITIVE);
+
     private static void logToolCall(final ToolCall call)
     {
         final String toolName = call.toolName();
@@ -4616,7 +4653,7 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             final String key = args.fieldNames().next();
             final JsonNode val = args.get(key);
-            final String valStr = formatJsonValue(val);
+            final String valStr = formatToolCallArgForLog(key, val);
             LOGGER.info("🔧 Tool Call: {}({}={})", toolName, key, valStr);
             return;
         }
@@ -4626,13 +4663,151 @@ public final class AgentToolLoopStep implements PipelineStep
             LOGGER.info("🔧 Tool Call: {}", toolName);
             for (final Map.Entry<String, JsonNode> entry : args.properties())
             {
-                final String valStr = formatJsonValue(entry.getValue());
+                final String valStr = formatToolCallArgForLog(entry.getKey(), entry.getValue());
                 LOGGER.info("   • {}: {}", entry.getKey(), valStr);
             }
             return;
         }
 
-        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(args), "   "));
+        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(redactSensitiveArgsForLog(args)), "   "));
+    }
+
+    /**
+     * Builds a secret-safe thrashing warning message for two consecutive identical tool calls by masking
+     * sensitive arguments and embedded URL {@code userInfo}.
+     *
+     * @param call the repeated tool call
+     * @return formatted warning message safe for console logs and conversation history
+     */
+    static String buildThrashingWarningMessage(final ToolCall call)
+    {
+        final JsonNode redactedArgs = redactSensitiveArgsForLog(call.arguments());
+        return "WARNING: Exact same tool call was executed twice in a row. Do NOT repeat tool '"
+                + call.toolName() + "' with arguments " + redactedArgs
+                + " again, or the step will terminate with a thrashing failure. Change your strategy or selector.";
+    }
+
+    /**
+     * Formats a single tool-call argument value for console logging, masking sensitive keys,
+     * nested sensitive values, and embedded URL {@code userInfo} unless the value is a
+     * {@code ${...}} variable placeholder.
+     *
+     * @param key argument name
+     * @param val argument JSON value
+     * @return formatted, secret-safe string for logging
+     */
+    static String formatToolCallArgForLog(final String key, final JsonNode val)
+    {
+        if (val != null && val.isTextual())
+        {
+            final String text = val.asText();
+            if (isSensitiveLogArgKey(key) && !text.isBlank() && !isPureVariablePlaceholder(text))
+            {
+                return "\"***\"";
+            }
+            return "\"" + redactEmbeddedUrlCredentials(text) + "\"";
+        }
+        if (isSensitiveLogArgKey(key) && val != null && !val.isNull() && !val.isContainerNode())
+        {
+            return "\"***\"";
+        }
+        if (val != null && (val.isObject() || val.isArray()))
+        {
+            return formatJsonValue(redactSensitiveArgsForLog(val));
+        }
+        return formatJsonValue(val);
+    }
+
+    /**
+     * Recursively clones a JSON argument tree while masking sensitive string and primitive fields
+     * and embedded URL {@code userInfo} credentials, keeping {@code ${...}} placeholders visible.
+     *
+     * @param args JSON arguments node
+     * @return secret-safe JSON node for logging
+     */
+    static JsonNode redactSensitiveArgsForLog(final JsonNode args)
+    {
+        if (args == null)
+        {
+            return null;
+        }
+        if (args.isObject())
+        {
+            final ObjectNode copy = MAPPER.createObjectNode();
+            for (final Map.Entry<String, JsonNode> entry : args.properties())
+            {
+                final String key = entry.getKey();
+                final JsonNode value = entry.getValue();
+                if (isSensitiveLogArgKey(key) && value != null && !value.isNull() && !value.isContainerNode()
+                        && (!value.isTextual() || (!value.asText().isBlank() && !isPureVariablePlaceholder(value.asText()))))
+                {
+                    copy.put(key, "***");
+                }
+                else
+                {
+                    copy.set(key, redactSensitiveArgsForLog(value));
+                }
+            }
+            return copy;
+        }
+        if (args.isArray())
+        {
+            final ArrayNode copy = MAPPER.createArrayNode();
+            for (final JsonNode element : args)
+            {
+                copy.add(redactSensitiveArgsForLog(element));
+            }
+            return copy;
+        }
+        if (args.isTextual())
+        {
+            final String text = args.asText();
+            final String redacted = redactEmbeddedUrlCredentials(text);
+            return redacted.equals(text) ? args : MAPPER.getNodeFactory().textNode(redacted);
+        }
+        return args;
+    }
+
+    static String redactEmbeddedUrlCredentials(final String text)
+    {
+        if (text == null || !text.contains("://") || !text.contains("@") || isPureVariablePlaceholder(text))
+        {
+            return text;
+        }
+        final Matcher matcher = EMBEDDED_URL_CREDENTIALS_PATTERN.matcher(text);
+        if (!matcher.find())
+        {
+            return text;
+        }
+        matcher.reset();
+        final StringBuilder sb = new StringBuilder(text.length());
+        while (matcher.find())
+        {
+            final String userInfo = matcher.group(2);
+            final String replacement = containsOnlyPlaceholders(userInfo)
+                    ? matcher.group(0)
+                    : matcher.group(1) + "***@";
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static boolean containsOnlyPlaceholders(final String userInfo)
+    {
+        final String withoutPlaceholders = userInfo.replaceAll("\\$\\{[^}]+}", "");
+        return withoutPlaceholders.isEmpty() || ":".equals(withoutPlaceholders);
+    }
+
+    private static boolean isSensitiveLogArgKey(final String key)
+    {
+        return key != null && SENSITIVE_LOG_ARG_KEYS.contains(key.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean isPureVariablePlaceholder(final String text)
+    {
+        final String trimmed = text.trim();
+        return trimmed.startsWith("${") && trimmed.endsWith("}") && trimmed.indexOf('}') == trimmed.length() - 1;
     }
 
     private static String formatJsonValue(final JsonNode val)
