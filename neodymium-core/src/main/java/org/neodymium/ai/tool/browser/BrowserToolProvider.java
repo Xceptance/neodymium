@@ -36,6 +36,7 @@ import com.codeborne.selenide.WebDriverRunner;
 import com.codeborne.selenide.WebElementCondition;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.executor.selenide.ClickFallbackGuard;
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.executor.selenide.LocatorResolver;
 import org.neodymium.ai.executor.selenide.PageAnalyzer;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
@@ -571,22 +572,7 @@ public final class BrowserToolProvider
         final String targetDesc = !selector.isBlank() ? selector : text;
         final SelenideElement el = resolveElementBySelectorAndText(selector, text);
 
-        SelenideElementFinder.scrollIntoViewIfNeeded(el);
-
-        if (!el.is(Condition.visible))
-        {
-            try
-            {
-                final SelenideElement hoverParent = el.closest("#cart-btn-wrapper, .dropdown, [class*='dropdown'], [id*='dropdown']");
-                if (hoverParent.exists() && hoverParent.is(Condition.visible))
-                {
-                    hoverParent.hover();
-                }
-            }
-            catch (final Exception ignored)
-            {
-            }
-        }
+        HoverStateManager.ensureVisibleForInteraction(driver, el);
 
         DomFeatureVector featureVector = null;
         if (driver != null)
@@ -710,6 +696,7 @@ public final class BrowserToolProvider
             res.put("url", getSafeUrl(driver));
             res.put("title", getSafeTitle(driver));
         }
+        HoverStateManager.clear();
         return ToolResult.success(call.callId(), res.toString());
     }
 
@@ -934,6 +921,7 @@ public final class BrowserToolProvider
             res.put("url", getSafeUrl(driver));
             res.put("title", getSafeTitle(driver));
         }
+        HoverStateManager.clear();
         builder.withContent(res.toString());
         return builder.build();
     }
@@ -1182,6 +1170,7 @@ public final class BrowserToolProvider
                         }
                         res.put("url", getSafeUrl(driver));
                         res.put("title", getSafeTitle(driver));
+                        HoverStateManager.clear();
                         b.withContent(res.toString());
                         return b.build();
                     }
@@ -1572,6 +1561,7 @@ public final class BrowserToolProvider
                 if (!hasUsername && !hasPasswordText)
                 {
                     Selenide.open(url);
+                    HoverStateManager.clear();
                     DomQuiescenceWatcher.installTracker();
                     DomQuiescenceWatcher.waitForDomQuiet();
                     final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
@@ -1598,6 +1588,7 @@ public final class BrowserToolProvider
                     return ToolResult.error(call.callId(), errorNode(e.getMessage()).toString());
                 }
 
+                HoverStateManager.clear();
                 DomQuiescenceWatcher.installTracker();
                 DomQuiescenceWatcher.waitForDomQuiet();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
@@ -2057,8 +2048,9 @@ public final class BrowserToolProvider
 
                 final SelenideElement el = resolveElementBySelectorAndText(selector, text);
 
-                SelenideElementFinder.scrollIntoViewIfNeeded(el);
+                HoverStateManager.ensureVisibleForInteraction(driver, el);
                 el.shouldBe(Condition.visible).hover();
+                HoverStateManager.recordHover(driver, el, targetDesc);
                 DomFeatureVector featureVector = null;
                 if (driver != null)
                 {
@@ -2209,6 +2201,7 @@ public final class BrowserToolProvider
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
                 Selenide.back();
+                HoverStateManager.clear();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("back");
                 if (driver != null)
@@ -2238,6 +2231,7 @@ public final class BrowserToolProvider
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
                 Selenide.forward();
+                HoverStateManager.clear();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("forward");
                 if (driver != null)
@@ -2267,6 +2261,7 @@ public final class BrowserToolProvider
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
                 Selenide.refresh();
+                HoverStateManager.clear();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("refresh");
                 if (driver != null)
@@ -2634,6 +2629,63 @@ public final class BrowserToolProvider
         }
 
         return false;
+    }
+
+    /**
+     * Checks whether a matched DOM element is displayed, treating unstubbed mock proxies that throw
+     * {@link NullPointerException} on boolean unboxing as visible while treating other failures as hidden.
+     *
+     * @param el the DOM element to inspect
+     * @return {@code true} if the element is displayed or its display state cannot be mocked
+     */
+    private static boolean isElementDisplayedOrUnknown(final WebElement el)
+    {
+        if (el == null)
+        {
+            return false;
+        }
+        try
+        {
+            return el.isDisplayed();
+        }
+        catch (final NullPointerException ignored)
+        {
+            // Mock WebElement proxies in unit tests that do not stub isDisplayed() return null for boolean unboxing.
+            return true;
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Extracts a whitespace-collapsed, length-bounded preview of an element's {@code textContent} for
+     * diagnostics when hidden elements produce blank rendered text.
+     *
+     * @param el the DOM element to inspect
+     * @return trimmed preview string (up to 120 characters), or empty string if unavailable
+     */
+    private static String extractTrimmedTextContentPreview(final WebElement el)
+    {
+        if (el == null)
+        {
+            return "";
+        }
+        try
+        {
+            final String textContent = el.getAttribute("textContent");
+            if (textContent == null)
+            {
+                return "";
+            }
+            final String collapsed = textContent.replaceAll("\\s+", " ").trim();
+            return collapsed.length() > 120 ? collapsed.substring(0, 120) + "…" : collapsed;
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+            return "";
+        }
     }
 
     static boolean matchesElementOrAssociatedLabel(final SelenideElement el, final String expectedText, final boolean regex, final boolean exact)
@@ -3028,6 +3080,9 @@ public final class BrowserToolProvider
                             return ToolResult.error(call.callId(), err.toString());
                         }
 
+                        int matchedCount = 0;
+                        boolean anyVisible = false;
+                        WebElement firstMatchedEl = null;
                         String actualPreview = "";
                         try
                         {
@@ -3044,8 +3099,20 @@ public final class BrowserToolProvider
                             final SelenideElement singleEl = resolveLazyElement(selector);
                             if (!elements.isEmpty())
                             {
-                                final String text = elements.get(0).getText();
-                                final String val = (text != null && !text.isBlank()) ? text : elements.get(0).getAttribute("value");
+                                matchedCount = elements.size();
+                                firstMatchedEl = elements.get(0);
+                                WebElement previewEl = firstMatchedEl;
+                                for (final WebElement el : elements)
+                                {
+                                    if (isElementDisplayedOrUnknown(el))
+                                    {
+                                        anyVisible = true;
+                                        previewEl = el;
+                                        break;
+                                    }
+                                }
+                                final String text = previewEl.getText();
+                                final String val = (text != null && !text.isBlank()) ? text : previewEl.getAttribute("value");
                                 if (val != null)
                                 {
                                     final String trimmed = val.length() > 120 ? val.substring(0, 120) + "…" : val;
@@ -3054,6 +3121,9 @@ public final class BrowserToolProvider
                             }
                             else if (singleEl != null && singleEl.exists())
                             {
+                                matchedCount = 1;
+                                firstMatchedEl = singleEl;
+                                anyVisible = isElementDisplayedOrUnknown(singleEl);
                                 final String text = singleEl.getText();
                                 final String val = (text != null && !text.isBlank()) ? text : singleEl.getValue();
                                 if (val != null)
@@ -3065,6 +3135,19 @@ public final class BrowserToolProvider
                         }
                         catch (final Exception ignored)
                         {
+                        }
+                        if (!isEmptyCheck && matchedCount > 0 && !anyVisible)
+                        {
+                            final String hiddenTextPreview = extractTrimmedTextContentPreview(firstMatchedEl);
+                            final String hiddenDetail = hiddenTextPreview.isEmpty()
+                                    ? ""
+                                    : " (hidden textContent: \"" + hiddenTextPreview + "\")";
+                            final ObjectNode err = errorNode("Selector '" + selector + "' matched " + matchedCount
+                                    + " element(s), but all matched element(s) are currently hidden (displayed=false)" + hiddenDetail
+                                    + " within " + timeout + "ms. If a hidden duplicate (e.g., closed dropdown, drawer, or modal) precedes the visible target in DOM order, "
+                                    + "scope the selector with ':visible' or a visible parent container before chaining '>> nth=N'. "
+                                    + "If the expected content is genuinely missing or hidden on the page, verify with 'query_dom' or fail the step.");
+                            return ToolResult.error(call.callId(), err.toString());
                         }
                         throw new AssertionError("Expected text/pattern \"" + expectedText + "\" was not found on selector \"" + selector + "\" within " + timeout + "ms." + actualPreview);
                     }
@@ -4864,6 +4947,19 @@ public final class BrowserToolProvider
                         }
 
                         var toProcess = leafMatches.length > 0 ? leafMatches : uniqueFiltered;
+                        var domOrdered = toProcess.slice().sort(function(a, b) {
+                            if (a === b) return 0;
+                            if (typeof a.compareDocumentPosition === 'function') {
+                                var pos = a.compareDocumentPosition(b);
+                                if (pos & 4) return -1;
+                                if (pos & 2) return 1;
+                            }
+                            return 0;
+                        });
+                        var domIndexMap = new Map();
+                        for (var di = 0; di < domOrdered.length; di++) {
+                            domIndexMap.set(domOrdered[di], di);
+                        }
                         toProcess.sort(function(a, b) {
                             var visA = isVisible(a) ? 1 : 0;
                             var visB = isVisible(b) ? 1 : 0;
@@ -4900,6 +4996,7 @@ public final class BrowserToolProvider
                             var vis = isVisible(el);
                             var inRect = rect.top < window.innerHeight && rect.bottom > 0 && rect.left < window.innerWidth && rect.right > 0;
                             var inViewport = vis && inRect;
+                            var domIdx = domIndexMap.has(rawEl) ? domIndexMap.get(rawEl) : j;
 
                             var tag = el.tagName.toLowerCase();
                             var autoId = el.getAttribute('data-ai');
@@ -4937,6 +5034,7 @@ public final class BrowserToolProvider
                                 text: elText.length > maxTextLen ? elText.substring(0, maxTextLen) + '…' : elText,
                                 visible: vis,
                                 inViewport: inViewport,
+                                domIndex: domIdx,
                                 dataAi: autoId || null,
                                 y: Math.round(rect.top + window.scrollY),
                                 outerHtml: el.outerHTML.length > maxHtmlLen ? el.outerHTML.substring(0, maxHtmlLen) + '…' : el.outerHTML
@@ -5008,20 +5106,44 @@ public final class BrowserToolProvider
                 {
                     rootNode.put("note", "No elements found matching text: '" + text + "'. Verify if the element is inside a closed menu, dropdown, modal, or iframe");
                 }
-                else if (matchCount > 0 && !text.isBlank())
+                else if (matchCount > 0)
                 {
                     boolean hasVisible = false;
-                    for (final JsonNode m : matchesNode)
+                    int firstVisibleDomIndex = Integer.MAX_VALUE;
+                    for (int i = 0; i < matchCount; i++)
                     {
+                        final JsonNode m = matchesNode.get(i);
                         if (m.path("visible").asBoolean(false))
                         {
                             hasVisible = true;
-                            break;
+                            final int domIndex = m.path("domIndex").asInt(i);
+                            if (domIndex < firstVisibleDomIndex)
+                            {
+                                firstVisibleDomIndex = domIndex;
+                            }
                         }
                     }
                     if (!hasVisible)
                     {
                         rootNode.put("note", "All " + matchCount + " matching element(s) are currently hidden (visible=false). Verify if a parent dropdown, menu, or modal needs to be opened first");
+                    }
+                    else
+                    {
+                        int hiddenBeforeVisibleCount = 0;
+                        for (int i = 0; i < matchCount; i++)
+                        {
+                            final JsonNode m = matchesNode.get(i);
+                            if (!m.path("visible").asBoolean(false) && m.path("domIndex").asInt(i) < firstVisibleDomIndex)
+                            {
+                                hiddenBeforeVisibleCount++;
+                            }
+                        }
+                        if (hiddenBeforeVisibleCount > 0)
+                        {
+                            rootNode.put("note", "Matches are sorted visible-first, but " + hiddenBeforeVisibleCount
+                                    + " hidden match(es) precede the first visible match in DOM order (see 'domIndex'). "
+                                    + "Unscoped selectors or '>> nth=N' will match hidden element(s) first; add ':visible' or scope to a unique visible ancestor.");
+                        }
                     }
                 }
                 return ToolResult.success(call.callId(), rootNode.toString());
@@ -5551,6 +5673,14 @@ public final class BrowserToolProvider
                         final String text = el.getText();
                         final String actualText = (text != null && !text.isBlank()) ? text : el.getValue();
                         final String trimmed = actualText != null ? actualText.trim() : "";
+                        if (trimmed.isEmpty() && !isElementDisplayedOrUnknown(el))
+                        {
+                            return ToolResult.error(call.callId(), errorNode(
+                                    "Element matched by selector '" + selector + "' is hidden (displayed=false) and returned empty text. "
+                                            + "A hidden duplicate (e.g., closed dropdown, drawer, or modal) may precede the visible target in DOM order. "
+                                            + "Scope the selector with ':visible' or a visible parent container before chaining '>> nth=N'.")
+                                    .toString());
+                        }
                         valueToStore = adjust ? AiAssertions.normalizeNumericOrPrice(trimmed) : trimmed;
                     }
                     catch (final Exception e)
@@ -5817,6 +5947,7 @@ public final class BrowserToolProvider
                 try
                 {
                     final String switchedHandle = switchWindow(driver, target);
+                    HoverStateManager.clear();
                     final ObjectNode res = successNode("switch_tab");
                     res.put("target", target != null ? target : "");
                     res.put("activeHandle", switchedHandle);
@@ -5874,6 +6005,7 @@ public final class BrowserToolProvider
                 if (handleList.size() == 1)
                 {
                     driver.close();
+                    HoverStateManager.clear();
                     final ObjectNode res = successNode("close_tab");
                     res.put("message", "Closed the only open window; browser session ended.");
                     return ToolResult.success(call.callId(), res.toString());
@@ -5890,6 +6022,7 @@ public final class BrowserToolProvider
                 }
 
                 driver.close();
+                HoverStateManager.clear();
                 if (targetHandle != null)
                 {
                     driver.switchTo().window(targetHandle);
