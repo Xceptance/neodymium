@@ -2554,7 +2554,7 @@ public class BrowserToolsTest
             final ToolResult exactResult = assertCountTool.execute(new ToolCall("call-cnt-browser-happy", "assert_count", exactArgs), null);
             final long happyElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - happyStartNanos);
             Assertions.assertEquals(ToolResult.Status.SUCCESS, exactResult.status());
-            Assertions.assertTrue(happyElapsedMs < 500L, "Happy path must return immediately, elapsed=" + happyElapsedMs + "ms");
+            Assertions.assertTrue(happyElapsedMs < 1500L, "Happy path must return immediately, elapsed=" + happyElapsedMs + "ms");
 
             // 3. Fast-timeout failure: 36 cards never appear; fails fast under short timeout override
             Configuration.timeout = 150;

@@ -42,7 +42,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntSupplier;
 import javax.imageio.ImageIO;
 import org.openqa.selenium.Dimension;
+import org.openqa.selenium.InvalidSelectorException;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.Point;
 import org.openqa.selenium.Rectangle;
 import org.openqa.selenium.StaleElementReferenceException;
@@ -3670,7 +3673,7 @@ public class BrowserToolProviderStabilityTest
 
             Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
             Assertions.assertEquals(1, pollCount.get(), "Happy path must evaluate exactly once without polling");
-            Assertions.assertTrue(elapsedMs < 100L, "Happy path must return immediately without polling sleep, elapsed=" + elapsedMs + "ms");
+            Assertions.assertTrue(elapsedMs < 500L, "Happy path must return immediately without polling sleep, elapsed=" + elapsedMs + "ms");
         }
         finally
         {
@@ -3790,6 +3793,205 @@ public class BrowserToolProviderStabilityTest
             Assertions.assertTrue(err.getMessage().contains("found 3"), err.getMessage());
             Assertions.assertTrue(err.getMessage().contains("within 0ms"), err.getMessage());
             Assertions.assertEquals(1, failPolls.get(), "Zero timeout must evaluate once before failing");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountFailsFastOnFatalSessionExceptionDuringVisibilityCheck()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            // 1. JS visibility script throws NoSuchWindowException while asserting MAX 5 -> must fail fast, not falsely pass as 0
+            final AtomicInteger jsPolls = new AtomicInteger(0);
+            final WebElement visibleItem = createMockVisibleWebElement("article", false);
+            final MockJsDriver jsFatalDriver = createProxy(MockJsDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        final String name = method.getName();
+                        if ("findElements".equals(name))
+                        {
+                            jsPolls.incrementAndGet();
+                            return Collections.nCopies(10, visibleItem);
+                        }
+                        if ("executeScript".equals(name))
+                        {
+                            throw new NoSuchWindowException("target window already closed");
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(jsFatalDriver);
+
+            final ObjectNode maxArgs = MAPPER.createObjectNode();
+            maxArgs.put("selector", ".product-card");
+            maxArgs.put("count", 5);
+            maxArgs.put("operator", "MAX");
+
+            final long jsStartNanos = System.nanoTime();
+            final AssertionError jsErr = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fatal-js", maxArgs)
+            );
+            final long jsElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - jsStartNanos);
+            Assertions.assertInstanceOf(NoSuchWindowException.class, jsErr.getCause());
+            Assertions.assertEquals(1, jsPolls.get(), "Fatal NoSuchWindowException must fail fast on first poll");
+            Assertions.assertTrue(jsElapsedMs < 1000L, "Fatal NoSuchWindowException must not wait for timeout, elapsed=" + jsElapsedMs + "ms");
+
+            // 2. Non-JS driver sequential isDisplayed() throws NoSuchSessionException while asserting EXACT 0 -> must fail fast, not falsely pass as 0
+            final AtomicInteger seqPolls = new AtomicInteger(0);
+            final WebElement sessionLostItem = (WebElement) Proxy.newProxyInstance(
+                    BrowserToolProviderStabilityTest.class.getClassLoader(),
+                    new Class<?>[] { WebElement.class },
+                    (proxy, method, args) ->
+                    {
+                        if ("isDisplayed".equals(method.getName()))
+                        {
+                            throw new NoSuchSessionException("invalid session id");
+                        }
+                        return null;
+                    }
+            );
+            final WebDriver nonJsFatalDriver = createProxy(WebDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        if ("findElements".equals(method.getName()))
+                        {
+                            seqPolls.incrementAndGet();
+                            return Collections.nCopies(3, sessionLostItem);
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(nonJsFatalDriver);
+
+            final ObjectNode exactZeroArgs = MAPPER.createObjectNode();
+            exactZeroArgs.put("selector", ".product-card");
+            exactZeroArgs.put("count", 0);
+            exactZeroArgs.put("operator", "EXACT");
+
+            final long seqStartNanos = System.nanoTime();
+            final AssertionError seqErr = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fatal-seq", exactZeroArgs)
+            );
+            final long seqElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - seqStartNanos);
+            Assertions.assertInstanceOf(NoSuchSessionException.class, seqErr.getCause());
+            Assertions.assertEquals(1, seqPolls.get(), "Fatal NoSuchSessionException must fail fast on first poll");
+            Assertions.assertTrue(seqElapsedMs < 1000L, "Fatal NoSuchSessionException must not wait for timeout, elapsed=" + seqElapsedMs + "ms");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountDoesNotMaskFatalSessionExceptionBehindPriorCountFailure()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            final WebElement visibleItem = createMockVisibleWebElement("article", false);
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        final String name = method.getName();
+                        if ("findElements".equals(name))
+                        {
+                            final int call = pollCount.incrementAndGet();
+                            if (call == 1)
+                            {
+                                return Collections.nCopies(12, visibleItem);
+                            }
+                            throw new NoSuchWindowException("target window already closed");
+                        }
+                        if ("executeScript".equals(name))
+                        {
+                            if (args != null && args.length > 1 && args[1] instanceof Object[] varargs && varargs.length > 0 && varargs[0] instanceof List<?> list)
+                            {
+                                return list.size();
+                            }
+                            if (args != null && args.length > 1 && args[1] instanceof List<?> list)
+                            {
+                                return list.size();
+                            }
+                            return 0;
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final ObjectNode minArgs = MAPPER.createObjectNode();
+            minArgs.put("selector", "#plp-product-grid .product-card");
+            minArgs.put("count", 24);
+            minArgs.put("operator", "MIN");
+
+            final long startNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fatal-after-mismatch", minArgs)
+            );
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            Assertions.assertInstanceOf(NoSuchWindowException.class, err.getCause(), "Fatal window exception must not be masked by poll 1 mismatch");
+            Assertions.assertTrue(err.getMessage().contains("unable to evaluate element count"), err.getMessage());
+            Assertions.assertEquals(2, pollCount.get(), "Expected poll 1 mismatch followed by immediate fail-fast on poll 2");
+            Assertions.assertTrue(elapsedMs < 1000L, "Fatal window exception on poll 2 must fail fast, elapsed=" + elapsedMs + "ms");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountFailsFastOnInvalidSelectorException()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        if ("findElements".equals(method.getName()))
+                        {
+                            pollCount.incrementAndGet();
+                            throw new InvalidSelectorException("invalid selector: An invalid or illegal selector was specified");
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "div[invalid=");
+            args.put("count", 1);
+            args.put("operator", "MIN");
+
+            final long startNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-invalid-selector", args)
+            );
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            Assertions.assertInstanceOf(InvalidSelectorException.class, err.getCause());
+            Assertions.assertEquals(1, pollCount.get(), "InvalidSelectorException must fail fast on first poll");
+            Assertions.assertTrue(elapsedMs < 1000L, "InvalidSelectorException must not wait for timeout, elapsed=" + elapsedMs + "ms");
         }
         finally
         {

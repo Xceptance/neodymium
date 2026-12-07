@@ -68,6 +68,7 @@ import org.neodymium.ai.tool.ToolResult;
 import org.openqa.selenium.Alert;
 import org.openqa.selenium.By;
 import org.openqa.selenium.Dimension;
+import org.openqa.selenium.InvalidSelectorException;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.Keys;
 import org.openqa.selenium.NoAlertPresentException;
@@ -3181,8 +3182,9 @@ public final class BrowserToolProvider
                     catch (final Exception e)
                     {
                         lastEvaluationException = e;
-                        if (e instanceof NoSuchWindowException || e instanceof NoSuchSessionException)
+                        if (isFatalSessionException(e) || isInvalidSelectorException(e))
                         {
+                            lastFailureMessage = null;
                             break;
                         }
                         if (isStaleException(e))
@@ -3291,7 +3293,7 @@ public final class BrowserToolProvider
             }
             catch (final Exception e)
             {
-                if (isStaleException(e))
+                if (isStaleException(e) || isFatalSessionException(e))
                 {
                     throw e;
                 }
@@ -3311,13 +3313,67 @@ public final class BrowserToolProvider
             }
             catch (final Exception e)
             {
-                if (isStaleException(e))
+                if (isStaleException(e) || isFatalSessionException(e))
                 {
                     throw e;
                 }
             }
         }
         return new CountSnapshot(visibleCount, totalElements);
+    }
+
+    /**
+     * Checks whether the given throwable (or any cause in its chain) represents a closed browser window or terminated
+     * WebDriver session that cannot recover via polling.
+     *
+     * @param t throwable to inspect
+     * @return {@code true} if the throwable indicates a closed window or dead session
+     */
+    private static boolean isFatalSessionException(final Throwable t)
+    {
+        Throwable current = t;
+        int depth = 0;
+        while (current != null && depth++ < 16)
+        {
+            if (current instanceof NoSuchWindowException || current instanceof NoSuchSessionException)
+            {
+                return true;
+            }
+            final Throwable cause = current.getCause();
+            if (cause == current)
+            {
+                break;
+            }
+            current = cause;
+        }
+        return false;
+    }
+
+    /**
+     * Checks whether the given throwable (or any cause in its chain) represents a malformed selector syntax error
+     * that will never succeed on retry.
+     *
+     * @param t throwable to inspect
+     * @return {@code true} if the throwable indicates an invalid selector
+     */
+    private static boolean isInvalidSelectorException(final Throwable t)
+    {
+        Throwable current = t;
+        int depth = 0;
+        while (current != null && depth++ < 16)
+        {
+            if (current instanceof InvalidSelectorException)
+            {
+                return true;
+            }
+            final Throwable cause = current.getCause();
+            if (cause == current)
+            {
+                break;
+            }
+            current = cause;
+        }
+        return false;
     }
 
     /**
