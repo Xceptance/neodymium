@@ -77,6 +77,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -234,7 +235,7 @@ public final class PlaybookToolReplayer
 
             if (executionMode == ExecutionMode.REPLAY_STRICT)
             {
-                verifyStrictReplayGuards(finalCall, step, i);
+                verifyStrictReplayGuards(finalCall, step, i, effectiveContext);
             }
 
             // Check if tool is registered
@@ -742,7 +743,7 @@ public final class PlaybookToolReplayer
                 final WebDriver driver = WebDriverRunner.getWebDriver();
                 final ReanchoringBridge.ReanchoredElement liveEl = ReanchoringBridge.resolveElementAtPoint(driver, x, y);
                 if (matchesRecordedIdentity(liveEl, recordedVector)
-                        && matchesCoordinateVisualTile(driver, x, y, recordedVector, context))
+                        && evaluateCoordinateVisualTile(driver, x, y, liveEl, recordedVector, context).matched())
                 {
                     return null;
                 }
@@ -1002,21 +1003,75 @@ public final class PlaybookToolReplayer
         return enriched;
     }
 
-    private static boolean matchesCoordinateVisualTile(
+    /**
+     * Element tags whose visual coordinates cannot rely purely on inner text for safe threshold relaxation.
+     */
+    private static final Set<String> WEAK_IDENTITY_GRAPHIC_TAGS = Set.of(
+            "canvas", "svg", "img", "image", "video", "picture", "iframe", "map", "area",
+            "object", "embed", "path", "circle", "rect", "g", "polygon", "polyline",
+            "line", "ellipse", "use");
+
+    /**
+     * Outcome of evaluating a coordinate target's 64x64 luminance tile SSIM against its recorded baseline.
+     *
+     * @param matched whether the tile SSIM check passed (or was skipped when baseline/capture was unavailable)
+     * @param score computed SSIM score, or {@code null} when tile evaluation was skipped
+     * @param threshold effective minimum SSIM threshold applied
+     * @param strongDomIdentityVerified whether strong, text-backed non-graphic DOM identity was verified at (x, y)
+     */
+    record CoordinateTileEvaluation(boolean matched, Double score, double threshold, boolean strongDomIdentityVerified)
+    {
+    }
+
+    /**
+     * Checks whether the live element resolved at a coordinate point provides strong, text-backed
+     * DOM identity matching the recorded element vector, excluding graphic, media, and SVG/canvas tags.
+     *
+     * @param liveEl live element resolved at the target coordinates
+     * @param recordedVector recorded element feature vector
+     * @return {@code true} when DOM identity matches with non-blank text on a non-graphic element tag
+     */
+    public static boolean hasVerifiedStrongDomIdentity(
+            final ReanchoringBridge.ReanchoredElement liveEl,
+            final DomFeatureVector recordedVector)
+    {
+        if (liveEl == null || recordedVector == null || !matchesRecordedIdentity(liveEl, recordedVector))
+        {
+            return false;
+        }
+        if (recordedVector.getText() == null || recordedVector.getText().isBlank()
+                || liveEl.text() == null || liveEl.text().isBlank())
+        {
+            return false;
+        }
+        final String recTag = recordedVector.getTag() != null ? recordedVector.getTag().trim().toLowerCase(Locale.ROOT) : "";
+        final String liveTag = liveEl.tagName() != null ? liveEl.tagName().trim().toLowerCase(Locale.ROOT) : "";
+        if (recTag.isEmpty() || liveTag.isEmpty()
+                || WEAK_IDENTITY_GRAPHIC_TAGS.contains(recTag) || WEAK_IDENTITY_GRAPHIC_TAGS.contains(liveTag))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    static CoordinateTileEvaluation evaluateCoordinateVisualTile(
             final WebDriver driver,
             final int x,
             final int y,
+            final ReanchoringBridge.ReanchoredElement liveEl,
             final DomFeatureVector recordedVector,
             final ToolContext context)
     {
+        final boolean strongIdentity = hasVerifiedStrongDomIdentity(liveEl, recordedVector);
+        final double minScore = AiConfiguration.getInstance().getCoordinateSsimMinScore(strongIdentity);
         if (recordedVector == null)
         {
-            return true;
+            return new CoordinateTileEvaluation(true, null, minScore, strongIdentity);
         }
         final String recordedTile = recordedVector.getTileSsim();
         if (recordedTile == null || recordedTile.isBlank())
         {
-            return true;
+            return new CoordinateTileEvaluation(true, null, minScore, strongIdentity);
         }
         String base64Screenshot = context != null
                 ? context.getVariable("liveScreenshotBase64", String.class).orElse(null)
@@ -1033,15 +1088,15 @@ public final class PlaybookToolReplayer
         }
         if (base64Screenshot == null || base64Screenshot.isBlank())
         {
-            return true;
+            return new CoordinateTileEvaluation(true, null, minScore, strongIdentity);
         }
         final String liveTile = ScreenshotHasher.computeTileSsimMatrix(base64Screenshot, x, y, 32);
         if (liveTile == null || liveTile.isBlank())
         {
-            return true;
+            return new CoordinateTileEvaluation(true, null, minScore, strongIdentity);
         }
         final double ssim = ScreenshotHasher.calculateSsim(recordedTile, liveTile);
-        return ssim >= 0.95;
+        return new CoordinateTileEvaluation(ssim >= minScore, ssim, minScore, strongIdentity);
     }
 
     /**
@@ -1149,9 +1204,37 @@ public final class PlaybookToolReplayer
         return registry;
     }
 
-    private static void verifyStrictReplayGuards(final ToolCall call, final PlaybookStep step, final int callIndex)
+    private static String formatElementIdentity(final ReanchoringBridge.ReanchoredElement liveEl)
     {
-        final String toolName = call.toolName() != null ? call.toolName().trim().toLowerCase() : "";
+        if (liveEl == null)
+        {
+            return "none";
+        }
+        final String tag = liveEl.tagName() != null && !liveEl.tagName().isBlank() ? liveEl.tagName().trim() : "unknown";
+        final String text = liveEl.text() != null ? liveEl.text().trim() : "";
+        return text.isEmpty() ? tag : tag + " ['" + text + "']";
+    }
+
+    private static String formatElementIdentity(final DomFeatureVector recordedVector)
+    {
+        if (recordedVector == null)
+        {
+            return "none";
+        }
+        final String tag = recordedVector.getTag() != null && !recordedVector.getTag().isBlank()
+                ? recordedVector.getTag().trim()
+                : "unknown";
+        final String text = recordedVector.getText() != null ? recordedVector.getText().trim() : "";
+        return text.isEmpty() ? tag : tag + " ['" + text + "']";
+    }
+
+    static void verifyStrictReplayGuards(
+            final ToolCall call,
+            final PlaybookStep step,
+            final int callIndex,
+            final ToolContext context)
+    {
+        final String toolName = call.toolName() != null ? call.toolName().trim().toLowerCase(Locale.ROOT) : "";
         if (!"click".equals(toolName) && !"browser_click".equals(toolName))
         {
             return;
@@ -1179,21 +1262,40 @@ public final class PlaybookToolReplayer
             final int y = resolvedCoords[1];
             final WebDriver driver = WebDriverRunner.getWebDriver();
             final ReanchoringBridge.ReanchoredElement liveEl = ReanchoringBridge.resolveElementAtPoint(driver, x, y);
-            if (!matchesRecordedIdentity(liveEl, recordedVector)
-                    || !matchesCoordinateVisualTile(driver, x, y, recordedVector, null))
+            if (!matchesRecordedIdentity(liveEl, recordedVector))
             {
-                final String actualIdentity = liveEl != null
-                        ? liveEl.tagName() + (liveEl.text().isBlank() ? "" : " ['" + liveEl.text() + "']")
-                        : "none";
-                final String expectedIdentity = recordedVector.getTag()
-                        + (recordedVector.getText() == null || recordedVector.getText().isBlank() ? "" : " ['" + recordedVector.getText() + "']");
+                final String actualIdentity = formatElementIdentity(liveEl);
+                final String expectedIdentity = formatElementIdentity(recordedVector);
                 throw new AssertionError("Coordinate click target drifted in REPLAY_STRICT at (" + x + ", " + y + "): expected "
                         + expectedIdentity + ", but found " + actualIdentity + " on the live page");
+            }
+
+            final CoordinateTileEvaluation tileEval = evaluateCoordinateVisualTile(driver, x, y, liveEl, recordedVector, context);
+            if (!tileEval.matched())
+            {
+                final String liveIdentity = formatElementIdentity(liveEl);
+                final String scoreStr = tileEval.score() != null
+                        ? String.format(Locale.ROOT, "%.4f", tileEval.score())
+                        : "N/A";
+                final String thresholdStr = String.format(Locale.ROOT, "%.2f", tileEval.threshold());
+                final String msg = "Coordinate visual tile SSIM mismatch in REPLAY_STRICT at (" + x + ", " + y + ") for "
+                        + liveIdentity + " (score: " + scoreStr + " < " + thresholdStr
+                        + ", strongDomIdentity=" + tileEval.strongDomIdentityVerified() + ")";
+                LOGGER.warn("   ❌ {}", msg);
+                throw new AssertionError(msg);
             }
         }
     }
 
-    static DomFeatureVector extractRecordedVector(final JsonNode args, final PlaybookStep step, final int callIndex)
+    /**
+     * Extracts the recorded {@link DomFeatureVector} from the matching step action or fallback tool arguments.
+     *
+     * @param args serialized tool call arguments
+     * @param step parent playbook step
+     * @param callIndex index of the tool call within the step
+     * @return extracted recorded feature vector, or {@code null} if unavailable
+     */
+    public static DomFeatureVector extractRecordedVector(final JsonNode args, final PlaybookStep step, final int callIndex)
     {
         DomFeatureVector recordedVector = null;
         if (step != null && callIndex >= 0 && callIndex < step.getActions().size())
