@@ -713,7 +713,10 @@ function buildMarkdownFragment(rawText) {
                 i++;
             }
             table.appendChild(tbody);
-            fragment.appendChild(table);
+            const tableWrapper = document.createElement('div');
+            tableWrapper.className = 'chat-table-wrapper';
+            tableWrapper.appendChild(table);
+            fragment.appendChild(tableWrapper);
             continue;
         }
 

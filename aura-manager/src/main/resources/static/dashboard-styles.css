@@ -842,6 +842,7 @@
             min-height: 0;
             padding: 14px;
             overflow-y: auto;
+            overflow-x: hidden;
             display: flex;
             flex-direction: column;
             gap: 14px;
@@ -920,6 +921,7 @@
             flex-direction: column;
             gap: 6px;
             max-width: 88%;
+            min-width: 0;
             padding: 12px 14px;
             border-radius: 12px;
             font-size: 13.5px;
@@ -1014,6 +1016,12 @@
             color: rgba(255, 255, 255, 0.9);
         }
 
+        .chat-message .text {
+            min-width: 0;
+            max-width: 100%;
+            overflow-wrap: break-word;
+        }
+
         .thinking-block {
             margin-top: 6px;
             margin-bottom: 6px;
@@ -1076,6 +1084,7 @@
             border-radius: 6px;
             background: var(--bg-main);
             border: 1px solid var(--border);
+            max-width: 100%;
             overflow-x: auto;
             font-family: var(--font-mono);
             font-size: 11.5px;
@@ -1105,12 +1114,27 @@
             background: var(--bg-main);
             color: var(--text-secondary);
             border-radius: 0 4px 4px 0;
+            min-width: 0;
+            max-width: 100%;
         }
 
         .chat-markdown hr {
             border: none;
             border-top: 1px solid var(--border);
             margin: 8px 0;
+        }
+
+        .chat-markdown .chat-table-wrapper {
+            display: block;
+            width: 100%;
+            max-width: 100%;
+            overflow-x: auto;
+            margin: 8px 0;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        .chat-markdown .chat-table-wrapper > table {
+            margin: 0;
         }
 
         .chat-markdown table {
@@ -1125,11 +1149,13 @@
             border: 1px solid var(--border);
             padding: 5px 8px;
             text-align: left;
+            vertical-align: top;
         }
 
         .chat-markdown th {
             background: var(--bg-main);
             font-weight: 600;
+            white-space: nowrap;
         }
 
         .chat-markdown a {
@@ -4879,6 +4905,7 @@ body[data-bs-theme="dark"] .step-row.step-row-substep {
 .aura-chat-overlay-card .chat-messages {
     flex: 1;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 12px;
 }
 
