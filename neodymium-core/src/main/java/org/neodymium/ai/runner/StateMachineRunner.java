@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.neodymium.ai.action.Action;
@@ -38,7 +39,6 @@ import org.neodymium.ai.client.LlmProvider;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
-import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
@@ -71,6 +71,7 @@ import org.neodymium.ai.pipeline.structural.TryCatchStep;
 import org.neodymium.ai.playbook.linter.PlaybookLinter;
 import org.neodymium.ai.playbook.linter.PlaybookLinterException;
 import org.neodymium.ai.playbook.linter.PlaybookLinterFinding;
+import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.prompt.VerificationIssue;
 import org.neodymium.ai.prompt.VisualRcaResult;
 import org.neodymium.ai.playbook.linter.PostFlightPlaybookLinter;
@@ -358,15 +359,17 @@ public final class StateMachineRunner
 
                         final String bugComment = playbookStep.getBugDetails();
                         final String bugStr = bugComment != null ? " (" + bugComment + ")" : "";
-                        final String resolvedBugInstruction = (context.getSessionData() != null && playbookStep.getInstruction() != null)
-                            ? context.getSessionData().resolveAvailableVariables(playbookStep.getInstruction())
-                            : playbookStep.getInstruction();
+                        final String resolvedBugInstruction = maskSensitiveForDisplay(
+                            (context.getSessionData() != null && playbookStep.getInstruction() != null)
+                                ? context.getSessionData().resolveAvailableNonSensitiveVariables(playbookStep.getInstruction())
+                                : playbookStep.getInstruction(),
+                            context);
                         LOGGER.info("   🐞 Expected bug hit{} on step: {}:{} ({}) - Error: {}",
                             bugStr,
                             playbookStep.getSourceFile(),
                             playbookStep.getLineNumber(),
                             resolvedBugInstruction,
-                            e.getMessage());
+                            maskSensitiveForDisplay(e.getMessage(), context));
 
                         if (playbookStep.isContinueOnError())
                         {
@@ -424,17 +427,20 @@ public final class StateMachineRunner
                         final List<String> warnings = (List<String>) context.getTransientData()
                             .computeIfAbsent("verificationWarnings", k -> new ArrayList<String>());
 
-                        final String resolvedOptInstruction = (context.getSessionData() != null && playbookStep.getInstruction() != null)
-                            ? context.getSessionData().resolveAvailableVariables(playbookStep.getInstruction())
-                            : playbookStep.getInstruction();
+                        final String resolvedOptInstruction = maskSensitiveForDisplay(
+                            (context.getSessionData() != null && playbookStep.getInstruction() != null)
+                                ? context.getSessionData().resolveAvailableNonSensitiveVariables(playbookStep.getInstruction())
+                                : playbookStep.getInstruction(),
+                            context);
                         final String stepStr = String.format("%s:%d (%s)",
                             playbookStep.getSourceFile(),
                             playbookStep.getLineNumber(),
                             resolvedOptInstruction);
 
-                        warnings.add(String.format("Step: %s. Optional step execution failed: %s", stepStr, e.getMessage()));
+                        final String safeErrorMsg = maskSensitiveForDisplay(e.getMessage(), context);
+                        warnings.add(String.format("Step: %s. Optional step execution failed: %s", stepStr, safeErrorMsg));
                         LOGGER.warn("   ⚠️ Optional step execution FAILED: {}", stepStr);
-                        LOGGER.warn("   ⚠️ Reason: {}", e.getMessage());
+                        LOGGER.warn("   ⚠️ Reason: {}", safeErrorMsg);
 
                         continue;
                     }
@@ -723,7 +729,8 @@ public final class StateMachineRunner
                     {
                         root = root.getCause();
                     }
-                    lastStats.setFailureReason(root.getMessage() != null ? root.getMessage() : root.toString());
+                    lastStats.setFailureReason(maskSensitiveForDisplay(
+                        root.getMessage() != null ? root.getMessage() : root.toString(), context));
                     
                     @SuppressWarnings("unchecked")
                     final List<Action> stepActions = 
@@ -742,7 +749,8 @@ public final class StateMachineRunner
                 {
                     root = root.getCause();
                 }
-                LOGGER.error("   ❌ Step Execution Failed: {}", root.getMessage() != null ? root.getMessage() : root.toString());
+                LOGGER.error("   ❌ Step Execution Failed: {}",
+                    maskSensitiveForDisplay(root.getMessage() != null ? root.getMessage() : root.toString(), context));
             }
 
             LOGGER.debug("======== 📊 AI Step Execution Statistics ========");
@@ -1159,6 +1167,28 @@ public final class StateMachineRunner
                 }
             }
         }
+    }
+
+    /**
+     * Masks raw sensitive session variable values in log and warning strings using
+     * {@link LlmSanitizerHelper#maskSensitiveValues(String, Map)}.
+     *
+     * @param text text to sanitize
+     * @param context execution context carrying session data, or {@code null}
+     * @return sanitized text, or original text if no sensitive entries apply
+     */
+    private static String maskSensitiveForDisplay(final String text, final ExecutionContext context)
+    {
+        if (text == null || text.isEmpty() || context == null || context.getSessionData() == null)
+        {
+            return text;
+        }
+        final Map<String, String> sensitiveMap = context.getSessionData().getRawSensitiveData();
+        if (sensitiveMap == null || sensitiveMap.isEmpty())
+        {
+            return text;
+        }
+        return LlmSanitizerHelper.maskSensitiveValues(text, sensitiveMap);
     }
 
     /**

@@ -43,6 +43,7 @@ import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
+import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.ExpectedBugNotReproducedException;
@@ -53,6 +54,7 @@ import org.neodymium.ai.pipeline.PlaybookPipelineStep;
 import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.pipeline.structural.SequenceStep;
 import org.neodymium.ai.pipeline.structural.TryCatchStep;
+import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.replay.IncompatiblePlaybookSchemaException;
 import org.neodymium.ai.replay.PlaybookToolReplayer;
 import org.neodymium.ai.session.AiSession;
@@ -140,7 +142,7 @@ public final class ExecuteActionsStep
                 step.setStartTimeMs(parentStartTime);
                 final String rawInstruction = step.getRawInstruction();
                 final String resolvedInstruction = (contextState.getSessionData() != null && rawInstruction != null)
-                    ? contextState.getSessionData().resolveAvailableVariables(rawInstruction)
+                    ? contextState.getSessionData().resolveAvailableNonSensitiveVariables(rawInstruction)
                     : rawInstruction;
                 contextState.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", resolvedInstruction);
                 contextState.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, rawInstruction);
@@ -270,11 +272,11 @@ public final class ExecuteActionsStep
             {
                 if (!step.hasSubSteps())
                 {
-                    resolvedInstruction = contextState.getSessionData().resolveVariables(rawInstruction);
+                    resolvedInstruction = contextState.getSessionData().resolveNonSensitiveVariables(rawInstruction);
                 }
                 else
                 {
-                    resolvedInstruction = contextState.getSessionData().resolveAvailableVariables(rawInstruction);
+                    resolvedInstruction = contextState.getSessionData().resolveAvailableNonSensitiveVariables(rawInstruction);
                 }
             }
             else
@@ -295,7 +297,7 @@ public final class ExecuteActionsStep
                     if (subInst != null && !subInst.isBlank())
                     {
                         final String resolvedSub = contextState.getSessionData() != null
-                            ? contextState.getSessionData().resolveAvailableVariables(subInst)
+                            ? contextState.getSessionData().resolveAvailableNonSensitiveVariables(subInst)
                             : subInst;
                         milestones.add(resolvedSub.trim());
                     }
@@ -423,14 +425,16 @@ public final class ExecuteActionsStep
                 }
                 if ("SKIP".equalsIgnoreCase(userAction) || step.getStatus() == PlaybookStepStatus.SKIPPED)
                 {
+                    final String safeInstructionForLog = maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
                     if (step.getParent() != null)
                     {
+                        final String safeParentForLog = maskSensitiveForDisplay(step.getParent().getInstruction(), contextState.getSessionData());
                         LOGGER.warn("   ⏭️ Skipping sub-step execution per user request: \"{}\" (Parent include: \"{}\", includeFile={})",
-                            resolvedInstruction, step.getParent().getInstruction(), step.getSourceFile());
+                            safeInstructionForLog, safeParentForLog, step.getSourceFile());
                     }
                     else
                     {
-                        LOGGER.info("   ⏭️ Skipping step execution per user request: \"{}\"", resolvedInstruction);
+                        LOGGER.info("   ⏭️ Skipping step execution per user request: \"{}\"", safeInstructionForLog);
                     }
                     if (session != null && session.getEventBus() != null)
                     {
@@ -452,7 +456,7 @@ public final class ExecuteActionsStep
                 }
                 final String currentRaw = step.hasSubSteps() ? step.getFullInstruction() : step.getInstruction();
                 final String currentResolved = (contextState.getSessionData() != null && currentRaw != null)
-                    ? (step.hasSubSteps() ? contextState.getSessionData().resolveAvailableVariables(currentRaw) : contextState.getSessionData().resolveVariables(currentRaw))
+                    ? (step.hasSubSteps() ? contextState.getSessionData().resolveAvailableNonSensitiveVariables(currentRaw) : contextState.getSessionData().resolveNonSensitiveVariables(currentRaw))
                     : currentRaw;
                 final String currentPrepared = prepareInstruction(currentResolved);
                 contextState.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", currentResolved);
@@ -461,14 +465,16 @@ public final class ExecuteActionsStep
 
             if (step.getStatus() == PlaybookStepStatus.SKIPPED)
             {
+                final String safeInstructionForLog = maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
                 if (step.getParent() != null)
                 {
+                    final String safeParentForLog = maskSensitiveForDisplay(step.getParent().getInstruction(), contextState.getSessionData());
                     LOGGER.warn("   ⏭️ Skipping sub-step execution per user request: \"{}\" (Parent include: \"{}\", includeFile={})",
-                        resolvedInstruction, step.getParent().getInstruction(), step.getSourceFile());
+                        safeInstructionForLog, safeParentForLog, step.getSourceFile());
                 }
                 else
                 {
-                    LOGGER.info("   ⏭️ Skipping step execution per user request: \"{}\"", resolvedInstruction);
+                    LOGGER.info("   ⏭️ Skipping step execution per user request: \"{}\"", safeInstructionForLog);
                 }
                 if (session != null && session.getEventBus() != null)
                 {
@@ -477,21 +483,22 @@ public final class ExecuteActionsStep
                 return;
             }
 
+            final String safeInstructionForLog = maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
             LOGGER.debug("================================================================================");
             if (step.getParent() != null && flatSteps != null)
             {
                 final int parentIdx = flatSteps.indexOf(step.getParent()) + 1;
                 final int subIdx = step.getParent().getSubSteps().indexOf(step) + 1;
-                LOGGER.debug("▶ [Step {}.{}] Instruction: \"{}\"", parentIdx, subIdx, resolvedInstruction);
+                LOGGER.debug("▶ [Step {}.{}] Instruction: \"{}\"", parentIdx, subIdx, safeInstructionForLog);
             }
             else if (flatSteps != null)
             {
                 final int idx = flatSteps.indexOf(step) + 1;
-                LOGGER.debug("▶ [Step {}] Instruction: \"{}\"", idx, resolvedInstruction);
+                LOGGER.debug("▶ [Step {}] Instruction: \"{}\"", idx, safeInstructionForLog);
             }
             else
             {
-                LOGGER.debug("▶ Instruction: \"{}\"", resolvedInstruction);
+                LOGGER.debug("▶ Instruction: \"{}\"", safeInstructionForLog);
             }
             LOGGER.debug("       Location:    {}:{}", step.getSourceFile(), step.getLineNumber());
 
@@ -639,9 +646,11 @@ public final class ExecuteActionsStep
                         for (final PlaybookStep sub : leafSubSteps)
                         {
                             final String rawSub = sub.getInstruction();
-                            final String resSub = c.getSessionData() != null
-                                ? c.getSessionData().resolveAvailableVariables(rawSub)
-                                : rawSub;
+                            final String resSub = maskSensitiveForDisplay(
+                                c.getSessionData() != null
+                                    ? c.getSessionData().resolveAvailableNonSensitiveVariables(rawSub)
+                                    : rawSub,
+                                c.getSessionData());
                             final StepStats subStats = new StepStats(resSub, stepStats.getStartTime());
                             subStats.setDurationMs(leafDuration);
                             subStats.setReplayed(replayed);
@@ -654,9 +663,11 @@ public final class ExecuteActionsStep
                 {
                     final String bugComment = step.getBugDetails();
                     final String bugStr = bugComment != null ? " (" + bugComment + ")" : "";
-                    final String resolvedBugInstruction = c.getSessionData() != null
-                        ? c.getSessionData().resolveAvailableVariables(step.getInstruction())
-                        : step.getInstruction();
+                    final String resolvedBugInstruction = maskSensitiveForDisplay(
+                        c.getSessionData() != null
+                            ? c.getSessionData().resolveAvailableNonSensitiveVariables(step.getInstruction())
+                            : step.getInstruction(),
+                        c.getSessionData());
                     final String msg = String.format("Expected bug%s but step succeeded: %s:%d (%s)",
                         bugStr, step.getSourceFile(), step.getLineNumber(), resolvedBugInstruction);
                     LOGGER.error("   ❌ {}", msg);
@@ -770,7 +781,8 @@ public final class ExecuteActionsStep
                 if (mode.supportsHealing() && !step.isNoHealing())
                 {
                     prepareStepForOnlineHealing(step, contextState);
-                    LOGGER.warn("⚠️ Visual gate requires online healing — launching AgentToolLoopStep for: \"{}\"", step.getInstruction());
+                    LOGGER.warn("⚠️ Visual gate requires online healing — launching AgentToolLoopStep for: \"{}\"",
+                        maskSensitiveForDisplay(step.getInstruction(), contextState.getSessionData()));
                     final TargetExecutor executor = (TargetExecutor) contextState.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
                     if (executor != null && contextState.getTransientData().get(ExecutionContext.KEY_LAST_STATE) == null)
                     {
@@ -870,9 +882,11 @@ public final class ExecuteActionsStep
                     final boolean isCoalescedSubStep = step.getParent() != null;
                     if (mode == ExecutionMode.REPLAY_STRICT && !isRecorded && !isVisualOnly && !isComposite && !isRecordedCompletedStep && !isCoalescedSubStep)
                     {
-                        final String resolvedStrictStep = c.getSessionData() != null
-                            ? c.getSessionData().resolveAvailableVariables(step.getInstruction())
-                            : step.getInstruction();
+                        final String resolvedStrictStep = maskSensitiveForDisplay(
+                            c.getSessionData() != null
+                                ? c.getSessionData().resolveAvailableNonSensitiveVariables(step.getInstruction())
+                                : step.getInstruction(),
+                            c.getSessionData());
                         throw new ConclusiveFailureException(
                             "No recorded tool calls found for step '" + resolvedStrictStep + "' in REPLAY_STRICT mode. Companion JSON recording file is missing or step was not recorded.");
                     }
@@ -1009,7 +1023,8 @@ public final class ExecuteActionsStep
                 handlers.put(HealingRequiredException.class, c ->
                 {
                     prepareStepForOnlineHealing(step, c);
-                    LOGGER.warn("⚠️ Replay step requires online healing — launching AgentToolLoopStep for: \"{}\"", step.getInstruction());
+                    LOGGER.warn("⚠️ Replay step requires online healing — launching AgentToolLoopStep for: \"{}\"",
+                        maskSensitiveForDisplay(step.getInstruction(), c.getSessionData()));
                     final TargetExecutor executor = (TargetExecutor) c.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
                     if (executor != null && c.getTransientData().get(ExecutionContext.KEY_LAST_STATE) == null)
                     {
@@ -1158,9 +1173,12 @@ public final class ExecuteActionsStep
         if (stats == null)
         {
             final String raw = step.getInstruction();
-            final String resolved = (contextState != null && contextState.getSessionData() != null)
-                ? contextState.getSessionData().resolveAvailableVariables(raw)
-                : raw;
+            final SessionData sessionData = contextState != null ? contextState.getSessionData() : null;
+            final String resolved = maskSensitiveForDisplay(
+                sessionData != null
+                    ? sessionData.resolveAvailableNonSensitiveVariables(raw)
+                    : raw,
+                sessionData);
             stats = new StepStats(resolved, startTime);
             stats.setReplayed(replayed);
             stepStatsMap.put(step, stats);
@@ -1177,6 +1195,28 @@ public final class ExecuteActionsStep
             }
         }
         return stats;
+    }
+
+    /**
+     * Masks raw sensitive session variable values in human-facing log and exception strings
+     * using {@link LlmSanitizerHelper#maskSensitiveValues(String, Map)}.
+     *
+     * @param text the text to mask
+     * @param sessionData active session data carrying sensitive keys, or {@code null}
+     * @return the masked text, or the original text if no sensitive values apply
+     */
+    static String maskSensitiveForDisplay(final String text, final SessionData sessionData)
+    {
+        if (text == null || text.isEmpty() || sessionData == null)
+        {
+            return text;
+        }
+        final Map<String, String> sensitiveMap = sessionData.getRawSensitiveData();
+        if (sensitiveMap == null || sensitiveMap.isEmpty())
+        {
+            return text;
+        }
+        return LlmSanitizerHelper.maskSensitiveValues(text, sensitiveMap);
     }
 
     /**

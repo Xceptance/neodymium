@@ -139,7 +139,7 @@ public final class VisualBaselineGateStep implements PipelineStep
         final String resolvedInstruction = currentInstructionObj instanceof String s && !s.isBlank()
             ? s
             : (context.getSessionData() != null && this.step.getInstruction() != null
-                ? context.getSessionData().resolveAvailableVariables(this.step.getInstruction())
+                ? context.getSessionData().resolveAvailableNonSensitiveVariables(this.step.getInstruction())
                 : this.step.getInstruction());
         final ExecutionMode mode = (ExecutionMode) context.getTransientData()
             .computeIfAbsent(ExecutionContext.KEY_EXECUTION_MODE, k -> AiConfiguration.getInstance().getExecutionMode());
@@ -635,7 +635,7 @@ public final class VisualBaselineGateStep implements PipelineStep
         final String resolvedInstruction = currentInstructionObj instanceof String s && !s.isBlank()
             ? s
             : (context.getSessionData() != null && this.step.getInstruction() != null
-                ? context.getSessionData().resolveAvailableVariables(this.step.getInstruction())
+                ? context.getSessionData().resolveAvailableNonSensitiveVariables(this.step.getInstruction())
                 : this.step.getInstruction());
 
         String replayDims = null;
@@ -654,7 +654,8 @@ public final class VisualBaselineGateStep implements PipelineStep
         }
 
         LOGGER.debug("   🖼️ [Post-Action Visual SSIM Check] Instruction: \"{}\" | Dimensions: {} | SSIM Score: {} | Required Min Score: {}",
-            resolvedInstruction, replayDims != null ? replayDims : "unknown", String.format("%.4f", ssimScore), minScore);
+            ExecuteActionsStep.maskSensitiveForDisplay(resolvedInstruction, context.getSessionData()),
+            replayDims != null ? replayDims : "unknown", String.format("%.4f", ssimScore), minScore);
 
         if (ssimScore >= minScore)
         {
