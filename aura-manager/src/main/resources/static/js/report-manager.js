@@ -28,6 +28,23 @@ let currentExecutionModeFilter = 'ALL';
 let currentGlobalStatusBadgeFilter = 'ALL';
 let currentHealedFilter = 'ALL';
 
+// Execution Timeline constants & state (declared at top before bindGlobalListeners executes)
+const EXECUTION_TIMELINE_LABEL_WIDTH = 180;
+const EXECUTION_TIMELINE_RIGHT_GUTTER = 48;
+const EXECUTION_TIMELINE_MIN_BLOCK_PX = 28;
+const EXECUTION_TIMELINE_MAX_TRACK_PX = 24000;
+const EXECUTION_TIMELINE_NICE_INTERVALS_MS = [
+    100, 200, 500,
+    1000, 2000, 5000, 10000, 15000, 30000,
+    60000, 120000, 300000, 600000, 900000, 1800000,
+    3600000, 7200000, 14400000, 21600000, 43200000, 86400000
+];
+
+let executionTimelineZoomMode = 'auto';
+let executionTimelineZoomFactor = 1.0;
+let executionTimelineResizeObserver = null;
+let executionTimelineActiveRunSignature = null;
+
 function formatDurationInMinutes(durMs) {
     if (durMs === null || durMs === undefined) return '0 min 0 s';
     const num = Number(durMs);
@@ -2469,6 +2486,14 @@ function switchRunReportSubTab(subTabId, btn, skipClosePanel) {
     if (!skipClosePanel && subTabId !== 'runReportSubTabAllTests') {
         closeSidePanelInspector();
     }
+
+    if (subTabId === 'runReportSubTabTimeline') {
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => layoutExecutionTimeline());
+        } else {
+            layoutExecutionTimeline();
+        }
+    }
 }
 
 function switchTestBaseAreaTab(paneId, btn) {
@@ -2595,6 +2620,10 @@ function closeSidePanelInspector() {
         r.classList.remove('selected', 'active-selected-row');
         const marker = r.querySelector('.active-row-marker');
         if (marker) marker.remove();
+    });
+
+    document.querySelectorAll('.timeline-block.selected-timeline-block').forEach(b => {
+        b.classList.remove('selected-timeline-block');
     });
 }
 
@@ -3782,6 +3811,19 @@ function openTestSidePagePanel(testName, dataSet, statusKey, issueTag, rowId, ru
         if (marker) marker.remove();
     });
 
+    document.querySelectorAll('.timeline-block.selected-timeline-block').forEach(b => {
+        b.classList.remove('selected-timeline-block');
+    });
+
+    const selectedTimelineRowId = rowId || activeRow?.getAttribute('data-row-id') || activeRow?.id || '';
+    if (selectedTimelineRowId) {
+        document.querySelectorAll('.timeline-block').forEach(b => {
+            if (b.getAttribute('data-row-id') === selectedTimelineRowId) {
+                b.classList.add('selected-timeline-block');
+            }
+        });
+    }
+
     if (activeRow) {
         activeRow.classList.add('selected', 'active-selected-row');
         const firstTd = activeRow.querySelector('td');
@@ -4034,7 +4076,7 @@ function openTestSidePagePanel(testName, dataSet, statusKey, issueTag, rowId, ru
         if (testBaseControls) testBaseControls.style.display = 'none';
         if (singleRunControls) singleRunControls.style.display = 'flex';
 
-        currentExecutionIsFailed = statusKey ? statusKey.includes('fail') : true;
+        currentExecutionIsFailed = statusKey ? statusKey.toLowerCase().includes('fail') : true;
         renderSidePanelStatusBugs();
         const hasCachedSteps = activeRow && (activeRow.hasAttribute('data-steps-fetched') ||
             (activeRow.getAttribute('data-blocks') && activeRow.getAttribute('data-blocks') !== '{}' && activeRow.getAttribute('data-blocks') !== 'null') ||
@@ -7734,6 +7776,10 @@ function closeTestSidePagePanel() {
         const marker = r.querySelector('.active-row-marker');
         if (marker) marker.remove();
     });
+
+    document.querySelectorAll('.timeline-block.selected-timeline-block').forEach(b => {
+        b.classList.remove('selected-timeline-block');
+    });
 }
 
 window.toggleSidePanelLlmTable = toggleSidePanelLlmTable;
@@ -9208,6 +9254,9 @@ function bindGlobalListeners() {
         row.addEventListener('click', handleRowClick);
     });
 
+    // Initialize Execution Timeline layout, ticks, zoom controls, and tooltips
+    initExecutionTimeline();
+
     // Close button listeners for side panel
     document.querySelectorAll('.js-close-side-panel, .side-page-close').forEach(btn => {
         btn.removeEventListener('click', closeTestSidePagePanel);
@@ -9526,6 +9575,479 @@ function handleRowClick(e) {
     openTestSidePagePanel(testName, dataSet, statusKey, issueTag, rowId, runId);
 }
 
+// =========================================================================
+// Execution Timeline Layout, Dynamic Ticks, Zoom, and Hover Tooltips
+// =========================================================================
+function formatTimelineOffsetMs(ms) {
+    const num = Number(ms);
+    if (!Number.isFinite(num) || num <= 0) {
+        return '0s';
+    }
+    const roundedMs = Math.round(num);
+    if (roundedMs < 1000) {
+        return `${roundedMs}ms`;
+    }
+    if (roundedMs < 60000) {
+        if (roundedMs % 1000 === 0) {
+            return `${roundedMs / 1000}s`;
+        }
+        if (roundedMs % 100 === 0) {
+            return `${(roundedMs / 1000).toFixed(1)}s`;
+        }
+        return `${(roundedMs / 1000).toFixed(2)}s`;
+    }
+    const totalSec = Math.round(roundedMs / 1000);
+    if (totalSec < 3600) {
+        const mins = Math.floor(totalSec / 60);
+        const secs = totalSec % 60;
+        return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
+    }
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (mins === 0 && secs === 0) return `${hrs}h`;
+    if (secs === 0) return `${hrs}h ${mins}m`;
+    return `${hrs}h ${mins}m ${secs}s`;
+}
+
+function computeNiceTimelineTicks(axisMaxMs, trackWidthPx) {
+    const effectiveMax = Math.max(1000, Number(axisMaxMs) || 1000);
+    const effectiveWidth = Math.max(220, Number(trackWidthPx) || 900);
+    const targetTickCount = Math.max(2, Math.floor(effectiveWidth / 110));
+
+    let stepMs = null;
+    for (let i = 0; i < EXECUTION_TIMELINE_NICE_INTERVALS_MS.length; i++) {
+        const candidate = EXECUTION_TIMELINE_NICE_INTERVALS_MS[i];
+        if ((effectiveMax / candidate) <= targetTickCount) {
+            stepMs = candidate;
+            break;
+        }
+    }
+    if (stepMs === null) {
+        stepMs = EXECUTION_TIMELINE_NICE_INTERVALS_MS[EXECUTION_TIMELINE_NICE_INTERVALS_MS.length - 1];
+        while ((effectiveMax / stepMs) > targetTickCount) {
+            stepMs *= 2;
+        }
+    }
+
+    const ticks = [];
+    for (let offsetMs = 0; offsetMs <= effectiveMax; offsetMs += stepMs) {
+        const positionPct = Math.min(100, (offsetMs * 100) / effectiveMax);
+        ticks.push({
+            offsetMs,
+            leftPx: (offsetMs / effectiveMax) * effectiveWidth,
+            positionPct,
+            label: formatTimelineOffsetMs(offsetMs)
+        });
+    }
+    return ticks;
+}
+
+function getTimelineStatusBadgeClass(statusKey) {
+    switch ((statusKey || '').toUpperCase()) {
+        case 'PASSED': return 'badge-pass';
+        case 'SUCCEEDED_FIXED': return 'badge-fixed';
+        case 'FAILED_KNOWN': return 'badge-known-fail';
+        case 'FAILED_UNKNOWN': return 'badge-unknown-fail';
+        case 'RUNNING': return 'badge-running';
+        default: return 'badge-ignored';
+    }
+}
+
+function buildTimelineTooltipHtml(blockEl) {
+    if (!blockEl || typeof blockEl.getAttribute !== 'function') {
+        return '';
+    }
+    const labelEl = typeof blockEl.querySelector === 'function' ? blockEl.querySelector('.timeline-block-label') : null;
+    const testClass = blockEl.getAttribute('data-test-name') || '';
+    const testMethod = blockEl.getAttribute('data-test-method') || '';
+    const dataset = blockEl.getAttribute('data-dataset') || '';
+    const displayLabel = (labelEl && (labelEl.textContent || labelEl.innerText)) || testMethod || testClass || 'Execution';
+    const statusKey = blockEl.getAttribute('data-status-key') || '';
+    const statusLabel = blockEl.getAttribute('data-status-label') || blockEl.getAttribute('data-status') || statusKey || 'Unknown';
+    const badgeClass = getTimelineStatusBadgeClass(statusKey);
+
+    const tsMs = Number(blockEl.getAttribute('data-timestamp-ms') || 0);
+    const startTimeAttr = blockEl.getAttribute('data-start-time') || '';
+    const startStr = startTimeAttr || (tsMs > 0 ? formatTimestamp(tsMs) : '');
+    const startOffsetMs = Number(blockEl.getAttribute('data-start-offset-ms') || 0);
+    const offsetStr = `+${formatTimelineOffsetMs(startOffsetMs)}`;
+    const startDisplay = startStr ? `${startStr} (${offsetStr})` : offsetStr;
+
+    const durationFmt = blockEl.getAttribute('data-duration-formatted') || `${blockEl.getAttribute('data-duration-ms') || 0} ms`;
+    const laneLabel = blockEl.getAttribute('data-lane-label') || 'Lane 1';
+    const browser = blockEl.getAttribute('data-browser') || '';
+    const location = blockEl.getAttribute('data-location') || '';
+    const mode = blockEl.getAttribute('data-mode') || '';
+    const failureSnippet = blockEl.getAttribute('data-failure-snippet') || '';
+
+    const envParts = [browser, location, mode].filter(Boolean);
+    const envDisplay = envParts.join(' · ');
+
+    const rows = [];
+    if (testClass) {
+        const fullTest = testMethod ? `${testClass} :: ${testMethod}` : testClass;
+        rows.push(`<div class="timeline-tooltip-key">Test</div><div class="timeline-tooltip-val">${escapeHtml(fullTest)}</div>`);
+    }
+    if (dataset) {
+        rows.push(`<div class="timeline-tooltip-key">Dataset</div><div class="timeline-tooltip-val">${escapeHtml(dataset)}</div>`);
+    }
+    rows.push(`<div class="timeline-tooltip-key">Start</div><div class="timeline-tooltip-val">${escapeHtml(startDisplay)}</div>`);
+    rows.push(`<div class="timeline-tooltip-key">Duration</div><div class="timeline-tooltip-val">${escapeHtml(durationFmt)}</div>`);
+    rows.push(`<div class="timeline-tooltip-key">Lane</div><div class="timeline-tooltip-val">${escapeHtml(laneLabel)}</div>`);
+    if (envDisplay) {
+        rows.push(`<div class="timeline-tooltip-key">Target</div><div class="timeline-tooltip-val">${escapeHtml(envDisplay)}</div>`);
+    }
+
+    const errorHtml = failureSnippet
+        ? `<div class="timeline-tooltip-error">${escapeHtml(failureSnippet)}</div>`
+        : '';
+
+    return `
+        <div class="timeline-tooltip-header">
+            <span>${escapeHtml(displayLabel)}</span>
+            <span class="badge-status ${badgeClass}">${escapeHtml(statusLabel)}</span>
+        </div>
+        <div class="timeline-tooltip-grid">${rows.join('')}</div>
+        ${errorHtml}
+    `;
+}
+
+function getTimelineTooltipElement() {
+    let tooltip = document.getElementById('executionTimelineTooltip');
+    if (!tooltip) {
+        if (!document.body || typeof document.createElement !== 'function' || typeof document.body.appendChild !== 'function') {
+            return null;
+        }
+        tooltip = document.createElement('div');
+        tooltip.id = 'executionTimelineTooltip';
+        tooltip.className = 'timeline-tooltip';
+        tooltip.setAttribute('role', 'tooltip');
+        if (tooltip.style) {
+            tooltip.style.position = 'fixed';
+            tooltip.style.zIndex = '9999';
+            tooltip.style.pointerEvents = 'none';
+            tooltip.style.display = 'none';
+        }
+        document.body.appendChild(tooltip);
+    }
+    return tooltip;
+}
+
+function hideTimelineTooltip() {
+    const tooltip = document.getElementById('executionTimelineTooltip');
+    if (tooltip && tooltip.style) {
+        tooltip.style.display = 'none';
+    }
+}
+
+function positionTimelineTooltip(tooltip, clientX, clientY) {
+    if (!tooltip || !tooltip.style) return;
+    const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 800;
+    const margin = 14;
+    const tipWidth = tooltip.offsetWidth || 300;
+    const tipHeight = tooltip.offsetHeight || 150;
+
+    let left = clientX + margin;
+    let top = clientY + margin;
+    if (left + tipWidth + margin > vw) {
+        left = Math.max(8, clientX - tipWidth - margin);
+    }
+    if (top + tipHeight + margin > vh) {
+        top = Math.max(8, clientY - tipHeight - margin);
+    }
+    tooltip.style.left = `${Math.round(left)}px`;
+    tooltip.style.top = `${Math.round(top)}px`;
+}
+
+function handleTimelineBlockHoverEnter(e) {
+    const block = e.currentTarget;
+    const tooltip = getTimelineTooltipElement();
+    if (!tooltip) return;
+    tooltip.innerHTML = buildTimelineTooltipHtml(block);
+    tooltip.style.display = 'flex';
+    const rect = typeof block.getBoundingClientRect === 'function' ? block.getBoundingClientRect() : null;
+    const x = (typeof e.clientX === 'number' && e.clientX > 0) ? e.clientX : (rect ? rect.left + rect.width / 2 : 100);
+    const y = (typeof e.clientY === 'number' && e.clientY > 0) ? e.clientY : (rect ? rect.bottom : 100);
+    positionTimelineTooltip(tooltip, x, y);
+}
+
+function handleTimelineBlockHoverMove(e) {
+    const tooltip = document.getElementById('executionTimelineTooltip');
+    if (!tooltip || !tooltip.style || tooltip.style.display === 'none') return;
+    if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+        positionTimelineTooltip(tooltip, e.clientX, e.clientY);
+    }
+}
+
+function handleTimelineBlockKeydown(e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleRowClick(e);
+    }
+}
+
+function handleTimelineViewportWheel(e) {
+    if (!e || (!e.ctrlKey && !e.metaKey)) return;
+    e.preventDefault();
+    zoomExecutionTimeline(e.deltaY < 0 ? 1 : -1);
+}
+
+function layoutExecutionTimeline() {
+    const container = document.getElementById('executionTimelineContainer');
+    const viewport = document.getElementById('executionTimelineViewport');
+    const canvas = document.getElementById('executionTimelineCanvas');
+    const scaleEl = document.getElementById('executionTimelineScale');
+    if (!container || !viewport || !canvas) {
+        return null;
+    }
+
+    const viewportWidth = Number(viewport.clientWidth) || 0;
+    if (viewportWidth <= 0) {
+        return null;
+    }
+
+    const availTrackWidth = Math.max(320, Math.floor(viewportWidth) - EXECUTION_TIMELINE_LABEL_WIDTH - EXECUTION_TIMELINE_RIGHT_GUTTER - 2);
+    const axisMaxMs = Math.max(1000, Number(container.getAttribute('data-axis-max-ms')) || 1000);
+    const recommendedWidthPx = Math.max(availTrackWidth, Number(container.getAttribute('data-recommended-width-px')) || 320);
+
+    let targetTrackWidth;
+    if (executionTimelineZoomMode === 'fit') {
+        targetTrackWidth = availTrackWidth;
+        executionTimelineZoomFactor = 1.0;
+    } else if (executionTimelineZoomMode === 'auto') {
+        targetTrackWidth = Math.min(EXECUTION_TIMELINE_MAX_TRACK_PX, Math.max(availTrackWidth, recommendedWidthPx));
+        executionTimelineZoomFactor = targetTrackWidth / availTrackWidth;
+    } else {
+        targetTrackWidth = Math.min(EXECUTION_TIMELINE_MAX_TRACK_PX, Math.max(availTrackWidth, Math.round(availTrackWidth * executionTimelineZoomFactor)));
+        executionTimelineZoomFactor = targetTrackWidth / availTrackWidth;
+    }
+
+    container._lastTrackWidthPx = targetTrackWidth;
+    container._lastAvailTrackWidthPx = availTrackWidth;
+
+    if (canvas.style) {
+        if (typeof canvas.style.setProperty === 'function') {
+            canvas.style.setProperty('--timeline-track-width', `${targetTrackWidth}px`);
+        } else {
+            canvas.style['--timeline-track-width'] = `${targetTrackWidth}px`;
+        }
+        canvas.style.width = targetTrackWidth <= availTrackWidth
+            ? '100%'
+            : `${targetTrackWidth + EXECUTION_TIMELINE_LABEL_WIDTH + EXECUTION_TIMELINE_RIGHT_GUTTER}px`;
+    }
+
+    const readout = document.getElementById('timelineZoomReadout');
+    if (readout) {
+        const pct = Math.round((targetTrackWidth / availTrackWidth) * 100);
+        readout.textContent = `${pct}%`;
+    }
+
+    const fitBtn = document.getElementById('timelineZoomFitBtn');
+    const autoBtn = document.getElementById('timelineZoomAutoBtn');
+    if (fitBtn && fitBtn.classList) {
+        if (executionTimelineZoomMode === 'fit') fitBtn.classList.add('active');
+        else fitBtn.classList.remove('active');
+    }
+    if (autoBtn && autoBtn.classList) {
+        if (executionTimelineZoomMode === 'auto') autoBtn.classList.add('active');
+        else autoBtn.classList.remove('active');
+    }
+
+    const ticks = computeNiceTimelineTicks(axisMaxMs, targetTrackWidth);
+    if (scaleEl) {
+        if (scaleEl.style) {
+            scaleEl.style.width = `${targetTrackWidth}px`;
+        }
+        scaleEl.innerHTML = ticks
+            .map(t => `<div class="timeline-scale-tick" style="left: ${t.leftPx.toFixed(1)}px;">${escapeHtml(t.label)}</div>`)
+            .join('');
+    }
+
+    const gridHtml = ticks
+        .map(t => `<div class="timeline-gridline" style="left: ${t.leftPx.toFixed(1)}px;"></div>`)
+        .join('');
+
+    container.querySelectorAll('.thread-row').forEach(row => {
+        const track = typeof row.querySelector === 'function' ? row.querySelector('.thread-track') : null;
+        if (!track) return;
+
+        if (track.style) {
+            track.style.width = `${targetTrackWidth + EXECUTION_TIMELINE_RIGHT_GUTTER}px`;
+        }
+
+        const gridContainer = typeof track.querySelector === 'function' ? track.querySelector('.timeline-gridlines') : null;
+        if (gridContainer) {
+            gridContainer.innerHTML = gridHtml;
+        }
+
+        const blockEls = Array.from(track.querySelectorAll('.timeline-block'));
+        const items = blockEls.map(el => {
+            const startOffsetMs = Math.max(0, Number(el.getAttribute('data-start-offset-ms')) || 0);
+            const effAttr = el.getAttribute('data-effective-duration-ms');
+            const rawDurMs = Number(el.getAttribute('data-duration-ms')) || 0;
+            const effDurationMs = (effAttr !== null && effAttr !== '') ? Math.max(0, Number(effAttr) || 0) : Math.max(0, rawDurMs);
+            return { el, startOffsetMs, effDurationMs };
+        });
+        items.sort((a, b) => (a.startOffsetMs - b.startOffsetMs) || (b.effDurationMs - a.effDurationMs));
+
+        const subRowEnds = [];
+        items.forEach(item => {
+            const leftPx = Math.max(0, Math.min(targetTrackWidth, (item.startOffsetMs / axisMaxMs) * targetTrackWidth));
+            const rawWidthPx = (item.effDurationMs / axisMaxMs) * targetTrackWidth;
+            const widthPx = Math.max(EXECUTION_TIMELINE_MIN_BLOCK_PX, rawWidthPx);
+
+            let subRowIdx = subRowEnds.findIndex(endPx => (endPx + 4) <= leftPx);
+            if (subRowIdx === -1) {
+                subRowIdx = subRowEnds.length;
+                subRowEnds.push(0);
+            }
+            subRowEnds[subRowIdx] = leftPx + widthPx;
+
+            if (item.el.style) {
+                item.el.style.left = `${leftPx.toFixed(1)}px`;
+                item.el.style.width = `${widthPx.toFixed(1)}px`;
+                item.el.style.top = `${8 + subRowIdx * 34}px`;
+            }
+
+            if (item.el.classList) {
+                if (widthPx < 105) item.el.classList.add('tb-compact');
+                else item.el.classList.remove('tb-compact');
+                if (widthPx < 48) item.el.classList.add('tb-tiny');
+                else item.el.classList.remove('tb-tiny');
+            }
+        });
+
+        const rowHeightPx = Math.max(44, Math.max(1, subRowEnds.length) * 34 + 14);
+        if (row.style) row.style.height = `${rowHeightPx}px`;
+        if (track.style) track.style.height = `${rowHeightPx}px`;
+    });
+
+    return { targetTrackWidth, availTrackWidth, ticks };
+}
+
+function applyTimelineZoomAndPreserveScroll(updateZoomFn) {
+    const container = document.getElementById('executionTimelineContainer');
+    const viewport = document.getElementById('executionTimelineViewport');
+    if (!container || !viewport) return null;
+
+    const viewportWidth = Number(viewport.clientWidth) || 0;
+    const availTrackWidth = Math.max(320, Math.floor(viewportWidth) - EXECUTION_TIMELINE_LABEL_WIDTH - EXECUTION_TIMELINE_RIGHT_GUTTER - 2);
+    const prevTrackWidth = container._lastTrackWidthPx || availTrackWidth;
+    const prevScrollLeft = Number(viewport.scrollLeft) || 0;
+    const viewportCenter = prevScrollLeft + viewportWidth / 2;
+    const centerRatio = (viewportWidth > 0 && prevTrackWidth > 0)
+        ? Math.max(0, (viewportCenter - EXECUTION_TIMELINE_LABEL_WIDTH) / prevTrackWidth)
+        : 0;
+
+    updateZoomFn(availTrackWidth);
+    const result = layoutExecutionTimeline();
+    if (result && viewportWidth > 0) {
+        const nextScroll = (centerRatio * result.targetTrackWidth) + EXECUTION_TIMELINE_LABEL_WIDTH - (viewportWidth / 2);
+        viewport.scrollLeft = Math.max(0, nextScroll);
+    }
+    hideTimelineTooltip();
+    return result;
+}
+
+function setExecutionTimelineZoomMode(mode) {
+    return applyTimelineZoomAndPreserveScroll(() => {
+        executionTimelineZoomMode = mode === 'fit' ? 'fit' : 'auto';
+        if (executionTimelineZoomMode === 'fit') {
+            executionTimelineZoomFactor = 1.0;
+        }
+    });
+}
+
+function zoomExecutionTimeline(deltaStep) {
+    return applyTimelineZoomAndPreserveScroll(availTrackWidth => {
+        const maxFactor = Math.max(1.0, EXECUTION_TIMELINE_MAX_TRACK_PX / availTrackWidth);
+        const stepMultiplier = 1.4;
+        const baseFactor = Math.max(1.0, executionTimelineZoomFactor || 1.0);
+        const nextFactor = deltaStep > 0 ? (baseFactor * stepMultiplier) : (baseFactor / stepMultiplier);
+        executionTimelineZoomMode = 'custom';
+        executionTimelineZoomFactor = Math.max(1.0, Math.min(maxFactor, nextFactor));
+    });
+}
+
+function initExecutionTimeline() {
+    hideTimelineTooltip();
+    if (executionTimelineResizeObserver && typeof executionTimelineResizeObserver.disconnect === 'function') {
+        executionTimelineResizeObserver.disconnect();
+        executionTimelineResizeObserver = null;
+    }
+
+    const container = document.getElementById('executionTimelineContainer');
+    const viewport = document.getElementById('executionTimelineViewport');
+    if (!container || !viewport) {
+        executionTimelineActiveRunSignature = null;
+        return;
+    }
+
+    const runId = resolveActiveRunId(null, container);
+    const originMs = container.getAttribute('data-origin-ms') || '';
+    const axisMaxMs = container.getAttribute('data-axis-max-ms') || '';
+    const sig = `${runId}|${originMs}|${axisMaxMs}`;
+    if (executionTimelineActiveRunSignature !== sig) {
+        executionTimelineZoomMode = 'auto';
+        executionTimelineZoomFactor = 1.0;
+        executionTimelineActiveRunSignature = sig;
+    }
+
+    if (typeof viewport.removeEventListener === 'function' && typeof viewport.addEventListener === 'function') {
+        viewport.removeEventListener('scroll', hideTimelineTooltip);
+        viewport.addEventListener('scroll', hideTimelineTooltip, { passive: true });
+        viewport.removeEventListener('wheel', handleTimelineViewportWheel);
+        viewport.addEventListener('wheel', handleTimelineViewportWheel, { passive: false });
+    }
+
+    if (typeof container.removeEventListener === 'function' && typeof container.addEventListener === 'function') {
+        container.removeEventListener('mouseleave', hideTimelineTooltip);
+        container.addEventListener('mouseleave', hideTimelineTooltip);
+    }
+
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && typeof window.addEventListener === 'function') {
+        window.removeEventListener('blur', hideTimelineTooltip);
+        window.addEventListener('blur', hideTimelineTooltip);
+    }
+
+    container.querySelectorAll('.timeline-block').forEach(block => {
+        if (typeof block.getAttribute === 'function') {
+            const nativeTitle = block.getAttribute('title');
+            if (nativeTitle) {
+                block.setAttribute('data-native-title', nativeTitle);
+                if (typeof block.removeAttribute === 'function') {
+                    block.removeAttribute('title');
+                }
+            }
+        }
+        if (typeof block.removeEventListener === 'function' && typeof block.addEventListener === 'function') {
+            block.removeEventListener('mouseenter', handleTimelineBlockHoverEnter);
+            block.addEventListener('mouseenter', handleTimelineBlockHoverEnter);
+            block.removeEventListener('mousemove', handleTimelineBlockHoverMove);
+            block.addEventListener('mousemove', handleTimelineBlockHoverMove);
+            block.removeEventListener('mouseleave', hideTimelineTooltip);
+            block.addEventListener('mouseleave', hideTimelineTooltip);
+            block.removeEventListener('focus', handleTimelineBlockHoverEnter);
+            block.addEventListener('focus', handleTimelineBlockHoverEnter);
+            block.removeEventListener('blur', hideTimelineTooltip);
+            block.addEventListener('blur', hideTimelineTooltip);
+            block.removeEventListener('keydown', handleTimelineBlockKeydown);
+            block.addEventListener('keydown', handleTimelineBlockKeydown);
+        }
+    });
+
+    if (typeof ResizeObserver === 'function') {
+        executionTimelineResizeObserver = new ResizeObserver(() => {
+            layoutExecutionTimeline();
+        });
+        executionTimelineResizeObserver.observe(viewport);
+    }
+
+    layoutExecutionTimeline();
+}
+
 // Explicitly expose UI controller methods on window for HTML inline handlers
 window.switchRunReportSubTab = switchRunReportSubTab;
 window.switchTestBaseAreaTab = switchTestBaseAreaTab;
@@ -9548,6 +10070,13 @@ window.openTestSidePagePanel = openTestSidePagePanel;
 window.focusAndInspectExecution = focusAndInspectExecution;
 window.redirectToTestBaseVariationHistory = redirectToTestBaseVariationHistory;
 window.recalculateRunReportMetrics = recalculateRunReportMetrics;
+window.initExecutionTimeline = initExecutionTimeline;
+window.layoutExecutionTimeline = layoutExecutionTimeline;
+window.setExecutionTimelineZoomMode = setExecutionTimelineZoomMode;
+window.zoomExecutionTimeline = zoomExecutionTimeline;
+window.computeNiceTimelineTicks = computeNiceTimelineTicks;
+window.formatTimelineOffsetMs = formatTimelineOffsetMs;
+window.buildTimelineTooltipHtml = buildTimelineTooltipHtml;
 
 // Client-side Execution Index Filtering and Sorting matching index.html
 

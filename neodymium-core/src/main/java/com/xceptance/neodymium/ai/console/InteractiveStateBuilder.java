@@ -394,6 +394,15 @@ public final class InteractiveStateBuilder
         final long testStartTimeMs = context != null ? context.getStartTimeMs() : System.currentTimeMillis();
         state.addProperty("startTime", Instant.ofEpochMilli(testStartTimeMs).toString());
 
+        // Execution thread name for multi-threaded timeline lane grouping
+        final String executionThreadName = (context != null && context.getThreadName() != null && !context.getThreadName().isBlank())
+            ? context.getThreadName()
+            : Thread.currentThread().getName();
+        if (executionThreadName != null && !executionThreadName.isBlank())
+        {
+            state.addProperty("threadName", executionThreadName);
+        }
+
         // Data bindings from SessionData
         if (context != null && context.getSessionData() != null)
         {
