@@ -2206,6 +2206,36 @@ public class InteractiveConsoleEngineTest
     }
 
     @Test
+    public void testPushStateWithExplicitRunActiveFalsePreservesFalseWhileJUnitRunActive(@TempDir final Path customDir) throws IOException
+    {
+        System.setProperty("neodymium.ai.consoleExecutionLogs", "true");
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", customDir.toAbsolutePath().toString());
+        AiConfiguration.resetInstance();
+
+        final String runId = "run_explicit_inactive_test";
+        try
+        {
+            final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+            InteractiveConsoleEngine.markRunActive(runId, engine);
+            assertTrue(InteractiveConsoleEngine.isJUnitRunActive(runId));
+
+            final String explicitInactivePayload = "{\"runId\":\"" + runId + "\",\"testName\":\"ExplicitInactiveTest\",\"testFile\":\"com.xceptance.ExplicitInactiveTest#run\",\"status\":\"skipped\",\"runActive\":false,\"steps\":[]}";
+            engine.pushState(explicitInactivePayload);
+
+            final File exec1File = new File(customDir.toFile(), runId + "/ExplicitInactiveTest/console-execution-1.json");
+            assertTrue(exec1File.exists(), "console-execution-1.json should exist");
+            final JsonNode exec1Node = new ObjectMapper().readTree(exec1File);
+            assertEquals("skipped", exec1Node.path("status").asText());
+            assertTrue(exec1Node.has("runActive"), "runActive property should be present");
+            assertFalse(exec1Node.get("runActive").asBoolean(true), "Explicit runActive=false must not be overwritten back to true");
+        }
+        finally
+        {
+            InteractiveConsoleEngine.markRunFinished(runId);
+        }
+    }
+
+    @Test
     public void testBuildStateJsonFailedAndRunningStepsWithHealedActionsDoNotOverwriteStatus() throws Exception
     {
         final ExecutionContext context = new ExecutionContext(null);

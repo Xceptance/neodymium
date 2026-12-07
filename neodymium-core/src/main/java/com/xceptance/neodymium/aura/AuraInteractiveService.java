@@ -152,6 +152,12 @@ public final class AuraInteractiveService
      */
     public String pushState(final String body, final boolean isStopped)
     {
+        if (isStopped)
+        {
+            LOGGER.info("[InteractiveService] Rejecting state push because execution is stopped/cancelled.");
+            return "stopped";
+        }
+
         final InteractiveConsoleEngine engine = getOrCreateConsoleEngine();
         JsonObject json = null;
         try

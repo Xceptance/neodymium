@@ -397,6 +397,76 @@ public class AuraReportStalenessRecoveryTest
         });
     }
 
+    @Test
+    public void testCancelledRunClearsDiskLeaseAndGetRunReportWithinTwoMinutesNeverRevertsToInProgressOrCompleted()
+        throws IOException
+    {
+        final Path runDir = storageService.getRunDir(TEST_RUN_ID);
+        final Path classDir = runDir.resolve("Aura_tests_checkout_yaml_Test");
+        Files.createDirectories(classDir);
+
+        final ObjectNode exec1 = mapper.createObjectNode();
+        exec1.put("id", "console-execution-1");
+        exec1.put("testClass", "Aura_tests_checkout_yaml_Test");
+        exec1.put("testMethod", "executeYamlTest");
+        exec1.put("title", "CheckoutTest");
+        exec1.put("status", "running");
+        exec1.put("runActive", true);
+        exec1.put("durationMs", 0L);
+
+        final Path execFile1 = classDir.resolve("console-execution-1.json");
+        Files.writeString(execFile1, mapper.writeValueAsString(exec1));
+
+        final TestRunEntity initialRun = new TestRunEntity(
+            TEST_RUN_ID,
+            "Default",
+            "IN_PROGRESS",
+            "queue",
+            "DEV",
+            "Default",
+            "Chrome_1920x1080",
+            "Recently",
+            System.currentTimeMillis()
+        );
+        initialRun.setTotalTests(1);
+        initialRun.setRunningCount(1);
+        runRepository.save(initialRun);
+
+        // Precondition: active within 2-minute disk lease
+        Assertions.assertTrue(storageService.isRunCurrentlyActiveOnDisk(TEST_RUN_ID));
+
+        // Cancel the run
+        reportDataService.cancelRun(TEST_RUN_ID);
+
+        // Disk snapshot must immediately drop active lease and transition to skipped
+        Assertions.assertFalse(storageService.isRunCurrentlyActiveOnDisk(TEST_RUN_ID),
+            "Cancelled run must no longer appear active on disk");
+        final ObjectNode updatedExec = (ObjectNode) mapper.readTree(execFile1.toFile());
+        Assertions.assertEquals("skipped", updatedExec.path("status").asText());
+        Assertions.assertEquals("cancelled", updatedExec.path("runnerStatus").asText());
+        Assertions.assertFalse(updatedExec.path("runActive").asBoolean(true));
+
+        // Even if an orphaned subprocess leaves a fresh running snapshot or triggers a stale run.json rebuild,
+        // getRunReport must NEVER revert a CANCELLED run back to IN_PROGRESS or COMPLETED.
+        final ObjectNode orphanActiveExec = mapper.createObjectNode();
+        orphanActiveExec.put("id", "console-execution-2");
+        orphanActiveExec.put("testClass", "Aura_tests_checkout_yaml_Test");
+        orphanActiveExec.put("testMethod", "executeYamlTest");
+        orphanActiveExec.put("title", "OrphanTest");
+        orphanActiveExec.put("status", "running");
+        orphanActiveExec.put("runActive", true);
+        Files.writeString(classDir.resolve("console-execution-2.json"), mapper.writeValueAsString(orphanActiveExec));
+
+        final RunReportDto reportAfterCancel = reportDataService.getRunReport(TEST_RUN_ID);
+        Assertions.assertNotNull(reportAfterCancel);
+        Assertions.assertEquals(0, reportAfterCancel.getRunningCount(),
+            "Cancelled run report must not treat executions as running even with fresh orphan JSON");
+
+        final TestRunEntity dbEntity = runRepository.findById(TEST_RUN_ID).orElseThrow();
+        Assertions.assertEquals("CANCELLED", dbEntity.getStatus(),
+            "getRunReport must never overwrite CANCELLED back to IN_PROGRESS or COMPLETED");
+    }
+
     private ObjectNode buildPushPayload(
         final String testClass,
         final String testMethod,

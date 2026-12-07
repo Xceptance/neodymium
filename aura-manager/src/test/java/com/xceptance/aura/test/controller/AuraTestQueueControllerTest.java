@@ -1066,7 +1066,7 @@ public final class AuraTestQueueControllerTest
         resolver.setCharacterEncoding("UTF-8");
         engine.setTemplateResolver(resolver);
 
-        // Case 1: Running state -> stop button should have d-flex, onclick="stopQueue()", and hx-post="/api/stop"
+        // Case 1: Running state -> stop button should have d-flex and onclick="stopQueue()" without duplicate hx-post="/api/stop"
         final Context contextRunning = new Context();
         contextRunning.setVariable("running", true);
         contextRunning.setVariable("queue", List.of());
@@ -1077,7 +1077,7 @@ public final class AuraTestQueueControllerTest
         Assertions.assertNotNull(htmlRunning);
         Assertions.assertTrue(htmlRunning.contains("id=\"stopQueueBtn\""), "Fragment must contain stopQueueBtn");
         Assertions.assertTrue(htmlRunning.contains("onclick=\"stopQueue()\""), "stopQueueBtn must contain onclick=\"stopQueue()\"");
-        Assertions.assertTrue(htmlRunning.contains("hx-post=\"/api/stop\""), "stopQueueBtn must contain hx-post=\"/api/stop\"");
+        Assertions.assertFalse(htmlRunning.contains("hx-post=\"/api/stop\""), "stopQueueBtn must not duplicate POST /api/stop via hx-post");
         Assertions.assertTrue(htmlRunning.contains("Stop Execution"), "stopQueueBtn must have 'Stop Execution' label");
         Assertions.assertTrue(htmlRunning.contains("d-flex"), "stopQueueBtn must be visible (d-flex) when running");
 
@@ -1145,6 +1145,64 @@ public final class AuraTestQueueControllerTest
 
         Assertions.assertTrue(queueSpy.isManuallyStopped(), "queueService must be set to manuallyStopped");
         Mockito.verify(reportDataService).cancelRun("run-abort-123");
+    }
+
+    @Test
+    public final void testStopExecutionCancelsDbInProgressAndDiskActiveRunsWhenCurrentRunIdIsBlank()
+    {
+        final AuraQueueService queueSpy = Mockito.spy(this.queueService);
+        Mockito.doReturn("").when(queueSpy).getCurrentRunId();
+
+        final TestRunEntity inProgressRun = new TestRunEntity(
+            "run-post-restart-1", "SmokeBatch", "IN_PROGRESS", "queue", "dev", "en_US", "chrome", "15:00", System.currentTimeMillis()
+        );
+        final TestRunEntity diskActiveCompletedRun = new TestRunEntity(
+            "run-orphan-disk-2", "SmokeBatch", "COMPLETED", "queue", "dev", "en_US", "chrome", "14:55", System.currentTimeMillis() - 10_000L
+        );
+        final TestRunEntity finishedRun = new TestRunEntity(
+            "run-finished-3", "SmokeBatch", "COMPLETED", "queue", "dev", "en_US", "chrome", "14:00", System.currentTimeMillis() - 300_000L
+        );
+
+        Mockito.when(this.reportDataService.getAllRuns()).thenReturn(List.of(inProgressRun, diskActiveCompletedRun, finishedRun));
+        Mockito.when(this.reportDataService.isRunCurrentlyActiveOnDisk("run-orphan-disk-2")).thenReturn(true);
+        Mockito.when(this.reportDataService.isRunCurrentlyActiveOnDisk("run-finished-3")).thenReturn(false);
+
+        final AuraTestQueueController testController = new AuraTestQueueController(
+            queueSpy, this.fileService, this.interactiveService, this.batchRepository, this.reportDataService
+        );
+
+        final Model model = new ConcurrentModel();
+        testController.stopExecution(model);
+
+        Mockito.verify(this.reportDataService).cancelRun("run-post-restart-1");
+        Mockito.verify(this.reportDataService).cancelRun("run-orphan-disk-2");
+        Mockito.verify(this.reportDataService, Mockito.never()).cancelRun("run-finished-3");
+        Assertions.assertEquals(Boolean.FALSE, model.getAttribute("running"));
+    }
+
+    @Test
+    public final void testLastStoppedRunIdSuppressesRunningInStatusStreamAfterCurrentRunIdClears()
+    {
+        final AuraQueueService queueSpy = Mockito.spy(this.queueService);
+        Mockito.doReturn("").when(queueSpy).getCurrentRunId();
+        Mockito.doReturn("run-cleared-after-stop").when(queueSpy).getLastStoppedRunId();
+        Mockito.doReturn(true).when(queueSpy).isRunningQueue();
+        Mockito.doReturn(true).when(queueSpy).isManuallyStopped();
+
+        final TestRunEntity runEntity = new TestRunEntity(
+            "run-cleared-after-stop", "SmokeBatch", "IN_PROGRESS", "queue", "dev", "en_US", "chrome", "15:00", System.currentTimeMillis()
+        );
+        Mockito.when(this.reportDataService.getAllRuns()).thenReturn(List.of(runEntity));
+        Mockito.when(this.reportDataService.isRunCurrentlyActiveOnDisk("run-cleared-after-stop")).thenReturn(true);
+
+        final AuraTestQueueController testController = new AuraTestQueueController(
+            queueSpy, this.fileService, this.interactiveService, this.batchRepository, this.reportDataService
+        );
+
+        final ResponseEntity<Map<String, Object>> res = testController.getStatusStream("client-1", 0, 0);
+        final Map<?, ?> statusMap = (Map<?, ?>) res.getBody().get("status");
+        Assertions.assertEquals(Boolean.FALSE, statusMap.get("running"),
+            "Status stream must keep running=false for lastStoppedRunId even after currentRunId is cleared");
     }
 
     @Test

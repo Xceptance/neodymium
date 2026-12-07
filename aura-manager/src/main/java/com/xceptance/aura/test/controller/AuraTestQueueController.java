@@ -1631,7 +1631,7 @@ public class AuraTestQueueController
 
     private String renderExecutionStatePanels(final Model model)
     {
-        model.addAttribute("running", queueService.isRunningQueue());
+        model.addAttribute("running", queueService.isRunningQueue() && !queueService.isManuallyStopped());
         model.addAttribute("total", queueService.getGlobalTestsRun());
         model.addAttribute("passed", queueService.getGlobalPassed());
         model.addAttribute("failed", queueService.getGlobalFailed());
@@ -1794,9 +1794,46 @@ public class AuraTestQueueController
         LOGGER.info("[Aura Server] User requested to stop active execution subprocess");
         final String curRunId = queueService.getCurrentRunId();
         queueService.stopProcess();
-        if (curRunId != null && !curRunId.isBlank() && reportDataService != null)
+        final String lastStoppedRunId = queueService.getLastStoppedRunId();
+        if (reportDataService != null)
         {
-            reportDataService.cancelRun(curRunId);
+            final Set<String> runsToCancel = new LinkedHashSet<>();
+            if (curRunId != null && !curRunId.isBlank())
+            {
+                runsToCancel.add(curRunId);
+            }
+            if (lastStoppedRunId != null && !lastStoppedRunId.isBlank())
+            {
+                runsToCancel.add(lastStoppedRunId);
+            }
+            final List<TestRunEntity> allRuns = reportDataService.getAllRuns();
+            if (allRuns != null)
+            {
+                int diskCheckedCount = 0;
+                for (final TestRunEntity run : allRuns)
+                {
+                    if (run != null && run.getId() != null && !run.getId().isBlank())
+                    {
+                        final boolean isInProgress = "IN_PROGRESS".equalsIgnoreCase(run.getStatus());
+                        if (isInProgress)
+                        {
+                            runsToCancel.add(run.getId());
+                        }
+                        else if (!"CANCELLED".equalsIgnoreCase(run.getStatus()) && diskCheckedCount < 5)
+                        {
+                            diskCheckedCount++;
+                            if (reportDataService.isRunCurrentlyActiveOnDisk(run.getId()))
+                            {
+                                runsToCancel.add(run.getId());
+                            }
+                        }
+                    }
+                }
+            }
+            for (final String runIdToCancel : runsToCancel)
+            {
+                reportDataService.cancelRun(runIdToCancel);
+            }
         }
         return renderExecutionStatePanels(model);
     }
@@ -1810,9 +1847,11 @@ public class AuraTestQueueController
     {
         final String clientId = (clientIdParam != null && !clientIdParam.isBlank()) ? clientIdParam : "fallback-" + UUID.randomUUID().toString();
 
-        final String stoppedRunId = queueService.getCurrentRunId();
-        final boolean isQueueRunning = queueService.isRunningQueue();
-        String runId = isQueueRunning ? queueService.getCurrentRunId() : null;
+        final String curQueueRunId = queueService.getCurrentRunId();
+        final String lastStoppedId = queueService.getLastStoppedRunId();
+        final String stoppedRunId = (curQueueRunId != null && !curQueueRunId.isBlank()) ? curQueueRunId : lastStoppedId;
+        final boolean isQueueRunning = queueService.isRunningQueue() && !queueService.isManuallyStopped();
+        String runId = isQueueRunning ? curQueueRunId : null;
         String currentBatch = isQueueRunning ? queueService.getCurrentBatchName() : null;
         boolean running = isQueueRunning;
         int totalTestsRun = queueService.getGlobalTestsRun();

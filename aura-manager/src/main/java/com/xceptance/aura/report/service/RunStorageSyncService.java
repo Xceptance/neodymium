@@ -113,8 +113,62 @@ public class RunStorageSyncService
     public void onStartup()
     {
         LOG.info("Aura Report Manager startup: Analyzing storage directory '{}' for test executions...", baseDir);
+        final int reconciledCount = reconcileOrphanedInProgressRunsOnStartup();
         final int importedCount = syncLocalRunStorage();
-        LOG.info("Startup report analysis complete. Synced {} run reports into database.", importedCount);
+        LOG.info("Startup report analysis complete. Reconciled {} orphaned in-progress runs and synced {} run reports in database.",
+            reconciledCount, importedCount);
+    }
+
+    /**
+     * Reconciles database {@code IN_PROGRESS} test runs that were orphaned by a prior server shutdown or restart:
+     * queue-triggered runs from a previous JVM instance are cancelled and cleaned up on disk, runs without any
+     * execution JSON files on disk are marked {@code CANCELLED}, and stale non-active runs are finalized.
+     *
+     * @return number of orphaned runs reconciled
+     */
+    @Transactional
+    public int reconcileOrphanedInProgressRunsOnStartup()
+    {
+        if (runRepository == null)
+        {
+            return 0;
+        }
+        int reconciledCount = 0;
+        final List<TestRunEntity> allRuns = runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc();
+        for (final TestRunEntity run : allRuns)
+        {
+            if (run == null || !"IN_PROGRESS".equalsIgnoreCase(run.getStatus()))
+            {
+                continue;
+            }
+            final String runId = run.getId();
+            if ("queue".equalsIgnoreCase(run.getTriggerSource()))
+            {
+                localRunJsonStorageService.cancelRunOnDisk(runId);
+                run.setStatus("CANCELLED");
+                run.setRunningCount(0);
+                runRepository.save(run);
+                reconciledCount++;
+                LOG.info("Startup reconciliation: marked orphaned queue run '{}' as CANCELLED.", runId);
+            }
+            else if (!localRunJsonStorageService.hasExecutionJsonFilesOnDisk(runId))
+            {
+                run.setStatus("CANCELLED");
+                run.setRunningCount(0);
+                runRepository.save(run);
+                reconciledCount++;
+                LOG.info("Startup reconciliation: marked orphaned IN_PROGRESS run '{}' (no execution files on disk) as CANCELLED.", runId);
+            }
+            else if (!localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId))
+            {
+                if (importOrUpdateRunReport(runId))
+                {
+                    reconciledCount++;
+                    LOG.info("Startup reconciliation: finalized stale IN_PROGRESS run '{}'.", runId);
+                }
+            }
+        }
+        return reconciledCount;
     }
 
     @Transactional
@@ -143,7 +197,8 @@ public class RunStorageSyncService
                         final TestRunEntity existingRun = existingRunOpt.get();
                         final boolean isDeleted = Boolean.TRUE.equals(existingRun.getIsDeleted());
                         final boolean isStale = localRunJsonStorageService.isRunJsonStale(runId);
-                        final boolean isStillActive = "IN_PROGRESS".equalsIgnoreCase(existingRun.getStatus()) || localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId);
+                        final boolean isStillActive = "IN_PROGRESS".equalsIgnoreCase(existingRun.getStatus())
+                            || (!"CANCELLED".equalsIgnoreCase(existingRun.getStatus()) && localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId));
                         if (!isDeleted && !isStale && !isStillActive && existingRun.getPassedHealedCount() != null && existingRun.getSucceededFixedHealedCount() != null
                             && existingRun.getFailedKnownHealedCount() != null && existingRun.getFailedUnknownHealedCount() != null)
                         {
@@ -171,10 +226,20 @@ public class RunStorageSyncService
     {
         try
         {
+            final Optional<TestRunEntity> preExistingOpt = runRepository != null ? runRepository.findById(runId) : Optional.empty();
+            final boolean isPreCancelled = preExistingOpt.map(r -> "CANCELLED".equalsIgnoreCase(r.getStatus())).orElse(false);
+
             final File runDirFile = localRunJsonStorageService.getRunDir(runId).toFile();
             if (runDirFile.exists() && runDirFile.isDirectory())
             {
-                localRunJsonStorageService.buildRunJsonContent(runDirFile, runId, true);
+                if (isPreCancelled)
+                {
+                    localRunJsonStorageService.buildRunJsonContent(runDirFile, runId, true, false, true);
+                }
+                else
+                {
+                    localRunJsonStorageService.buildRunJsonContent(runDirFile, runId, true);
+                }
             }
 
             final Optional<String> fullJsonOpt = localRunJsonStorageService.readRunJson(runId);
@@ -453,7 +518,7 @@ public class RunStorageSyncService
             int calcPlaybook = 0;
 
             long sumDurationMs = 0L;
-            final boolean isRunActive = localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId);
+            final boolean isRunActive = !isPreCancelled && localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId);
 
             if (!execList.isEmpty())
             {
@@ -717,15 +782,25 @@ public class RunStorageSyncService
             final Optional<TestRunEntity> existingRunOpt = runRepository.findById(runId);
             final TestRunEntity runEntity;
             final Long initialStartMs = minStartTimeMs != null ? minStartTimeMs : parseTimestampToMs(timestamp);
-            final boolean isStillActive = localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId);
-            final String runStatus = (isStillActive || calcRunning > 0) ? "IN_PROGRESS" : "COMPLETED";
+            final boolean isDiskCancelled = "CANCELLED".equalsIgnoreCase(root.path("status").asText(""));
+            final boolean isStillActive = !isPreCancelled && !isDiskCancelled && localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId);
+            final String runStatus = (isPreCancelled || isDiskCancelled)
+                ? "CANCELLED"
+                : ((isStillActive || calcRunning > 0) ? "IN_PROGRESS" : "COMPLETED");
 
             if (existingRunOpt.isPresent())
             {
                 runEntity = existingRunOpt.get();
                 runEntity.setBatchName(batchName);
                 runEntity.setEnvironment(env);
-                runEntity.setTriggerSource(trigger);
+                if (trigger != null && !trigger.isBlank() && !"Unknown".equalsIgnoreCase(trigger))
+                {
+                    runEntity.setTriggerSource(trigger);
+                }
+                else if (runEntity.getTriggerSource() == null || runEntity.getTriggerSource().isBlank())
+                {
+                    runEntity.setTriggerSource(trigger);
+                }
                 runEntity.setTimestampLabel(timestamp);
                 if (!"CANCELLED".equalsIgnoreCase(runEntity.getStatus()))
                 {

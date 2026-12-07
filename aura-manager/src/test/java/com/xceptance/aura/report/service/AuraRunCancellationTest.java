@@ -150,4 +150,15 @@ public final class AuraRunCancellationTest
 
         Assertions.assertEquals("CANCELLED", runEntity.getStatus(), "Run entity status should be updated to CANCELLED");
     }
+
+    @Test
+    public final void testCancelRunCancelsDiskSnapshotsAndEvictsCacheEvenWithoutDbEntity()
+    {
+        final String runId = "run-cancel-no-db-entity";
+        Mockito.when(this.runRepository.findById(runId)).thenReturn(Optional.empty());
+
+        this.reportDataService.cancelRun(runId);
+
+        Mockito.verify(this.localRunJsonStorageService).cancelRunOnDisk(runId);
+    }
 }
