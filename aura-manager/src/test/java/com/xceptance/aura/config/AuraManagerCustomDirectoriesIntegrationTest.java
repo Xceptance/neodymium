@@ -38,6 +38,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -149,6 +150,16 @@ public class AuraManagerCustomDirectoriesIntegrationTest
         mockMvc.perform(MockMvcRequestBuilders.get(url))
             .andExpect(MockMvcResultMatchers.status().isOk())
             .andExpect(MockMvcResultMatchers.content().string("custom-home-payload"));
+
+        // Verify the synced run from custom aura.home renders in both batch history (/) and run report (/run-report)
+        mockMvc.perform(MockMvcRequestBuilders.get("/"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString(runId)));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/run-report").param("runId", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("CustomCheckoutTest")))
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("DE_Guest")));
 
         // 3. Chat history persists under custom aura.home/chat-history
         final var session = chatSessionService.createSession("Custom Home Session");

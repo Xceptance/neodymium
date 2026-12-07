@@ -30,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -184,6 +185,18 @@ public class ReportIngestionControllerIntegrationTest
         Assertions.assertEquals("COMPLETED", entityOpt.get().getStatus());
         Assertions.assertEquals("CI-Nightly", entityOpt.get().getBatchName());
         Assertions.assertEquals(runId, entityOpt.get().getRunJsonPath());
+
+        // 6. Verify the ingested run is rendered in both the batch history UI (/) and run report UI (/run-report)
+        mockMvc.perform(MockMvcRequestBuilders.get("/"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString(runId)))
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("CI-Nightly")));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/run-report").param("runId", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString(runId)))
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("RemoteCheckoutTest")))
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("Guest_US")));
     }
 
     @Test
@@ -212,5 +225,14 @@ public class ReportIngestionControllerIntegrationTest
         final Optional<TestRunEntity> entityOpt = runRepository.findById(runId);
         Assertions.assertTrue(entityOpt.isPresent(), "Run entity must be auto-created when execution arrives without prior /start");
         Assertions.assertEquals(1, entityOpt.get().getTotalTests());
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString(runId)));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/run-report").param("runId", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("SearchTest")))
+            .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("DE_Default")));
     }
 }
