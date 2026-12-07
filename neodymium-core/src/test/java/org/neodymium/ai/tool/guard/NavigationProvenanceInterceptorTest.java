@@ -338,6 +338,77 @@ public class NavigationProvenanceInterceptorTest
     }
 
     @Test
+    public void testTrailingSlashFollowedBySentencePunctuationAndTruncationGuards()
+    {
+        this.activeBrowserUrl.set("https://www.canyon.com/de-de/bikes/");
+
+        // Non-root URL with trailing slash followed by sentence-ending punctuation (., ?, !) at EOF, mid-sentence, or before closing delimiter
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open the Canyon homepage URL https://www.canyon.com/de-de/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de"),
+                newStepContext("Open the Canyon homepage URL https://www.canyon.com/de-de/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/. Then verify the header.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open \"https://www.canyon.com/de-de/.\"")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Did you open https://www.canyon.com/de-de/?")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/!")).isAllowed());
+
+        // Relative path with trailing slash followed by sentence-ending punctuation
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("/de-de/"),
+                newStepContext("Navigate to /de-de/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("/de-de"),
+                newStepContext("Did you open /de-de/?")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("/de-de/"),
+                newStepContext("Open /de-de/!")).isAllowed());
+
+        // Root URL with trailing slash followed by sentence-ending punctuation
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/"),
+                newStepContext("Open https://www.canyon.com/.")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/"),
+                newStepContext("Did you open https://www.canyon.com/?")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navCall("https://www.canyon.com/"),
+                newStepContext("Open https://www.canyon.com/!")).isAllowed());
+
+        // Negative guards: query stripping, parent-path truncation on dot/bang segments, and path escape MUST remain blocked
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/?lang=en")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/.well-known")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/./sub")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/..")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/de-de/"),
+                newStepContext("Open https://www.canyon.com/de-de/!promo")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/admin"),
+                newStepContext("Open https://www.canyon.com/de-de/.")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navCall("https://www.canyon.com/admin"),
+                newStepContext("Open https://www.canyon.com/.well-known")).isAllowed());
+    }
+
+    @Test
     public void testPercentEncodingUnicodeIdnSpecialQueryCharsAndBaseUrlDoubleSlash()
     {
         this.activeBrowserUrl.set("https://shop.example.de/");
@@ -415,6 +486,156 @@ public class NavigationProvenanceInterceptorTest
                 navCall("https://unlisted.example.org"), newStepContext("Click button")).isAllowed());
     }
 
+    @Test
+    public void testBasicAuthBlockedWhenStepHasNoCredentialsEvenOnBlankTab()
+    {
+        this.activeBrowserUrl.set(null);
+        final ToolContext ctx = newStepContext("Open https://example.com");
+
+        final InterceptionVerdict blocked = this.interceptor.intercept(
+                navAuthCall("https://example.com", "admin", "SUPER_SECRET_42"), ctx);
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, blocked.decision());
+        Assertions.assertFalse(blocked.reason().contains("SUPER_SECRET_42"),
+                "Blocked reason must never leak password");
+        Assertions.assertFalse(blocked.reason().contains("admin"),
+                "Blocked reason must never leak username");
+
+        // Blank optional username/password strings are treated as no auth and allowed
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://example.com", "", ""),
+                newStepContext("Open https://example.com")).isAllowed());
+
+        // URL paths containing 'password' or '401' without real credentials must NOT trigger auth allowance
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/forgot-password", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/forgot-password")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/error", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/error and verify 401 status")).isAllowed());
+
+        // URL path segments or common words must NOT bypass Basic Auth provenance
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/admin", "admin", "secret"),
+                newStepContext("Open https://example.com/admin")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/test", "test", "123"),
+                newStepContext("Open https://example.com/test")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com", "user", "password"),
+                newStepContext("Open https://example.com and check the user profile")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/credentials", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/credentials")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com", "admin", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com and verify credentials are not required")).isAllowed());
+
+        // Query parameters containing '@' must NOT be treated as authority userInfo
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://example.com/login?email=alice@example.com", "alice", "SUPER_SECRET_42"),
+                newStepContext("Open https://example.com/login?email=alice@example.com")).isAllowed());
+
+        // Negated Basic Auth cues must NOT bypass credential provenance
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com without HTTP Basic Auth and verify 401")).isAllowed());
+
+        // Basic Auth cue without credentials in instruction or sessionData must reject hallucinated values
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "ghost", "wrong999"),
+                newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
+
+        // Mixed literal + placeholder hallucination must be blocked even under a Basic Auth cue
+        this.executionContext.getSessionData().putDynamic("basicUser", "alice", false);
+        this.executionContext.getSessionData().putDynamic("basicPass", "hunter2", true);
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}extra", "${basicPass}"),
+                newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
+    }
+
+    @Test
+    public void testBasicAuthAllowedWhenStepReferencesCredentialsAndStillEnforcesHostProvenance()
+    {
+        this.activeBrowserUrl.set(null);
+        this.executionContext.getSessionData().putDynamic("basicUser", "alice", false);
+        this.executionContext.getSessionData().putDynamic("basicPass", "hunter2", true);
+        this.executionContext.getSessionData().putDynamic("basicEncodedPass", "abc%20def", true);
+
+        // Allowed when step references credential placeholders (including non-English instructions)
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Öffne https://staging.example.com mit ${basicUser} und ${basicPass}")).isAllowed());
+
+        // Allowed when tool args use unbracketed $var placeholders and step references ${var} or $var
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "$basicUser", "$basicPass"),
+                newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "$basicUser", "$basicPass"),
+                newStepContext("Open https://staging.example.com with $basicUser and $basicPass")).isAllowed());
+
+        // Allowed when credentials are extracted from an instruction URL with embedded userInfo (including %20)
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/protected", "alice", "hunter2"),
+                newStepContext("Open https://alice:hunter2@staging.example.com/protected")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/protected", "alice", "my pass"),
+                newStepContext("Open https://alice:my%20pass@staging.example.com/protected")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/protected", "alice", "my%20pass"),
+                newStepContext("Open https://alice:my%20pass@staging.example.com/protected")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/protected", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://${basicUser}:${basicPass}@staging.example.com/protected")).isAllowed());
+
+        // Allowed when literal or placeholder password contains percent-encoded characters (e.g. %20)
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "abc%20def"),
+                newStepContext("Open https://staging.example.com with alice and abc%20def")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "${basicEncodedPass}"),
+                newStepContext("Open https://staging.example.com with alice and abc def")).isAllowed());
+
+        // Allowed when step explicitly mentions protocol-specific HTTP Basic Auth cue with known session credentials
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com using HTTP Basic Auth")).isAllowed());
+        Assertions.assertTrue(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://staging.example.com with WWW-Authenticate")).isAllowed());
+
+        // Host provenance is still enforced on active page even when credentials are present
+        this.activeBrowserUrl.set("https://shop.example.com/");
+        final InterceptionVerdict wrongHost = this.interceptor.intercept(
+                navAuthCall("https://evil.example.com", "${basicUser}", "${basicPass}"),
+                newStepContext("Open https://staging.example.com with ${basicUser} and ${basicPass}"));
+        Assertions.assertFalse(wrongHost.isAllowed());
+
+        // Negated cues (including verbs, contractions, post-cue, and non-English) remain blocked even with sessionData
+        this.activeBrowserUrl.set(null);
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com without HTTP Basic Auth and verify 401")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com and do not use HTTP Basic Auth")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com and don't send Basic Auth")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Never use Basic Auth when opening https://staging.example.com")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Open https://staging.example.com where HTTP Basic Auth is not required")).isAllowed());
+        Assertions.assertFalse(this.interceptor.intercept(
+                navAuthCall("https://staging.example.com", "alice", "hunter2"),
+                newStepContext("Öffne https://staging.example.com ohne HTTP Basic Auth")).isAllowed());
+    }
+
     private void setInstruction(final String instruction)
     {
         this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, instruction);
@@ -433,5 +654,20 @@ public class NavigationProvenanceInterceptorTest
         final ObjectNode args = MAPPER.createObjectNode();
         args.put("url", url);
         return new ToolCall("nav-1", "navigate", args);
+    }
+
+    private static ToolCall navAuthCall(final String url, final String username, final String password)
+    {
+        final ObjectNode args = MAPPER.createObjectNode();
+        args.put("url", url);
+        if (username != null)
+        {
+            args.put("username", username);
+        }
+        if (password != null)
+        {
+            args.put("password", password);
+        }
+        return new ToolCall("nav-auth-1", "navigate", args);
     }
 }

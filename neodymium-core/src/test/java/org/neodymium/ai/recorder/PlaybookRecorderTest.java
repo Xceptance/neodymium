@@ -24,10 +24,12 @@
 package org.neodymium.ai.recorder;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -37,12 +39,14 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.action.Action;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.structural.SessionFinishedEvent;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.resources.InMemoryResourceManager;
+import org.neodymium.ai.tool.ToolCall;
 
 /**
  * Unit tests for {@link PlaybookRecorder}.
@@ -280,6 +284,86 @@ public class PlaybookRecorderTest
             assertEquals(1, json.split("\"instruction\" : \"Composite step\"", -1).length - 1, "Composite step must be recorded once: " + json);
             assertEquals(1, json.split("\"instruction\" : \"Child one\"", -1).length - 1, "First sub-step must be recorded once, nested in its composite: " + json);
             assertEquals(1, json.split("\"instruction\" : \"Child two\"", -1).length - 1, "Second sub-step must be recorded once, nested in its composite: " + json);
+        }
+    }
+
+    @Test
+    public void testReplayWithHealingSkipsOverwriteWhenOnlySourcePathBackfilled() throws IOException
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        final PlaybookStep baselineStep = new PlaybookStep("Open homepage");
+        baselineStep.setSourceFile("home.steps");
+        baselineStep.addToolCall(new ToolCall("call-1", "click", JsonNodeFactory.instance.objectNode().put("selector", "#home")));
+
+        final PlaybookRecorder initialRecorder = new PlaybookRecorder(manager, "recordings/legacy.json", List.of(baselineStep), ExecutionMode.LLM_RECORDING);
+        initialRecorder.onEvent(new SessionFinishedEvent(100L, true));
+
+        final String originalJson;
+        try (final InputStream in = manager.read("recordings/legacy.json"))
+        {
+            originalJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        assertFalse(originalJson.contains("\"sourcePath\""), "Legacy baseline must omit null sourcePath");
+
+        final PlaybookStep backfilledStep = new PlaybookStep("Open homepage");
+        backfilledStep.setSourceFile("home.steps");
+        backfilledStep.setSourcePath("suite/fragments/home.steps");
+        backfilledStep.addToolCall(new ToolCall("call-1", "click", JsonNodeFactory.instance.objectNode().put("selector", "#home")));
+
+        final PlaybookRecorder replayRecorder = new PlaybookRecorder(manager, "recordings/legacy.json", List.of(backfilledStep), ExecutionMode.REPLAY_WITH_HEALING);
+        replayRecorder.onEvent(new SessionFinishedEvent(100L, true));
+
+        try (final InputStream in = manager.read("recordings/legacy.json"))
+        {
+            final String afterReplayJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(originalJson, afterReplayJson,
+                "Clean replay with only backfilled sourcePath must not dirty-write legacy recordings");
+        }
+    }
+
+    @Test
+    public void testReplayWithHealingAndLlmRecordingPersistSourcePathWhenChangedOrRecording() throws IOException
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        final PlaybookStep baselineStep = new PlaybookStep("Open homepage");
+        baselineStep.setSourceFile("home.steps");
+        baselineStep.getActions().add(new Action("CLICK", "#old-btn", "Click home"));
+
+        final PlaybookRecorder initialRecorder = new PlaybookRecorder(manager, "recordings/healed.json", List.of(baselineStep), ExecutionMode.LLM_RECORDING);
+        initialRecorder.onEvent(new SessionFinishedEvent(100L, true));
+
+        final PlaybookStep healedStep = new PlaybookStep("Open homepage");
+        healedStep.setSourceFile("home.steps");
+        healedStep.setSourcePath("suite/fragments/home.steps");
+        healedStep.getActions().add(new Action("CLICK", "#new-btn", "Click home"));
+
+        final PlaybookRecorder healedRecorder = new PlaybookRecorder(manager, "recordings/healed.json", List.of(healedStep), ExecutionMode.REPLAY_WITH_HEALING);
+        healedRecorder.onEvent(new SessionFinishedEvent(100L, true));
+
+        try (final InputStream in = manager.read("recordings/healed.json"))
+        {
+            final String updatedJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(updatedJson.contains("\"target\" : \"#new-btn\""), "Healed action change must overwrite recording");
+            assertTrue(updatedJson.contains("\"sourcePath\" : \"suite/fragments/home.steps\""), "Updated recording must persist sourcePath");
+        }
+
+        // In LLM_RECORDING mode, adding sourcePath without action edits still persists it
+        final InMemoryResourceManager llmManager = new InMemoryResourceManager();
+        final PlaybookStep legacyStep = new PlaybookStep("Open homepage");
+        legacyStep.setSourceFile("home.steps");
+        new PlaybookRecorder(llmManager, "recordings/rec.json", List.of(legacyStep), ExecutionMode.LLM_RECORDING)
+            .onEvent(new SessionFinishedEvent(100L, true));
+
+        final PlaybookStep recordedWithPath = new PlaybookStep("Open homepage");
+        recordedWithPath.setSourceFile("home.steps");
+        recordedWithPath.setSourcePath("suite/fragments/home.steps");
+        new PlaybookRecorder(llmManager, "recordings/rec.json", List.of(recordedWithPath), ExecutionMode.LLM_RECORDING)
+            .onEvent(new SessionFinishedEvent(100L, true));
+
+        try (final InputStream in = llmManager.read("recordings/rec.json"))
+        {
+            final String recordedJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(recordedJson.contains("\"sourcePath\" : \"suite/fragments/home.steps\""));
         }
     }
 }

@@ -1030,6 +1030,59 @@ public final class AiConfiguration
     }
 
     /**
+     * Property key overriding the minimum coordinate visual tile SSIM score threshold.
+     */
+    public static final String PROP_COORDINATE_SSIM_MIN_SCORE = "neodymium.ai.coordinate.ssim.minScore";
+
+    /**
+     * Default minimum coordinate visual tile SSIM score when strong DOM identity at the target coordinate is verified.
+     */
+    public static final double DEFAULT_COORDINATE_SSIM_VERIFIED_MIN_SCORE = 0.90;
+
+    /**
+     * Default minimum coordinate visual tile SSIM score for textless, graphic/canvas/SVG, or unverified targets.
+     */
+    public static final double DEFAULT_COORDINATE_SSIM_STRICT_MIN_SCORE = 0.95;
+
+    /**
+     * Returns the minimum structural similarity index (SSIM) score required for coordinate visual tile guards.
+     * Honors explicit configuration via {@value #PROP_COORDINATE_SSIM_MIN_SCORE} across active session overrides,
+     * thread data, system properties, and configuration files. When unset or invalid, defaults to
+     * {@value #DEFAULT_COORDINATE_SSIM_VERIFIED_MIN_SCORE} when strong DOM identity at the coordinate point is verified,
+     * or {@value #DEFAULT_COORDINATE_SSIM_STRICT_MIN_SCORE} for textless, canvas/SVG, or unverified targets.
+     *
+     * @param strongDomIdentityVerified {@code true} when live DOM identity at the coordinate point strongly matches
+     * @return minimum coordinate visual tile SSIM score threshold in {@code [0.0, 1.0]}
+     */
+    public double getCoordinateSsimMinScore(final boolean strongDomIdentityVerified)
+    {
+        final double defaultThreshold = strongDomIdentityVerified
+            ? DEFAULT_COORDINATE_SSIM_VERIFIED_MIN_SCORE
+            : DEFAULT_COORDINATE_SSIM_STRICT_MIN_SCORE;
+        final String val = getProperty(PROP_COORDINATE_SSIM_MIN_SCORE, null);
+        if (val == null || val.isBlank())
+        {
+            return defaultThreshold;
+        }
+        try
+        {
+            final double parsed = Double.parseDouble(val.trim());
+            if (Double.isFinite(parsed) && parsed >= 0.0 && parsed <= 1.0)
+            {
+                return parsed;
+            }
+            LOG.warn("Ignoring out-of-range {} value '{}'; falling back to default {}",
+                PROP_COORDINATE_SSIM_MIN_SCORE, val, defaultThreshold);
+        }
+        catch (final NumberFormatException e)
+        {
+            LOG.warn("Ignoring invalid {} value '{}'; falling back to default {}",
+                PROP_COORDINATE_SSIM_MIN_SCORE, val, defaultThreshold);
+        }
+        return defaultThreshold;
+    }
+
+    /**
      * Returns the polling interval in milliseconds between consecutive frame captures during visual stability detection.
      *
      * @return interval in milliseconds (default: 1000L / 1 second)

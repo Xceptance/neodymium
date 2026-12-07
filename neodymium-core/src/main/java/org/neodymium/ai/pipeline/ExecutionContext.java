@@ -167,6 +167,11 @@ public final class ExecutionContext
     private final long startTimeMs = System.currentTimeMillis();
 
     /**
+     * The name of the execution thread that initialized this execution context.
+     */
+    private final String threadName = Thread.currentThread().getName();
+
+    /**
      * Constructs an ExecutionContext with the specified session variables.
      *
      * @param sessionData the active session data
@@ -184,6 +189,16 @@ public final class ExecutionContext
     public long getStartTimeMs()
     {
         return this.startTimeMs;
+    }
+
+    /**
+     * Returns the name of the thread that initialized this execution context.
+     *
+     * @return execution thread name
+     */
+    public String getThreadName()
+    {
+        return this.threadName;
     }
 
     /**

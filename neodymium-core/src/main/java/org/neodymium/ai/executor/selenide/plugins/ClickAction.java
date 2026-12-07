@@ -27,12 +27,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.executor.selenide.ClickFallbackGuard;
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import com.codeborne.selenide.Condition;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.WebDriverRunner;
+import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.interactions.Actions;
 
 /**
@@ -150,11 +152,13 @@ public final class ClickAction implements BrowserActionPlugin
                 {
                     actions.moveToLocation(coord.x(), coord.y()).click().perform();
                 }
+                HoverStateManager.clear();
                 return;
             }
 
+            final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
             final SelenideElement element = SelenideElementFinder.findElement(action);
-            SelenideElementFinder.scrollIntoViewIfNeeded(element);
+            HoverStateManager.ensureVisibleForInteraction(driver, element);
             
             // Safety net: If the element is an anchor and is visually hidden for accessibility (and not display:none/visibility:hidden),
             // native clicking it directly often bypasses the parent container's event listeners or navigates away.
@@ -166,6 +170,7 @@ public final class ClickAction implements BrowserActionPlugin
                     Selenide.executeJavaScript(
                         "if (arguments[0] && arguments[0].parentElement) { arguments[0].parentElement.click(); }",
                         element);
+                    HoverStateManager.clear();
                     return;
                 }
                 catch (final Throwable ignored)
@@ -181,6 +186,7 @@ public final class ClickAction implements BrowserActionPlugin
             {
                 ClickFallbackGuard.executeGuardedJsClickFallback(element, target, e);
             }
+            HoverStateManager.clear();
             if (WebDriverRunner.hasWebDriverStarted() && !BrowserToolProvider.isAlertPresent(WebDriverRunner.getWebDriver()))
             {
                 try

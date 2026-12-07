@@ -24,6 +24,7 @@
 package org.neodymium.ai.pipeline.steps;
 
 import com.codeborne.selenide.Condition;
+import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.ex.ElementNotFound;
 import com.codeborne.selenide.impl.Alias;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -31,6 +32,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.JsonObject;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Assertions;
@@ -54,6 +56,7 @@ import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.executor.MockTargetExecutor;
 import org.neodymium.ai.executor.TargetExecutor;
 import org.neodymium.ai.executor.selenide.BrowserSutState;
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
@@ -77,7 +80,9 @@ import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import org.neodymium.ai.tool.guard.QualityJudgeToolInterceptor;
+import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
+import org.openqa.selenium.WebElement;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -6702,6 +6707,261 @@ public class AgentToolLoopStepTest
         Assertions.assertTrue(thrown.getMessage().contains("non-existent-element"),
                 "Timeout exception message should include instruction containing missing element: " + thrown.getMessage());
         Assertions.assertEquals(1, turn.get());
+    }
+
+    @Test
+    public void testCalculateEffectiveMaxTokensScalesCompoundStepsAndPreservesSingleSteps()
+    {
+        Assertions.assertEquals(100_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, null));
+        Assertions.assertEquals(100_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, Collections.emptyList()));
+        Assertions.assertEquals(100_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, List.of("Single")));
+        Assertions.assertEquals(125_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, List.of("M1", "M2")));
+        Assertions.assertEquals(150_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, List.of("M1", "M2", "M3")));
+        Assertions.assertEquals(175_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, List.of("M1", "M2", "M3", "M4")));
+        Assertions.assertEquals(200_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, List.of("M1", "M2", "M3", "M4", "M5")));
+        Assertions.assertEquals(200_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000, List.of("M1", "M2", "M3", "M4", "M5", "M6")));
+        Assertions.assertEquals(200_000, AgentToolLoopStep.calculateEffectiveMaxTokens(100_000,
+                List.of("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10")));
+
+        // Custom smaller and larger base budgets scale proportionally and cap at 2x base
+        Assertions.assertEquals(1_250, AgentToolLoopStep.calculateEffectiveMaxTokens(1_000, List.of("M1", "M2")));
+        Assertions.assertEquals(1_500, AgentToolLoopStep.calculateEffectiveMaxTokens(1_000, List.of("M1", "M2", "M3")));
+        Assertions.assertEquals(2_000, AgentToolLoopStep.calculateEffectiveMaxTokens(1_000, List.of("M1", "M2", "M3", "M4", "M5", "M6")));
+        Assertions.assertEquals(312_500, AgentToolLoopStep.calculateEffectiveMaxTokens(250_000, List.of("M1", "M2")));
+        Assertions.assertEquals(500_000, AgentToolLoopStep.calculateEffectiveMaxTokens(250_000, List.of("M1", "M2", "M3", "M4", "M5")));
+
+        // Non-positive limits remain unchanged
+        Assertions.assertEquals(0, AgentToolLoopStep.calculateEffectiveMaxTokens(0, List.of("M1", "M2")));
+        Assertions.assertEquals(-5, AgentToolLoopStep.calculateEffectiveMaxTokens(-5, List.of("M1", "M2")));
+    }
+
+    @Test
+    public void testCompoundStepTokenBudgetAllowsLegitimateMultiMilestoneStepAboveBaseLimit() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("mock_action", "Executes action", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Five milestone checkout flow");
+        this.context.getTransientData().put(ExecutionContext.KEY_INTERNAL_MILESTONES,
+                List.of("Milestone 1", "Milestone 2", "Milestone 3", "Milestone 4", "Milestone 5"));
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Step 1", new TokenUsage(15_000, 5_000, 20_000), "mock",
+                        List.of(new ToolCall("c-1", "mock_action", MAPPER.createObjectNode().put("m", 1))));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Step 2", new TokenUsage(25_000, 5_000, 30_000), "mock",
+                        List.of(new ToolCall("c-2", "mock_action", MAPPER.createObjectNode().put("m", 2))));
+            }
+            if (t == 3)
+            {
+                return new LlmResponse("Step 3", new TokenUsage(25_000, 5_000, 30_000), "mock",
+                        List.of(new ToolCall("c-3", "mock_action", MAPPER.createObjectNode().put("m", 3))));
+            }
+            if (t == 4)
+            {
+                // Cumulative reaches 105,000 (> base 100,000, < scaled 200,000) on a non-completing turn
+                return new LlmResponse("Step 4", new TokenUsage(20_000, 5_000, 25_000), "mock",
+                        List.of(new ToolCall("c-4", "mock_action", MAPPER.createObjectNode().put("m", 4))));
+            }
+            if (t == 5)
+            {
+                return new LlmResponse("Step 5", new TokenUsage(10_000, 5_000, 15_000), "mock",
+                        List.of(new ToolCall("c-5", "mock_action", MAPPER.createObjectNode().put("m", 5))));
+            }
+            return new LlmResponse("All done", new TokenUsage(5_000, 5_000, 10_000), "mock",
+                    List.of(new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Completed all 5 milestones"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 30, 15, 100_000);
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+        Assertions.assertEquals(6, turn.get());
+        Assertions.assertEquals("Completed all 5 milestones", this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
+
+    @Test
+    public void testCompoundStepTokenBudgetThrowsAtScaledCap()
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("token_action", "Consumes tokens", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "OK");
+            }
+        });
+
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Five milestone overflow");
+        this.context.getTransientData().put(ExecutionContext.KEY_INTERNAL_MILESTONES,
+                List.of("Milestone 1", "Milestone 2", "Milestone 3", "Milestone 4", "Milestone 5"));
+
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+                new LlmResponse("Over scaled cap", new TokenUsage(180_000, 25_000, 205_000), "mock",
+                        List.of(new ToolCall("c-1", "token_action", MAPPER.createObjectNode())));
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 30, 15, 100_000);
+        final TokenBudgetExceededException thrown = Assertions.assertThrows(TokenBudgetExceededException.class, () -> step.execute(this.context));
+        Assertions.assertEquals(TokenBudgetExceededException.BudgetType.TOTAL, thrown.getBudgetType());
+        Assertions.assertEquals(205_000, thrown.getConsumedTokens());
+        Assertions.assertEquals(200_000, thrown.getBudgetLimit());
+    }
+
+    @Test
+    public void testSingleStepTokenBudgetRemainsUncappedAtBaseLimit()
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("token_action", "Consumes tokens", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "OK");
+            }
+        });
+
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Single step overflow");
+
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+                new LlmResponse("Over base cap", new TokenUsage(90_000, 15_000, 105_000), "mock",
+                        List.of(new ToolCall("c-1", "token_action", MAPPER.createObjectNode())));
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 30, 15, 100_000);
+        final TokenBudgetExceededException thrown = Assertions.assertThrows(TokenBudgetExceededException.class, () -> step.execute(this.context));
+        Assertions.assertEquals(TokenBudgetExceededException.BudgetType.TOTAL, thrown.getBudgetType());
+        Assertions.assertEquals(105_000, thrown.getConsumedTokens());
+        Assertions.assertEquals(100_000, thrown.getBudgetLimit());
+    }
+
+    @Test
+    public void testStepEndClearsTrackedHoverState() throws Exception
+    {
+        final WebDriver stubDriver = (WebDriver) Proxy.newProxyInstance(
+                WebDriver.class.getClassLoader(),
+                new Class<?>[] { WebDriver.class },
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("getWindowHandle".equals(name))
+                    {
+                        return "win-1";
+                    }
+                    if ("getCurrentUrl".equals(name))
+                    {
+                        return "https://example.test/shop";
+                    }
+                    if ("equals".equals(name) && args != null && args.length == 1)
+                    {
+                        return proxy == args[0];
+                    }
+                    if ("hashCode".equals(name))
+                    {
+                        return System.identityHashCode(proxy);
+                    }
+                    return null;
+                });
+        final WebElement stubWebElement = (WebElement) Proxy.newProxyInstance(
+                WebElement.class.getClassLoader(),
+                new Class<?>[] { WebElement.class },
+                (proxy, method, args) ->
+                {
+                    if ("equals".equals(method.getName()) && args != null && args.length == 1)
+                    {
+                        return proxy == args[0];
+                    }
+                    if ("hashCode".equals(method.getName()))
+                    {
+                        return System.identityHashCode(proxy);
+                    }
+                    return null;
+                });
+        final SelenideElement stubElement = (SelenideElement) Proxy.newProxyInstance(
+                SelenideElement.class.getClassLoader(),
+                new Class<?>[] { SelenideElement.class },
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("toWebElement".equals(name) || "getWrappedElement".equals(name))
+                    {
+                        return stubWebElement;
+                    }
+                    if ("equals".equals(name) && args != null && args.length == 1)
+                    {
+                        return proxy == args[0];
+                    }
+                    if ("hashCode".equals(name))
+                    {
+                        return System.identityHashCode(proxy);
+                    }
+                    return null;
+                });
+
+        try
+        {
+            HoverStateManager.recordHover(stubDriver, stubElement, "#menu-trigger");
+            Assertions.assertTrue(HoverStateManager.hasActiveHoverFor(stubDriver));
+
+            final AgentLoopLlmCaller okCaller = (req, ctx) ->
+                    new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                            List.of(new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+            final AgentToolLoopStep okStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), okCaller, 30, 5, 10_000);
+            okStep.execute(this.context);
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(stubDriver));
+
+            HoverStateManager.recordHover(stubDriver, stubElement, "#menu-trigger");
+            Assertions.assertTrue(HoverStateManager.hasActiveHoverFor(stubDriver));
+
+            final AgentLoopLlmCaller failingCaller = (req, ctx) ->
+                    new LlmResponse("Fail", new TokenUsage(10, 10, 20), "mock",
+                            List.of(new ToolCall("c-2", "fail_step", MAPPER.createObjectNode().put("reason", "Forced failure"))));
+            final AgentToolLoopStep failingStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), failingCaller, 30, 5, 10_000);
+            Assertions.assertThrows(ConclusiveFailureException.class, () -> failingStep.execute(this.context));
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(stubDriver));
+        }
+        finally
+        {
+            HoverStateManager.clear();
+        }
     }
 }
 

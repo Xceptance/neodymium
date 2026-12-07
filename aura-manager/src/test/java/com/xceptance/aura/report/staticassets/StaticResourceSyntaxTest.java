@@ -426,16 +426,20 @@ public final class StaticResourceSyntaxTest
         Assertions.assertTrue(Files.exists(indexPath), "index.html must exist: " + indexPath.toAbsolutePath());
         final String indexContent = Files.readString(indexPath, StandardCharsets.UTF_8);
         Assertions.assertTrue(
-            indexContent.contains("report-manager.js?v=1.1.9"),
-            "index.html must reference report-manager.js with cache buster ?v=1.1.9"
+            indexContent.contains("report-manager.js?v=1.1.10"),
+            "index.html must reference report-manager.js with cache buster ?v=1.1.10"
         );
         Assertions.assertTrue(
-            indexContent.contains("dashboard-styles.css?v=1.2.8"),
-            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.8"
+            indexContent.contains("dashboard-styles.css?v=1.2.9"),
+            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.9"
         );
         Assertions.assertTrue(
-            indexContent.contains("report-manager.css?v=1.1.15"),
-            "index.html must reference report-manager.css with cache buster ?v=1.1.15"
+            indexContent.contains("dashboard-chat.js?v=1.2.9"),
+            "index.html must reference dashboard-chat.js with cache buster ?v=1.2.9"
+        );
+        Assertions.assertTrue(
+            indexContent.contains("report-manager.css?v=1.1.16"),
+            "index.html must reference report-manager.css with cache buster ?v=1.1.16"
         );
 
         if (!isNodeAvailable())
@@ -5684,6 +5688,296 @@ public final class StaticResourceSyntaxTest
             "})().catch((err) => { console.error(err); process.exit(1); });\n";
 
         runNodeScript(nodeTestScript, "pollStatus runFinishedModal & live refresh test failed");
+    }
+
+    @Test
+    public void testRunReportTimelineCssSupportsAllStatusesStickyLabelsAndScrolling() throws Exception
+    {
+        final Path cssPath = Paths.get("src/main/resources/static/css/report-manager.css");
+        Assertions.assertTrue(Files.exists(cssPath), "report-manager.css must exist: " + cssPath.toAbsolutePath());
+        final String cssContent = Files.readString(cssPath, StandardCharsets.UTF_8);
+
+        Assertions.assertTrue(cssContent.contains(".tb-ignored"), "CSS must style .tb-ignored timeline blocks");
+        Assertions.assertTrue(cssContent.contains(".tb-running"), "CSS must style .tb-running timeline blocks");
+        Assertions.assertTrue(cssContent.contains(".timeline-scroll-viewport"), "CSS must define .timeline-scroll-viewport");
+        Assertions.assertTrue(cssContent.contains("#runReportSubTabTimeline > .panel"),
+            "CSS must override dashboard-styles.css .panel defaults for #runReportSubTabTimeline");
+
+        final int threadTrackIdx = cssContent.indexOf(".thread-track {");
+        Assertions.assertTrue(threadTrackIdx >= 0, "CSS must define .thread-track");
+        final int threadTrackEnd = cssContent.indexOf('}', threadTrackIdx);
+        final String threadTrackRule = cssContent.substring(threadTrackIdx, threadTrackEnd);
+        Assertions.assertFalse(threadTrackRule.contains("overflow: hidden"),
+            ".thread-track must not clip overflowing blocks with overflow: hidden");
+
+        final int threadLabelIdx = cssContent.indexOf(".thread-label {");
+        Assertions.assertTrue(threadLabelIdx >= 0, "CSS must define .thread-label");
+        final int threadLabelEnd = cssContent.indexOf('}', threadLabelIdx);
+        final String threadLabelRule = cssContent.substring(threadLabelIdx, threadLabelEnd);
+        Assertions.assertTrue(threadLabelRule.contains("position: sticky"),
+            ".thread-label must stay sticky during horizontal scroll");
+    }
+
+    @Test
+    public void testRunReportExecutionTimelineJsLayoutTicksZoomTooltipAndSelection() throws Exception
+    {
+        if (!isNodeAvailable())
+        {
+            return;
+        }
+
+        final Path jsFilePath = Paths.get("src/main/resources/static/js/report-manager.js");
+        Assertions.assertTrue(Files.exists(jsFilePath), "report-manager.js must exist: " + jsFilePath.toAbsolutePath());
+
+        final String nodeTestScript =
+            "const assert = require('assert');\n" +
+            "const fs = require('fs');\n" +
+            "const vm = require('vm');\n" +
+            "const code = fs.readFileSync('" + jsFilePath.toAbsolutePath().toString().replace("\\", "/") + "', 'utf8');\n" +
+            "function makeEl(tag, attrs = {}) {\n" +
+            "    const attributes = { ...attrs };\n" +
+            "    const classes = new Set();\n" +
+            "    const styleObj = {\n" +
+            "        props: {},\n" +
+            "        setProperty: (k, v) => { styleObj.props[k] = String(v); styleObj[k] = String(v); }\n" +
+            "    };\n" +
+            "    const el = {\n" +
+            "        tagName: tag,\n" +
+            "        id: attrs.id || '',\n" +
+            "        style: styleObj,\n" +
+            "        innerHTML: '',\n" +
+            "        textContent: '',\n" +
+            "        innerText: '',\n" +
+            "        clientWidth: 0,\n" +
+            "        scrollLeft: 0,\n" +
+            "        classList: {\n" +
+            "            add: (...cs) => cs.forEach(c => classes.add(c)),\n" +
+            "            remove: (...cs) => cs.forEach(c => classes.delete(c)),\n" +
+            "            contains: (c) => classes.has(c)\n" +
+            "        },\n" +
+            "        getAttribute: (k) => (k in attributes ? String(attributes[k]) : ''),\n" +
+            "        hasAttribute: (k) => (k in attributes),\n" +
+            "        setAttribute: (k, v) => { attributes[k] = String(v); },\n" +
+            "        removeAttribute: (k) => { delete attributes[k]; },\n" +
+            "        addEventListener: () => {},\n" +
+            "        removeEventListener: () => {},\n" +
+            "        querySelectorAll: () => [],\n" +
+            "        querySelector: () => null,\n" +
+            "        closest: () => null\n" +
+            "    };\n" +
+            "    return el;\n" +
+            "}\n" +
+            "// Two back-to-back 0ms blocks at offset 0 and one wide block at offset 30s on a 60s axis\n" +
+            "const b1 = makeEl('DIV', {\n" +
+            "    'data-row-id': 'exec-1',\n" +
+            "    'data-test-name': 'com.example.AlphaTest',\n" +
+            "    'data-test-method': 'fastOne',\n" +
+            "    'data-dataset': '<script>alert(1)</script>',\n" +
+            "    'data-status': 'passed-clean',\n" +
+            "    'data-status-key': 'PASSED',\n" +
+            "    'data-status-label': 'Passed',\n" +
+            "    'data-start-offset-ms': '0',\n" +
+            "    'data-duration-ms': '0',\n" +
+            "    'data-effective-duration-ms': '0',\n" +
+            "    'data-duration-formatted': '0 ms',\n" +
+            "    'data-lane-label': 'Lane 1',\n" +
+            "    'data-browser': 'Chrome',\n" +
+            "    'data-location': 'US',\n" +
+            "    'data-mode': 'RECORDING',\n" +
+            "    'data-failure-snippet': '<img src=x onerror=alert(2)>'\n" +
+            "});\n" +
+            "b1.classList.add('timeline-block');\n" +
+            "b1.querySelector = (sel) => sel === '.timeline-block-label' ? { textContent: 'fastOne [<script>]' } : null;\n" +
+            "const b2 = makeEl('DIV', {\n" +
+            "    'data-row-id': 'exec-2',\n" +
+            "    'data-test-name': 'com.example.BetaTest',\n" +
+            "    'data-test-method': 'fastTwo',\n" +
+            "    'data-status': 'ignored',\n" +
+            "    'data-status-key': 'SKIPPED',\n" +
+            "    'data-start-offset-ms': '0',\n" +
+            "    'data-duration-ms': '0',\n" +
+            "    'data-effective-duration-ms': '0'\n" +
+            "});\n" +
+            "b2.classList.add('timeline-block');\n" +
+            "const b3 = makeEl('DIV', {\n" +
+            "    'data-row-id': 'exec-3',\n" +
+            "    'data-test-name': 'com.example.GammaTest',\n" +
+            "    'data-test-method': 'slowTest',\n" +
+            "    'data-status': 'passed-clean',\n" +
+            "    'data-status-key': 'PASSED',\n" +
+            "    'data-start-offset-ms': '30000',\n" +
+            "    'data-duration-ms': '30000',\n" +
+            "    'data-effective-duration-ms': '30000'\n" +
+            "});\n" +
+            "b3.classList.add('timeline-block');\n" +
+            "const gridlinesEl = makeEl('DIV');\n" +
+            "const trackEl = makeEl('DIV');\n" +
+            "trackEl.querySelector = (sel) => sel === '.timeline-gridlines' ? gridlinesEl : null;\n" +
+            "trackEl.querySelectorAll = (sel) => sel === '.timeline-block' ? [b1, b2, b3] : [];\n" +
+            "const rowEl = makeEl('DIV');\n" +
+            "rowEl.querySelector = (sel) => sel === '.thread-track' ? trackEl : null;\n" +
+            "const containerEl = makeEl('DIV', {\n" +
+            "    id: 'executionTimelineContainer',\n" +
+            "    'data-origin-ms': '1790000000000',\n" +
+            "    'data-axis-max-ms': '60000',\n" +
+            "    'data-recommended-width-px': '1200'\n" +
+            "});\n" +
+            "containerEl.querySelectorAll = (sel) => {\n" +
+            "    if (sel === '.thread-row') return [rowEl];\n" +
+            "    if (sel === '.timeline-block') return [b1, b2, b3];\n" +
+            "    return [];\n" +
+            "};\n" +
+            "const viewportEl = makeEl('DIV', { id: 'executionTimelineViewport' });\n" +
+            "viewportEl.clientWidth = 1000;\n" +
+            "const canvasEl = makeEl('DIV', { id: 'executionTimelineCanvas' });\n" +
+            "const scaleEl = makeEl('DIV', { id: 'executionTimelineScale' });\n" +
+            "const readoutEl = makeEl('SPAN', { id: 'timelineZoomReadout' });\n" +
+            "const fitBtn = makeEl('BUTTON', { id: 'timelineZoomFitBtn' });\n" +
+            "const autoBtn = makeEl('BUTTON', { id: 'timelineZoomAutoBtn' });\n" +
+            "const sidePanelEl = makeEl('DIV', { id: 'testSidePagePanel' });\n" +
+            "const appendedNodes = [];\n" +
+            "const idMap = {\n" +
+            "    executionTimelineContainer: containerEl,\n" +
+            "    executionTimelineViewport: viewportEl,\n" +
+            "    executionTimelineCanvas: canvasEl,\n" +
+            "    executionTimelineScale: scaleEl,\n" +
+            "    timelineZoomReadout: readoutEl,\n" +
+            "    timelineZoomFitBtn: fitBtn,\n" +
+            "    timelineZoomAutoBtn: autoBtn,\n" +
+            "    testSidePagePanel: sidePanelEl\n" +
+            "};\n" +
+            "const sandbox = {\n" +
+            "    console,\n" +
+            "    CSS: { escape: (s) => String(s) },\n" +
+            "    localStorage: { getItem: () => null, setItem: () => {} },\n" +
+            "    innerWidth: 1440,\n" +
+            "    window: {},\n" +
+            "    document: {\n" +
+            "        getElementById: (id) => idMap[id] || null,\n" +
+            "        createElement: (tag) => makeEl(tag),\n" +
+            "        querySelectorAll: (sel) => {\n" +
+            "            if (sel === '.timeline-block') return [b1, b2, b3];\n" +
+            "            if (sel === '.timeline-block.selected-timeline-block') return [b1, b2, b3].filter(b => b.classList.contains('selected-timeline-block'));\n" +
+            "            return [];\n" +
+            "        },\n" +
+            "        querySelector: () => null,\n" +
+            "        addEventListener: () => {},\n" +
+            "        body: { addEventListener: () => {}, appendChild: (n) => { appendedNodes.push(n); if (n.id) idMap[n.id] = n; } }\n" +
+            "    }\n" +
+            "};\n" +
+            "sandbox.window = sandbox;\n" +
+            "vm.runInNewContext(code, sandbox);\n" +
+            "\n" +
+            "// 1. Offset formatting and nice tick generation\n" +
+            "assert.strictEqual(sandbox.formatTimelineOffsetMs(0), '0s');\n" +
+            "assert.strictEqual(sandbox.formatTimelineOffsetMs(250), '250ms');\n" +
+            "assert.strictEqual(sandbox.formatTimelineOffsetMs(1500), '1.5s');\n" +
+            "assert.strictEqual(sandbox.formatTimelineOffsetMs(90000), '1m 30s');\n" +
+            "assert.strictEqual(sandbox.formatTimelineOffsetMs(7200000), '2h');\n" +
+            "const ticks = sandbox.computeNiceTimelineTicks(60000, 900);\n" +
+            "assert.strictEqual(ticks[0].label, '0s');\n" +
+            "assert.ok(ticks.length >= 2 && ticks.every(t => t.offsetMs <= 60000), 'Ticks must span axis nicely');\n" +
+            "\n" +
+            "// 2. Auto layout: proportional sizing, 28px min width, anti-overlap sub-row stacking\n" +
+            "const autoLayout = sandbox.layoutExecutionTimeline();\n" +
+            "assert.ok(autoLayout && autoLayout.targetTrackWidth === 1200, 'Auto mode should use recommended width when > availTrackWidth');\n" +
+            "assert.strictEqual(canvasEl.style.width, '1428px', 'Auto mode exceeding availTrackWidth must set explicit scrollable width');\n" +
+            "assert.strictEqual(b1.style.width, '28.0px', '0ms block must enforce 28px min clickable width');\n" +
+            "assert.ok(b1.classList.contains('tb-tiny') && b1.classList.contains('tb-compact'), '28px block must get compact/tiny classes');\n" +
+            "assert.strictEqual(b1.style.top, '8px');\n" +
+            "assert.strictEqual(b2.style.top, '42px', 'Back-to-back 0ms block colliding with 28px min width must stack onto sub-row 2');\n" +
+            "assert.strictEqual(b3.style.left, '600.0px');\n" +
+            "assert.strictEqual(b3.style.width, '600.0px');\n" +
+            "assert.ok(!b3.classList.contains('tb-compact'), 'Wide 600px block must keep inline duration');\n" +
+            "assert.strictEqual(rowEl.style.height, '82px', 'Two sub-rows must expand row height');\n" +
+            "assert.ok(scaleEl.innerHTML.includes('timeline-scale-tick') && gridlinesEl.innerHTML.includes('timeline-gridline'));\n" +
+            "\n" +
+            "// 3. Fit and Zoom controls\n" +
+            "const fitLayout = sandbox.setExecutionTimelineZoomMode('fit');\n" +
+            "assert.strictEqual(fitLayout.targetTrackWidth, 770, 'Fit mode must match availTrackWidth (1000 - 180 - 48 - 2)');\n" +
+            "assert.strictEqual(canvasEl.style.width, '100%', 'Fit mode must set canvas width to 100% to avoid sub-pixel scrollbars');\n" +
+            "assert.strictEqual(readoutEl.textContent, '100%');\n" +
+            "assert.ok(fitBtn.classList.contains('active') && !autoBtn.classList.contains('active'));\n" +
+            "const zoomedIn = sandbox.zoomExecutionTimeline(1);\n" +
+            "assert.ok(zoomedIn.targetTrackWidth > fitLayout.targetTrackWidth, 'Zoom in must expand track width');\n" +
+            "const zoomedOut = sandbox.zoomExecutionTimeline(-1);\n" +
+            "assert.strictEqual(zoomedOut.targetTrackWidth, fitLayout.targetTrackWidth, 'Zoom out must return to 1x baseline');\n" +
+            "\n" +
+            "// 4. Tooltip HTML escaping & defensive fixed positioning guard\n" +
+            "const tipHtml = sandbox.buildTimelineTooltipHtml(b1);\n" +
+            "assert.ok(!tipHtml.includes('<script>') && !tipHtml.includes('<img '), 'Tooltip HTML must escape script and img tags');\n" +
+            "assert.ok(tipHtml.includes('&lt;script&gt;') && tipHtml.includes('&lt;img '), 'Tooltip HTML must contain escaped text');\n" +
+            "const tipEl = sandbox.getTimelineTooltipElement();\n" +
+            "assert.ok(tipEl && appendedNodes.includes(tipEl), 'Tooltip element must be created and appended to body');\n" +
+            "assert.strictEqual(tipEl.style.position, 'fixed', 'Tooltip must enforce inline position: fixed');\n" +
+            "assert.strictEqual(tipEl.style.zIndex, '9999');\n" +
+            "assert.strictEqual(tipEl.style.pointerEvents, 'none');\n" +
+            "assert.strictEqual(tipEl.style.display, 'none');\n" +
+            "\n" +
+            "// 5. Timeline block selection sync with side panel open/close\n" +
+            "sandbox.openTestSidePagePanel('AlphaTest', 'DS', 'FAILED_UNKNOWN', '', 'exec-1', 'run-1');\n" +
+            "assert.ok(b1.classList.contains('selected-timeline-block'), 'openTestSidePagePanel must highlight matching timeline block');\n" +
+            "assert.ok(!b2.classList.contains('selected-timeline-block'));\n" +
+            "sandbox.closeTestSidePagePanel();\n" +
+            "assert.ok(!b1.classList.contains('selected-timeline-block'), 'closeTestSidePagePanel must clear timeline block selection');\n" +
+            "sandbox.openTestSidePagePanel('BetaTest', 'DS', 'SKIPPED', '', 'exec-2', 'run-1');\n" +
+            "assert.ok(b2.classList.contains('selected-timeline-block'));\n" +
+            "sandbox.closeSidePanelInspector();\n" +
+            "assert.ok(!b2.classList.contains('selected-timeline-block'), 'closeSidePanelInspector must clear timeline block selection');\n";
+
+        runNodeScript(nodeTestScript, "Execution timeline JS behavioral test failed");
+    }
+
+    @Test
+    public void testChatMarkdownTableContainmentCssRules() throws Exception
+    {
+        final Path cssPath = Paths.get("src/main/resources/static/dashboard-styles.css");
+        Assertions.assertTrue(Files.exists(cssPath), "dashboard-styles.css must exist: " + cssPath.toAbsolutePath());
+        final String cssContent = Files.readString(cssPath, StandardCharsets.UTF_8);
+
+        final int tableWrapperIdx = cssContent.indexOf(".chat-markdown .chat-table-wrapper {");
+        Assertions.assertTrue(tableWrapperIdx >= 0, "CSS must define .chat-markdown .chat-table-wrapper");
+        final String tableWrapperRule = cssContent.substring(tableWrapperIdx, cssContent.indexOf('}', tableWrapperIdx));
+        Assertions.assertTrue(tableWrapperRule.contains("overflow-x: auto"), ".chat-table-wrapper must scope horizontal scrolling via overflow-x: auto");
+        Assertions.assertTrue(tableWrapperRule.contains("max-width: 100%"), ".chat-table-wrapper must constrain max-width: 100%");
+
+        final int nestedTableIdx = cssContent.indexOf(".chat-markdown .chat-table-wrapper > table {");
+        Assertions.assertTrue(nestedTableIdx >= 0, "CSS must define .chat-markdown .chat-table-wrapper > table");
+        final String nestedTableRule = cssContent.substring(nestedTableIdx, cssContent.indexOf('}', nestedTableIdx));
+        Assertions.assertTrue(nestedTableRule.contains("margin: 0"), ".chat-table-wrapper > table must reset margin to 0");
+
+        final int chatMsgIdx = cssContent.indexOf(".chat-message {");
+        Assertions.assertTrue(chatMsgIdx >= 0, "CSS must define .chat-message");
+        final String chatMsgRule = cssContent.substring(chatMsgIdx, cssContent.indexOf('}', chatMsgIdx));
+        Assertions.assertTrue(chatMsgRule.contains("min-width: 0"), ".chat-message must set min-width: 0 for flex containment");
+
+        final int chatMsgTextIdx = cssContent.indexOf(".chat-message .text {");
+        Assertions.assertTrue(chatMsgTextIdx >= 0, "CSS must define .chat-message .text");
+        final String chatMsgTextRule = cssContent.substring(chatMsgTextIdx, cssContent.indexOf('}', chatMsgTextIdx));
+        Assertions.assertTrue(chatMsgTextRule.contains("min-width: 0"), ".chat-message .text must set min-width: 0");
+        Assertions.assertTrue(chatMsgTextRule.contains("max-width: 100%"), ".chat-message .text must set max-width: 100%");
+        Assertions.assertTrue(chatMsgTextRule.contains("overflow-wrap: break-word"), ".chat-message .text must set overflow-wrap: break-word");
+
+        final int chatMessagesIdx = cssContent.indexOf(".chat-messages {");
+        Assertions.assertTrue(chatMessagesIdx >= 0, "CSS must define .chat-messages");
+        final String chatMessagesRule = cssContent.substring(chatMessagesIdx, cssContent.indexOf('}', chatMessagesIdx));
+        Assertions.assertTrue(chatMessagesRule.contains("overflow-x: hidden"), ".chat-messages must set overflow-x: hidden");
+
+        final int overlayMessagesIdx = cssContent.indexOf(".aura-chat-overlay-card .chat-messages {");
+        Assertions.assertTrue(overlayMessagesIdx >= 0, "CSS must define .aura-chat-overlay-card .chat-messages");
+        final String overlayMessagesRule = cssContent.substring(overlayMessagesIdx, cssContent.indexOf('}', overlayMessagesIdx));
+        Assertions.assertTrue(overlayMessagesRule.contains("overflow-x: hidden"), ".aura-chat-overlay-card .chat-messages must set overflow-x: hidden");
+
+        final int preIdx = cssContent.indexOf(".chat-markdown pre {");
+        Assertions.assertTrue(preIdx >= 0, "CSS must define .chat-markdown pre");
+        final String preRule = cssContent.substring(preIdx, cssContent.indexOf('}', preIdx));
+        Assertions.assertTrue(preRule.contains("max-width: 100%"), ".chat-markdown pre must set max-width: 100%");
+
+        final int blockquoteIdx = cssContent.indexOf(".chat-markdown blockquote {");
+        Assertions.assertTrue(blockquoteIdx >= 0, "CSS must define .chat-markdown blockquote");
+        final String blockquoteRule = cssContent.substring(blockquoteIdx, cssContent.indexOf('}', blockquoteIdx));
+        Assertions.assertTrue(blockquoteRule.contains("min-width: 0"), ".chat-markdown blockquote must set min-width: 0");
+        Assertions.assertTrue(blockquoteRule.contains("max-width: 100%"), ".chat-markdown blockquote must set max-width: 100%");
     }
 }
 

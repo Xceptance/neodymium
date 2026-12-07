@@ -607,13 +607,34 @@ public abstract class AiSession implements AutoCloseable
                         if (recorded.getStatus() != null)
                         {
                             parsed.setStatus(recorded.getStatus());
-                            parsed.setRecordedStatus(recorded.getStatus());
+                        }
+                        // Prefer the recorded terminal status preserved by YamlPlaybookParser.resetExecutionState(),
+                        // falling back to recorded.getStatus() for synthetic in-memory steps not passed through resetExecutionState.
+                        // Never write PENDING into recordedStatus so unrecorded steps stay clean and cannot poison future parses.
+                        final PlaybookStepStatus effectiveRecordedStatus =
+                            (recorded.getRecordedStatus() != null && recorded.getRecordedStatus() != PlaybookStepStatus.PENDING)
+                                ? recorded.getRecordedStatus()
+                                : (recorded.getStatus() != null && recorded.getStatus() != PlaybookStepStatus.PENDING
+                                    ? recorded.getStatus()
+                                    : null);
+                        if (effectiveRecordedStatus != null)
+                        {
+                            parsed.setRecordedStatus(effectiveRecordedStatus);
                         }
                         parsed.setFailed(recorded.isFailed());
                         if (recorded.getFailureReason() != null)
                         {
                             parsed.setFailureReason(recorded.getFailureReason());
-                            parsed.setRecordedFailureReason(recorded.getFailureReason());
+                        }
+                        final String effectiveRecordedFailureReason =
+                            (recorded.getRecordedFailureReason() != null && !recorded.getRecordedFailureReason().isBlank())
+                                ? recorded.getRecordedFailureReason()
+                                : (recorded.getFailureReason() != null && !recorded.getFailureReason().isBlank()
+                                    ? recorded.getFailureReason()
+                                    : null);
+                        if (effectiveRecordedFailureReason != null)
+                        {
+                            parsed.setRecordedFailureReason(effectiveRecordedFailureReason);
                         }
                         if (recorded.getSubSteps() != null && !recorded.getSubSteps().isEmpty() && (parsed.getSubSteps() == null || parsed.getSubSteps().isEmpty()))
                         {
