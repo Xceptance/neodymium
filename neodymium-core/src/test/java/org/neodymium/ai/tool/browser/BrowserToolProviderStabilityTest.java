@@ -64,6 +64,12 @@ import org.openqa.selenium.interactions.Interactive;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
+import org.openqa.selenium.InvalidSelectorException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.StaleElementReferenceException;
 
 /**
  * Unit tests verifying stability enhancements in {@link BrowserToolProvider},
@@ -3737,6 +3743,548 @@ public class BrowserToolProviderStabilityTest
             );
             Assertions.assertTrue(error.getMessage().contains("(Actual element text: \"Visible Actual\")"),
                     "Error message must preview first visible element text, but was: " + error.getMessage());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    private WebElement createMockVisibleWebElement(final String tagName, final boolean staleOnDisplay)
+    {
+        return (WebElement) Proxy.newProxyInstance(
+                BrowserToolProviderStabilityTest.class.getClassLoader(),
+                new Class<?>[] { WebElement.class },
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("getTagName".equals(name))
+                    {
+                        return tagName;
+                    }
+                    if ("isDisplayed".equals(name))
+                    {
+                        if (staleOnDisplay)
+                        {
+                            throw new StaleElementReferenceException("Element is no longer attached to the DOM");
+                        }
+                        return true;
+                    }
+                    return null;
+                }
+        );
+    }
+
+    private void registerMockCountDriver(
+            final IntSupplier countSupplier,
+            final boolean throwStaleOnFirstPoll,
+            final AtomicInteger findElementsCalls)
+    {
+        final WebElement visibleItem = createMockVisibleWebElement("article", false);
+        final WebElement staleItem = createMockVisibleWebElement("article", true);
+        final AtomicInteger visibilityScriptCalls = new AtomicInteger(0);
+        final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("findElements".equals(name))
+                    {
+                        findElementsCalls.incrementAndGet();
+                        final int count = countSupplier.getAsInt();
+                        final WebElement item = (throwStaleOnFirstPoll && visibilityScriptCalls.get() == 0) ? staleItem : visibleItem;
+                        return count > 0 ? Collections.nCopies(count, item) : Collections.emptyList();
+                    }
+                    if ("findElement".equals(name))
+                    {
+                        return visibleItem;
+                    }
+                    if ("executeScript".equals(name))
+                    {
+                        final String script = args != null && args.length > 0 && args[0] != null ? args[0].toString() : "";
+                        if (script.contains("getClientRects"))
+                        {
+                            if (throwStaleOnFirstPoll && visibilityScriptCalls.incrementAndGet() == 1)
+                            {
+                                throw new StaleElementReferenceException("Stale element reference during visibility check");
+                            }
+                            if (args.length > 1 && args[1] instanceof Object[] varargs && varargs.length > 0 && varargs[0] instanceof List<?> list)
+                            {
+                                return list.size();
+                            }
+                            if (args.length > 1 && args[1] instanceof List<?> list)
+                            {
+                                return list.size();
+                            }
+                            return 0;
+                        }
+                        return Collections.emptyMap();
+                    }
+                    return null;
+                }
+        );
+        WebDriverRunner.setWebDriver(mockDriver);
+    }
+
+    private ToolResult executeAssertCount(final String callId, final ObjectNode args) throws Exception
+    {
+        final AiTool tool = this.registry.getTool("assert_count").orElseThrow();
+        return tool.execute(new ToolCall(callId, "assert_count", args), null);
+    }
+
+    @Test
+    public void testAssertCountPollsUntilDelayedAsyncAppendSatisfiesMin() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 2000;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            registerMockCountDriver(
+                    () -> pollCount.get() < 3 ? 12 : 24,
+                    false,
+                    pollCount
+            );
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "#plp-product-grid .product-card");
+            args.put("count", 24);
+            args.put("operator", "MIN");
+
+            final ToolResult result = executeAssertCount("call-cnt-async-min", args);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+
+            final JsonNode json = MAPPER.readTree(result.content());
+            Assertions.assertEquals(24, json.path("actualCount").asInt());
+            Assertions.assertEquals(24, json.path("totalInDom").asInt());
+            Assertions.assertTrue(pollCount.get() >= 3, "Expected at least 3 polls before count reached 24, got " + pollCount.get());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountPollsAllOperatorsAndLegacyRangeAliases() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 2000;
+        try
+        {
+            // 1. EXACT operator (0 -> 3)
+            final AtomicInteger exactPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> exactPolls.get() < 3 ? 0 : 3, false, exactPolls);
+            final ObjectNode exactArgs = MAPPER.createObjectNode();
+            exactArgs.put("selector", ".item");
+            exactArgs.put("count", 3);
+            exactArgs.put("operator", "EXACT");
+            final JsonNode exactJson = MAPPER.readTree(executeAssertCount("call-cnt-exact", exactArgs).content());
+            Assertions.assertEquals(3, exactJson.path("actualCount").asInt());
+            Assertions.assertTrue(exactPolls.get() >= 3);
+
+            // 2. MAX operator (10 -> 4, max 5)
+            final AtomicInteger maxPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> maxPolls.get() < 3 ? 10 : 4, false, maxPolls);
+            final ObjectNode maxArgs = MAPPER.createObjectNode();
+            maxArgs.put("selector", ".item");
+            maxArgs.put("count", 5);
+            maxArgs.put("operator", "MAX");
+            final JsonNode maxJson = MAPPER.readTree(executeAssertCount("call-cnt-max", maxArgs).content());
+            Assertions.assertEquals(4, maxJson.path("actualCount").asInt());
+            Assertions.assertTrue(maxPolls.get() >= 3);
+
+            // 3. NOT_EQUALS operator (12 -> 24)
+            final AtomicInteger neqPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> neqPolls.get() < 3 ? 12 : 24, false, neqPolls);
+            final ObjectNode neqArgs = MAPPER.createObjectNode();
+            neqArgs.put("selector", ".item");
+            neqArgs.put("count", 12);
+            neqArgs.put("operator", "NOT_EQUALS");
+            final JsonNode neqJson = MAPPER.readTree(executeAssertCount("call-cnt-neq", neqArgs).content());
+            Assertions.assertEquals(24, neqJson.path("actualCount").asInt());
+            Assertions.assertTrue(neqPolls.get() >= 3);
+
+            // 4. negated flag (5 -> 8)
+            final AtomicInteger negPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> negPolls.get() < 3 ? 5 : 8, false, negPolls);
+            final ObjectNode negArgs = MAPPER.createObjectNode();
+            negArgs.put("selector", ".item");
+            negArgs.put("count", 5);
+            negArgs.put("negated", true);
+            final JsonNode negJson = MAPPER.readTree(executeAssertCount("call-cnt-neg", negArgs).content());
+            Assertions.assertEquals(8, negJson.path("actualCount").asInt());
+            Assertions.assertTrue(negPolls.get() >= 3);
+
+            // 5. Legacy minCount + maxCount range aliases (1 -> 3)
+            final AtomicInteger rangePolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> rangePolls.get() < 3 ? 1 : 3, false, rangePolls);
+            final ObjectNode rangeArgs = MAPPER.createObjectNode();
+            rangeArgs.put("selector", ".item");
+            rangeArgs.put("minCount", 2);
+            rangeArgs.put("maxCount", 4);
+            final JsonNode rangeJson = MAPPER.readTree(executeAssertCount("call-cnt-range", rangeArgs).content());
+            Assertions.assertEquals(3, rangeJson.path("actualCount").asInt());
+            Assertions.assertTrue(rangePolls.get() >= 3);
+
+            // 6. Legacy expectedCount alias (0 -> 2)
+            final AtomicInteger expectedPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> expectedPolls.get() < 3 ? 0 : 2, false, expectedPolls);
+            final ObjectNode expectedArgs = MAPPER.createObjectNode();
+            expectedArgs.put("selector", ".item");
+            expectedArgs.put("expectedCount", 2);
+            final JsonNode expectedJson = MAPPER.readTree(executeAssertCount("call-cnt-expected", expectedArgs).content());
+            Assertions.assertEquals(2, expectedJson.path("actualCount").asInt());
+            Assertions.assertTrue(expectedPolls.get() >= 3);
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountReturnsImmediatelyOnHappyPathWithZeroPollingOverhead() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            registerMockCountDriver(() -> 24, false, pollCount);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "#plp-product-grid .product-card");
+            args.put("count", 24);
+            args.put("operator", "MIN");
+
+            final long startNanos = System.nanoTime();
+            final ToolResult result = executeAssertCount("call-cnt-happy", args);
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+            Assertions.assertEquals(1, pollCount.get(), "Happy path must evaluate exactly once without polling");
+            Assertions.assertTrue(elapsedMs < 500L, "Happy path must return immediately without polling sleep, elapsed=" + elapsedMs + "ms");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountRespectsFastTimeoutAndFailsQuickly()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 150;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            registerMockCountDriver(() -> 12, false, pollCount);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "#plp-product-grid .product-card");
+            args.put("count", 24);
+            args.put("operator", "MIN");
+
+            final long startNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fast-timeout", args)
+            );
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            Assertions.assertTrue(err.getMessage().contains("expected at least 24"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("found 12"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("within 150ms"), err.getMessage());
+            Assertions.assertTrue(pollCount.get() >= 2, "Expected multiple polls before timeout expired, got " + pollCount.get());
+            Assertions.assertTrue(elapsedMs < 600L, "Fast timeout should fail promptly, elapsed=" + elapsedMs + "ms");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountRetriesStaleElementWithoutFalselyPassingZeroOrMax() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        try
+        {
+            // 1. Poll 1 throws StaleElementReferenceException while asserting MAX 5; poll 2+ returns 10 -> MUST fail, not falsely pass as 0
+            Configuration.timeout = 150;
+            final AtomicInteger failPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 10, true, failPolls);
+
+            final ObjectNode maxArgs = MAPPER.createObjectNode();
+            maxArgs.put("selector", ".product-card");
+            maxArgs.put("count", 5);
+            maxArgs.put("operator", "MAX");
+
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-stale-fail", maxArgs)
+            );
+            Assertions.assertTrue(err.getMessage().contains("found 10"), "Expected failure reporting actual 10 elements after stale retry: " + err.getMessage());
+            Assertions.assertTrue(failPolls.get() >= 2, "Expected retry after stale exception on poll 1");
+
+            // 2. Poll 1 throws StaleElementReferenceException; poll 2 returns 3 elements for MAX 5 -> succeeds with 3
+            Configuration.timeout = 1000;
+            final AtomicInteger passPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 3, true, passPolls);
+
+            final ToolResult result = executeAssertCount("call-cnt-stale-pass", maxArgs);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+            final JsonNode json = MAPPER.readTree(result.content());
+            Assertions.assertEquals(3, json.path("actualCount").asInt());
+            Assertions.assertEquals(2, passPolls.get(), "Expected poll 1 stale retry followed by immediate success on poll 2");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountEvaluatesOnceWhenTimeoutIsZero() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 0;
+        try
+        {
+            final AtomicInteger passPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 3, false, passPolls);
+
+            final ObjectNode exactArgs = MAPPER.createObjectNode();
+            exactArgs.put("selector", ".item");
+            exactArgs.put("count", 3);
+            exactArgs.put("operator", "EXACT");
+
+            final ToolResult result = executeAssertCount("call-cnt-zero-pass", exactArgs);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+            Assertions.assertEquals(1, passPolls.get(), "Zero timeout must evaluate once on match");
+
+            final AtomicInteger failPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 3, false, failPolls);
+
+            final ObjectNode minArgs = MAPPER.createObjectNode();
+            minArgs.put("selector", ".item");
+            minArgs.put("count", 5);
+            minArgs.put("operator", "MIN");
+
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-zero-fail", minArgs)
+            );
+            Assertions.assertTrue(err.getMessage().contains("expected at least 5"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("found 3"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("within 0ms"), err.getMessage());
+            Assertions.assertEquals(1, failPolls.get(), "Zero timeout must evaluate once before failing");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountFailsFastOnFatalSessionExceptionDuringVisibilityCheck()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            // 1. JS visibility script throws NoSuchWindowException while asserting MAX 5 -> must fail fast, not falsely pass as 0
+            final AtomicInteger jsPolls = new AtomicInteger(0);
+            final WebElement visibleItem = createMockVisibleWebElement("article", false);
+            final MockJsDriver jsFatalDriver = createProxy(MockJsDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        final String name = method.getName();
+                        if ("findElements".equals(name))
+                        {
+                            jsPolls.incrementAndGet();
+                            return Collections.nCopies(10, visibleItem);
+                        }
+                        if ("executeScript".equals(name))
+                        {
+                            throw new NoSuchWindowException("target window already closed");
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(jsFatalDriver);
+
+            final ObjectNode maxArgs = MAPPER.createObjectNode();
+            maxArgs.put("selector", ".product-card");
+            maxArgs.put("count", 5);
+            maxArgs.put("operator", "MAX");
+
+            final long jsStartNanos = System.nanoTime();
+            final AssertionError jsErr = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fatal-js", maxArgs)
+            );
+            final long jsElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - jsStartNanos);
+            Assertions.assertInstanceOf(NoSuchWindowException.class, jsErr.getCause());
+            Assertions.assertEquals(1, jsPolls.get(), "Fatal NoSuchWindowException must fail fast on first poll");
+            Assertions.assertTrue(jsElapsedMs < 1000L, "Fatal NoSuchWindowException must not wait for timeout, elapsed=" + jsElapsedMs + "ms");
+
+            // 2. Non-JS driver sequential isDisplayed() throws NoSuchSessionException while asserting EXACT 0 -> must fail fast, not falsely pass as 0
+            final AtomicInteger seqPolls = new AtomicInteger(0);
+            final WebElement sessionLostItem = (WebElement) Proxy.newProxyInstance(
+                    BrowserToolProviderStabilityTest.class.getClassLoader(),
+                    new Class<?>[] { WebElement.class },
+                    (proxy, method, args) ->
+                    {
+                        if ("isDisplayed".equals(method.getName()))
+                        {
+                            throw new NoSuchSessionException("invalid session id");
+                        }
+                        return null;
+                    }
+            );
+            final WebDriver nonJsFatalDriver = createProxy(WebDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        if ("findElements".equals(method.getName()))
+                        {
+                            seqPolls.incrementAndGet();
+                            return Collections.nCopies(3, sessionLostItem);
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(nonJsFatalDriver);
+
+            final ObjectNode exactZeroArgs = MAPPER.createObjectNode();
+            exactZeroArgs.put("selector", ".product-card");
+            exactZeroArgs.put("count", 0);
+            exactZeroArgs.put("operator", "EXACT");
+
+            final long seqStartNanos = System.nanoTime();
+            final AssertionError seqErr = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fatal-seq", exactZeroArgs)
+            );
+            final long seqElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - seqStartNanos);
+            Assertions.assertInstanceOf(NoSuchSessionException.class, seqErr.getCause());
+            Assertions.assertEquals(1, seqPolls.get(), "Fatal NoSuchSessionException must fail fast on first poll");
+            Assertions.assertTrue(seqElapsedMs < 1000L, "Fatal NoSuchSessionException must not wait for timeout, elapsed=" + seqElapsedMs + "ms");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountDoesNotMaskFatalSessionExceptionBehindPriorCountFailure()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            final WebElement visibleItem = createMockVisibleWebElement("article", false);
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        final String name = method.getName();
+                        if ("findElements".equals(name))
+                        {
+                            final int call = pollCount.incrementAndGet();
+                            if (call == 1)
+                            {
+                                return Collections.nCopies(12, visibleItem);
+                            }
+                            throw new NoSuchWindowException("target window already closed");
+                        }
+                        if ("executeScript".equals(name))
+                        {
+                            if (args != null && args.length > 1 && args[1] instanceof Object[] varargs && varargs.length > 0 && varargs[0] instanceof List<?> list)
+                            {
+                                return list.size();
+                            }
+                            if (args != null && args.length > 1 && args[1] instanceof List<?> list)
+                            {
+                                return list.size();
+                            }
+                            return 0;
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final ObjectNode minArgs = MAPPER.createObjectNode();
+            minArgs.put("selector", "#plp-product-grid .product-card");
+            minArgs.put("count", 24);
+            minArgs.put("operator", "MIN");
+
+            final long startNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-fatal-after-mismatch", minArgs)
+            );
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            Assertions.assertInstanceOf(NoSuchWindowException.class, err.getCause(), "Fatal window exception must not be masked by poll 1 mismatch");
+            Assertions.assertTrue(err.getMessage().contains("unable to evaluate element count"), err.getMessage());
+            Assertions.assertEquals(2, pollCount.get(), "Expected poll 1 mismatch followed by immediate fail-fast on poll 2");
+            Assertions.assertTrue(elapsedMs < 1000L, "Fatal window exception on poll 2 must fail fast, elapsed=" + elapsedMs + "ms");
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountFailsFastOnInvalidSelectorException()
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 4000;
+        try
+        {
+            final AtomicInteger pollCount = new AtomicInteger(0);
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                    (proxy, method, args) ->
+                    {
+                        if ("findElements".equals(method.getName()))
+                        {
+                            pollCount.incrementAndGet();
+                            throw new InvalidSelectorException("invalid selector: An invalid or illegal selector was specified");
+                        }
+                        return null;
+                    }
+            );
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "div[invalid=");
+            args.put("count", 1);
+            args.put("operator", "MIN");
+
+            final long startNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> executeAssertCount("call-cnt-invalid-selector", args)
+            );
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+            Assertions.assertInstanceOf(InvalidSelectorException.class, err.getCause());
+            Assertions.assertEquals(1, pollCount.get(), "InvalidSelectorException must fail fast on first poll");
+            Assertions.assertTrue(elapsedMs < 1000L, "InvalidSelectorException must not wait for timeout, elapsed=" + elapsedMs + "ms");
         }
         finally
         {

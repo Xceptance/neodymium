@@ -92,6 +92,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Unit tests verifying browser tool registration, JSON schema generation,
@@ -3014,6 +3015,98 @@ public class BrowserToolsTest
         {
             ExecutionContext.setActiveContext(null);
             HoverStateManager.clear();
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testAssertCountPollsForDelayedAsyncDomAppendAndFailsFastOnShortTimeout() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 3000;
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><title>Async Assert Count</title></head>
+            <body>
+                <div id="plp-product-grid"></div>
+                <script>
+                    const grid = document.getElementById('plp-product-grid');
+                    function appendCards(start, count) {
+                        for (let i = start; i < start + count; i++) {
+                            const card = document.createElement('article');
+                            card.className = 'product-card';
+                            card.textContent = 'Product ' + i;
+                            grid.appendChild(card);
+                        }
+                    }
+                    appendCards(1, 12);
+                    window.triggerDelayedAppend = () => setTimeout(() => appendCards(13, 12), 350);
+                </script>
+            </body>
+            </html>
+            """;
+        final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+        try
+        {
+            Selenide.open("data:text/html;base64," + encodedHtml);
+            final AiTool assertCountTool = this.registry.getTool("assert_count").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+
+            // Trigger delayed page-2 append after initial 12 cards are rendered
+            Selenide.executeJavaScript("window.triggerDelayedAppend();");
+
+            // 1. Async polling pass: initial count is 12, reaches 24 after ~350ms within 3000ms timeout
+            final ObjectNode minArgs = mapper.createObjectNode();
+            minArgs.put("selector", "#plp-product-grid .product-card");
+            minArgs.put("count", 24);
+            minArgs.put("operator", "MIN");
+
+            final ToolResult minResult = assertCountTool.execute(new ToolCall("call-cnt-browser-async", "assert_count", minArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, minResult.status());
+            final JsonNode minJson = mapper.readTree(minResult.content());
+            Assertions.assertEquals(24, minJson.path("actualCount").asInt());
+            Assertions.assertEquals(24, minJson.path("totalInDom").asInt());
+
+            // 2. Happy path immediate return when 24 cards already exist
+            final ObjectNode exactArgs = mapper.createObjectNode();
+            exactArgs.put("selector", "#plp-product-grid .product-card");
+            exactArgs.put("count", 24);
+            exactArgs.put("operator", "EXACT");
+
+            final long happyStartNanos = System.nanoTime();
+            final ToolResult exactResult = assertCountTool.execute(new ToolCall("call-cnt-browser-happy", "assert_count", exactArgs), null);
+            final long happyElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - happyStartNanos);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, exactResult.status());
+            Assertions.assertTrue(happyElapsedMs < 1500L, "Happy path must return immediately, elapsed=" + happyElapsedMs + "ms");
+
+            // 3. Fast-timeout failure: 36 cards never appear; fails fast under short timeout override
+            Configuration.timeout = 150;
+            final ObjectNode failArgs = mapper.createObjectNode();
+            failArgs.put("selector", "#plp-product-grid .product-card");
+            failArgs.put("count", 36);
+            failArgs.put("operator", "MIN");
+
+            final long failStartNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> assertCountTool.execute(new ToolCall("call-cnt-browser-fail", "assert_count", failArgs), null)
+            );
+            final long failElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - failStartNanos);
+            Assertions.assertTrue(err.getMessage().contains("expected at least 36"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("found 24"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("within 150ms"), err.getMessage());
+            Assertions.assertTrue(failElapsedMs < 1000L, "Short timeout must fail quickly, elapsed=" + failElapsedMs + "ms");
+        }
+        finally
+        {
             Selenide.closeWebDriver();
             Configuration.browser = originalBrowser;
             Configuration.headless = originalHeadless;
