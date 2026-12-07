@@ -100,4 +100,48 @@ public class YamlFileDtoTest
         Assertions.assertEquals(List.of("art"), dto.getDatasetOnlyTags().get("category"));
         Assertions.assertEquals(1, dto.getDatasetOnlyTagCount());
     }
+
+    @Test
+    public void testExecutableMetadataAndLegacyConstructorDefaults()
+    {
+        final YamlFileDto defaultValid = new YamlFileDto("valid.yaml", List.of());
+        Assertions.assertTrue(defaultValid.isExecutable());
+        Assertions.assertEquals(0, defaultValid.getTotalSteps());
+        Assertions.assertNull(defaultValid.getNonExecutableReason());
+
+        final YamlFileDto defaultError = new YamlFileDto("broken.yaml", List.of(), true, "Syntax error");
+        Assertions.assertFalse(defaultError.isExecutable());
+        Assertions.assertEquals(0, defaultError.getTotalSteps());
+
+        final YamlFileDto dataOnly = new YamlFileDto(
+            "data/users.yaml",
+            List.of(new DatasetDto("u1", "User 1", true)),
+            false,
+            null,
+            false,
+            Map.of(),
+            Map.of(),
+            false,
+            0,
+            "Data-only YAML file (no executable steps)"
+        );
+        Assertions.assertFalse(dataOnly.isExecutable());
+        Assertions.assertEquals(0, dataOnly.getTotalSteps());
+        Assertions.assertEquals("Data-only YAML file (no executable steps)", dataOnly.getNonExecutableReason());
+
+        final YamlFileDto errorOverridesExecutableFlag = new YamlFileDto(
+            "broken2.yaml",
+            List.of(),
+            true,
+            "Bad YAML",
+            false,
+            Map.of(),
+            Map.of(),
+            true,
+            -5,
+            "YAML syntax error"
+        );
+        Assertions.assertFalse(errorOverridesExecutableFlag.isExecutable());
+        Assertions.assertEquals(0, errorOverridesExecutableFlag.getTotalSteps());
+    }
 }

@@ -102,7 +102,7 @@
 
         <!-- Otherwise, render the list using Thymeleaf loop -->
         <th:block th:unless="${files == null or files.isEmpty()}">
-            <div class="file-container" th:each="item : ${files}" th:data-file="${item.file}" style="display: flex; flex-direction: column; margin-bottom: 6px;">
+            <div class="file-container" th:each="item : ${files}" th:data-file="${item.file}" th:data-executable="${item.executable}" style="display: flex; flex-direction: column; margin-bottom: 6px;">
                 <div class="list-item" style="position: relative; padding: 6px 10px; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; cursor: pointer;" tabindex="0"
                      th:data-file="${item.file}"
                      onclick="if(typeof toggleExpandFile==='function') toggleExpandFile(this.getAttribute('data-file'), this);">
@@ -110,7 +110,7 @@
                         <span class="material-symbols-outlined" 
                               th:text="${#sets.contains(expandedFiles, item.file) ? 'keyboard_arrow_down' : 'keyboard_arrow_right'}"
                               style="margin-right: 8px; color: var(--text-secondary); font-size: 16px; width: 16px; text-align: center;"></span>
-                        <label class="custom-checkbox" onclick="event.stopPropagation();" th:if="${!item.hasError}">
+                        <label class="custom-checkbox" onclick="event.stopPropagation();" th:if="${!item.hasError and item.executable}">
                             <input type="checkbox" class="file-select-cb" th:data-file="${item.file}" 
                                    th:checked="${selectedFileKeys != null and selectedFileKeys.contains(item.file)}"
                                    th:data-indeterminate="${partiallySelectedFileKeys != null and partiallySelectedFileKeys.contains(item.file)}"
@@ -119,9 +119,14 @@
                                    hx-target="#queueListContainer" hx-swap="innerHTML">
                         </label>
                         <span th:if="${item.hasError}" class="material-symbols-outlined" style="color: var(--danger, #ef4444); font-size: 16px; margin-right: 4px;" th:title="${'YAML Parse Error: ' + item.errorMessage}">error</span>
-                        <span class="file-name-label" style="font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 6px; flex: 1; min-width: 0;" th:styleappend="${item.hasError ? 'color: var(--danger, #ef4444);' : ''}" th:text="${item.file}" th:title="${item.file}">filename.yaml</span>
+                        <span th:if="${!item.hasError and !item.executable}" class="material-symbols-outlined" style="color: var(--text-secondary); opacity: 0.75; font-size: 16px; margin-right: 4px;" th:title="${item.nonExecutableReason != null ? item.nonExecutableReason : 'Non-executable YAML file'}" th:text="${item.datasets != null and !item.datasets.isEmpty() ? 'table_chart' : 'draft'}">table_chart</span>
+                        <span class="file-name-label" style="font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 6px; flex: 1; min-width: 0;" th:styleappend="${item.hasError ? 'color: var(--danger, #ef4444);' : (!item.executable ? 'color: var(--text-secondary);' : '')}" th:text="${item.file}" th:title="${item.file}">filename.yaml</span>
                     </div>
                     <div class="item-actions" style="display: flex; align-items: center; gap: 2px; flex-shrink: 0; margin-left: 6px;">
+                        <span th:if="${!item.hasError and !item.executable}" class="non-executable-badge"
+                              style="padding: 1px 6px; font-size: 10px; font-weight: 600; border-radius: 10px; background: rgba(148, 163, 184, 0.16); color: var(--text-secondary); border: 1px solid rgba(148, 163, 184, 0.35); white-space: nowrap;"
+                              th:text="${item.datasets != null and !item.datasets.isEmpty() ? 'Data' : 'No steps'}"
+                              th:title="${item.nonExecutableReason != null ? item.nonExecutableReason : 'Non-executable YAML file'}">Data</span>
                         <button type="button" class="tag-count-badge file-tag-count-badge" th:if="${item.totalTagCount > 0}"
                                 onclick="event.stopPropagation(); if(typeof toggleTagPopover==='function') toggleTagPopover(this, event);"
                                 onmouseenter="if(typeof scheduleTagPopoverOpen==='function') scheduleTagPopoverOpen(this);"
@@ -196,7 +201,7 @@
                         <div style="font-family: monospace; white-space: pre-wrap;" th:text="${item.errorMessage}">Parse error details</div>
                         <div style="margin-top: 6px; color: var(--text-secondary); font-size: 11px;">Click the repair icon to edit the file in Raw YAML mode.</div>
                     </div>
-                    <div th:unless="${item.hasError}" class="dataset-item" th:each="dataset : ${item.datasets}" style="display: flex; flex-direction: column; padding: 4px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;" th:data-file="${item.file}" th:data-id="${dataset.id}" onclick="const cb = this.querySelector('.dataset-select-cb'); if (cb &amp;&amp; event.target !== cb &amp;&amp; !event.target.closest('.custom-checkbox') &amp;&amp; !event.target.closest('.playbook-marker-btn') &amp;&amp; !event.target.closest('.tag-count-badge') &amp;&amp; !event.target.closest('.dataset-tags-row')) { cb.click(); }">
+                    <div th:if="${!item.hasError and item.executable}" class="dataset-item" th:each="dataset : ${item.datasets}" style="display: flex; flex-direction: column; padding: 4px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;" th:data-file="${item.file}" th:data-id="${dataset.id}" onclick="const cb = this.querySelector('.dataset-select-cb'); if (cb &amp;&amp; event.target !== cb &amp;&amp; !event.target.closest('.custom-checkbox') &amp;&amp; !event.target.closest('.playbook-marker-btn') &amp;&amp; !event.target.closest('.tag-count-badge') &amp;&amp; !event.target.closest('.dataset-tags-row')) { cb.click(); }">
                         <div class="dataset-item-row" style="display: flex; align-items: center; justify-content: space-between; width: 100%; min-width: 0;">
                             <div style="display: flex; align-items: center; min-width: 0; overflow: hidden; flex: 1;">
                                 <label class="custom-checkbox" onclick="event.stopPropagation();">
@@ -243,6 +248,18 @@
                             </span>
                         </div>
                     </div>
+                    <th:block th:if="${!item.hasError and !item.executable}">
+                        <div class="file-non-executable-box" style="padding: 6px 10px; border-radius: 6px; background: rgba(148, 163, 184, 0.08); border-left: 3px solid rgba(148, 163, 184, 0.5); font-size: 11px; color: var(--text-secondary);">
+                            <span style="font-weight: 600;" th:text="${item.nonExecutableReason != null ? item.nonExecutableReason : 'No executable steps defined'}">No executable steps defined</span>
+                            <span> &mdash; Open in editor to inspect or edit.</span>
+                        </div>
+                        <div class="dataset-item-readonly" th:each="dataset : ${item.datasets}" style="display: flex; align-items: center; justify-content: space-between; padding: 3px 8px; border-radius: 6px; font-size: 12px; opacity: 0.78;">
+                            <div style="display: flex; align-items: center; min-width: 0; overflow: hidden; flex: 1;">
+                                <span class="material-symbols-outlined" style="margin-right: 6px; color: var(--text-secondary); opacity: 0.75; flex-shrink: 0; font-size: 14px;">table_rows</span>
+                                <span class="dataset-label-text" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;" th:text="${dataset.label}" th:title="${dataset.label}">dataset label</span>
+                            </div>
+                        </div>
+                    </th:block>
                 </div>
             </div>
         </th:block>

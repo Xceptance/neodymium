@@ -28,13 +28,14 @@
 }
 </style>
 
-<div class="panel editor-container" id="editorPanel" th:fragment="editorPanelContent" th:data-has-error="${hasParseError}" th:data-mode="${editorMode}" th:data-area="${areaTag != null ? areaTag : ''}">
+<div class="panel editor-container" id="editorPanel" th:fragment="editorPanelContent" th:data-has-error="${hasParseError}" th:data-executable="${activeEditingFileExecutable != null ? activeEditingFileExecutable : (isExecutable != null ? isExecutable : true)}" th:data-mode="${editorMode}" th:data-area="${areaTag != null ? areaTag : ''}">
     <div class="panel-header">
         <div class="neo-u-11" id="editorTitle">
-            <span class="material-symbols-outlined neo-u-12" th:text="${isFragment != null and isFragment ? 'extension' : 'description'}">description</span>
+            <span class="material-symbols-outlined neo-u-12" th:text="${isFragment != null and isFragment ? 'extension' : (isDataOnlyYaml != null and isDataOnlyYaml ? 'table_chart' : 'description')}">description</span>
             <span id="editorFileName" th:data-file="${activeEditingFile}" th:text="${activeEditingFile != null ? activeEditingFile : ''}"></span>
             <span th:if="${isFragment != null and isFragment}" class="file-badge-steps" style="margin-left: 6px;">🧩 Step Fragment</span>
-            <span th:if="${activeEditingFile != null and !activeEditingFile.isEmpty() and (isFragment == null or !isFragment)}" class="file-badge-yaml" style="margin-left: 6px;">🧪 Test Playbook</span>
+            <span th:if="${activeEditingFile != null and !activeEditingFile.isEmpty() and (isFragment == null or !isFragment) and isDataOnlyYaml != null and isDataOnlyYaml}" class="file-badge-data" style="margin-left: 6px; padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; background: rgba(148, 163, 184, 0.16); color: var(--text-secondary); border: 1px solid rgba(148, 163, 184, 0.35);">📊 Data-Only YAML</span>
+            <span th:if="${activeEditingFile != null and !activeEditingFile.isEmpty() and (isFragment == null or !isFragment) and (isDataOnlyYaml == null or !isDataOnlyYaml)}" class="file-badge-yaml" style="margin-left: 6px;">🧪 Test Playbook</span>
             <!-- Root Tags Assignment / Display -->
             <div id="editorTagsContainer" class="editor-tags-container" th:if="${activeEditingFile != null and !activeEditingFile.isEmpty() and (isFragment == null or !isFragment)}" style="display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; flex-wrap: wrap;">
                 <th:block th:if="${rootTags != null and !rootTags.isEmpty()}">
@@ -115,6 +116,18 @@
         <div style="font-family: monospace; white-space: pre-wrap; font-size: 11.5px; line-height: 1.4; background: rgba(0,0,0,0.2); padding: 8px 10px; border-radius: 4px; word-break: break-word;" th:text="${parseErrorMessage}">YAML parsing failed</div>
         <div style="color: var(--text-secondary); font-size: 11px;">
             Fix the syntax or indentation error directly in the editor below and click <b>Save</b> to restore visual editing mode.
+        </div>
+    </div>
+
+    <!-- Non-Executable Data-Only YAML Info Banner -->
+    <div id="editorNonExecutableBanner" th:if="${isDataOnlyYaml != null and isDataOnlyYaml}" style="margin: 10px 16px 0 16px; padding: 10px 14px; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.35); border-left: 4px solid var(--text-secondary, #64748b); border-radius: 6px; color: var(--text-primary); font-size: 12px; display: flex; flex-direction: column; gap: 4px;">
+        <div style="display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px;">
+            <span class="material-symbols-outlined" style="font-size: 18px; color: var(--text-secondary);">table_chart</span>
+            <span>Non-Executable Data YAML &mdash; Opened in Raw YAML Mode</span>
+        </div>
+        <div style="color: var(--text-secondary); font-size: 11.5px;">
+            <span th:text="${nonExecutableReason != null ? nonExecutableReason : 'Contains data or configuration without executable playbook steps.'}">Data-only YAML without executable steps.</span>
+            This file cannot be queued or executed standalone. Edit the YAML below or add a <code>steps:</code> block and click <b>Save</b> to make it runnable.
         </div>
     </div>
 

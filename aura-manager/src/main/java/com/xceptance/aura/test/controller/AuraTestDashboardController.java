@@ -191,7 +191,7 @@ public class AuraTestDashboardController
             final String parseErrorMessage = (String) sections.get("error");
             model.addAttribute("hasParseError", hasParseError);
             model.addAttribute("parseErrorMessage", parseErrorMessage != null ? parseErrorMessage : "");
-            model.addAttribute("editorMode", hasParseError ? "raw" : "visual");
+            AuraTestEditorController.applyEditorExecutabilityAttributes(model, sections, content, isFragment);
             model.addAttribute("beforeSteps", sections.get("beforeSteps"));
             model.addAttribute("mainSteps", sections.get("mainSteps"));
             model.addAttribute("afterSteps", sections.get("afterSteps"));
@@ -215,6 +215,7 @@ public class AuraTestDashboardController
             model.addAttribute("currentTestFile", "");
             model.addAttribute("fileContent", "");
             model.addAttribute("isFragment", false);
+            AuraTestEditorController.applyEmptyEditorExecutabilityAttributes(model);
             model.addAttribute("beforeSteps", List.of());
             model.addAttribute("mainSteps", List.of());
             model.addAttribute("afterSteps", List.of());

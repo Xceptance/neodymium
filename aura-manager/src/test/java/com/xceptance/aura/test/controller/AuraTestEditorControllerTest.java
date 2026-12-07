@@ -677,4 +677,56 @@ public class AuraTestEditorControllerTest
         Assertions.assertEquals("my-scenario.yaml", findings.get(0).get("sourceFile"),
                 "Expected inline.yaml to be replaced with request file name");
     }
+
+    @Test
+    public final void testGetEditorFragmentWithDataOnlyYamlOpensRawWithNonExecutableMetadata() throws Exception
+    {
+        final Model model = new ConcurrentModel();
+        final String dataYaml = "data:\n  - testId: first\n    username: alice\n";
+        Mockito.when(fileService.readYamlFileContent("tests/data/Users.yaml")).thenReturn(dataYaml);
+        Mockito.when(fileService.parsePlaybookSections(dataYaml)).thenReturn(Map.ofEntries(
+            Map.entry("hasError", false),
+            Map.entry("executable", false),
+            Map.entry("nonExecutableReason", "Data-only YAML (contains data without executable steps)"),
+            Map.entry("beforeSteps", List.of()),
+            Map.entry("mainSteps", List.of()),
+            Map.entry("afterSteps", List.of()),
+            Map.entry("dataMatrix", List.of(Map.of("testId", "first", "username", "alice"))),
+            Map.entry("varKeys", List.of("testId", "username"))
+        ));
+
+        final String view = controller.getEditorFragment("tests/data/Users.yaml", model);
+
+        Assertions.assertEquals("fragments/editor :: editorPanelContent", view);
+        Assertions.assertEquals(false, model.getAttribute("isExecutable"));
+        Assertions.assertEquals(true, model.getAttribute("isDataOnlyYaml"));
+        Assertions.assertEquals(false, model.getAttribute("activeEditingFileExecutable"));
+        Assertions.assertEquals("raw", model.getAttribute("editorMode"));
+        Assertions.assertEquals("Data-only YAML (contains data without executable steps)", model.getAttribute("nonExecutableReason"));
+        Mockito.verify(fileService, Mockito.never()).getYamlFilesList();
+    }
+
+    @Test
+    public final void testGetEditorFragmentWithEmptyNewYamlOpensVisualMode() throws Exception
+    {
+        final Model model = new ConcurrentModel();
+        Mockito.when(fileService.readYamlFileContent("tests/NewTest.yaml")).thenReturn("");
+        Mockito.when(fileService.parsePlaybookSections("")).thenReturn(Map.of(
+            "hasError", false,
+            "executable", false,
+            "beforeSteps", List.of(),
+            "mainSteps", List.of(),
+            "afterSteps", List.of(),
+            "dataMatrix", List.of(),
+            "varKeys", List.of()
+        ));
+
+        final String view = controller.getEditorFragment("tests/NewTest.yaml", model);
+
+        Assertions.assertEquals("fragments/editor :: editorPanelContent", view);
+        Assertions.assertEquals(false, model.getAttribute("isExecutable"));
+        Assertions.assertEquals(false, model.getAttribute("isDataOnlyYaml"));
+        Assertions.assertEquals(false, model.getAttribute("activeEditingFileExecutable"));
+        Assertions.assertEquals("visual", model.getAttribute("editorMode"));
+    }
 }

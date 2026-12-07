@@ -25,16 +25,24 @@ package com.xceptance.neodymium.aura.manager.unit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.xceptance.neodymium.aura.AuraFileService;
 import com.xceptance.neodymium.aura.AuraInteractiveService;
 import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraReportingService;
+import com.xceptance.neodymium.aura.QueueRunProgressListener;
+import com.xceptance.neodymium.aura.dto.DatasetSelection;
+import com.xceptance.neodymium.aura.dto.RunRequest;
 import java.io.File;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -635,6 +643,126 @@ public final class AuraQueueServiceTest
         {
             AuraQueueService.deleteDirRecursively(tempDir1.toFile());
             AuraQueueService.deleteDirRecursively(tempDir2.toFile());
+        }
+    }
+
+    @Test
+    public void testExecuteQueueSkipsAllNonExecutableFilesCleanlyWithoutStartingRun() throws Exception
+    {
+        final AuraFileService fileService = new AuraFileService();
+        queueService.setFileService(fileService);
+        final File resourcesDir = fileService.getResourcesDirectory();
+        final String folder = "test_queue_skip_nonexec_" + UUID.randomUUID().toString().replace("-", "");
+        final File tempDir = new File(resourcesDir, folder);
+        Assertions.assertTrue(tempDir.mkdirs());
+        try
+        {
+            final String dataFileRel = folder + "/data_only.yaml";
+            Files.writeString(new File(tempDir, "data_only.yaml").toPath(),
+                "data:\n  - testId: ds1\n    user: alice\n", StandardCharsets.UTF_8);
+
+            final AtomicBoolean startedCalled = new AtomicBoolean(false);
+            final AtomicBoolean finishedCalled = new AtomicBoolean(false);
+            queueService.setQueueRunProgressListener(new QueueRunProgressListener()
+            {
+                @Override
+                public void onRunStarted(final String rId, final String bName, final String env)
+                {
+                    startedCalled.set(true);
+                }
+
+                @Override
+                public void onTestExecutionCompleted(final String rId, final Map<String, Object> executionData)
+                {
+                }
+
+                @Override
+                public void onRunFinished(final String rId)
+                {
+                    finishedCalled.set(true);
+                }
+            });
+
+            final CountDownLatch completedLatch = new CountDownLatch(1);
+            queueService.addRunCompletedListener(rId -> completedLatch.countDown());
+
+            final RunRequest req = new RunRequest();
+            final DatasetSelection ds = new DatasetSelection();
+            ds.file = dataFileRel;
+            ds.id = "ds1";
+            req.datasets = List.of(ds);
+
+            queueService.executeQueue(req, 8080);
+            Assertions.assertTrue(completedLatch.await(10, TimeUnit.SECONDS), "Run completion listener should fire when skipping all non-executable files");
+
+            Assertions.assertFalse(startedCalled.get(), "onRunStarted must not be invoked when no executable playbooks remain");
+            Assertions.assertFalse(finishedCalled.get(), "onRunFinished must not be invoked when run was skipped");
+            Assertions.assertEquals(0, queueService.getGlobalTestsRun());
+            final String logsJoined = String.join("\n", queueService.getCurrentRunLogs());
+            Assertions.assertTrue(logsJoined.contains("Skipping non-executable YAML file"), "Expected skip warning in run logs: " + logsJoined);
+            Assertions.assertTrue(logsJoined.contains("No executable YAML playbooks to run"), "Expected summary skip log in run logs: " + logsJoined);
+        }
+        finally
+        {
+            AuraQueueService.deleteDirRecursively(tempDir);
+            fileService.clearYamlFilesCache();
+        }
+    }
+
+    @Test
+    public void testExecuteQueueMixedFiltersDataOnlyAndExecutesValidPlaybook() throws Exception
+    {
+        final String prevTestProp = System.getProperty("neodymium.ai.test");
+        System.setProperty("neodymium.ai.test", "true");
+        final AuraFileService fileService = new AuraFileService();
+        queueService.setFileService(fileService);
+        final File resourcesDir = fileService.getResourcesDirectory();
+        final String folder = "test_queue_mixed_" + UUID.randomUUID().toString().replace("-", "");
+        final File tempDir = new File(resourcesDir, folder);
+        Assertions.assertTrue(tempDir.mkdirs());
+        try
+        {
+            final String dataFileRel = folder + "/data_only.yaml";
+            final String execFileRel = folder + "/valid_playbook.yaml";
+            Files.writeString(new File(tempDir, "data_only.yaml").toPath(),
+                "data:\n  - testId: ds1\n    user: alice\n", StandardCharsets.UTF_8);
+            Files.writeString(new File(tempDir, "valid_playbook.yaml").toPath(),
+                "steps:\n  - Open https://example.com\n", StandardCharsets.UTF_8);
+
+            final CountDownLatch completedLatch = new CountDownLatch(1);
+            queueService.addRunCompletedListener(rId -> completedLatch.countDown());
+
+            final RunRequest req = new RunRequest();
+            final DatasetSelection badDs = new DatasetSelection();
+            badDs.file = dataFileRel;
+            badDs.id = "ds1";
+            final DatasetSelection goodDs = new DatasetSelection();
+            goodDs.file = execFileRel;
+            goodDs.id = "1";
+            req.datasets = List.of(badDs, goodDs);
+
+            queueService.executeQueue(req, 8080);
+            Assertions.assertTrue(completedLatch.await(10, TimeUnit.SECONDS), "Mixed queue execution should complete");
+
+            Assertions.assertEquals(1, queueService.getGlobalTestsRun(), "Only the valid executable playbook should run");
+            Assertions.assertEquals(1, queueService.getGlobalPassed());
+            final String logsJoined = String.join("\n", queueService.getCurrentRunLogs());
+            Assertions.assertTrue(logsJoined.contains("Skipping non-executable YAML file: " + dataFileRel),
+                "Logs should report skipped non-executable file: " + logsJoined);
+            Assertions.assertTrue(logsJoined.contains(execFileRel), "Logs should reflect execution of valid playbook: " + logsJoined);
+        }
+        finally
+        {
+            if (prevTestProp == null)
+            {
+                System.clearProperty("neodymium.ai.test");
+            }
+            else
+            {
+                System.setProperty("neodymium.ai.test", prevTestProp);
+            }
+            AuraQueueService.deleteDirRecursively(tempDir);
+            fileService.clearYamlFilesCache();
         }
     }
 }

@@ -170,4 +170,29 @@ public class AuraExecutionServiceTest
         Assertions.assertEquals("NOT_FOUND", res.getStatus().name());
         Assertions.assertTrue(res.getMessage().contains("was not found"));
     }
+
+    @Test
+    public void testDispatchRunRejectsNonExecutableYamlFile()
+    {
+        Mockito.when(playbookService.resolvePlaybookPath("tests/UsersData.yaml")).thenReturn("tests/UsersData.yaml");
+        Mockito.when(playbookService.getNonExecutableReason("tests/UsersData.yaml"))
+            .thenReturn("Data-only YAML (contains data without executable steps)");
+
+        final ExecutionLaunchResultDto res = executionService.dispatchRun("tests/UsersData.yaml", "Chrome", null);
+        Assertions.assertEquals("ERROR", res.getStatus());
+        Assertions.assertTrue(res.getMessage().contains("non-executable"));
+        Mockito.verify(coordinator, Mockito.never()).submitRun(Mockito.anyString(), Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testDispatchSuiteRejectsNonExecutableYamlFile()
+    {
+        Mockito.when(playbookService.getNonExecutableReason("tests/UsersData.yaml"))
+            .thenReturn("Data-only YAML (contains data without executable steps)");
+
+        final ExecutionLaunchResultDto res = executionService.dispatchSuite(List.of("tests/Login.yaml", "tests/UsersData.yaml"), "Chrome");
+        Assertions.assertEquals("ERROR", res.getStatus());
+        Assertions.assertTrue(res.getMessage().contains("non-executable"));
+        Mockito.verify(coordinator, Mockito.never()).submitSuite(Mockito.anyList(), Mockito.any());
+    }
 }

@@ -78,6 +78,14 @@ public class AuraExecutionServiceImpl implements AuraExecutionService
         {
             return ExecutionLaunchResultDto.error("Test playbook not found: " + testPath);
         }
+        if (playbookService != null)
+        {
+            final String nonExecutableReason = playbookService.getNonExecutableReason(resolvedPath);
+            if (nonExecutableReason != null)
+            {
+                return ExecutionLaunchResultDto.error("Cannot run non-executable YAML file '" + resolvedPath + "': " + nonExecutableReason);
+            }
+        }
 
         try
         {
@@ -115,6 +123,14 @@ public class AuraExecutionServiceImpl implements AuraExecutionService
             if (resolved == null)
             {
                 return ExecutionLaunchResultDto.error("Test playbook not found in suite: " + path);
+            }
+            if (playbookService != null)
+            {
+                final String nonExecutableReason = playbookService.getNonExecutableReason(resolved);
+                if (nonExecutableReason != null)
+                {
+                    return ExecutionLaunchResultDto.error("Cannot run non-executable YAML file in suite '" + resolved + "': " + nonExecutableReason);
+                }
             }
             resolvedPaths.add(resolved);
         }

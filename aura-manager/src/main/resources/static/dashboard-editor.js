@@ -104,6 +104,9 @@ function countFolderTotalDatasets(groupEl, folderPath) {
     let domTotal = 0;
     const fileContainers = groupEl.querySelectorAll('.file-container');
     fileContainers.forEach(container => {
+        if (!container.querySelector('.file-select-cb')) {
+            return;
+        }
         const datasetCbs = container.querySelectorAll('.dataset-select-cb');
         if (datasetCbs.length > 0) {
             domTotal += datasetCbs.length;
@@ -114,6 +117,38 @@ function countFolderTotalDatasets(groupEl, folderPath) {
     return domTotal;
 }
 window.countFolderTotalDatasets = countFolderTotalDatasets;
+
+function isActiveEditingFileExecutable() {
+    const editorPanel = document.getElementById('editorPanel');
+    if (editorPanel) {
+        if (editorPanel.getAttribute('data-has-error') === 'true') {
+            return false;
+        }
+        const execAttr = editorPanel.getAttribute('data-executable');
+        if (execAttr === 'false') {
+            return false;
+        }
+        if (execAttr === 'true') {
+            return true;
+        }
+    }
+    return true;
+}
+window.isActiveEditingFileExecutable = isActiveEditingFileExecutable;
+
+function syncRunCurrentButtonState() {
+    const runCurrentBtn = document.getElementById('runCurrentTestBtn');
+    if (!runCurrentBtn) return;
+    const executable = isActiveEditingFileExecutable();
+    runCurrentBtn.disabled = !executable;
+    runCurrentBtn.title = executable
+        ? 'Run currently open test playbook'
+        : 'Cannot run: file is non-executable (no steps or has syntax error)';
+    if (typeof window.updateRunButtons === 'function') {
+        window.updateRunButtons();
+    }
+}
+window.syncRunCurrentButtonState = syncRunCurrentButtonState;
 
 function countFolderSelectedDatasets(groupEl, folderPath) {
     if (!groupEl) return 0;
@@ -599,6 +634,7 @@ function loadFiles(forceSwap = false) {
                         window.initializedAlready = true;
                         syncCheckboxesFromState();
                         if (typeof updateQueueList === 'function') updateQueueList();
+                        syncRunCurrentButtonState();
                         done();
                     }
                 };
@@ -609,6 +645,7 @@ function loadFiles(forceSwap = false) {
                 window.initializedAlready = true;
                 syncCheckboxesFromState();
                 if (typeof updateQueueList === 'function') updateQueueList();
+                syncRunCurrentButtonState();
                 done();
             }
         } catch (e) {
@@ -897,6 +934,9 @@ function updateCenterLayout() {
     const runCurrentBtn = document.getElementById('runCurrentTestBtn');
     if (runCurrentBtn) {
         runCurrentBtn.style.display = hasEdit ? 'flex' : 'none';
+        if (hasEdit) {
+            syncRunCurrentButtonState();
+        }
     }
 
     if (hasEdit) {
@@ -1187,6 +1227,28 @@ async function saveYamlFile() {
             initialEditorContent = yamlContent;
             checkEditorDirtyStatus();
             showToast("💾 Saved playbook file successfully", "success");
+            const editorPanel = document.getElementById('editorPanel');
+            if (editorPanel && !isRaw) {
+                const isFrag = activeEditingFile && activeEditingFile.toLowerCase().endsWith('.steps');
+                let hasVisualStep = false;
+                ['beforeStepsList', 'stepsList', 'afterStepsList'].forEach(listId => {
+                    const listEl = document.getElementById(listId);
+                    if (listEl) {
+                        listEl.querySelectorAll('.step-row .step-content').forEach(el => {
+                            const txt = (typeof getStepRawText === 'function' ? getStepRawText(el) : (el.value || el.textContent || '')).trim();
+                            if (txt && !txt.startsWith('#')) {
+                                hasVisualStep = true;
+                            }
+                        });
+                    }
+                });
+                editorPanel.setAttribute('data-executable', (!isFrag && hasVisualStep) ? 'true' : 'false');
+                const nonExecBanner = document.getElementById('editorNonExecutableBanner');
+                if (nonExecBanner && hasVisualStep) {
+                    nonExecBanner.style.display = 'none';
+                }
+                syncRunCurrentButtonState();
+            }
             loadFiles();
             if (isRaw) {
                 openYamlEditor(activeEditingFile);
@@ -2334,10 +2396,12 @@ window.initVisualPlaybookEditor = initVisualPlaybookEditor;
 // Automatically init editor on initial DOM load or when editor fragment is swapped in
 document.addEventListener('DOMContentLoaded', function() {
     initVisualPlaybookEditor();
+    syncRunCurrentButtonState();
 });
 document.addEventListener('htmx:afterSwap', function(evt) {
     if (evt.detail.target && evt.detail.target.id === 'editorPanel') {
         initVisualPlaybookEditor();
+        syncRunCurrentButtonState();
     }
 });
 

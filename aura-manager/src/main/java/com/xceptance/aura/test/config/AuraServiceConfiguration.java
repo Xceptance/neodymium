@@ -83,10 +83,12 @@ public class AuraServiceConfiguration
 
     @Bean
     public AuraQueueService auraQueueService(final AuraReportingService reportingService, final AuraInteractiveService interactiveService,
+                                              final AuraFileService fileService,
                                               final RunStorageSyncService runStorageSyncService, final AuraReportDataService reportDataService,
                                               final ConfigurableApplicationContext applicationContext)
     {
         final AuraQueueService queueService = new AuraQueueService(reportingService, interactiveService);
+        queueService.setFileService(fileService);
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {
             @Override
