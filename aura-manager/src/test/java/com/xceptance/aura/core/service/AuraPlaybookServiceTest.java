@@ -37,6 +37,7 @@ import org.mockito.Mockito;
 import java.io.File;
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Unit tests for AuraPlaybookServiceImpl.
@@ -133,5 +134,33 @@ public class AuraPlaybookServiceTest
         Assertions.assertNull(playbookService.resolvePlaybookPath("../../etc/passwd"));
         Assertions.assertNull(playbookService.resolvePlaybookPath(null));
         Assertions.assertNull(playbookService.resolvePlaybookPath("   "));
+    }
+
+    @Test
+    public void testListPlaybooksExcludesNonExecutableValidYamlAndKeepsErrors()
+    {
+        final YamlFileDto validExec = new YamlFileDto("tests/Login.yaml", List.of());
+        final YamlFileDto dataOnly = new YamlFileDto("tests/TestData.yaml", List.of(), false, null, false, Map.of(), Map.of(), false, 0, "Data-only YAML (contains data without executable steps)");
+        final YamlFileDto syntaxErr = new YamlFileDto("tests/Broken.yaml", List.of(), true, "bad indent");
+        Mockito.when(fileService.getYamlFilesList()).thenReturn(List.of(validExec, dataOnly, syntaxErr));
+
+        final List<PlaybookSummaryDto> list = playbookService.listPlaybooks(null);
+        Assertions.assertEquals(2, list.size());
+        Assertions.assertEquals("tests/Login.yaml", list.get(0).getFile());
+        Assertions.assertTrue(list.get(0).isExecutable());
+        Assertions.assertEquals("tests/Broken.yaml", list.get(1).getFile());
+        Assertions.assertTrue(list.get(1).isHasError());
+        Assertions.assertFalse(list.get(1).isExecutable());
+    }
+
+    @Test
+    public void testGetNonExecutableReasonDelegatesSafely()
+    {
+        final YamlFileDto dataOnly = new YamlFileDto("tests/data/Users.yaml", List.of(), false, null, false, Map.of(), Map.of(), false, 0, "Data-only YAML (contains data without executable steps)");
+        Mockito.when(fileService.getYamlFilesList()).thenReturn(List.of(dataOnly));
+        Mockito.when(fileService.getNonExecutableReason("tests/data/Users.yaml")).thenReturn("Data-only YAML (contains data without executable steps)");
+
+        Assertions.assertEquals("Data-only YAML (contains data without executable steps)", playbookService.getNonExecutableReason("Users.yaml"));
+        Assertions.assertNull(playbookService.getNonExecutableReason("../../secret.yaml"));
     }
 }

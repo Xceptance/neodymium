@@ -25,6 +25,7 @@ package org.neodymium.ai.tool.browser;
 
 import static com.codeborne.selenide.Selenide.$;
 
+import com.codeborne.selenide.Condition;
 import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.SelenideElement;
@@ -43,9 +44,11 @@ import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.event.structural.ActionExecutedEvent;
 import org.neodymium.ai.executor.TargetExecutor;
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.executor.selenide.PageAnalyzer;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import org.neodymium.ai.executor.selenide.plugins.ClickAction;
+import org.neodymium.ai.executor.selenide.plugins.HoverAction;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.PlaybookStep;
@@ -62,17 +65,23 @@ import org.neodymium.ai.tool.ToolDefinition;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
 import org.neodymium.ai.server.JavalinTestServer;
+import org.neodymium.common.browser.BrowserRunnerHelper;
+import org.neodymium.common.browser.configuration.BrowserConfiguration;
 import org.openqa.selenium.JavascriptException;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.Keys;
 import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.chrome.ChromeDriver;
+import org.openqa.selenium.chrome.ChromeOptions;
+import org.openqa.selenium.interactions.Actions;
 
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -83,6 +92,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Unit tests verifying browser tool registration, JSON schema generation,
@@ -2484,6 +2494,753 @@ public class BrowserToolsTest
         {
             Selenide.closeWebDriver();
             server.stop();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testHoverStatePreservedAcrossClickWithGroupHoverTransitionAndDisplayNoneRejected() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <title>Group Hover Transition Test</title>
+                <style>
+                    body { margin: 24px; font-family: sans-serif; }
+                    .group { position: relative; display: inline-block; margin-top: 24px; }
+                    #panel-dropdown {
+                        visibility: hidden;
+                        opacity: 0;
+                        transform: translateY(10px);
+                        transition: opacity 300ms, visibility 300ms, transform 300ms;
+                        position: absolute;
+                        top: 100%;
+                        left: 0;
+                        padding: 12px;
+                        border: 1px solid #ccc;
+                        background: #ffffff;
+                    }
+                    .group:hover #panel-dropdown {
+                        visibility: visible;
+                        opacity: 1;
+                        transform: translateY(0);
+                    }
+                    #neutral-corner {
+                        position: fixed;
+                        right: 16px;
+                        top: 16px;
+                        width: 48px;
+                        height: 48px;
+                    }
+                </style>
+            </head>
+            <body>
+                <div id="neutral-corner">Neutral</div>
+                <div class="group">
+                    <a href="#bag" id="trigger-btn">Bag</a>
+                    <div id="panel-dropdown">
+                        <button type="button" id="checkout-action">View Cart &amp; Checkout</button>
+                    </div>
+                </div>
+                <button type="button" id="hidden-display-none-btn" style="display:none;">Hidden Action</button>
+                <div id="click-count">0</div>
+                <div id="hidden-log"></div>
+                <script>
+                    document.getElementById('checkout-action').addEventListener('click', () => {
+                        const counter = document.getElementById('click-count');
+                        counter.textContent = String(Number(counter.textContent) + 1);
+                    });
+                    document.getElementById('hidden-display-none-btn').addEventListener('click', () => {
+                        document.getElementById('hidden-log').textContent += 'clicked;';
+                    });
+                </script>
+            </body>
+            </html>
+            """;
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+            final WebDriver driver = WebDriverRunner.getWebDriver();
+            final ObjectMapper mapper = new ObjectMapper();
+            final AiTool hoverTool = this.registry.getTool("hover").orElseThrow();
+            final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+
+            // 1. BrowserToolProvider path: hover -> move pointer away -> wait until hidden -> click recovers hover
+            final ToolResult hoverRes = hoverTool.execute(
+                    new ToolCall("call-hover-1", "hover", mapper.createObjectNode().put("selector", "#trigger-btn")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, hoverRes.status());
+            Assertions.assertTrue(HoverStateManager.hasActiveHoverFor(driver));
+
+            new Actions(driver).moveToElement($("#neutral-corner").toWebElement()).perform();
+            Selenide.Wait().withTimeout(Duration.ofSeconds(2)).until(d -> !$("#checkout-action").is(Condition.visible));
+            Assertions.assertFalse($("#checkout-action").is(Condition.visible));
+
+            final ToolResult clickRes = clickTool.execute(
+                    new ToolCall("call-click-1", "click", mapper.createObjectNode().put("selector", "#checkout-action")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, clickRes.status());
+            Assertions.assertEquals("1", $("#click-count").getText());
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(driver));
+
+            // 2. Replay parity path: HoverAction -> move pointer away -> wait until hidden -> ClickAction
+            new Actions(driver).moveToElement($("#neutral-corner").toWebElement()).perform();
+            Selenide.Wait().withTimeout(Duration.ofSeconds(2)).until(d -> !$("#checkout-action").is(Condition.visible));
+
+            final HoverAction hoverAction = new HoverAction();
+            final ClickAction clickAction = new ClickAction();
+            hoverAction.execute(new Action("HOVER", "#trigger-btn", "Hover trigger"));
+            Assertions.assertTrue(HoverStateManager.hasActiveHoverFor(driver));
+
+            new Actions(driver).moveToElement($("#neutral-corner").toWebElement()).perform();
+            Selenide.Wait().withTimeout(Duration.ofSeconds(2)).until(d -> !$("#checkout-action").is(Condition.visible));
+            Assertions.assertFalse($("#checkout-action").is(Condition.visible));
+
+            clickAction.execute(new Action("CLICK", "#checkout-action", "Click revealed button"));
+            Assertions.assertEquals("2", $("#click-count").getText());
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(driver));
+
+            // 3. #181 preservation: active hover must NEVER allow clicking display:none elements
+            final ToolResult hoverRes2 = hoverTool.execute(
+                    new ToolCall("call-hover-2", "hover", mapper.createObjectNode().put("selector", "#trigger-btn")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, hoverRes2.status());
+            final ToolCall hiddenCall = new ToolCall(
+                    "call-hidden-1", "click", mapper.createObjectNode().put("selector", "#hidden-display-none-btn"));
+            final AssertionError err = Assertions.assertThrows(AssertionError.class, () -> clickTool.execute(hiddenCall, null));
+            Assertions.assertTrue(err.getMessage().contains("display: none"),
+                    "Expected display: none diagnostic in error message: " + err.getMessage());
+            Assertions.assertEquals("", $("#hidden-log").getText());
+        }
+        finally
+        {
+            HoverStateManager.clear();
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testGenericAncestorWalkRevealsGroupHoverPastHiddenDropdownPanelAndPreservesHiddenRejections() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <title>Generic Ancestor Walk Test</title>
+                <style>
+                    body { margin: 24px; font-family: sans-serif; }
+                    .group { position: relative; display: inline-block; }
+                    #panel-dropdown {
+                        visibility: hidden;
+                        opacity: 0;
+                        transition: opacity 200ms, visibility 200ms;
+                        position: absolute;
+                        top: 100%;
+                        left: 0;
+                        padding: 12px;
+                        border: 1px solid #ccc;
+                    }
+                    .group:hover #panel-dropdown {
+                        visibility: visible;
+                        opacity: 1;
+                    }
+                </style>
+            </head>
+            <body>
+                <div class="group">
+                    <button type="button" id="hover-anchor">Menu</button>
+                    <div id="panel-dropdown">
+                        <div class="menu-footer">
+                            <button type="button" id="checkout-action">Proceed</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="dropdown">
+                    <button type="button" id="click-only-hidden-btn" style="display:none;">Click-Only Hidden</button>
+                </div>
+                <div style="opacity:0;">
+                    <button type="button" id="opacity-hidden-btn">Opacity Zero Hidden</button>
+                </div>
+                <div id="status">idle</div>
+                <div id="rejected-log"></div>
+                <script>
+                    document.getElementById('checkout-action').addEventListener('click', () => {
+                        document.getElementById('status').textContent = 'clicked-via-ancestor-walk';
+                    });
+                    document.getElementById('click-only-hidden-btn').addEventListener('click', () => {
+                        document.getElementById('rejected-log').textContent += 'click-only;';
+                    });
+                    document.getElementById('opacity-hidden-btn').addEventListener('click', () => {
+                        document.getElementById('rejected-log').textContent += 'opacity;';
+                    });
+                </script>
+            </body>
+            </html>
+            """;
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+            HoverStateManager.clear();
+
+            final ObjectMapper mapper = new ObjectMapper();
+            final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+
+            // No prior hover call: generic upward ancestor walk skips hidden #panel-dropdown and hovers .group
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(WebDriverRunner.getWebDriver()));
+            final ToolResult clickRes = clickTool.execute(
+                    new ToolCall("call-walk-1", "click", mapper.createObjectNode().put("selector", "#checkout-action")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, clickRes.status());
+            Assertions.assertEquals("clicked-via-ancestor-walk", $("#status").getText());
+
+            // Non-hover display:none inside .dropdown and opacity:0 container must still reject without firing handlers
+            final AssertionError clickOnlyErr = Assertions.assertThrows(AssertionError.class, () ->
+                    clickTool.execute(new ToolCall("call-rej-1", "click",
+                            mapper.createObjectNode().put("selector", "#click-only-hidden-btn")), null));
+            Assertions.assertTrue(clickOnlyErr.getMessage().contains("display: none"),
+                    "Expected display: none reason: " + clickOnlyErr.getMessage());
+
+            final AssertionError opacityErr = Assertions.assertThrows(AssertionError.class, () ->
+                    clickTool.execute(new ToolCall("call-rej-2", "click",
+                            mapper.createObjectNode().put("selector", "#opacity-hidden-btn")), null));
+            Assertions.assertTrue(opacityErr.getMessage().contains("opacity: 0"),
+                    "Expected opacity: 0 reason: " + opacityErr.getMessage());
+
+            Assertions.assertEquals("", $("#rejected-log").getText());
+        }
+        finally
+        {
+            HoverStateManager.clear();
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testNavigationClearsTrackedHoverState() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final String pageOne = "data:text/html;charset=utf-8;base64," + Base64.getEncoder().encodeToString(
+                "<!DOCTYPE html><html><body><button id='trigger-btn'>Hover</button></body></html>".getBytes(StandardCharsets.UTF_8));
+        final String pageTwo = "data:text/html;charset=utf-8;base64," + Base64.getEncoder().encodeToString(
+                "<!DOCTYPE html><html><body><h1 id='next-page'>Next Page</h1></body></html>".getBytes(StandardCharsets.UTF_8));
+        try
+        {
+            Selenide.open(pageOne);
+            final WebDriver driver = WebDriverRunner.getWebDriver();
+            final ObjectMapper mapper = new ObjectMapper();
+            final AiTool hoverTool = this.registry.getTool("hover").orElseThrow();
+            final AiTool navigateTool = this.registry.getTool("navigate").orElseThrow();
+
+            final ToolResult hoverRes = hoverTool.execute(
+                    new ToolCall("call-nav-hover", "hover", mapper.createObjectNode().put("selector", "#trigger-btn")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, hoverRes.status());
+            Assertions.assertTrue(HoverStateManager.hasActiveHoverFor(driver));
+
+            final ToolResult navRes = navigateTool.execute(
+                    new ToolCall("call-nav-go", "navigate", mapper.createObjectNode().put("url", pageTwo)), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, navRes.status());
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(driver));
+        }
+        finally
+        {
+            HoverStateManager.clear();
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testTailwindV4MediaHoverQueryDropdownWorksWithDesktopHeadlessBlinkSettings() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 500;
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <title>Tailwind v4 Media Hover Query Test</title>
+                <style>
+                    body { margin: 24px; font-family: sans-serif; }
+                    .group { position: relative; display: inline-block; margin-top: 24px; }
+                    .invisible { visibility: hidden; }
+                    .opacity-0 { opacity: 0; }
+                    #panel-dropdown {
+                        position: absolute;
+                        top: 100%;
+                        left: 0;
+                        padding: 12px;
+                        border: 1px solid #ccc;
+                        background: #ffffff;
+                        transform: translateY(10px);
+                        transition: opacity 300ms, visibility 300ms, transform 300ms;
+                    }
+                    @media (hover: hover) {
+                        .group-hover\\:visible:is(:where(.group):hover *) { visibility: visible; }
+                        .group-hover\\:opacity-100:is(:where(.group):hover *) { opacity: 1; }
+                    }
+                    #neutral-corner {
+                        position: fixed;
+                        right: 16px;
+                        top: 16px;
+                        width: 48px;
+                        height: 48px;
+                    }
+                </style>
+            </head>
+            <body>
+                <div id="neutral-corner">Neutral</div>
+                <div class="group">
+                    <a href="#bag" id="trigger-btn">Bag</a>
+                    <div id="panel-dropdown" class="invisible opacity-0 group-hover:visible group-hover:opacity-100">
+                        <a href="#cart" id="checkout-action">View Cart &amp; Checkout</a>
+                    </div>
+                </div>
+                <button type="button" id="hidden-display-none-btn" style="display:none;">Hidden Action</button>
+                <div id="click-count">0</div>
+                <div id="hidden-log"></div>
+                <script>
+                    document.getElementById('checkout-action').addEventListener('click', (e) => {
+                        e.preventDefault();
+                        const counter = document.getElementById('click-count');
+                        counter.textContent = String(Number(counter.textContent) + 1);
+                    });
+                    document.getElementById('hidden-display-none-btn').addEventListener('click', () => {
+                        document.getElementById('hidden-log').textContent += 'clicked;';
+                    });
+                </script>
+            </body>
+            </html>
+            """;
+
+        final ChromeOptions options = new ChromeOptions();
+        options.addArguments("--headless", "--window-size=1500,1000");
+        final BrowserConfiguration headlessConfig = new BrowserConfiguration();
+        headlessConfig.setHeadless(true);
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(options, headlessConfig, options);
+
+        final ChromeDriver driver = new ChromeDriver(options);
+        WebDriverRunner.setWebDriver(driver);
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+
+            final JavascriptExecutor js = (JavascriptExecutor) driver;
+            Assertions.assertEquals(Boolean.TRUE, js.executeScript("return window.matchMedia('(hover: hover)').matches;"));
+            Assertions.assertEquals(Boolean.TRUE, js.executeScript("return window.matchMedia('(pointer: fine)').matches;"));
+
+            final ObjectMapper mapper = new ObjectMapper();
+            final AiTool hoverTool = this.registry.getTool("hover").orElseThrow();
+            final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+
+            final ToolResult hoverRes = hoverTool.execute(
+                    new ToolCall("call-tw-hover-1", "hover", mapper.createObjectNode().put("selector", "#trigger-btn")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, hoverRes.status());
+            Assertions.assertTrue(HoverStateManager.hasActiveHoverFor(driver));
+
+            new Actions(driver).moveToElement($("#neutral-corner").toWebElement()).perform();
+            Selenide.Wait().withTimeout(Duration.ofSeconds(2)).until(d -> !$("#checkout-action").is(Condition.visible));
+            Assertions.assertFalse($("#checkout-action").is(Condition.visible));
+
+            final ToolResult clickRes = clickTool.execute(
+                    new ToolCall("call-tw-click-1", "click", mapper.createObjectNode().put("selector", "#checkout-action")), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, clickRes.status());
+            Assertions.assertEquals("1", $("#click-count").getText());
+            Assertions.assertFalse(HoverStateManager.hasActiveHoverFor(driver));
+
+            // #181 preservation: display:none remains rejected even with active hover
+            hoverTool.execute(new ToolCall("call-tw-hover-2", "hover", mapper.createObjectNode().put("selector", "#trigger-btn")), null);
+            final ToolCall hiddenCall = new ToolCall(
+                    "call-tw-hidden", "click", mapper.createObjectNode().put("selector", "#hidden-display-none-btn"));
+            final AssertionError err = Assertions.assertThrows(AssertionError.class, () -> clickTool.execute(hiddenCall, null));
+            Assertions.assertTrue(err.getMessage().contains("display: none"),
+                    "Expected display: none diagnostic in error message: " + err.getMessage());
+            Assertions.assertEquals("", $("#hidden-log").getText());
+        }
+        finally
+        {
+            HoverStateManager.clear();
+            WebDriverRunner.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testHiddenHeaderDuplicatePrecedingVisibleSummaryRow() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 400;
+
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="UTF-8">
+                <title>Hidden Preceding Duplicate Test</title>
+            </head>
+            <body>
+                <header>
+                    <div id="closed-panel" style="visibility: hidden; opacity: 0;">
+                        <div class="row">
+                            <span>Summary Value</span>
+                            <span>10.00</span>
+                        </div>
+                    </div>
+                </header>
+                <main>
+                    <div id="main-card">
+                        <div class="row">
+                            <span>Summary Value</span>
+                            <span>25.00</span>
+                        </div>
+                    </div>
+                </main>
+            </body>
+            </html>
+            """;
+
+        final ExecutionContext execCtx = new ExecutionContext(new SessionData());
+        ExecutionContext.setActiveContext(execCtx);
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+
+            final ObjectMapper mapper = new ObjectMapper();
+            final AiTool queryDomTool = this.registry.getTool("query_dom").orElseThrow();
+            final AiTool storeTool = this.registry.getTool("store").orElseThrow();
+            final AiTool assertTextTool = this.registry.getTool("assert_text").orElseThrow();
+
+            // 1. query_dom surfaces visible-first order while warning that hidden match precedes visible in DOM order
+            final ToolResult queryRes = queryDomTool.execute(
+                    new ToolCall("call-qd-dup", "query_dom",
+                            mapper.createObjectNode().put("selector", "div:has(> span:text-is(\"Summary Value\"))")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, queryRes.status());
+            final JsonNode queryJson = mapper.readTree(queryRes.content());
+            Assertions.assertEquals(2, queryJson.path("matchCount").asInt());
+            Assertions.assertTrue(queryJson.path("matches").get(0).path("visible").asBoolean());
+            Assertions.assertEquals(1, queryJson.path("matches").get(0).path("domIndex").asInt());
+            Assertions.assertFalse(queryJson.path("matches").get(1).path("visible").asBoolean());
+            Assertions.assertEquals(0, queryJson.path("matches").get(1).path("domIndex").asInt());
+            Assertions.assertTrue(queryJson.path("note").asText().contains("precede the first visible match in DOM order"),
+                    "Expected DOM-order warning note in query_dom result: " + queryRes.content());
+
+            // 2. Unscoped >> nth=1 hits hidden span first: store rejects hidden-empty instead of saving ""
+            final ToolResult badStoreRes = storeTool.execute(
+                    new ToolCall("call-store-bad", "store", mapper.createObjectNode()
+                            .put("variableName", "summaryVal")
+                            .put("selector", "div:has(> span:text-is(\"Summary Value\")) >> span >> nth=1")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, badStoreRes.status());
+            Assertions.assertNull(execCtx.getSessionData().getDynamicEntry("summaryVal"),
+                    "Rejected hidden store must not write empty string to SessionData");
+
+            // 3. Scoping :visible before >> nth=1 captures the visible summary value cleanly
+            final ToolResult goodStoreRes = storeTool.execute(
+                    new ToolCall("call-store-good", "store", mapper.createObjectNode()
+                            .put("variableName", "summaryVal")
+                            .put("selector", "div:has(> span:text-is(\"Summary Value\")):visible >> span >> nth=1")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, goodStoreRes.status());
+            Assertions.assertEquals("25.00", execCtx.getSessionData().get("summaryVal"));
+
+            // 4. Unscoped >> nth=1 on assert_text returns recoverable ERROR with hidden diagnostics (Option 4B)
+            final ToolResult hiddenAssertRes = assertTextTool.execute(
+                    new ToolCall("call-assert-hidden", "assert_text", mapper.createObjectNode()
+                            .put("selector", "div:has(> span:text-is(\"Summary Value\")) >> span >> nth=1")
+                            .put("expectedText", "25.00")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, hiddenAssertRes.status());
+            Assertions.assertTrue(hiddenAssertRes.content().contains("displayed=false"),
+                    "Expected displayed=false in hidden assert_text error: " + hiddenAssertRes.content());
+            Assertions.assertTrue(hiddenAssertRes.content().contains("10.00"),
+                    "Expected hidden textContent preview in assert_text error: " + hiddenAssertRes.content());
+
+            // 5. Scoping :visible before >> nth=1 passes assert_text
+            final ToolResult visibleAssertRes = assertTextTool.execute(
+                    new ToolCall("call-assert-visible-pass", "assert_text", mapper.createObjectNode()
+                            .put("selector", "div:has(> span:text-is(\"Summary Value\")):visible >> span >> nth=1")
+                            .put("expectedText", "25.00")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, visibleAssertRes.status());
+
+            // 6. Visible mismatch still throws AssertionError fast
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-assert-visible-fail", "assert_text", mapper.createObjectNode()
+                            .put("selector", "div:has(> span:text-is(\"Summary Value\")):visible >> span >> nth=1")
+                            .put("expectedText", "99.99")),
+                    null));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            HoverStateManager.clear();
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testAssertCountPollsForDelayedAsyncDomAppendAndFailsFastOnShortTimeout() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 3000;
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><title>Async Assert Count</title></head>
+            <body>
+                <div id="plp-product-grid"></div>
+                <script>
+                    const grid = document.getElementById('plp-product-grid');
+                    function appendCards(start, count) {
+                        for (let i = start; i < start + count; i++) {
+                            const card = document.createElement('article');
+                            card.className = 'product-card';
+                            card.textContent = 'Product ' + i;
+                            grid.appendChild(card);
+                        }
+                    }
+                    appendCards(1, 12);
+                    window.triggerDelayedAppend = () => setTimeout(() => appendCards(13, 12), 350);
+                </script>
+            </body>
+            </html>
+            """;
+        final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+        try
+        {
+            Selenide.open("data:text/html;base64," + encodedHtml);
+            final AiTool assertCountTool = this.registry.getTool("assert_count").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+
+            // Trigger delayed page-2 append after initial 12 cards are rendered
+            Selenide.executeJavaScript("window.triggerDelayedAppend();");
+
+            // 1. Async polling pass: initial count is 12, reaches 24 after ~350ms within 3000ms timeout
+            final ObjectNode minArgs = mapper.createObjectNode();
+            minArgs.put("selector", "#plp-product-grid .product-card");
+            minArgs.put("count", 24);
+            minArgs.put("operator", "MIN");
+
+            final ToolResult minResult = assertCountTool.execute(new ToolCall("call-cnt-browser-async", "assert_count", minArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, minResult.status());
+            final JsonNode minJson = mapper.readTree(minResult.content());
+            Assertions.assertEquals(24, minJson.path("actualCount").asInt());
+            Assertions.assertEquals(24, minJson.path("totalInDom").asInt());
+
+            // 2. Happy path immediate return when 24 cards already exist
+            final ObjectNode exactArgs = mapper.createObjectNode();
+            exactArgs.put("selector", "#plp-product-grid .product-card");
+            exactArgs.put("count", 24);
+            exactArgs.put("operator", "EXACT");
+
+            final long happyStartNanos = System.nanoTime();
+            final ToolResult exactResult = assertCountTool.execute(new ToolCall("call-cnt-browser-happy", "assert_count", exactArgs), null);
+            final long happyElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - happyStartNanos);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, exactResult.status());
+            Assertions.assertTrue(happyElapsedMs < 1500L, "Happy path must return immediately, elapsed=" + happyElapsedMs + "ms");
+
+            // 3. Fast-timeout failure: 36 cards never appear; fails fast under short timeout override
+            Configuration.timeout = 150;
+            final ObjectNode failArgs = mapper.createObjectNode();
+            failArgs.put("selector", "#plp-product-grid .product-card");
+            failArgs.put("count", 36);
+            failArgs.put("operator", "MIN");
+
+            final long failStartNanos = System.nanoTime();
+            final AssertionError err = Assertions.assertThrows(
+                    AssertionError.class,
+                    () -> assertCountTool.execute(new ToolCall("call-cnt-browser-fail", "assert_count", failArgs), null)
+            );
+            final long failElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - failStartNanos);
+            Assertions.assertTrue(err.getMessage().contains("expected at least 36"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("found 24"), err.getMessage());
+            Assertions.assertTrue(err.getMessage().contains("within 150ms"), err.getMessage());
+            Assertions.assertTrue(failElapsedMs < 1000L, "Short timeout must fail quickly, elapsed=" + failElapsedMs + "ms");
+        }
+        finally
+        {
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
+    @Test
+    public void testAssertTextChainedNthZeroAndGuardedClosestFallback() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 400;
+
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="UTF-8"><title>Chained nth=0 and Closest Fallback</title></head>
+            <body>
+                <div id="plp-product-grid">
+                    <div class="product-card-bad" id="prod-info">
+                        <div onclick="void(0)" style="height:40px;"><svg width="12" height="12" style="display:block"></svg></div>
+                        <div>
+                            <div class="product-title-bad">Linen Shirt</div>
+                            <div class="product-price-bad">$15.99</div>
+                        </div>
+                    </div>
+                </div>
+                <form>
+                    <div class="form-group">
+                        <div class="input-col">
+                            <input id="email" class="field" value="bad" type="text" />
+                        </div>
+                        <span class="invalid-feedback">Invalid email</span>
+                    </div>
+                </form>
+                <div class="price-box">
+                    <div id="empty-icon"><svg width="12" height="12" style="display:block"></svg></div>
+                    <span>$15.99</span>
+                </div>
+                <div class="border order-summary">
+                    <span id="subtotal">$15.99</span>
+                    <span id="total">$25.99</span>
+                </div>
+                <div class="form-group">
+                    <input id="hidden-email" style="display:none" type="text" />
+                    <span class="invalid-feedback">Visible Error</span>
+                </div>
+                <div class="form-group">
+                    <label for="valid-email">Email</label>
+                    <input id="valid-email" value="ok@example.com" type="text" />
+                    <span class="invalid-feedback" style="display:none">Invalid email</span>
+                </div>
+                <div class="form-row">
+                    <div class="col">
+                        <input id="first-name" value="Alice" type="text" />
+                    </div>
+                    <div class="col">
+                        <input id="last-name" value="" type="text" />
+                        <span class="invalid-feedback">Last name required</span>
+                    </div>
+                </div>
+            </body>
+            </html>
+            """;
+
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+
+            final AiTool assertTextTool = this.registry.getTool("assert_text").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+
+            // 1. #plp-product-grid >> div >> nth=0 resolves the outer product card and passes assert_text
+            final ToolResult nthZeroRes = assertTextTool.execute(
+                    new ToolCall("call-nth-zero", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#plp-product-grid >> div >> nth=0")
+                            .put("expectedText", "$15.99")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, nthZeroRes.status());
+
+            // 2. Native JS Element.closest(.form-group...) rescues visible form control without InvalidSelectorException
+            final ToolResult closestRes = assertTextTool.execute(
+                    new ToolCall("call-closest", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#email")
+                            .put("expectedText", "Invalid email")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, closestRes.status());
+
+            // 3. Isolated parent() fallback rescues visible blank wrapper without matching closest()
+            final ToolResult parentRes = assertTextTool.execute(
+                    new ToolCall("call-parent", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#empty-icon")
+                            .put("expectedText", "$15.99")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, parentRes.status());
+
+            // 4. Non-empty mismatch inside .border.order-summary must NOT falsely pass via parent/closest
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-mismatch", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#subtotal")
+                            .put("expectedText", "$25.99")),
+                    null));
+
+            // 5. Hidden input inside visible .form-group still returns recoverable hidden-element error (DEF-20261204-1228)
+            final ToolResult hiddenRes = assertTextTool.execute(
+                    new ToolCall("call-hidden", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#hidden-email")
+                            .put("expectedText", "Visible Error")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, hiddenRes.status());
+            Assertions.assertTrue(hiddenRes.content().contains("displayed=false"), hiddenRes.content());
+
+            // 6. Visible .form-group with display:none feedback must NOT falsely match via textContent
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-hidden-feedback", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#valid-email")
+                            .put("expectedText", "Invalid email")),
+                    null));
+
+            // 7. Multi-field .form-row must NOT widen across sibling fields
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-form-row", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#first-name")
+                            .put("expectedText", "Last name required")),
+                    null));
+        }
+        finally
+        {
+            Selenide.closeWebDriver();
             Configuration.browser = originalBrowser;
             Configuration.headless = originalHeadless;
             Configuration.timeout = originalTimeout;

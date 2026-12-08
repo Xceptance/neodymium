@@ -219,6 +219,7 @@ public final class TestExecutionDto
     private final Map<String, List<String>> tags;
     private String environment;
     private String batchName;
+    private String threadName;
     private Boolean flaky = false;
     private Integer flakyFailureCount = 0;
     private Integer flakyTotalRuns = 0;
@@ -2151,5 +2152,28 @@ public final class TestExecutionDto
     public void setBatchName(final String batchName)
     {
         this.batchName = batchName;
+    }
+
+    /**
+     * Returns the execution thread or worker name recorded for this test execution.
+     *
+     * @return thread name, or empty string if unavailable
+     */
+    @JsonProperty("threadName")
+    public String getThreadName()
+    {
+        return this.threadName != null ? this.threadName : "";
+    }
+
+    /**
+     * Sets the execution thread or worker name for timeline lane grouping.
+     *
+     * @param threadName thread or worker name
+     */
+    @JsonProperty("threadName")
+    @JsonAlias({"thread", "worker", "workerName"})
+    public void setThreadName(final String threadName)
+    {
+        this.threadName = threadName != null ? threadName.trim() : "";
     }
 }

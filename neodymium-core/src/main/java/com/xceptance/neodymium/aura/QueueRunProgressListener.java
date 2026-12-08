@@ -44,4 +44,15 @@ public interface QueueRunProgressListener
     void onTestExecutionCompleted(String runId, Map<String, Object> executionData);
 
     void onRunFinished(String runId);
+
+    /**
+     * Invoked when a queue run is aborted or cancelled by the user before normal completion.
+     * Defaults to {@link #onRunFinished(String)} for backward compatibility with existing listeners.
+     *
+     * @param runId the cancelled run identifier
+     */
+    default void onRunCancelled(final String runId)
+    {
+        onRunFinished(runId);
+    }
 }

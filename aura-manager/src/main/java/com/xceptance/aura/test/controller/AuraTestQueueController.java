@@ -54,6 +54,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -193,7 +194,9 @@ public class AuraTestQueueController
         model.addAttribute("browserGroups", getGroupedBrowserProfiles(globalBrowserProfiles));
         model.addAttribute("totalRuns", getTotalExecutionRuns());
         model.addAttribute("queueController", this);
-        model.addAttribute("activeEditingFile", fileService.getActiveEditingFile());
+        final String activeEditingFile = fileService != null ? fileService.getActiveEditingFile() : null;
+        model.addAttribute("activeEditingFile", activeEditingFile);
+        model.addAttribute("activeEditingFileExecutable", isActiveEditingFileExecutable(activeEditingFile, null));
         model.addAttribute("runTags", runTags);
         if (settingsService != null)
         {
@@ -318,6 +321,63 @@ public class AuraTestQueueController
         return keys;
     }
 
+    private static boolean isRunnable(final YamlFileDto dto)
+    {
+        return dto != null && !dto.hasError && dto.executable;
+    }
+
+    private boolean isFileKnownNonExecutable(final String file, final List<YamlFileDto> allFiles)
+    {
+        if (file == null || file.isBlank())
+        {
+            return false;
+        }
+        if (file.trim().toLowerCase(Locale.ROOT).endsWith(".steps"))
+        {
+            return true;
+        }
+        if (allFiles != null)
+        {
+            for (final YamlFileDto f : allFiles)
+            {
+                if (f != null && file.equals(f.file))
+                {
+                    return !isRunnable(f);
+                }
+            }
+        }
+        return fileService != null && fileService.getNonExecutableReason(file) != null;
+    }
+
+    private boolean isActiveEditingFileExecutable(final String activeFile, final List<YamlFileDto> cachedFiles)
+    {
+        if (activeFile == null || activeFile.isBlank())
+        {
+            return true;
+        }
+        final List<YamlFileDto> allFiles = cachedFiles != null
+                ? cachedFiles
+                : (fileService != null ? fileService.getYamlFilesList() : Collections.emptyList());
+        return !isFileKnownNonExecutable(activeFile, allFiles);
+    }
+
+    private List<DatasetSelection> filterExecutableSelections(final List<DatasetSelection> selections, final List<YamlFileDto> allFiles)
+    {
+        if (selections == null || selections.isEmpty())
+        {
+            return new ArrayList<>();
+        }
+        final List<DatasetSelection> executableSelections = new ArrayList<>();
+        for (final DatasetSelection sel : selections)
+        {
+            if (sel != null && sel.file != null && !sel.file.isBlank() && !isFileKnownNonExecutable(sel.file, allFiles))
+            {
+                executableSelections.add(sel);
+            }
+        }
+        return executableSelections;
+    }
+
     public Set<String> getFullySelectedFileKeys(final List<YamlFileDto> files)
     {
         final Set<String> fullFiles = new HashSet<>();
@@ -326,6 +386,10 @@ public class AuraTestQueueController
         {
             for (final YamlFileDto f : files)
             {
+                if (!isRunnable(f) || f.file == null)
+                {
+                    continue;
+                }
                 boolean hasWholeFileSelection = false;
                 synchronized (selectedQueue)
                 {
@@ -387,6 +451,10 @@ public class AuraTestQueueController
         {
             for (final YamlFileDto f : files)
             {
+                if (!isRunnable(f) || f.file == null)
+                {
+                    continue;
+                }
                 boolean hasWholeFileSelection = false;
                 synchronized (selectedQueue)
                 {
@@ -443,7 +511,7 @@ public class AuraTestQueueController
 
         for (final YamlFileDto f : allFiles)
         {
-            if (f == null || f.hasError || f.file == null)
+            if (!isRunnable(f) || f.file == null)
             {
                 continue;
             }
@@ -550,7 +618,7 @@ public class AuraTestQueueController
 
         for (final YamlFileDto f : allFiles)
         {
-            if (f == null || f.hasError || f.file == null)
+            if (!isRunnable(f) || f.file == null)
             {
                 continue;
             }
@@ -799,24 +867,31 @@ public class AuraTestQueueController
 
         if (file != null && !file.isBlank())
         {
-            if (id.isBlank())
+            final List<YamlFileDto> files = fileService != null ? fileService.getYamlFilesList() : Collections.emptyList();
+            YamlFileDto targetDto = null;
+            if (files != null)
             {
-                final List<YamlFileDto> files = fileService.getYamlFilesList();
-                YamlFileDto targetDto = null;
                 for (final YamlFileDto f : files)
                 {
-                    if (file.equals(f.file))
+                    if (f != null && file.equals(f.file))
                     {
                         targetDto = f;
                         break;
                     }
                 }
-                if (targetDto != null && targetDto.hasError)
+            }
+            if ((targetDto != null && !isRunnable(targetDto)) || isFileKnownNonExecutable(file, files))
+            {
+                synchronized (selectedQueue)
                 {
-                    setFolderStatesTrigger(response);
-                    populateQueueModel(model);
-                    return "fragments/queue :: queueListContainerContent";
+                    selectedQueue.removeIf(item -> file.equals(item.file));
                 }
+                setFolderStatesTrigger(response, files);
+                populateQueueModel(model);
+                return "fragments/queue :: queueListContainerContent";
+            }
+            if (id.isBlank())
+            {
                 final List<DatasetDto> datasets = targetDto != null ? targetDto.datasets : null;
                 if (datasets != null && !datasets.isEmpty())
                 {
@@ -867,21 +942,30 @@ public class AuraTestQueueController
         if (file != null && !file.isBlank())
         {
             final String targetFile = file;
-            final List<YamlFileDto> files = fileService.getYamlFilesList();
+            final List<YamlFileDto> files = fileService != null ? fileService.getYamlFilesList() : Collections.emptyList();
             List<DatasetDto> datasets = null;
-            for (final YamlFileDto f : files)
+            YamlFileDto matchedDto = null;
+            if (files != null)
             {
-                if (targetFile.equals(f.file))
+                for (final YamlFileDto f : files)
                 {
-                    if (f.hasError)
+                    if (f != null && targetFile.equals(f.file))
                     {
-                        setFolderStatesTrigger(response);
-                        populateQueueModel(model);
-                        return "fragments/queue :: queueListContainerContent";
+                        matchedDto = f;
+                        datasets = f.datasets;
+                        break;
                     }
-                    datasets = f.datasets;
-                    break;
                 }
+            }
+            if ((matchedDto != null && !isRunnable(matchedDto)) || isFileKnownNonExecutable(targetFile, files))
+            {
+                synchronized (selectedQueue)
+                {
+                    selectedQueue.removeIf(item -> targetFile.equals(item.file));
+                }
+                setFolderStatesTrigger(response, files);
+                populateQueueModel(model);
+                return "fragments/queue :: queueListContainerContent";
             }
 
             if (datasets != null && !datasets.isEmpty())
@@ -1003,7 +1087,7 @@ public class AuraTestQueueController
             {
                 for (final YamlFileDto f : sourceFiles)
                 {
-                    if (f != null && !f.hasError && f.file != null && f.file.startsWith(folderPrefix))
+                    if (isRunnable(f) && f.file != null && f.file.startsWith(folderPrefix))
                     {
                         matchingFiles.add(f);
                     }
@@ -1631,13 +1715,15 @@ public class AuraTestQueueController
 
     private String renderExecutionStatePanels(final Model model)
     {
-        model.addAttribute("running", queueService.isRunningQueue());
+        model.addAttribute("running", queueService.isRunningQueue() && !queueService.isManuallyStopped());
         model.addAttribute("total", queueService.getGlobalTestsRun());
         model.addAttribute("passed", queueService.getGlobalPassed());
         model.addAttribute("failed", queueService.getGlobalFailed());
         model.addAttribute("skipped", queueService.getGlobalSkipped());
         model.addAttribute("queue", selectedQueue);
-        model.addAttribute("activeEditingFile", fileService.getActiveEditingFile());
+        final String activeEditingFile = fileService != null ? fileService.getActiveEditingFile() : null;
+        model.addAttribute("activeEditingFile", activeEditingFile);
+        model.addAttribute("activeEditingFileExecutable", isActiveEditingFileExecutable(activeEditingFile, null));
 
         return "fragments/queue :: runControls";
     }
@@ -1650,6 +1736,7 @@ public class AuraTestQueueController
     {
         final Map<String, String> params = extractParams(request);
         final boolean runCurrent = "true".equalsIgnoreCase(params.get("runCurrent")) || "true".equalsIgnoreCase(request.getParameter("runCurrent"));
+        List<YamlFileDto> cachedFiles = null;
 
         RunRequest req = null;
         if (runCurrent)
@@ -1665,20 +1752,22 @@ public class AuraTestQueueController
 
             if (activeFile != null && !activeFile.isBlank())
             {
+                cachedFiles = fileService != null ? fileService.getYamlFilesList() : Collections.emptyList();
+                if (isFileKnownNonExecutable(activeFile, cachedFiles))
+                {
+                    LOGGER.warn("[Aura Server] Refusing to run non-executable YAML file: {}", activeFile);
+                    return renderExecutionStatePanels(model);
+                }
                 req = new RunRequest();
                 List<DatasetDto> datasets = null;
-                if (fileService != null)
+                if (cachedFiles != null)
                 {
-                    final List<YamlFileDto> files = fileService.getYamlFilesList();
-                    if (files != null)
+                    for (final YamlFileDto f : cachedFiles)
                     {
-                        for (final YamlFileDto f : files)
+                        if (activeFile.equals(f.file))
                         {
-                            if (activeFile.equals(f.file))
-                            {
-                                datasets = f.datasets;
-                                break;
-                            }
+                            datasets = f.datasets;
+                            break;
                         }
                     }
                 }
@@ -1744,6 +1833,15 @@ public class AuraTestQueueController
             req.interactive = interactive;
         }
 
+        if (req.datasets != null && !req.datasets.isEmpty())
+        {
+            if (cachedFiles == null)
+            {
+                cachedFiles = fileService != null ? fileService.getYamlFilesList() : Collections.emptyList();
+            }
+            req.datasets = filterExecutableSelections(req.datasets, cachedFiles);
+        }
+
         if (req.globalBrowserProfiles == null || req.globalBrowserProfiles.isEmpty())
         {
             req.globalBrowserProfiles = new ArrayList<>(globalBrowserProfiles);
@@ -1794,9 +1892,53 @@ public class AuraTestQueueController
         LOGGER.info("[Aura Server] User requested to stop active execution subprocess");
         final String curRunId = queueService.getCurrentRunId();
         queueService.stopProcess();
-        if (curRunId != null && !curRunId.isBlank() && reportDataService != null)
+        final String lastStoppedRunId = queueService.getLastStoppedRunId();
+        if (reportDataService != null)
         {
-            reportDataService.cancelRun(curRunId);
+            final Set<String> runsToCancel = new LinkedHashSet<>();
+            final Set<String> runsToClearDiskLease = new LinkedHashSet<>();
+            if (curRunId != null && !curRunId.isBlank())
+            {
+                runsToCancel.add(curRunId);
+            }
+            if (lastStoppedRunId != null && !lastStoppedRunId.isBlank())
+            {
+                runsToCancel.add(lastStoppedRunId);
+            }
+            final List<TestRunEntity> allRuns = reportDataService.getAllRuns();
+            if (allRuns != null)
+            {
+                int diskCheckedCount = 0;
+                for (final TestRunEntity run : allRuns)
+                {
+                    if (run != null && run.getId() != null && !run.getId().isBlank())
+                    {
+                        final boolean isInProgress = "IN_PROGRESS".equalsIgnoreCase(run.getStatus());
+                        if (isInProgress)
+                        {
+                            runsToCancel.add(run.getId());
+                        }
+                        else if (!"CANCELLED".equalsIgnoreCase(run.getStatus())
+                                && !runsToCancel.contains(run.getId())
+                                && diskCheckedCount < 5)
+                        {
+                            diskCheckedCount++;
+                            if (reportDataService.isRunCurrentlyActiveOnDisk(run.getId()))
+                            {
+                                runsToClearDiskLease.add(run.getId());
+                            }
+                        }
+                    }
+                }
+            }
+            for (final String runIdToCancel : runsToCancel)
+            {
+                reportDataService.cancelRun(runIdToCancel);
+            }
+            for (final String runIdToClear : runsToClearDiskLease)
+            {
+                reportDataService.clearRunActiveOnDisk(runIdToClear);
+            }
         }
         return renderExecutionStatePanels(model);
     }
@@ -1810,9 +1952,11 @@ public class AuraTestQueueController
     {
         final String clientId = (clientIdParam != null && !clientIdParam.isBlank()) ? clientIdParam : "fallback-" + UUID.randomUUID().toString();
 
-        final String stoppedRunId = queueService.getCurrentRunId();
-        final boolean isQueueRunning = queueService.isRunningQueue();
-        String runId = isQueueRunning ? queueService.getCurrentRunId() : null;
+        final String curQueueRunId = queueService.getCurrentRunId();
+        final String lastStoppedId = queueService.getLastStoppedRunId();
+        final String stoppedRunId = (curQueueRunId != null && !curQueueRunId.isBlank()) ? curQueueRunId : lastStoppedId;
+        final boolean isQueueRunning = queueService.isRunningQueue() && !queueService.isManuallyStopped();
+        String runId = isQueueRunning ? curQueueRunId : null;
         String currentBatch = isQueueRunning ? queueService.getCurrentBatchName() : null;
         boolean running = isQueueRunning;
         int totalTestsRun = queueService.getGlobalTestsRun();
@@ -2257,11 +2401,12 @@ public class AuraTestQueueController
         final String finalEnv = (env != null && !env.isBlank()) ? env.trim() : "Default";
         final String finalDesc = (desc != null) ? desc.trim() : "";
 
-        final List<DatasetSelection> queueToSave = new ArrayList<>(selectedQueue);
+        final List<YamlFileDto> allFiles = fileService != null ? fileService.getYamlFilesList() : Collections.emptyList();
+        final List<DatasetSelection> queueToSave = filterExecutableSelections(selectedQueue, allFiles);
         if (queueToSave.isEmpty())
         {
             final String activeFile = fileService != null ? fileService.getActiveEditingFile() : null;
-            if (activeFile != null && !activeFile.isBlank())
+            if (activeFile != null && !activeFile.isBlank() && !isFileKnownNonExecutable(activeFile, allFiles))
             {
                 final DatasetSelection sel = new DatasetSelection();
                 sel.file = activeFile;
@@ -2415,12 +2560,15 @@ public class AuraTestQueueController
             datasets = new ArrayList<>(selectedQueue);
         }
 
+        final List<YamlFileDto> allFiles = fileService != null ? fileService.getYamlFilesList() : Collections.emptyList();
+        datasets = filterExecutableSelections(datasets, allFiles);
+
         if (datasets.isEmpty())
         {
             return ResponseEntity.badRequest().body(Map.of(
                 "success", false,
                 "status", "error",
-                "message", "No test cases configured for batch '" + finalBatchName + "'. Please populate the queue and save the batch."
+                "message", "No executable test cases configured for batch '" + finalBatchName + "'. Please populate the queue and save the batch."
             ));
         }
 

@@ -97,6 +97,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import com.xceptance.neodymium.aura.AuraInteractiveService;
 import org.neodymium.util.TagUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -4181,8 +4182,9 @@ public class AuraReportDataService
         }
 
         final Optional<TestRunEntity> runOpt = runRepository.findById(effectiveRunId);
-        final boolean isActiveOnDisk = localRunJsonStorageService.isRunCurrentlyActiveOnDisk(effectiveRunId);
-        final boolean isInProgress = liveRunBuffer.containsKey(effectiveRunId) || isActiveOnDisk;
+        final boolean isCancelled = runOpt.map(r -> "CANCELLED".equalsIgnoreCase(r.getStatus())).orElse(false);
+        final boolean isActiveOnDisk = !isCancelled && localRunJsonStorageService.isRunCurrentlyActiveOnDisk(effectiveRunId);
+        final boolean isInProgress = !isCancelled && (liveRunBuffer.containsKey(effectiveRunId) || isActiveOnDisk);
         final boolean isStale = localRunJsonStorageService.isRunJsonStale(effectiveRunId);
 
         if (!isInProgress && !isStale && runReportCache.containsKey(effectiveRunId))
@@ -4205,7 +4207,7 @@ public class AuraReportDataService
             final Path runJsonFile = (runDir != null) ? runDir.resolve("run.json") : null;
             if (runDir != null && Files.exists(runDir) && Files.isDirectory(runDir) && (isInProgress || isStale || runJsonFile == null || !Files.exists(runJsonFile)))
             {
-                localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), effectiveRunId, true, isInProgress);
+                localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), effectiveRunId, true, isInProgress, isCancelled);
             }
 
             final TestRunEntity runEntity = runOpt.orElseGet(() -> {
@@ -4416,7 +4418,10 @@ public class AuraReportDataService
                         || (runOpt.get().getRunningCount() != null && runOpt.get().getRunningCount() > 0)))
                 {
                     final TestRunEntity finishedRun = runOpt.get();
-                    finishedRun.setStatus("COMPLETED");
+                    if (!"CANCELLED".equalsIgnoreCase(finishedRun.getStatus()))
+                    {
+                        finishedRun.setStatus("COMPLETED");
+                    }
                     finishedRun.setTotalTests(report.getTotalCount());
                     finishedRun.setPassedCount(report.getPassCount());
                     finishedRun.setSucceededFixedCount(report.getFixedCount());
@@ -4459,7 +4464,10 @@ public class AuraReportDataService
             else
             {
                 final TestRunEntity liveRun = runOpt.orElse(runEntity);
-                liveRun.setStatus("IN_PROGRESS");
+                if (!"CANCELLED".equalsIgnoreCase(liveRun.getStatus()))
+                {
+                    liveRun.setStatus("IN_PROGRESS");
+                }
                 liveRun.setTotalTests(report.getTotalCount());
                 liveRun.setPassedCount(report.getPassCount());
                 liveRun.setSucceededFixedCount(report.getFixedCount());
@@ -6272,6 +6280,10 @@ public class AuraReportDataService
     @Transactional
     public void cancelRun(final String runId)
     {
+        if (runId == null || runId.isBlank())
+        {
+            return;
+        }
         final Optional<TestRunEntity> runOpt = runRepository.findById(runId);
         if (runOpt.isPresent())
         {
@@ -6290,7 +6302,33 @@ public class AuraReportDataService
                 exec.setStatus("skipped");
             }
         }
+        if (localRunJsonStorageService != null)
+        {
+            localRunJsonStorageService.cancelRunOnDisk(runId);
+        }
         finishRun(runId);
+        liveRunBuffer.remove(runId);
+        runReportCache.remove(runId);
+    }
+
+    /**
+     * Clears stale active disk leases and non-final execution snapshots for an already-finished run
+     * without overwriting its persisted {@code COMPLETED} status to {@code CANCELLED}.
+     *
+     * @param runId the unique run identifier
+     */
+    public void clearRunActiveOnDisk(final String runId)
+    {
+        if (runId == null || runId.isBlank())
+        {
+            return;
+        }
+        if (localRunJsonStorageService != null)
+        {
+            localRunJsonStorageService.clearActiveDiskLease(runId);
+        }
+        liveRunBuffer.remove(runId);
+        runReportCache.remove(runId);
     }
 
     @Transactional
@@ -7493,6 +7531,34 @@ public class AuraReportDataService
     public boolean isRunCurrentlyActiveOnDisk(final String runId)
     {
         return localRunJsonStorageService != null && runId != null && localRunJsonStorageService.isRunCurrentlyActiveOnDisk(runId.trim());
+    }
+
+    /**
+     * Checks whether the given test run is persisted in the database with {@code CANCELLED} status.
+     *
+     * @param runId the run identifier
+     * @return {@code true} if the run exists in the database and has {@code CANCELLED} status
+     */
+    public boolean isRunCancelled(final String runId)
+    {
+        if (runId == null || runId.isBlank() || runRepository == null)
+        {
+            return false;
+        }
+        final String trimmed = runId.trim();
+        final Optional<TestRunEntity> directOpt = runRepository.findById(trimmed);
+        if (directOpt.isPresent())
+        {
+            return "CANCELLED".equalsIgnoreCase(directOpt.get().getStatus());
+        }
+        final String normalized = InteractiveConsoleEngine.normalizeRunFolder(trimmed);
+        if (!normalized.equals(trimmed))
+        {
+            return runRepository.findById(normalized)
+                .map(r -> "CANCELLED".equalsIgnoreCase(r.getStatus()))
+                .orElse(false);
+        }
+        return false;
     }
 
     public static boolean isSameTestClass(final String c1, final String c2)

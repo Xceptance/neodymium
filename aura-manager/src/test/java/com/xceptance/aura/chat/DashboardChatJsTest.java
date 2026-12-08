@@ -138,7 +138,7 @@ public class DashboardChatJsTest
                 const tags = frag.children.map(c => c.tagName);
                 if (!tags.includes('H1')) throw new Error('Expected H1 in ' + JSON.stringify(tags));
                 if (!tags.includes('BLOCKQUOTE')) throw new Error('Expected BLOCKQUOTE in ' + JSON.stringify(tags));
-                if (!tags.includes('TABLE')) throw new Error('Expected TABLE in ' + JSON.stringify(tags));
+                if (tags.includes('TABLE')) throw new Error('TABLE must be wrapped in .chat-table-wrapper, not bare child: ' + JSON.stringify(tags));
                 if (!tags.includes('HR')) throw new Error('Expected HR in ' + JSON.stringify(tags));
 
                 const blockquote = frag.children.find(c => c.tagName === 'BLOCKQUOTE');
@@ -147,10 +147,53 @@ public class DashboardChatJsTest
                     throw new Error('Expected _italic_ EM and **bold** STRONG inside blockquote: ' + bqEm);
                 }
 
-                const table = frag.children.find(c => c.tagName === 'TABLE');
+                const tableWrapper = frag.children.find(c => c.tagName === 'DIV' && c.className === 'chat-table-wrapper');
+                if (!tableWrapper) {
+                    throw new Error('Expected DIV.chat-table-wrapper in fragment: ' + JSON.stringify(frag.children));
+                }
+                const table = tableWrapper.children.find(c => c.tagName === 'TABLE');
+                if (!table) {
+                    throw new Error('Expected TABLE directly inside .chat-table-wrapper: ' + JSON.stringify(tableWrapper));
+                }
                 const tableStr = JSON.stringify(table);
                 if (!tableStr.includes('login.yaml') || !tableStr.includes('PASS')) {
                     throw new Error('Table cells missing: ' + tableStr);
+                }
+
+                const wideTableMd = [
+                    '| Playbook File | Category | Last Status | Notes |',
+                    '| --- | --- | --- | --- |',
+                    '| `tests/posters_registration.yaml` | Authentication | PASS | Registers a new storefront account |',
+                    '| `tests/checkout/posters_guest_checkout_with_coupon.yaml` | Checkout | FAIL | Applies promo code |'
+                ].join('\\n');
+                const wideFrag = context.buildMarkdownFragment(wideTableMd);
+                const wideWrapper = wideFrag.children.find(c => c.tagName === 'DIV' && c.className === 'chat-table-wrapper');
+                if (!wideWrapper || wideWrapper.children.length !== 1 || wideWrapper.children[0].tagName !== 'TABLE') {
+                    throw new Error('Wide table must be wrapped in DIV.chat-table-wrapper: ' + JSON.stringify(wideFrag));
+                }
+                const wideJson = JSON.stringify(wideWrapper);
+                if (!wideJson.includes('"tagName":"CODE"')
+                        || !wideJson.includes('tests/posters_registration.yaml')
+                        || !wideJson.includes('tests/checkout/posters_guest_checkout_with_coupon.yaml')) {
+                    throw new Error('Wide table inline code paths broken: ' + wideJson);
+                }
+
+                const quotedTableMd = [
+                    '> | Path | Status |',
+                    '> | --- | --- |',
+                    '> | `tests/nested.yaml` | PASS |'
+                ].join('\\n');
+                const quotedFrag = context.buildMarkdownFragment(quotedTableMd);
+                const quotedBq = quotedFrag.children.find(c => c.tagName === 'BLOCKQUOTE');
+                const quotedWrapper = quotedBq
+                        ? quotedBq.children.find(c => c.tagName === 'DIV' && c.className === 'chat-table-wrapper')
+                        : null;
+                if (!quotedWrapper || quotedWrapper.children.length !== 1 || quotedWrapper.children[0].tagName !== 'TABLE') {
+                    throw new Error('Table inside blockquote must also wrap TABLE in DIV.chat-table-wrapper: ' + JSON.stringify(quotedFrag));
+                }
+                const quotedJson = JSON.stringify(quotedWrapper);
+                if (!quotedJson.includes('"tagName":"CODE"') || !quotedJson.includes('tests/nested.yaml')) {
+                    throw new Error('Blockquote table code path missing: ' + quotedJson);
                 }
 
                 const lastP = frag.children[frag.children.length - 1];

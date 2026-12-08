@@ -41,6 +41,7 @@ import com.xceptance.aura.report.dto.widget.WidgetTrendMode;
 import com.xceptance.aura.report.dto.widget.WidgetValueFormat;
 import com.xceptance.aura.report.service.ReportDashboardSettingService;
 import java.io.File;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -146,14 +147,24 @@ public final class AuraCustomDashboardUiTest
         Selenide.open("http://localhost:" + this.port + "/dashboard-pages/" + created.getId());
         $("#pageCustomDashboard").shouldBe(Condition.visible);
 
+        // Wait for the HTMX /widgets/config-modal swap to settle before interacting with the modal form
+        Selenide.executeJavaScript(
+            "window.__widgetModalSettled = false;"
+                + "const container = document.getElementById('widgetConfiguratorModalContainer');"
+                + "if (container) { container.addEventListener('htmx:afterSettle', () => { window.__widgetModalSettled = true; }, { once: true }); }"
+        );
+
         // Click Add Widget on empty state hero
         $("#btnEmptyPageAddWidget").shouldBe(Condition.visible).click();
 
-        // Modal should open
+        // Modal should open and finish HTMX swap
         $("#widgetConfiguratorModal").shouldBe(Condition.visible);
+        Selenide.Wait().withTimeout(Duration.ofSeconds(8))
+            .until(driver -> Boolean.TRUE.equals(Selenide.executeJavaScript("return window.__widgetModalSettled === true;")));
 
         // Select presentation: RATIO_BAR
         $("input[name='presentation'][value='RATIO_BAR']").parent().click();
+        $("input[name='presentation'][value='RATIO_BAR']").shouldBe(Condition.selected);
 
         // Set title
         $("#widgetTitleInput").setValue("UI Test Ratio Widget");

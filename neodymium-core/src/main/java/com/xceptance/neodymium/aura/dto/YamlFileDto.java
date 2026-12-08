@@ -42,6 +42,12 @@ public final class YamlFileDto
     public final boolean hasError;
     public final String errorMessage;
     public final boolean hasPlaybook;
+    /** Whether this YAML file defines at least one executable playbook step and can be run standalone. */
+    public final boolean executable;
+    /** Total number of executable steps discovered in this YAML file (0 for non-executable/data-only files). */
+    public final int totalSteps;
+    /** Human-readable reason explaining why the file is non-executable, or null when executable. */
+    public final String nonExecutableReason;
     /** Aggregated tags combining file-level tags and all dataset-level tags. */
     public final Map<String, List<String>> tags;
     /** File-level (root) tags declared directly on the YAML test file, excluding dataset-only tags. */
@@ -69,6 +75,25 @@ public final class YamlFileDto
 
     public YamlFileDto(final String file, final List<DatasetDto> datasets, final boolean hasError, final String errorMessage, final boolean hasPlaybook, final Map<String, List<String>> tags, final Map<String, List<String>> rootTags)
     {
+        this(file, datasets, hasError, errorMessage, hasPlaybook, tags, rootTags, !hasError, 0, null);
+    }
+
+    /**
+     * Constructs a {@link YamlFileDto} with explicit executability metadata.
+     *
+     * @param file relative file path under test resources
+     * @param datasets parsed datasets associated with this file
+     * @param hasError whether YAML parsing failed with a syntax error
+     * @param errorMessage parse error message, if {@code hasError} is true
+     * @param hasPlaybook whether a recorded companion JSON playbook exists
+     * @param tags aggregated file-level and dataset-level tags
+     * @param rootTags file-level (root) tags only
+     * @param executable whether the YAML file contains executable playbook steps
+     * @param totalSteps count of executable steps found in the file
+     * @param nonExecutableReason human-readable reason when not executable, or null
+     */
+    public YamlFileDto(final String file, final List<DatasetDto> datasets, final boolean hasError, final String errorMessage, final boolean hasPlaybook, final Map<String, List<String>> tags, final Map<String, List<String>> rootTags, final boolean executable, final int totalSteps, final String nonExecutableReason)
+    {
         this.file = file;
         this.datasets = datasets;
         this.hasError = hasError;
@@ -76,6 +101,9 @@ public final class YamlFileDto
         this.hasPlaybook = hasPlaybook;
         this.tags = tags != null ? Collections.unmodifiableMap(new LinkedHashMap<>(tags)) : Collections.emptyMap();
         this.rootTags = rootTags != null ? Collections.unmodifiableMap(new LinkedHashMap<>(rootTags)) : Collections.emptyMap();
+        this.executable = !hasError && executable;
+        this.totalSteps = Math.max(0, totalSteps);
+        this.nonExecutableReason = nonExecutableReason;
     }
 
     public Map<String, List<String>> getTags()
@@ -176,6 +204,36 @@ public final class YamlFileDto
     public String getErrorMessage()
     {
         return errorMessage;
+    }
+
+    /**
+     * Returns whether this YAML file defines executable playbook steps and can be executed standalone.
+     *
+     * @return true if executable and free of parse errors, false otherwise
+     */
+    public boolean isExecutable()
+    {
+        return executable;
+    }
+
+    /**
+     * Returns the count of executable playbook steps extracted from this YAML file.
+     *
+     * @return non-negative count of executable steps
+     */
+    public int getTotalSteps()
+    {
+        return totalSteps;
+    }
+
+    /**
+     * Returns a human-readable explanation if this file is non-executable, or {@code null} when executable.
+     *
+     * @return non-executable reason or null
+     */
+    public String getNonExecutableReason()
+    {
+        return nonExecutableReason;
     }
 
     public String getFileName()

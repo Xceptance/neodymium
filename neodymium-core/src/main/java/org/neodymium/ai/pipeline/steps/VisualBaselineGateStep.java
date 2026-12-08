@@ -23,8 +23,10 @@
  */
 package org.neodymium.ai.pipeline.steps;
 import java.util.List;
+import java.util.Locale;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.SelenideElement;
+import com.codeborne.selenide.WebDriverRunner;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.config.AiConfiguration;
@@ -36,14 +38,19 @@ import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.executor.selenide.plugins.ClickAction.CoordinateTarget;
 import org.neodymium.ai.model.ContextLevel;
+import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.pipeline.DivergenceException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.HealingRequiredException;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
+import org.neodymium.ai.prompt.LlmSanitizerHelper;
+import org.neodymium.ai.replay.PlaybookToolReplayer;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.session.AiSession;
+import org.neodymium.ai.tool.ToolCall;
+import org.neodymium.ai.tool.browser.ReanchoringBridge;
 import org.neodymium.ai.util.ScreenshotHasher;
 import org.neodymium.ai.util.VisualStabilityDetector;
 import org.slf4j.Logger;
@@ -135,12 +142,7 @@ public final class VisualBaselineGateStep implements PipelineStep
             return false;
         }
 
-        final Object currentInstructionObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
-        final String resolvedInstruction = currentInstructionObj instanceof String s && !s.isBlank()
-            ? s
-            : (context.getSessionData() != null && this.step.getInstruction() != null
-                ? context.getSessionData().resolveAvailableVariables(this.step.getInstruction())
-                : this.step.getInstruction());
+        final String resolvedInstruction = resolveMaskedInstruction(context);
         final ExecutionMode mode = (ExecutionMode) context.getTransientData()
             .computeIfAbsent(ExecutionContext.KEY_EXECUTION_MODE, k -> AiConfiguration.getInstance().getExecutionMode());
 
@@ -173,16 +175,22 @@ public final class VisualBaselineGateStep implements PipelineStep
                     }
 
                     CoordinateTarget coordinateTarget = null;
+                    Action coordinateAction = null;
+                    int coordinateActionIndex = -1;
                     if (this.step.getActions() != null)
                     {
-                        for (final Action act : this.step.getActions())
+                        final List<Action> actions = this.step.getActions();
+                        for (int i = 0; i < actions.size(); i++)
                         {
+                            final Action act = actions.get(i);
                             if (act != null && act.getTarget() != null)
                             {
                                 final CoordinateTarget parsed = ClickAction.parseCoordinateTarget(act.getTarget());
                                 if (parsed != null)
                                 {
                                     coordinateTarget = parsed;
+                                    coordinateAction = act;
+                                    coordinateActionIndex = i;
                                     break;
                                 }
                             }
@@ -219,9 +227,11 @@ public final class VisualBaselineGateStep implements PipelineStep
                     }
 
                     final String recordedHash = this.step.getScreenshotHash();
-                    final double minScore = this.step.getSsimMinScore() != null
+                    final double captureMinScore = this.step.getSsimMinScore() != null
                         ? this.step.getSsimMinScore()
-                        : (coordinateTarget != null ? 0.95 : AiConfiguration.getInstance().getVisualSsimMinScore());
+                        : (coordinateTarget != null
+                            ? AiConfiguration.getInstance().getCoordinateSsimMinScore(false)
+                            : AiConfiguration.getInstance().getVisualSsimMinScore());
 
                     final boolean isFullPageReq = coordinateTarget == null
                         && (Boolean.TRUE.equals(context.getTransientData().get("KEY_IS_FULL_PAGE_SCREENSHOT"))
@@ -237,7 +247,7 @@ public final class VisualBaselineGateStep implements PipelineStep
                             executor,
                             isFullPageReq,
                             coordinateTarget == null ? recordedHash : null,
-                            minScore);
+                            captureMinScore);
                     }
                     finally
                     {
@@ -253,6 +263,9 @@ public final class VisualBaselineGateStep implements PipelineStep
                     }
 
                     String currentSsimMatrix = null;
+                    int resolvedCropX = 0;
+                    int resolvedCropY = 0;
+                    boolean resolvedCropPoint = false;
                     if (coordinateTarget != null)
                     {
                         // Micro-crop 64x64 luminance tile around centroid (x, y) with radius 32
@@ -285,6 +298,9 @@ public final class VisualBaselineGateStep implements PipelineStep
                                         {
                                         }
                                     }
+                                    resolvedCropX = cropX;
+                                    resolvedCropY = cropY;
+                                    resolvedCropPoint = true;
                                     currentSsimMatrix = ScreenshotHasher.computeTileSsimMatrix(attachment.base64Data(), cropX, cropY, 32);
                                     break;
                                 }
@@ -312,6 +328,13 @@ public final class VisualBaselineGateStep implements PipelineStep
 
                     if (this.step.getScreenshotHash() != null)
                     {
+                        final double minScore = resolveGateMinScore(
+                            coordinateTarget,
+                            coordinateAction,
+                            coordinateActionIndex,
+                            resolvedCropPoint,
+                            resolvedCropX,
+                            resolvedCropY);
                         boolean isVisualMatch = false;
                         Double currentSsimScore = null;
 
@@ -367,9 +390,9 @@ public final class VisualBaselineGateStep implements PipelineStep
                         {
                             if (pureVerification && !isVisualMatch)
                             {
-                                final String msg = String.format("%s SSIM score below threshold (score: %s < %.2f) for %s instruction: \"%s\".",
+                                final String msg = String.format(Locale.ROOT, "%s SSIM score below threshold (score: %s < %.2f) for %s instruction: \"%s\".",
                                     this.step.isLayoutStep() ? "Layout" : "Visual",
-                                    currentSsimScore != null ? String.format("%.4f", currentSsimScore) : "N/A",
+                                    currentSsimScore != null ? String.format(Locale.ROOT, "%.4f", currentSsimScore) : "N/A",
                                     minScore,
                                     this.step.isLayoutStep() ? "layout" : "visual",
                                     resolvedInstruction);
@@ -389,8 +412,11 @@ public final class VisualBaselineGateStep implements PipelineStep
                             {
                                 if (coordinateTarget != null && !isVisualMatch)
                                 {
-                                    final String msg = String.format("Coordinate SSIM tile mismatch (score: %s < %.2f) for instruction: \"%s\". Aborting coordinate click to prevent blind misclick.",
-                                        currentSsimScore != null ? String.format("%.4f", currentSsimScore) : "N/A", minScore, resolvedInstruction);
+                                    final String msg = String.format(Locale.ROOT,
+                                        "Coordinate SSIM tile mismatch (score: %s < %.2f) for instruction: \"%s\". Aborting coordinate click to prevent blind misclick.",
+                                        currentSsimScore != null ? String.format(Locale.ROOT, "%.4f", currentSsimScore) : "N/A",
+                                        minScore,
+                                        resolvedInstruction);
                                     LOGGER.warn("   ❌ " + msg);
 
                                     if (mode.supportsHealing())
@@ -611,13 +637,16 @@ public final class VisualBaselineGateStep implements PipelineStep
         }
         if (currentSsimMatrix == null)
         {
-            LOGGER.warn("Failed to extract SSIM matrix from post-action state for: \"{}\"", this.step.getInstruction());
+            LOGGER.warn("Failed to extract SSIM matrix from post-action state for: \"{}\"",
+                LlmSanitizerHelper.maskSensitiveForDisplay(this.step.getInstruction(), context.getSessionData()));
             return;
         }
 
         final double minScore = this.step.getSsimMinScore() != null
             ? this.step.getSsimMinScore()
-            : (coordinateTarget != null ? 0.95 : AiConfiguration.getInstance().getVisualSsimMinScore());
+            : (coordinateTarget != null
+                ? AiConfiguration.getInstance().getCoordinateSsimMinScore(false)
+                : AiConfiguration.getInstance().getVisualSsimMinScore());
         final double ssimScore = ScreenshotHasher.calculateSsim(recordedHash, currentSsimMatrix);
         this.step.setSsimScore(ssimScore);
         if (this.step.getSsimMinScore() != null)
@@ -631,12 +660,7 @@ public final class VisualBaselineGateStep implements PipelineStep
             this.step.setScreenshotHashDim(coordinateTarget != null ? ScreenshotHasher.TILE_SSIM_MATRIX_DIM : ScreenshotHasher.DEFAULT_SSIM_MATRIX_DIM);
         }
 
-        final Object currentInstructionObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
-        final String resolvedInstruction = currentInstructionObj instanceof String s && !s.isBlank()
-            ? s
-            : (context.getSessionData() != null && this.step.getInstruction() != null
-                ? context.getSessionData().resolveAvailableVariables(this.step.getInstruction())
-                : this.step.getInstruction());
+        final String resolvedInstruction = resolveMaskedInstruction(context);
 
         String replayDims = null;
         if (postState.getAttachments() != null)
@@ -663,9 +687,9 @@ public final class VisualBaselineGateStep implements PipelineStep
         }
         else
         {
-            final String msg = String.format("%s SSIM score below threshold (score: %s < %.2f) for %s instruction: \"%s\".",
+            final String msg = String.format(Locale.ROOT, "%s SSIM score below threshold (score: %s < %.2f) for %s instruction: \"%s\".",
                 this.step.isLayoutStep() ? "Layout" : "Visual",
-                String.format("%.4f", ssimScore),
+                String.format(Locale.ROOT, "%.4f", ssimScore),
                 minScore,
                 this.step.isLayoutStep() ? "layout" : "visual",
                 resolvedInstruction);
@@ -680,5 +704,89 @@ public final class VisualBaselineGateStep implements PipelineStep
                 throw new DivergenceException(msg);
             }
         }
+    }
+
+    private String resolveMaskedInstruction(final ExecutionContext context)
+    {
+        final Object currentInstructionObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
+        final String raw = currentInstructionObj instanceof String s && !s.isBlank()
+            ? s
+            : (context.getSessionData() != null && this.step.getInstruction() != null
+                ? context.getSessionData().resolveAvailableNonSensitiveVariables(this.step.getInstruction())
+                : this.step.getInstruction());
+        return LlmSanitizerHelper.maskSensitiveForDisplay(raw, context.getSessionData());
+    }
+
+    private double resolveGateMinScore(
+        final CoordinateTarget coordinateTarget,
+        final Action coordinateAction,
+        final int coordinateActionIndex,
+        final boolean resolvedCropPoint,
+        final int resolvedCropX,
+        final int resolvedCropY)
+    {
+        if (this.step.getSsimMinScore() != null)
+        {
+            return this.step.getSsimMinScore();
+        }
+        if (coordinateTarget != null)
+        {
+            boolean strongDomIdentityVerified = false;
+            final DomFeatureVector recordedVector = resolveCoordinateRecordedVector(coordinateAction, coordinateActionIndex);
+            if (resolvedCropPoint && recordedVector != null && WebDriverRunner.hasWebDriverStarted())
+            {
+                final ReanchoringBridge.ReanchoredElement liveEl = ReanchoringBridge.resolveElementAtPoint(
+                    WebDriverRunner.getWebDriver(), resolvedCropX, resolvedCropY);
+                strongDomIdentityVerified = PlaybookToolReplayer.hasVerifiedStrongDomIdentity(liveEl, recordedVector);
+            }
+            return AiConfiguration.getInstance().getCoordinateSsimMinScore(strongDomIdentityVerified);
+        }
+        return AiConfiguration.getInstance().getVisualSsimMinScore();
+    }
+
+    private DomFeatureVector resolveCoordinateRecordedVector(final Action coordinateAction, final int coordinateActionIndex)
+    {
+        if (coordinateAction != null && coordinateAction.getDomFeatureVector() != null)
+        {
+            return coordinateAction.getDomFeatureVector();
+        }
+        final List<ToolCall> toolCalls = this.step != null ? this.step.getToolCalls() : null;
+        if (toolCalls == null || toolCalls.isEmpty())
+        {
+            return null;
+        }
+        if (coordinateActionIndex >= 0 && coordinateActionIndex < toolCalls.size())
+        {
+            final ToolCall matchedCall = toolCalls.get(coordinateActionIndex);
+            if (matchedCall != null)
+            {
+                final DomFeatureVector vec = PlaybookToolReplayer.extractRecordedVector(
+                    matchedCall.arguments(), this.step, coordinateActionIndex);
+                if (vec != null)
+                {
+                    return vec;
+                }
+            }
+        }
+        for (int i = 0; i < toolCalls.size(); i++)
+        {
+            final ToolCall tc = toolCalls.get(i);
+            if (tc != null && tc.arguments() != null)
+            {
+                final String target = tc.arguments().hasNonNull("target")
+                    ? tc.arguments().path("target").asText("").trim()
+                    : "";
+                if (target.startsWith("coord:")
+                    || (tc.arguments().hasNonNull("x") && tc.arguments().hasNonNull("y")))
+                {
+                    final DomFeatureVector vec = PlaybookToolReplayer.extractRecordedVector(tc.arguments(), this.step, i);
+                    if (vec != null)
+                    {
+                        return vec;
+                    }
+                }
+            }
+        }
+        return null;
     }
 }

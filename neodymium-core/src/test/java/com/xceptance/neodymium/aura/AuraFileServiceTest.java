@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import com.xceptance.neodymium.aura.AuraFileService.IssueSeverity;
 import com.xceptance.neodymium.aura.AuraFileService.ValidationIssue;
+import java.util.UUID;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -1537,6 +1538,206 @@ public class AuraFileServiceTest
         {
             testFile.delete();
             jsonFile.delete();
+        }
+    }
+
+    @Test
+    public void testGetFileDetailsAndListDistinguishExecutableVsNonExecutableYamlFiles() throws IOException
+    {
+        final AuraFileService fileService = new AuraFileService();
+        final File resourcesDir = fileService.getResourcesDirectory();
+        final String folder = "test_exec_classify_" + UUID.randomUUID().toString().replace("-", "");
+        final File tempDir = new File(resourcesDir, folder);
+        Assertions.assertTrue(tempDir.mkdirs());
+        try
+        {
+            final File dataOnlyFile = new File(tempDir, "data_only.yaml");
+            Files.writeString(dataOnlyFile.toPath(), "data:\n  - testId: userA\n    username: alice\n  - testId: userB\n    username: bob\n", StandardCharsets.UTF_8);
+
+            // Companion JSON sharing base name should not mark non-executable data YAML as having a playbook
+            final File bogusPlaybookJson = new File(tempDir, "data_only.json");
+            Files.writeString(bogusPlaybookJson.toPath(), "{\"steps\": []}", StandardCharsets.UTF_8);
+
+            final File underscoreDataOnlyFile = new File(tempDir, "underscore_data_only.yaml");
+            Files.writeString(underscoreDataOnlyFile.toPath(), "_data:\n  - user: charlie\n", StandardCharsets.UTF_8);
+
+            final File perRowStepsOnlyFile = new File(tempDir, "per_row_steps_only.yaml");
+            Files.writeString(perRowStepsOnlyFile.toPath(), "data:\n  - testId: row1\n    before:\n      - java prep()\n    steps: java run()\n", StandardCharsets.UTF_8);
+
+            final File classicListFile = new File(tempDir, "classic_dataset_list.yaml");
+            Files.writeString(classicListFile.toPath(), "- testId: c1\n  priorityKey: yamlValue\n- priorityKey: second\n", StandardCharsets.UTF_8);
+
+            final File configOnlyFile = new File(tempDir, "config_only.yaml");
+            Files.writeString(configOnlyFile.toPath(), "name: Shared Settings\ntimeoutMs: 5000\n", StandardCharsets.UTF_8);
+
+            final File emptyFile = new File(tempDir, "empty_draft.yaml");
+            Files.writeString(emptyFile.toPath(), "", StandardCharsets.UTF_8);
+
+            final File commentOnlyStepsFile = new File(tempDir, "comment_only_steps.yaml");
+            Files.writeString(commentOnlyStepsFile.toPath(), "# header\nsteps:\n  # - commented out step\n", StandardCharsets.UTF_8);
+
+            final File validUnderscoreStepsFile = new File(tempDir, "valid_underscore_steps.yaml");
+            Files.writeString(validUnderscoreStepsFile.toPath(), "_steps:\n  - Open homepage\n  - Verify header\n", StandardCharsets.UTF_8);
+
+            final File validBeforeAfterFile = new File(tempDir, "valid_lifecycle.yaml");
+            Files.writeString(validBeforeAfterFile.toPath(), "before:\n  - Login as user\n", StandardCharsets.UTF_8);
+
+            // Root _include targeting valid .steps vs data-only .yaml vs cycle
+            final File fragmentSteps = new File(tempDir, "shared_fragment.steps");
+            Files.writeString(fragmentSteps.toPath(), "- Click Continue\n- Assert confirmation\n", StandardCharsets.UTF_8);
+
+            final File rootIncludeValid = new File(tempDir, "include_valid.yaml");
+            Files.writeString(rootIncludeValid.toPath(), "_include: shared_fragment.steps\n", StandardCharsets.UTF_8);
+
+            final File rootIncludeDataOnly = new File(tempDir, "include_data_only.yaml");
+            Files.writeString(rootIncludeDataOnly.toPath(), "_include: data_only.yaml\n", StandardCharsets.UTF_8);
+
+            final File cycleA = new File(tempDir, "cycle_a.yaml");
+            final File cycleB = new File(tempDir, "cycle_b.yaml");
+            Files.writeString(cycleA.toPath(), "_include: cycle_b.yaml\n", StandardCharsets.UTF_8);
+            Files.writeString(cycleB.toPath(), "_include: cycle_a.yaml\n", StandardCharsets.UTF_8);
+
+            final Map<String, Object> dataDetails = fileService.getFileDetails(dataOnlyFile);
+            Assertions.assertEquals(Boolean.FALSE, dataDetails.get("executable"));
+            Assertions.assertEquals(0, dataDetails.get("totalSteps"));
+            Assertions.assertTrue(String.valueOf(dataDetails.get("nonExecutableReason")).contains("Data-only"));
+
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(underscoreDataOnlyFile).get("executable"));
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(perRowStepsOnlyFile).get("executable"));
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(classicListFile).get("executable"));
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(configOnlyFile).get("executable"));
+            Assertions.assertEquals(0, ((List<?>) fileService.getFileDetails(configOnlyFile).get("datasets")).size(),
+                "Config-only non-executable map without data section must not fabricate Dataset 1");
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(emptyFile).get("executable"));
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(commentOnlyStepsFile).get("executable"));
+
+            Assertions.assertEquals(Boolean.TRUE, fileService.getFileDetails(validUnderscoreStepsFile).get("executable"));
+            Assertions.assertEquals(2, fileService.getFileDetails(validUnderscoreStepsFile).get("totalSteps"));
+            Assertions.assertEquals(Boolean.TRUE, fileService.getFileDetails(validBeforeAfterFile).get("executable"));
+            Assertions.assertEquals(Boolean.TRUE, fileService.getFileDetails(rootIncludeValid).get("executable"));
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(rootIncludeDataOnly).get("executable"));
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(cycleA).get("executable"));
+
+            fileService.clearYamlFilesCache();
+            final List<YamlFileDto> allFiles = fileService.getYamlFilesList();
+            final YamlFileDto dataDto = allFiles.stream().filter(f -> (folder + "/data_only.yaml").equals(f.file)).findFirst().orElseThrow();
+            Assertions.assertFalse(dataDto.isExecutable());
+            Assertions.assertFalse(dataDto.hasPlaybook, "Non-executable YAML should not trigger companion JSON playbook detection");
+            Assertions.assertEquals(2, dataDto.datasets.size());
+            Assertions.assertNotNull(fileService.getNonExecutableReason(folder + "/data_only.yaml"));
+            Assertions.assertFalse(fileService.isExecutablePlaybook(folder + "/data_only.yaml"));
+
+            final YamlFileDto validDto = allFiles.stream().filter(f -> (folder + "/valid_underscore_steps.yaml").equals(f.file)).findFirst().orElseThrow();
+            Assertions.assertTrue(validDto.isExecutable());
+            Assertions.assertEquals(2, validDto.getTotalSteps());
+            Assertions.assertNull(validDto.getNonExecutableReason());
+            Assertions.assertNull(fileService.getNonExecutableReason(folder + "/valid_underscore_steps.yaml"));
+            Assertions.assertTrue(fileService.isExecutablePlaybook(folder + "/valid_underscore_steps.yaml"));
+
+            final List<YamlFileDto> executableOnly = fileService.getExecutableYamlFilesList();
+            Assertions.assertTrue(executableOnly.stream().anyMatch(f -> (folder + "/valid_underscore_steps.yaml").equals(f.file)));
+            Assertions.assertTrue(executableOnly.stream().anyMatch(f -> (folder + "/include_valid.yaml").equals(f.file)));
+            Assertions.assertFalse(executableOnly.stream().anyMatch(f -> (folder + "/data_only.yaml").equals(f.file)));
+            Assertions.assertFalse(executableOnly.stream().anyMatch(f -> (folder + "/classic_dataset_list.yaml").equals(f.file)));
+            Assertions.assertFalse(executableOnly.stream().anyMatch(f -> (folder + "/empty_draft.yaml").equals(f.file)));
+        }
+        finally
+        {
+            AuraQueueService.deleteDirRecursively(tempDir);
+            fileService.clearYamlFilesCache();
+        }
+    }
+
+    @Test
+    public void testParsePlaybookSectionsDoesNotTurnDataOnlyYamlIntoSteps()
+    {
+        final AuraFileService fileService = new AuraFileService();
+
+        final Map<String, Object> dataMapSections = fileService.parsePlaybookSections(
+            "data:\n  - testId: alpha\n    username: alice\n    password: secret\n"
+        );
+        Assertions.assertEquals(Boolean.FALSE, dataMapSections.get("hasError"));
+        Assertions.assertEquals(Boolean.FALSE, dataMapSections.get("executable"));
+        Assertions.assertEquals(List.of(), dataMapSections.get("mainSteps"), "data: YAML must not leak raw keys into mainSteps");
+        Assertions.assertEquals(1, ((List<?>) dataMapSections.get("dataMatrix")).size());
+        Assertions.assertTrue(String.valueOf(dataMapSections.get("nonExecutableReason")).contains("Data-only"));
+
+        final Map<String, Object> classicListSections = fileService.parsePlaybookSections(
+            "- testId: first\n  priorityKey: yamlValue\n"
+        );
+        Assertions.assertEquals(Boolean.FALSE, classicListSections.get("hasError"));
+        Assertions.assertEquals(Boolean.FALSE, classicListSections.get("executable"));
+        Assertions.assertEquals(List.of(), classicListSections.get("mainSteps"), "Classic top-level dataset list must not become mainSteps");
+        Assertions.assertEquals(1, ((List<?>) classicListSections.get("dataMatrix")).size());
+
+        // Unicode and leading-digit dataset keys must still be recognized as non-executable dataset lists,
+        // while natural-language step lists with spaces before colons remain executable.
+        final Map<String, Object> unicodeListSections = fileService.parsePlaybookSections(
+            "- testId: de1\n  straße: Hauptstraße 1\n  größe: L\n  2faCode: \"123456\"\n"
+        );
+        Assertions.assertEquals(Boolean.FALSE, unicodeListSections.get("hasError"));
+        Assertions.assertEquals(Boolean.FALSE, unicodeListSections.get("executable"));
+        Assertions.assertEquals(List.of(), unicodeListSections.get("mainSteps"));
+        Assertions.assertEquals(1, ((List<?>) unicodeListSections.get("dataMatrix")).size());
+
+        final Map<String, Object> naturalLanguageStepsSections = fileService.parsePlaybookSections(
+            "- Open URL: https://example.com\n- Click Submit\n"
+        );
+        Assertions.assertEquals(Boolean.FALSE, naturalLanguageStepsSections.get("hasError"));
+        Assertions.assertEquals(Boolean.TRUE, naturalLanguageStepsSections.get("executable"));
+    }
+
+    @Test
+    public void testParsePlaybookSectionsValidatesRootIncludeExecutabilityAndUnicodeDatasetList() throws IOException
+    {
+        final AuraFileService fileService = new AuraFileService();
+        final File resourcesDir = fileService.getResourcesDirectory();
+        final String folder = "test_sections_include_" + UUID.randomUUID().toString().replace("-", "");
+        final File tempDir = new File(resourcesDir, folder);
+        Assertions.assertTrue(tempDir.mkdirs());
+        try
+        {
+            final File fragmentSteps = new File(tempDir, "shared.steps");
+            Files.writeString(fragmentSteps.toPath(), "- Open https://example.com\n- Verify title\n", StandardCharsets.UTF_8);
+
+            final File dataOnlyFile = new File(tempDir, "data_only.yaml");
+            Files.writeString(dataOnlyFile.toPath(), "data:\n  - testId: u1\n    straße: Bahnhofstraße\n", StandardCharsets.UTF_8);
+
+            final File unicodeListFile = new File(tempDir, "unicode_list.yaml");
+            Files.writeString(unicodeListFile.toPath(), "- testId: u1\n  straße: Bahnhofstraße\n  2faCode: \"999999\"\n", StandardCharsets.UTF_8);
+
+            final File includeValid = new File(tempDir, "include_valid.yaml");
+            final String includeValidContent = "_include: shared.steps\n";
+            Files.writeString(includeValid.toPath(), includeValidContent, StandardCharsets.UTF_8);
+
+            final File includeDataOnly = new File(tempDir, "include_data_only.yaml");
+            final String includeDataOnlyContent = "_include: data_only.yaml\n";
+            Files.writeString(includeDataOnly.toPath(), includeDataOnlyContent, StandardCharsets.UTF_8);
+
+            final File includeMissing = new File(tempDir, "include_missing.yaml");
+            final String includeMissingContent = "_include: does_not_exist.steps\n";
+            Files.writeString(includeMissing.toPath(), includeMissingContent, StandardCharsets.UTF_8);
+
+            Assertions.assertEquals(Boolean.FALSE, fileService.getFileDetails(unicodeListFile).get("executable"));
+
+            final Map<String, Object> validSections = fileService.parsePlaybookSections(includeValidContent, includeValid);
+            Assertions.assertEquals(Boolean.TRUE, validSections.get("executable"));
+            Assertions.assertEquals(List.of("_include: shared.steps"), validSections.get("mainSteps"));
+
+            final Map<String, Object> dataIncSections = fileService.parsePlaybookSections(includeDataOnlyContent, includeDataOnly);
+            Assertions.assertEquals(Boolean.FALSE, dataIncSections.get("executable"),
+                "Root _include targeting data-only YAML must not be marked executable in editor sections");
+            Assertions.assertEquals(List.of("_include: data_only.yaml"), dataIncSections.get("mainSteps"));
+            Assertions.assertNotNull(dataIncSections.get("nonExecutableReason"));
+
+            final Map<String, Object> missingIncSections = fileService.parsePlaybookSections(includeMissingContent, includeMissing);
+            Assertions.assertEquals(Boolean.FALSE, missingIncSections.get("executable"),
+                "Root _include targeting missing file must not be marked executable in editor sections");
+        }
+        finally
+        {
+            AuraQueueService.deleteDirRecursively(tempDir);
+            fileService.clearYamlFilesCache();
         }
     }
 }

@@ -27,6 +27,7 @@ import com.xceptance.neodymium.aura.AuraFileService;
 import com.xceptance.neodymium.aura.AuraInteractiveService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.dto.YamlFileDto;
+import java.io.File;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -186,12 +187,15 @@ public class AuraTestDashboardController
             model.addAttribute("fileContent", content);
             model.addAttribute("isFragment", isFragment);
 
-            final Map<String, Object> sections = fileService.parsePlaybookSections(content);
+            final File resolvedFile = fileService.findSourceTestFile(activeFileToUse);
+            final Map<String, Object> sections = resolvedFile != null
+                    ? fileService.parsePlaybookSections(content, resolvedFile)
+                    : fileService.parsePlaybookSections(content);
             final boolean hasParseError = Boolean.TRUE.equals(sections.get("hasError"));
             final String parseErrorMessage = (String) sections.get("error");
             model.addAttribute("hasParseError", hasParseError);
             model.addAttribute("parseErrorMessage", parseErrorMessage != null ? parseErrorMessage : "");
-            model.addAttribute("editorMode", hasParseError ? "raw" : "visual");
+            AuraTestEditorController.applyEditorExecutabilityAttributes(model, sections, content, isFragment);
             model.addAttribute("beforeSteps", sections.get("beforeSteps"));
             model.addAttribute("mainSteps", sections.get("mainSteps"));
             model.addAttribute("afterSteps", sections.get("afterSteps"));
@@ -215,6 +219,7 @@ public class AuraTestDashboardController
             model.addAttribute("currentTestFile", "");
             model.addAttribute("fileContent", "");
             model.addAttribute("isFragment", false);
+            AuraTestEditorController.applyEmptyEditorExecutabilityAttributes(model);
             model.addAttribute("beforeSteps", List.of());
             model.addAttribute("mainSteps", List.of());
             model.addAttribute("afterSteps", List.of());

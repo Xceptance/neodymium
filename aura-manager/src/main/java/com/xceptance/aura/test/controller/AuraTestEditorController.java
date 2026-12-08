@@ -29,6 +29,7 @@ import com.xceptance.neodymium.aura.AuraFileService.IssueSeverity;
 import com.xceptance.neodymium.aura.AuraFileService.ValidationIssue;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -120,12 +121,15 @@ public class AuraTestEditorController
             model.addAttribute("fileContent", content);
             model.addAttribute("isFragment", isFragment);
 
-            final Map<String, Object> sections = fileService.parsePlaybookSections(content);
+            final File resolvedFile = fileService.findSourceTestFile(effectivePath);
+            final Map<String, Object> sections = resolvedFile != null
+                    ? fileService.parsePlaybookSections(content, resolvedFile)
+                    : fileService.parsePlaybookSections(content);
             final boolean hasParseError = Boolean.TRUE.equals(sections.get("hasError"));
             final String parseErrorMessage = (String) sections.get("error");
             model.addAttribute("hasParseError", hasParseError);
             model.addAttribute("parseErrorMessage", parseErrorMessage != null ? parseErrorMessage : "");
-            model.addAttribute("editorMode", hasParseError ? "raw" : "visual");
+            applyEditorExecutabilityAttributes(model, sections, content, isFragment);
             model.addAttribute("beforeSteps", sections.get("beforeSteps"));
             model.addAttribute("mainSteps", sections.get("mainSteps"));
             model.addAttribute("afterSteps", sections.get("afterSteps"));
@@ -155,9 +159,7 @@ public class AuraTestEditorController
             model.addAttribute("currentTestFile", "");
             model.addAttribute("fileContent", "");
             model.addAttribute("isFragment", false);
-            model.addAttribute("hasParseError", false);
-            model.addAttribute("parseErrorMessage", "");
-            model.addAttribute("editorMode", "visual");
+            applyEmptyEditorExecutabilityAttributes(model);
             model.addAttribute("beforeSteps", List.of());
             model.addAttribute("mainSteps", List.of());
             model.addAttribute("afterSteps", List.of());
@@ -177,6 +179,80 @@ public class AuraTestEditorController
             model.addAttribute("rootVariables", Map.of());
         }
         return "fragments/editor :: editorPanelContent";
+    }
+
+    static boolean isSectionsExecutable(final Map<String, Object> sections, final boolean hasParseError)
+    {
+        if (hasParseError || sections == null)
+        {
+            return false;
+        }
+        if (sections.containsKey("executable"))
+        {
+            return Boolean.TRUE.equals(sections.get("executable"));
+        }
+        return hasNonCommentEntries(sections.get("beforeSteps"))
+                || hasNonCommentEntries(sections.get("mainSteps"))
+                || hasNonCommentEntries(sections.get("afterSteps"));
+    }
+
+    private static boolean hasNonCommentEntries(final Object rawList)
+    {
+        if (!(rawList instanceof List<?> list))
+        {
+            return false;
+        }
+        for (final Object item : list)
+        {
+            if (item != null)
+            {
+                final String trimmed = String.valueOf(item).trim();
+                if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static void applyEditorExecutabilityAttributes(final Model model, final Map<String, Object> sections,
+                                                 final String content, final boolean isFragment)
+    {
+        final boolean hasParseError = sections != null && Boolean.TRUE.equals(sections.get("hasError"));
+        final boolean isExecutable = isSectionsExecutable(sections, hasParseError);
+        final boolean isDataOnlyYaml = !isFragment && !hasParseError && !isExecutable && content != null && !content.isBlank();
+        final boolean activeEditingFileExecutable = !isFragment && !hasParseError && isExecutable;
+        final String rawReason = sections != null ? (String) sections.get("nonExecutableReason") : null;
+        final String nonExecutableReason;
+        if (isFragment)
+        {
+            nonExecutableReason = "Fragment file (.steps) cannot be executed standalone";
+        }
+        else if (!isExecutable && !hasParseError)
+        {
+            nonExecutableReason = (rawReason != null && !rawReason.isBlank()) ? rawReason : "No executable steps defined";
+        }
+        else
+        {
+            nonExecutableReason = null;
+        }
+        model.addAttribute("isExecutable", isExecutable);
+        model.addAttribute("isDataOnlyYaml", isDataOnlyYaml);
+        model.addAttribute("nonExecutableReason", nonExecutableReason);
+        model.addAttribute("activeEditingFileExecutable", activeEditingFileExecutable);
+        model.addAttribute("editorMode", (hasParseError || isDataOnlyYaml) ? "raw" : "visual");
+    }
+
+    static void applyEmptyEditorExecutabilityAttributes(final Model model)
+    {
+        model.addAttribute("hasParseError", false);
+        model.addAttribute("parseErrorMessage", "");
+        model.addAttribute("isExecutable", false);
+        model.addAttribute("isDataOnlyYaml", false);
+        model.addAttribute("nonExecutableReason", null);
+        model.addAttribute("activeEditingFileExecutable", false);
+        model.addAttribute("editorMode", "visual");
     }
 
     public String getEditorFragment(final String relativePath, final Model model)

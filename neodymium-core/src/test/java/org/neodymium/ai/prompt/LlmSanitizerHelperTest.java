@@ -507,5 +507,26 @@ public class LlmSanitizerHelperTest
         assertTrue(unmasked.isTruncated(), "Truncation flag must survive response unmasking");
         assertEquals("LENGTH", unmasked.finishReason(), "Finish reason must survive response unmasking");
     }
+
+    @Test
+    public void testMaskSensitiveForDisplayHandlesNullEmptyAndSensitiveSessionData()
+    {
+        assertNull(LlmSanitizerHelper.maskSensitiveForDisplay(null, new SessionData()));
+        assertEquals("", LlmSanitizerHelper.maskSensitiveForDisplay("", new SessionData()));
+        assertEquals("plain text", LlmSanitizerHelper.maskSensitiveForDisplay("plain text", null));
+
+        final SessionData emptySession = new SessionData();
+        emptySession.putDynamic("publicKey", "publicVal", false);
+        assertEquals("Value publicVal", LlmSanitizerHelper.maskSensitiveForDisplay("Value publicVal", emptySession));
+
+        final SessionData sensitiveSession = new SessionData();
+        sensitiveSession.putDynamic("apiSecret", "SuperSecret123!", true);
+        sensitiveSession.putDynamic("publicKey", "publicVal", false);
+
+        assertEquals(
+            "Using [MASKED_VAR_apiSecret] with publicVal",
+            LlmSanitizerHelper.maskSensitiveForDisplay("Using SuperSecret123! with publicVal", sensitiveSession)
+        );
+    }
 }
 

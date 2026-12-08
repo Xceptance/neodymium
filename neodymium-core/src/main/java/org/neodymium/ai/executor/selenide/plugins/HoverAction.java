@@ -23,10 +23,13 @@
  */
 package org.neodymium.ai.executor.selenide.plugins;
 
+import com.codeborne.selenide.Condition;
+import com.codeborne.selenide.SelenideElement;
+import com.codeborne.selenide.WebDriverRunner;
 import org.neodymium.ai.action.Action;
-import com.codeborne.selenide.Selenide;
-
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
+import org.openqa.selenium.WebDriver;
 
 /**
  * Concrete action plugin executing HOVER browser commands.
@@ -54,7 +57,11 @@ public final class HoverAction implements BrowserActionPlugin
     {
         if (action != null && action.getTarget() != null)
         {
-            SelenideElementFinder.findElement(action).hover();
+            final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
+            final SelenideElement element = SelenideElementFinder.findElement(action);
+            HoverStateManager.ensureVisibleForInteraction(driver, element);
+            element.shouldBe(Condition.visible).hover();
+            HoverStateManager.recordHover(driver, element, action.getTarget());
         }
     }
 }

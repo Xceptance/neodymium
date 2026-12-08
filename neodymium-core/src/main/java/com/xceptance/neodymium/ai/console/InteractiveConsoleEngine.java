@@ -540,7 +540,12 @@ public final class InteractiveConsoleEngine {
             // Inject the LAN IP so the UI can use it for QR codes/links
             state.addProperty("lanIp", this.lanIp);
 
-            if (isJUnitRunActive(this.runId))
+            final boolean explicitRunInactive = state.has("runActive")
+                && !state.get("runActive").isJsonNull()
+                && state.get("runActive").isJsonPrimitive()
+                && state.get("runActive").getAsJsonPrimitive().isBoolean()
+                && !state.get("runActive").getAsBoolean();
+            if (!explicitRunInactive && isJUnitRunActive(this.runId))
             {
                 // Keep the run marked active across inter-test teardown/startup gaps until JUnit finishes all tests
                 registerRunEngine(this.runId, this, true);
