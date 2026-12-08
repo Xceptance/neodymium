@@ -294,6 +294,8 @@
             hx-vals="js:{file: (typeof activeEditingFile !== 'undefined' &amp;&amp; activeEditingFile) || window.activeEditingFile || ''}"
             hx-swap="none"
             onclick="if (!checkApiKeyBeforeRun(event, () => triggerRunCurrentTest())) return false; prepareClientForExecution();"
+            th:disabled="${activeEditingFileExecutable != null and !activeEditingFileExecutable}"
+            th:title="${activeEditingFileExecutable != null and !activeEditingFileExecutable ? 'Cannot run: file is non-executable (no steps or has syntax error)' : 'Run currently open test playbook'}"
             th:classappend="${!running and (activeEditingFile != null and !activeEditingFile.isBlank()) ? 'd-flex' : 'd-none'}">
         <span class="material-symbols-outlined">play_arrow</span> Run Open Test
     </button>

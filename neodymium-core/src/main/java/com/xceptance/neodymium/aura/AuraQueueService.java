@@ -47,8 +47,8 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -111,11 +111,50 @@ public final class AuraQueueService
     private final AtomicReference<String> lastStoppedRunId = new AtomicReference<>("");
 
     private final AuraInteractiveService interactiveService;
+    private volatile AuraFileService fileService;
     private QueueRunProgressListener queueRunProgressListener;
 
     public AuraQueueService(final AuraReportingService reportingService, final AuraInteractiveService interactiveService)
     {
         this.interactiveService = interactiveService;
+    }
+
+    /**
+     * Injects the {@link AuraFileService} used to validate whether queued YAML files declare
+     * executable steps before generating temporary test runners.
+     *
+     * @param fileService file service instance
+     */
+    public void setFileService(final AuraFileService fileService)
+    {
+        this.fileService = fileService;
+    }
+
+    private AuraFileService getEffectiveFileService()
+    {
+        if (this.fileService == null)
+        {
+            this.fileService = new AuraFileService();
+        }
+        return this.fileService;
+    }
+
+    private String resolveSkipReason(final AuraFileService effectiveFileService, final String file)
+    {
+        if (file == null || file.isBlank())
+        {
+            return null;
+        }
+        if (file.trim().toLowerCase(Locale.ROOT).endsWith(".steps"))
+        {
+            return "Fragment file (.steps) cannot be executed standalone";
+        }
+        final File resolved = effectiveFileService.findSourceTestFile(file);
+        if (resolved != null && resolved.exists())
+        {
+            return effectiveFileService.getNonExecutableReason(resolved);
+        }
+        return null;
     }
 
     public static void deleteDirRecursively(final File file)
@@ -664,8 +703,10 @@ public final class AuraQueueService
                 }
                 req.datasets = preservedDatasets;
 
+                final AuraFileService effectiveFileService = getEffectiveFileService();
                 final List<ExecutionBatch> batches = new ArrayList<>();
-                final Set<String> uniqueFiles = new LinkedHashSet<>();
+                final Set<String> loggedSkippedFiles = new HashSet<>();
+                final List<DatasetSelection> executableSelections = new ArrayList<>();
                 if (req.datasets != null)
                 {
                     for (final DatasetSelection selection : req.datasets)
@@ -674,7 +715,17 @@ public final class AuraQueueService
                         {
                             continue;
                         }
-                        uniqueFiles.add(selection.file);
+                        final String skipReason = resolveSkipReason(effectiveFileService, selection.file);
+                        if (skipReason != null)
+                        {
+                            if (loggedSkippedFiles.add(selection.file))
+                            {
+                                LOGGER.warn("[Aura Server] Skipping non-executable YAML file [{}]: {}", selection.file, skipReason);
+                                broadcastLog("[WARN] Skipping non-executable YAML file: " + selection.file + " (" + skipReason + ")");
+                            }
+                            continue;
+                        }
+                        executableSelections.add(selection);
                         final List<String> profiles = getEffectiveBrowserProfiles(selection, req.globalBrowserProfiles);
 
                         ExecutionBatch existingBatch = null;
@@ -707,6 +758,14 @@ public final class AuraQueueService
                             batches.add(batch);
                         }
                     }
+                }
+                req.datasets = executableSelections;
+
+                if (batches.isEmpty())
+                {
+                    LOGGER.warn("[Aura Server] No executable YAML playbooks found in run request. Execution skipped.");
+                    broadcastLog("[WARN] No executable YAML playbooks to run. Execution skipped.");
+                    return;
                 }
 
                 LOGGER.info("[Aura Server] Starting execution of {} dataset(s) across {} batch(es) in queue.",

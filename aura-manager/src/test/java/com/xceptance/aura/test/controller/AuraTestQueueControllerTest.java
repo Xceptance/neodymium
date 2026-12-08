@@ -1378,4 +1378,121 @@ public final class AuraTestQueueControllerTest
         // When activeEditingFile is empty string, the button must carry d-none class and NOT d-flex
         Assertions.assertTrue(runControlsHtml.contains("d-none"), "runCurrentTestBtn must be hidden via d-none when activeEditingFile is empty");
     }
+
+    @Test
+    public final void testQueueSelectionAndFolderTotalsExcludeNonExecutableYamlFiles()
+    {
+        final DatasetDto validDs = new DatasetDto("ds1", "Valid DS", true);
+        final YamlFileDto validExec = new YamlFileDto("tests/suite/Login.yaml", List.of(validDs));
+        final DatasetDto dataDs1 = new DatasetDto("u1", "User 1", true);
+        final DatasetDto dataDs2 = new DatasetDto("u2", "User 2", true);
+        final YamlFileDto dataOnly = new YamlFileDto("tests/suite/UsersData.yaml", List.of(dataDs1, dataDs2),
+            false, null, false, Map.of(), Map.of(), false, 0, "Data-only YAML");
+        final YamlFileDto dataFolderOnly = new YamlFileDto("tests/fixtures/OnlyData.yaml", List.of(dataDs1),
+            false, null, false, Map.of(), Map.of(), false, 0, "Data-only YAML");
+
+        Mockito.when(fileService.getYamlFilesList()).thenReturn(List.of(validExec, dataOnly, dataFolderOnly));
+
+        // Direct toggle and toggleAll on non-executable file must not add anything
+        final HttpServletRequest toggleReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(toggleReq.getParameter("file")).thenReturn("tests/suite/UsersData.yaml");
+        Mockito.when(toggleReq.getParameter("id")).thenReturn("u1");
+        Mockito.when(toggleReq.getParameterNames()).thenReturn(Collections.enumeration(List.of("file", "id")));
+        controller.toggleQueue(toggleReq, new ConcurrentModel());
+        Assertions.assertTrue(controller.getRunQueue().isEmpty(), "Non-executable dataset must not be queued");
+
+        final HttpServletRequest toggleAllReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(toggleAllReq.getParameter("file")).thenReturn("tests/suite/UsersData.yaml");
+        Mockito.when(toggleAllReq.getParameterNames()).thenReturn(Collections.enumeration(List.of("file")));
+        controller.toggleAllQueue(toggleAllReq, Mockito.mock(HttpServletResponse.class), new ConcurrentModel());
+        Assertions.assertTrue(controller.getRunQueue().isEmpty(), "toggleAllQueue must ignore non-executable YAML");
+
+        // Folder toggle and totals must count/select only runnable playbooks
+        final HttpServletRequest folderReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(folderReq.getParameter("folder")).thenReturn("tests/suite");
+        Mockito.when(folderReq.getParameter("checked")).thenReturn("true");
+        Mockito.when(folderReq.getParameterNames()).thenReturn(Collections.enumeration(List.of("folder", "checked")));
+        controller.toggleFolderQueue(folderReq, Mockito.mock(HttpServletResponse.class), new ConcurrentModel());
+
+        Assertions.assertEquals(1, controller.getRunQueue().size(), "Only runnable file dataset should be queued by folder toggle");
+        Assertions.assertEquals("tests/suite/Login.yaml", controller.getRunQueue().get(0).file);
+
+        final Map<String, Integer> totals = controller.getFolderTotalDatasets();
+        Assertions.assertEquals(1, totals.get("tests/suite"));
+        Assertions.assertFalse(totals.containsKey("tests/fixtures"), "Folder containing only non-executable files should have no runnable total");
+
+        final Map<String, String> folderStates = controller.getFolderSelectionStates();
+        Assertions.assertEquals("checked", folderStates.get("tests/suite"));
+    }
+
+    @Test
+    public final void testExecutionAndBatchRefuseNonExecutableYamlFiles()
+    {
+        final AuraQueueService mockQueue = Mockito.mock(AuraQueueService.class);
+        final AuraFileService mockFileService = Mockito.mock(AuraFileService.class);
+        final YamlFileDto dataOnly = new YamlFileDto("tests/data/Users.yaml", List.of(new DatasetDto("u1", "User 1", true)),
+            false, null, false, Map.of(), Map.of(), false, 0, "Data-only YAML");
+        Mockito.when(mockFileService.getYamlFilesList()).thenReturn(List.of(dataOnly));
+        Mockito.when(mockFileService.getActiveEditingFile()).thenReturn("tests/data/Users.yaml");
+
+        final AuraTestQueueController localController = new AuraTestQueueController(
+            mockQueue, mockFileService, this.interactiveService, this.batchRepository, this.reportDataService
+        );
+
+        // runCurrent on non-executable file must be rejected
+        final HttpServletRequest runCurrentReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(runCurrentReq.getParameter("runCurrent")).thenReturn("true");
+        Mockito.when(runCurrentReq.getParameterNames()).thenReturn(Collections.enumeration(List.of("runCurrent")));
+        localController.startExecution(runCurrentReq, new ConcurrentModel());
+        Mockito.verify(mockQueue, Mockito.never()).executeQueue(Mockito.any(), Mockito.anyInt());
+
+        // Queued non-executable item must also be filtered out before executeQueue
+        localController.getRunQueue().add(new DatasetSelection("tests/data/Users.yaml", "u1"));
+        final HttpServletRequest runQueueReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(runQueueReq.getParameterNames()).thenReturn(Collections.enumeration(List.of()));
+        localController.startExecution(runQueueReq, new ConcurrentModel());
+        Mockito.verify(mockQueue, Mockito.never()).executeQueue(Mockito.any(), Mockito.anyInt());
+
+        // saveQueueAsBatch and runBatch must refuse when only non-executable files are present
+        final ResponseEntity<Map<String, Object>> saveResp = localController.saveQueueAsBatch("DataBatch", "Staging", "desc");
+        Assertions.assertEquals(400, saveResp.getStatusCode().value());
+
+        final TestBatchEntity entity = new TestBatchEntity("DataBatch", "Staging", "desc", "Default", "Chrome", null,
+                "[{\"file\":\"tests/data/Users.yaml\",\"id\":\"u1\"}]");
+        Mockito.when(batchRepository.findById("DataBatch")).thenReturn(Optional.of(entity));
+        localController.getRunQueue().clear();
+        final ResponseEntity<Map<String, Object>> runBatchResp = localController.runBatch("DataBatch");
+        Assertions.assertEquals(400, runBatchResp.getStatusCode().value());
+        Mockito.verify(mockQueue, Mockito.never()).executeQueue(Mockito.any(), Mockito.anyInt());
+    }
+
+    @Test
+    public final void testQueueTemplateDisablesRunCurrentButtonWhenNonExecutable()
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        engine.setTemplateResolver(resolver);
+
+        final Context context = new Context();
+        context.setVariable("executionMode", "AUTO");
+        context.setVariable("headless", true);
+        context.setVariable("video", false);
+        context.setVariable("interactive", false);
+        context.setVariable("queue", Collections.emptyList());
+        context.setVariable("totalRuns", 0);
+        context.setVariable("running", false);
+        context.setVariable("activeEditingFile", "tests/data/Users.yaml");
+        context.setVariable("activeEditingFileExecutable", false);
+        context.setVariable("runTags", Collections.emptyMap());
+
+        final String runControlsHtml = engine.process("fragments/queue", Collections.singleton("runControlsContent"), context);
+        Assertions.assertNotNull(runControlsHtml);
+        Assertions.assertTrue(runControlsHtml.contains("id=\"runCurrentTestBtn\""));
+        Assertions.assertTrue(runControlsHtml.contains("disabled=\"disabled\"") || runControlsHtml.contains(" disabled"),
+                "runCurrentTestBtn must be disabled when activeEditingFileExecutable is false");
+    }
 }
