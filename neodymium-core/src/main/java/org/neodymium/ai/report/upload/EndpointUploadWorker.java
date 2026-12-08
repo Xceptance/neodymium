@@ -67,6 +67,13 @@ public final class EndpointUploadWorker
         TRIPPED
     }
 
+    private enum AttachmentUploadResult
+    {
+        OK,
+        CLIENT_REJECTED,
+        SERVER_ERROR
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(EndpointUploadWorker.class);
     private static final int MAX_CONSECUTIVE_FAILURES = 2;
     private static final long DRAIN_LOG_INTERVAL_MS = 3000L;
@@ -80,6 +87,7 @@ public final class EndpointUploadWorker
     private final AtomicReference<EndpointState> state = new AtomicReference<>(EndpointState.UNKNOWN);
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final AtomicInteger pendingCount = new AtomicInteger(0);
+    private final AtomicInteger rejectedAttachmentCount = new AtomicInteger(0);
     private final AtomicLong lastProgressMs = new AtomicLong(System.currentTimeMillis());
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean stopping = new AtomicBoolean(false);
@@ -120,6 +128,11 @@ public final class EndpointUploadWorker
         return pendingCount.get();
     }
 
+    public int getRejectedAttachmentCount()
+    {
+        return rejectedAttachmentCount.get();
+    }
+
     public boolean isStarted()
     {
         return started.get();
@@ -134,22 +147,35 @@ public final class EndpointUploadWorker
      */
     public boolean enqueue(final ResultUploadTask task)
     {
-        if (task == null || stopping.get() || state.get() == EndpointState.TRIPPED)
+        if (task == null)
         {
             return false;
         }
-        ensureThreadStarted();
-        if (!queue.offer(task))
+        progressLock.lock();
+        try
         {
-            if (queueFullWarned.compareAndSet(false, true))
+            if (stopping.get() || state.get() == EndpointState.TRIPPED)
             {
-                LOG.warn("[Aura Upload] Upload queue full for endpoint {} — dropping new tasks (results remain saved locally).", endpointUrl);
+                return false;
             }
-            return false;
+            if (!queue.offer(task))
+            {
+                if (queueFullWarned.compareAndSet(false, true))
+                {
+                    LOG.warn("[Aura Upload] Upload queue full for endpoint {} — dropping new tasks (results remain saved locally).", endpointUrl);
+                }
+                return false;
+            }
+            pendingCount.incrementAndGet();
+            lastProgressMs.set(System.currentTimeMillis());
+            progressCondition.signalAll();
+            ensureThreadStarted();
+            return true;
         }
-        pendingCount.incrementAndGet();
-        recordProgress();
-        return true;
+        finally
+        {
+            progressLock.unlock();
+        }
     }
 
     private void ensureThreadStarted()
@@ -282,7 +308,7 @@ public final class EndpointUploadWorker
         }
 
         final String jsonContent = Files.readString(jsonPath, StandardCharsets.UTF_8);
-        final String encodedRunId = URLEncoder.encode(task.getRunId(), StandardCharsets.UTF_8);
+        final String encodedRunId = encodePathSegment(task.getRunId());
         final HttpRequest execRequest = HttpRequest.newBuilder()
             .uri(URI.create(endpointUrl + "/api/v1/runs/" + encodedRunId + "/executions"))
             .timeout(Duration.ofMillis(requestTimeoutMs))
@@ -296,38 +322,73 @@ public final class EndpointUploadWorker
         }
         recordProgress();
 
+        int rejectedAttachments = 0;
+        int uploadedAttachments = 0;
         for (final Path attPath : task.getAttachmentPaths())
         {
             if (attPath != null && Files.isRegularFile(attPath))
             {
-                final boolean attOk = uploadSingleAttachment(encodedRunId, task.getTestClass(), attPath);
-                if (!attOk)
+                final AttachmentUploadResult attResult = uploadSingleAttachment(
+                    encodedRunId,
+                    task.getAreaName(),
+                    task.getTestClass(),
+                    task.getAttachmentRootDir(),
+                    attPath
+                );
+                if (attResult == AttachmentUploadResult.SERVER_ERROR)
                 {
                     return false;
+                }
+                if (attResult == AttachmentUploadResult.CLIENT_REJECTED)
+                {
+                    rejectedAttachments++;
+                    rejectedAttachmentCount.incrementAndGet();
+                }
+                else
+                {
+                    uploadedAttachments++;
                 }
                 recordProgress();
             }
         }
 
-        LOG.info("[Aura Upload] [{}] Uploaded results to {}", task.getTestLabel(), endpointUrl);
+        if (rejectedAttachments > 0)
+        {
+            LOG.warn("[Aura Upload] [{}] Uploaded execution JSON to {}, but {} attachment(s) were rejected (uploaded {} attachment(s)).",
+                task.getTestLabel(), endpointUrl, rejectedAttachments, uploadedAttachments);
+        }
+        else
+        {
+            LOG.info("[Aura Upload] [{}] Uploaded results to {}", task.getTestLabel(), endpointUrl);
+        }
         return true;
     }
 
-    private boolean uploadSingleAttachment(final String encodedRunId, final String testClass, final Path attPath)
+    private AttachmentUploadResult uploadSingleAttachment(
+        final String encodedRunId,
+        final String areaName,
+        final String testClass,
+        final Path attachmentRootDir,
+        final Path attPath)
         throws IOException, InterruptedException
     {
-        final String filename = attPath.getFileName().toString();
+        final String relativeFilename = resolveRelativeAttachmentFilename(attachmentRootDir, attPath);
+        final String dispositionFilename = sanitizeDispositionFilename(attPath.getFileName().toString());
         final byte[] fileBytes = Files.readAllBytes(attPath);
         final String boundary = "----AuraUpload" + UUID.randomUUID().toString().replace("-", "");
         final ByteArrayOutputStream baos = new ByteArrayOutputStream(fileBytes.length + 512);
 
+        if (areaName != null && !areaName.isBlank())
+        {
+            writeFormField(baos, boundary, "areaName", areaName);
+        }
         if (testClass != null && !testClass.isBlank())
         {
             writeFormField(baos, boundary, "testClass", testClass);
         }
-        writeFormField(baos, boundary, "filename", filename);
+        writeFormField(baos, boundary, "filename", relativeFilename);
         baos.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-        baos.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n").getBytes(StandardCharsets.UTF_8));
+        baos.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + dispositionFilename + "\"\r\n").getBytes(StandardCharsets.UTF_8));
         baos.write("Content-Type: application/octet-stream\r\n\r\n".getBytes(StandardCharsets.UTF_8));
         baos.write(fileBytes);
         baos.write("\r\n".getBytes(StandardCharsets.UTF_8));
@@ -341,12 +402,41 @@ public final class EndpointUploadWorker
             .build();
         final HttpResponse<Void> attResponse = httpClient.send(attRequest, HttpResponse.BodyHandlers.discarding());
         final int status = attResponse.statusCode();
-        if (status < 200 || status >= 300)
+        if (status >= 200 && status < 300)
         {
-            LOG.warn("[Aura Upload] Attachment '{}' upload to {} returned HTTP {}", filename, endpointUrl, status);
-            return status < 500;
+            return AttachmentUploadResult.OK;
         }
-        return true;
+        if (status >= 400 && status < 500)
+        {
+            LOG.warn("[Aura Upload] Attachment '{}' rejected by {} with HTTP {}", relativeFilename, endpointUrl, status);
+            return AttachmentUploadResult.CLIENT_REJECTED;
+        }
+        LOG.warn("[Aura Upload] Attachment '{}' upload to {} returned HTTP {}", relativeFilename, endpointUrl, status);
+        return AttachmentUploadResult.SERVER_ERROR;
+    }
+
+    private static String resolveRelativeAttachmentFilename(final Path attachmentRootDir, final Path attPath)
+    {
+        if (attachmentRootDir != null)
+        {
+            final Path normRoot = attachmentRootDir.toAbsolutePath().normalize();
+            final Path normAtt = attPath.toAbsolutePath().normalize();
+            if (normAtt.startsWith(normRoot) && !normAtt.equals(normRoot))
+            {
+                return normRoot.relativize(normAtt).toString().replace('\\', '/');
+            }
+        }
+        return attPath.getFileName().toString();
+    }
+
+    private static String sanitizeDispositionFilename(final String rawFilename)
+    {
+        return rawFilename.replace("\r", "").replace("\n", "").replace("\"", "_");
+    }
+
+    private static String encodePathSegment(final String segment)
+    {
+        return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static void writeFormField(final ByteArrayOutputStream baos, final String boundary, final String name, final String value)
@@ -360,7 +450,7 @@ public final class EndpointUploadWorker
 
     private boolean sendFinishRun(final ResultUploadTask task) throws IOException, InterruptedException
     {
-        final String encodedRunId = URLEncoder.encode(task.getRunId(), StandardCharsets.UTF_8);
+        final String encodedRunId = encodePathSegment(task.getRunId());
         final HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(endpointUrl + "/api/v1/runs/" + encodedRunId + "/finish"))
             .timeout(Duration.ofMillis(requestTimeoutMs))
@@ -428,12 +518,6 @@ public final class EndpointUploadWorker
      */
     public void flushAndShutdown(final long idleTimeoutMs, final long maxCapMs)
     {
-        stopping.set(true);
-        if (!started.get() || state.get() == EndpointState.TRIPPED)
-        {
-            return;
-        }
-
         final long startMs = System.currentTimeMillis();
         final long hardDeadlineMs = startMs + Math.max(1000L, maxCapMs);
         final long effectiveIdleMs = Math.max(500L, idleTimeoutMs);
@@ -442,6 +526,11 @@ public final class EndpointUploadWorker
         progressLock.lock();
         try
         {
+            stopping.set(true);
+            if (!started.get() || state.get() == EndpointState.TRIPPED)
+            {
+                return;
+            }
             while (pendingCount.get() > 0 && state.get() != EndpointState.TRIPPED)
             {
                 final long now = System.currentTimeMillis();

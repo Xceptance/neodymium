@@ -29,8 +29,14 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -213,6 +219,221 @@ public class RemoteResultUploadDispatcherTest
             Assertions.assertEquals(1L, receivedPaths.stream().filter(p -> p.equals("POST /api/v1/runs/offline-run-77/attachments")).count(),
                 "Sibling attachment should only be uploaded once across multiple executions in the same folder");
             Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/offline-run-77/finish"));
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testHttp4xxAttachmentRejectionDoesNotTripCircuitBreaker() throws Exception
+    {
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            receivedPaths.add(exchange.getRequestMethod() + " " + path);
+            exchange.getRequestBody().readAllBytes();
+            final int status = path.endsWith("/attachments") ? 413 : 200;
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path execJson1 = tempDir.resolve("exec-1.json");
+            final Path execJson2 = tempDir.resolve("exec-2.json");
+            final Path hugeVideo = tempDir.resolve("video-1.mp4");
+            Files.writeString(execJson1, "{\"id\":\"e1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(execJson2, "{\"id\":\"e2\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(hugeVideo, "fake-video-bytes", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 3000, 3000, 10000, 50, false
+            );
+
+            dispatcher.enqueueExecution("run-413", "VideoTest", "VideoTest#1", execJson1, List.of(hugeVideo));
+            dispatcher.enqueueExecution("run-413", "VideoTest", "VideoTest#2", execJson2, List.of());
+            dispatcher.flushAndShutdown();
+
+            final EndpointUploadWorker worker = dispatcher.getWorkers().getFirst();
+            Assertions.assertEquals(EndpointUploadWorker.EndpointState.HEALTHY, worker.getState());
+            Assertions.assertEquals(1, worker.getRejectedAttachmentCount());
+            Assertions.assertEquals(2L, receivedPaths.stream().filter(p -> p.equals("POST /api/v1/runs/run-413/executions")).count());
+            Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/run-413/finish"));
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testAreaNameAndNestedRelativeAttachmentPathPreservedInMultipartUpload() throws Exception
+    {
+        final List<String> capturedBodies = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final byte[] body = exchange.getRequestBody().readAllBytes();
+            if (exchange.getRequestURI().getPath().endsWith("/attachments"))
+            {
+                capturedBodies.add(new String(body, StandardCharsets.UTF_8));
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path classDir = tempDir.resolve("Checkout").resolve("NestedTest");
+            final Path screenshotsDir = classDir.resolve("screenshots");
+            Files.createDirectories(screenshotsDir);
+            final Path execJson = classDir.resolve("console-execution-1.json");
+            final Path screenshot = screenshotsDir.resolve("step1.png");
+            Files.writeString(execJson, "{\"id\":\"nested-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(screenshot, "png-data", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 3000, 3000, 10000, 50, false
+            );
+            dispatcher.enqueueExecution(
+                "run-nested-1",
+                "Checkout",
+                "NestedTest",
+                "NestedTest#1",
+                "Nightly",
+                "STG",
+                "ci",
+                execJson,
+                classDir,
+                List.of(screenshot)
+            );
+            dispatcher.flushAndShutdown();
+
+            Assertions.assertEquals(1, capturedBodies.size());
+            final String multipartBody = capturedBodies.getFirst();
+            Assertions.assertTrue(multipartBody.contains("name=\"areaName\"\r\n\r\nCheckout"));
+            Assertions.assertTrue(multipartBody.contains("name=\"testClass\"\r\n\r\nNestedTest"));
+            Assertions.assertTrue(multipartBody.contains("name=\"filename\"\r\n\r\nscreenshots/step1.png"));
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testRunDirectoryUploaderReadsBatchJsonAndNestedAreaAndCliWorks() throws Exception
+    {
+        final List<String> capturedStarts = new CopyOnWriteArrayList<>();
+        final List<String> capturedAttachments = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.equals("/api/v1/runs/start"))
+            {
+                capturedStarts.add(body);
+            }
+            else if (path.endsWith("/attachments"))
+            {
+                capturedAttachments.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path runDir = tempDir.resolve("cli-run-88");
+            final Path classDir = runDir.resolve("Checkout").resolve("CliCheckoutTest");
+            final Path nestedDir = classDir.resolve("screenshots");
+            Files.createDirectories(nestedDir);
+            Files.writeString(runDir.resolve("batch.json"), "{\"name\":\"Nightly-Batch\",\"environment\":\"PROD\"}", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("console-execution-1.json"), "{\"id\":\"cli-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(nestedDir.resolve("step1.png"), "img-bytes", StandardCharsets.UTF_8);
+
+            final int exitCode = RunDirectoryUploader.runCli(new String[] { "--run-dir", runDir.toString(), "--endpoints", url });
+            Assertions.assertEquals(0, exitCode);
+            Assertions.assertEquals(1, RunDirectoryUploader.runCli(new String[] {}));
+
+            Assertions.assertEquals(1, capturedStarts.size());
+            Assertions.assertTrue(capturedStarts.getFirst().contains("Nightly-Batch"));
+            Assertions.assertTrue(capturedStarts.getFirst().contains("PROD"));
+            Assertions.assertEquals(1, capturedAttachments.size());
+            Assertions.assertTrue(capturedAttachments.getFirst().contains("name=\"areaName\"\r\n\r\nCheckout"));
+            Assertions.assertTrue(capturedAttachments.getFirst().contains("name=\"filename\"\r\n\r\nscreenshots/step1.png"));
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testConcurrentEnqueueSendsStartRunBeforeExecutionAndFlushesCleanly() throws Exception
+    {
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final HttpServer server = startMockServer(receivedPaths, 10L, 200);
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path execJson = tempDir.resolve("concurrent-exec.json");
+            Files.writeString(execJson, "{\"id\":\"conc\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 3000, 3000, 15000, 100, false
+            );
+
+            final int threads = 8;
+            final CountDownLatch ready = new CountDownLatch(threads);
+            final CountDownLatch startGate = new CountDownLatch(1);
+            final ExecutorService pool = Executors.newFixedThreadPool(threads);
+            final List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++)
+            {
+                final int idx = i;
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    try
+                    {
+                        startGate.await(5, TimeUnit.SECONDS);
+                    }
+                    catch (final InterruptedException ignored)
+                    {
+                        Thread.currentThread().interrupt();
+                    }
+                    dispatcher.enqueueExecution("run-conc-1", "ConcTest", "ConcTest#" + idx, execJson, List.of());
+                }));
+            }
+            ready.await(5, TimeUnit.SECONDS);
+            startGate.countDown();
+            for (final Future<?> f : futures)
+            {
+                f.get(10, TimeUnit.SECONDS);
+            }
+            pool.shutdown();
+            dispatcher.flushAndShutdown();
+
+            final int startIdx = receivedPaths.indexOf("POST /api/v1/runs/start");
+            final int firstExecIdx = receivedPaths.indexOf("POST /api/v1/runs/run-conc-1/executions");
+            Assertions.assertTrue(startIdx >= 0, "START_RUN must be sent");
+            Assertions.assertTrue(firstExecIdx > startIdx, "START_RUN must precede every EXECUTION");
+            Assertions.assertEquals(
+                (long) threads,
+                receivedPaths.stream().filter(p -> p.equals("POST /api/v1/runs/run-conc-1/executions")).count()
+            );
+            Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/run-conc-1/finish"));
         }
         finally
         {

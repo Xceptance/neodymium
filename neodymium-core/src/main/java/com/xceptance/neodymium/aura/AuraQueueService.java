@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -112,11 +113,63 @@ public final class AuraQueueService
 
     private final AuraInteractiveService interactiveService;
     private volatile AuraFileService fileService;
+    private volatile Path workspaceRoot;
+    private volatile Path runsBaseDir;
     private QueueRunProgressListener queueRunProgressListener;
 
     public AuraQueueService(final AuraReportingService reportingService, final AuraInteractiveService interactiveService)
     {
         this.interactiveService = interactiveService;
+    }
+
+    /**
+     * Sets the target test project workspace directory where temporary runners and Maven executions run.
+     *
+     * @param workspaceRoot path to the test project root directory, or {@code null} for CWD
+     */
+    public void setWorkspaceRoot(final Path workspaceRoot)
+    {
+        this.workspaceRoot = workspaceRoot != null ? workspaceRoot.toAbsolutePath().normalize() : null;
+    }
+
+    public Path getWorkspaceRoot()
+    {
+        return workspaceRoot;
+    }
+
+    /**
+     * Sets the runs storage base directory forwarded to spawned test processes via
+     * {@code -Daura.report.storage.runs.base-dir}.
+     *
+     * @param runsBaseDir path to the Aura runs storage directory, or {@code null} for default
+     */
+    public void setRunsBaseDir(final Path runsBaseDir)
+    {
+        this.runsBaseDir = runsBaseDir != null ? runsBaseDir.toAbsolutePath().normalize() : null;
+    }
+
+    public Path getRunsBaseDir()
+    {
+        return runsBaseDir;
+    }
+
+    File resolveWorkspaceFile(final String path)
+    {
+        final File raw = new File(path);
+        if (workspaceRoot != null && !raw.isAbsolute())
+        {
+            return workspaceRoot.resolve(path).toAbsolutePath().normalize().toFile();
+        }
+        return raw.getAbsoluteFile();
+    }
+
+    File resolveEffectiveRunsDir()
+    {
+        if (runsBaseDir != null)
+        {
+            return runsBaseDir.toAbsolutePath().normalize().toFile();
+        }
+        return new File(AiConfiguration.getInstance().getAuraStorageRunsDirectory());
     }
 
     /**
@@ -664,21 +717,21 @@ public final class AuraQueueService
         lastRunRequest.set(req);
 
         final Thread thread = new Thread(() -> {
-            final File tempRunnerDir = new File("src/test/java/com/xceptance/neodymium/aura/sandbox").getAbsoluteFile();
+            final File tempRunnerDir = resolveWorkspaceFile("src/test/java/com/xceptance/neodymium/aura/sandbox");
 
             try
             {
-                final File allureResultsDir = new File("target/aura-sandbox/allure-results");
+                final File allureResultsDir = resolveWorkspaceFile("target/aura-sandbox/allure-results");
                 if (allureResultsDir.exists())
                 {
                     deleteDirRecursively(allureResultsDir);
                 }
-                final File allureReportSiteDir = new File("target/aura-sandbox/site/allure-maven-plugin");
+                final File allureReportSiteDir = resolveWorkspaceFile("target/aura-sandbox/site/allure-maven-plugin");
                 if (allureReportSiteDir.exists())
                 {
                     deleteDirRecursively(allureReportSiteDir);
                 }
-                final File defaultSiteDir = new File("target/site/allure-maven-plugin");
+                final File defaultSiteDir = resolveWorkspaceFile("target/site/allure-maven-plugin");
                 if (defaultSiteDir.exists())
                 {
                     deleteDirRecursively(defaultSiteDir);
@@ -826,8 +879,8 @@ public final class AuraQueueService
 
                 final String runId = generatedRunId;
                 final List<File> runStorageDirs = List.of(
-                    new File(AiConfiguration.getInstance().getAuraStorageRunsDirectory(), runId),
-                    new File(AiConfiguration.getInstance().getConsoleExecutionLogsDirectory(), runId)
+                    new File(resolveEffectiveRunsDir(), runId),
+                    new File(resolveWorkspaceFile(AiConfiguration.getInstance().getConsoleExecutionLogsDirectory()), runId)
                 );
 
                 boolean runStarted = false;
@@ -1033,7 +1086,11 @@ public final class AuraQueueService
                     command.add("test");
                     command.add("-Dtest=com.xceptance.neodymium.aura.sandbox." + className);
                     command.add("-Dneodymium.testFileFilter=" + file.replace(".", "\\."));
-                    command.add("-Dneodymium.ai.console.screenshotsDir=" + new File("target/aura-sandbox/ai-console-screenshots").getAbsolutePath());
+                    command.add("-Dneodymium.ai.console.screenshotsDir=" + resolveWorkspaceFile("target/aura-sandbox/ai-console-screenshots").getAbsolutePath());
+                    if (runsBaseDir != null)
+                    {
+                        command.add("-Daura.report.storage.runs.base-dir=" + runsBaseDir.toAbsolutePath().normalize());
+                    }
                     if (hasIds)
                     {
                         command.add("-Dneodymium.testIdFilter=" + idFilterBuilder.toString());
@@ -1112,6 +1169,10 @@ public final class AuraQueueService
                     broadcastLog("[INFO] ------------------------------------------------------------------------");
 
                     final ProcessBuilder pb = new ProcessBuilder(command);
+                    if (workspaceRoot != null)
+                    {
+                        pb.directory(workspaceRoot.toAbsolutePath().normalize().toFile());
+                    }
                     final String javaHome = System.getProperty("java.home");
                     if (javaHome != null && !javaHome.isBlank())
                     {
@@ -1454,7 +1515,7 @@ public final class AuraQueueService
             {
                 cleanupCreatedTempFiles();
                 File parent = tempRunnerDir;
-                while (parent != null && parent.getPath().contains("src/test/java/com/xceptance/neodymium/aura/sandbox"))
+                while (parent != null && parent.getPath().replace('\\', '/').contains("src/test/java/com/xceptance/neodymium/aura/sandbox"))
                 {
                     final File[] children = parent.listFiles();
                     if (children == null || children.length == 0)

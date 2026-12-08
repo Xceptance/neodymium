@@ -139,11 +139,7 @@ public class NeodymiumAuraQueueService
                     testClassPattern = "**/*" + effectiveSuite;
                 }
 
-                final List<String> cmd = new ArrayList<>();
-                cmd.add("mvn");
-                cmd.add("test");
-                cmd.add("-Dtest=" + testClassPattern);
-                cmd.add("-Dneodymium.browser=" + (browser != null ? browser : "Chrome"));
+                final List<String> cmd = buildMavenCommand(testClassPattern, browser);
 
                 final File workDir = properties.resolveWorkspaceRoot().toAbsolutePath().normalize().toFile();
                 final ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -181,6 +177,25 @@ public class NeodymiumAuraQueueService
         }, "AuraTestRunner-Thread").start();
 
         return true;
+    }
+
+    /**
+     * Builds the Maven command arguments for executing the requested test pattern inside the configured
+     * workspace while writing run artifacts to the configured Aura Manager runs directory.
+     *
+     * @param testClassPattern Maven Surefire {@code -Dtest} pattern
+     * @param browser target browser name
+     * @return immutable command token list
+     */
+    public List<String> buildMavenCommand(final String testClassPattern, final String browser)
+    {
+        final List<String> cmd = new ArrayList<>();
+        cmd.add("mvn");
+        cmd.add("test");
+        cmd.add("-Dtest=" + testClassPattern);
+        cmd.add("-Dneodymium.browser=" + (browser != null ? browser : "Chrome"));
+        cmd.add("-Daura.report.storage.runs.base-dir=" + properties.resolveRunsDir().toAbsolutePath().normalize());
+        return List.copyOf(cmd);
     }
 
     public synchronized void stopRun()

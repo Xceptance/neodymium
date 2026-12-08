@@ -30,8 +30,10 @@ import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.service.AttachmentStorageService;
 import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import com.xceptance.aura.report.service.NeodymiumAuraFileService;
+import com.xceptance.aura.report.service.NeodymiumAuraQueueService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
 import com.xceptance.neodymium.aura.AuraFileService;
+import com.xceptance.neodymium.aura.AuraQueueService;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -101,6 +103,12 @@ public class AuraManagerCustomDirectoriesIntegrationTest
 
     @Autowired
     private NeodymiumAuraFileService neodymiumAuraFileService;
+
+    @Autowired
+    private AuraQueueService auraQueueService;
+
+    @Autowired
+    private NeodymiumAuraQueueService neodymiumAuraQueueService;
 
     @Autowired
     private TestRunRepository runRepository;
@@ -176,5 +184,15 @@ public class AuraManagerCustomDirectoriesIntegrationTest
         Assertions.assertTrue(dataFiles.contains("sample.yaml"));
         Assertions.assertEquals("key: value\n", neodymiumAuraFileService.readFileContent("sample.yaml"));
         Assertions.assertEquals("", neodymiumAuraFileService.readFileContent("../../../../etc/passwd"));
+
+        // 5. Queued test execution services inherit custom aura.workspace.root and aura.home runs directory
+        final Path expectedRunsDir = tempHome.resolve("storage/runs").toAbsolutePath().normalize();
+        Assertions.assertEquals(tempWorkspace.toAbsolutePath().normalize(), auraQueueService.getWorkspaceRoot());
+        Assertions.assertEquals(expectedRunsDir, auraQueueService.getRunsBaseDir());
+        final List<String> mvnCmd = neodymiumAuraQueueService.buildMavenCommand("SampleTest", "Chrome");
+        Assertions.assertTrue(
+            mvnCmd.contains("-Daura.report.storage.runs.base-dir=" + expectedRunsDir),
+            "Spawned Maven command must forward custom runs dir: " + mvnCmd
+        );
     }
 }

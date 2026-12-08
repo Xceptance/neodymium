@@ -5297,6 +5297,27 @@ public class AuraReportViewController
         servePath(targetPath, filename, rangeHeader, response);
     }
 
+    @GetMapping("/api/runs/{runId}/{testClass}/{subDir}/{*restPath}")
+    public void serveNestedRunFile(
+        @PathVariable("runId") final String runId,
+        @PathVariable("testClass") final String testClass,
+        @PathVariable("subDir") final String subDir,
+        @PathVariable("restPath") final String restPath,
+        @RequestHeader(value = HttpHeaders.RANGE, required = false) final String rangeHeader,
+        final HttpServletResponse response) throws IOException
+    {
+        final String combinedFilename = (restPath != null && !restPath.isBlank())
+            ? subDir + restPath
+            : subDir;
+        final Path targetPath = resolveRunFilePath(runId, testClass, combinedFilename);
+        if (targetPath == null)
+        {
+            response.sendError(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        servePath(targetPath, targetPath.getFileName().toString(), rangeHeader, response);
+    }
+
     private Path resolveRunFilePath(final String runId, final String testClass, final String filename)
     {
         final Path baseStoragePath;
@@ -5326,13 +5347,39 @@ public class AuraReportViewController
             }
         }
 
-        if (runId != null && !runId.contains("..") && !runId.contains("/") && !runId.contains("\\")
-            && filename != null && !filename.contains("..") && !filename.contains("/") && !filename.contains("\\"))
+        if (isSafeSingleSegment(runId))
         {
-            final Path runLevelCandidate = baseStoragePath.resolve(Paths.get(runId, filename)).normalize();
-            if (runLevelCandidate.startsWith(baseStoragePath) && Files.isRegularFile(runLevelCandidate) && Files.isReadable(runLevelCandidate))
+            final Path runDir = baseStoragePath.resolve(runId).normalize();
+            if (runDir.startsWith(baseStoragePath) && Files.isDirectory(runDir))
             {
-                return runLevelCandidate;
+                try (final Stream<Path> areaDirs = Files.list(runDir))
+                {
+                    for (final Path areaDir : areaDirs.filter(Files::isDirectory).toList())
+                    {
+                        Path areaCandidate = resolveSafeClassFile(areaDir, testClass, filename);
+                        if (areaCandidate != null)
+                        {
+                            return areaCandidate;
+                        }
+                        if (normalizedClass != null && !normalizedClass.equals(testClass))
+                        {
+                            areaCandidate = resolveSafeClassFile(areaDir, normalizedClass, filename);
+                            if (areaCandidate != null)
+                            {
+                                return areaCandidate;
+                            }
+                        }
+                    }
+                }
+                catch (final IOException ignored)
+                {
+                }
+
+                final Path runLevelCandidate = resolveSafeRelativePath(runDir, filename);
+                if (runLevelCandidate != null)
+                {
+                    return runLevelCandidate;
+                }
             }
         }
 
@@ -5359,23 +5406,69 @@ public class AuraReportViewController
 
     private Path resolveSafePath(final Path baseDir, final String runId, final String className, final String filename)
     {
-        if (runId == null || className == null || filename == null)
+        if (!isSafeSingleSegment(runId) || !isSafeSingleSegment(className))
         {
             return null;
         }
-        if (runId.contains("..") || className.contains("..") || filename.contains("..")
-            || runId.contains("/") || runId.contains("\\")
-            || className.contains("/") || className.contains("\\")
-            || filename.contains("/") || filename.contains("\\"))
+        final Path classDir = baseDir.resolve(runId).resolve(className).normalize();
+        if (!classDir.startsWith(baseDir))
         {
             return null;
         }
-        final Path resolved = baseDir.resolve(Paths.get(runId, className, filename)).normalize();
-        if (!resolved.startsWith(baseDir))
+        return resolveSafeRelativePath(classDir, filename);
+    }
+
+    private Path resolveSafeClassFile(final Path areaDir, final String className, final String filename)
+    {
+        if (!isSafeSingleSegment(className))
+        {
+            return null;
+        }
+        final Path classDir = areaDir.resolve(className).normalize();
+        if (!classDir.startsWith(areaDir))
+        {
+            return null;
+        }
+        return resolveSafeRelativePath(classDir, filename);
+    }
+
+    private static Path resolveSafeRelativePath(final Path rootDir, final String relativeFilename)
+    {
+        if (relativeFilename == null || relativeFilename.isBlank()
+            || relativeFilename.startsWith("/")
+            || relativeFilename.contains("\\")
+            || relativeFilename.contains(":")
+            || relativeFilename.indexOf('\0') >= 0)
+        {
+            return null;
+        }
+        final String[] parts = relativeFilename.split("/", -1);
+        Path current = rootDir;
+        for (final String part : parts)
+        {
+            if (part.isEmpty() || ".".equals(part) || "..".equals(part) || part.contains(".."))
+            {
+                return null;
+            }
+            current = current.resolve(part);
+        }
+        final Path resolved = current.normalize();
+        if (!resolved.startsWith(rootDir))
         {
             return null;
         }
         return (Files.isRegularFile(resolved) && Files.isReadable(resolved)) ? resolved : null;
+    }
+
+    private static boolean isSafeSingleSegment(final String segment)
+    {
+        return segment != null
+            && !segment.isBlank()
+            && !segment.contains("..")
+            && !segment.contains("/")
+            && !segment.contains("\\")
+            && !segment.contains(":")
+            && segment.indexOf('\0') < 0;
     }
 
     private void servePath(

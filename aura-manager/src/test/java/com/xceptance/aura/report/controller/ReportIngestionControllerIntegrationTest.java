@@ -26,10 +26,12 @@ package com.xceptance.aura.report.controller;
 import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.service.LocalRunJsonStorageService;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.Properties;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -234,5 +236,58 @@ public class ReportIngestionControllerIntegrationTest
             .andExpect(MockMvcResultMatchers.status().isOk())
             .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("SearchTest")))
             .andExpect(MockMvcResultMatchers.content().string(Matchers.containsString("DE_Default")));
+    }
+
+    @Test
+    public void testAreaNameAndNestedAttachmentUploadAndServing() throws Exception
+    {
+        final Properties mainProps = new Properties();
+        try (final InputStream in = Files.newInputStream(Path.of("src/main/resources/application.properties")))
+        {
+            mainProps.load(in);
+        }
+        Assertions.assertEquals("250MB", mainProps.getProperty("spring.servlet.multipart.max-file-size"));
+        Assertions.assertEquals("250MB", mainProps.getProperty("spring.servlet.multipart.max-request-size"));
+
+        final String runId = "remote-nested-att-run-7";
+        final MockMultipartFile nestedScreenshot = new MockMultipartFile(
+            "file",
+            "step1.png",
+            "image/png",
+            "fake-png-content".getBytes(StandardCharsets.UTF_8)
+        );
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(nestedScreenshot)
+                .param("areaName", "Checkout")
+                .param("testClass", "NestedUiTest")
+                .param("filename", "screenshots/step1.png"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.jsonPath("$.status").value("ACCEPTED"))
+            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/NestedUiTest/screenshots/step1.png"));
+
+        final Path expectedFile = tempHome.resolve("storage/runs")
+            .resolve(runId)
+            .resolve("Checkout")
+            .resolve("NestedUiTest")
+            .resolve("screenshots")
+            .resolve("step1.png");
+        Assertions.assertTrue(Files.exists(expectedFile), "Attachment with areaName and nested path must persist on disk");
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/screenshots/step1.png", runId, "NestedUiTest"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("fake-png-content"));
+
+        final MockMultipartFile traversalFile = new MockMultipartFile(
+            "file",
+            "escape.txt",
+            "text/plain",
+            "bad".getBytes(StandardCharsets.UTF_8)
+        );
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(traversalFile)
+                .param("areaName", "Checkout")
+                .param("testClass", "NestedUiTest")
+                .param("filename", "screenshots/../../escape.txt"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
     }
 }

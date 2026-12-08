@@ -99,6 +99,7 @@ public class ReportIngestionController
     @PostMapping("/runs/{runId}/attachments")
     public ResponseEntity<Map<String, String>> uploadAttachment(
         @PathVariable final String runId,
+        @RequestParam(name = "areaName", required = false) final String areaName,
         @RequestParam(name = "testClass", required = false) final String testClass,
         @RequestParam(name = "filename", required = false) final String filename,
         @RequestParam("file") final MultipartFile file)
@@ -111,13 +112,12 @@ public class ReportIngestionController
         {
             return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", "Attachment file must not be empty."));
         }
-        final String effectiveFilename = (filename != null && !filename.isBlank()) ? filename : file.getOriginalFilename();
+        final String effectiveFilename = (filename != null && !filename.isBlank()) ? filename.trim() : file.getOriginalFilename();
         try
         {
-            runJsonStorageService.writeRunAttachment(runId, testClass, effectiveFilename, file.getBytes());
-            final String url = (testClass != null && !testClass.isBlank())
-                ? "/api/runs/" + runId + "/" + testClass + "/" + effectiveFilename
-                : "/api/runs/" + runId + "/default/" + effectiveFilename;
+            runJsonStorageService.writeRunAttachment(runId, areaName, testClass, effectiveFilename, file.getBytes());
+            final String effectiveClass = (testClass != null && !testClass.isBlank()) ? testClass.trim() : "default";
+            final String url = "/api/runs/" + runId + "/" + effectiveClass + "/" + effectiveFilename;
             return ResponseEntity.ok(Map.of("runId", runId, "filename", effectiveFilename, "url", url, "status", "ACCEPTED"));
         }
         catch (final IOException e)

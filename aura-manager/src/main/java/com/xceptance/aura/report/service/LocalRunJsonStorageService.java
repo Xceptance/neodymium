@@ -504,22 +504,77 @@ public class LocalRunJsonStorageService
         final String filename,
         final byte[] content) throws IOException
     {
+        return writeRunAttachment(runId, null, testClass, filename, content);
+    }
+
+    /**
+     * Persists a binary or text attachment (screenshot, video, execution.log) inside the run directory
+     * (optionally nested under {@code areaName/testClass} and relative subfolders such as {@code screenshots/step1.png})
+     * so it can be served directly by report views.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category subfolder name
+     * @param testClass optional test class subfolder name
+     * @param filename attachment relative path or file name
+     * @param content attachment bytes
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String filename,
+        final byte[] content) throws IOException
+    {
         final String safeRunId = sanitizePathSegment(runId, "runId");
-        final String safeFilename = sanitizePathSegment(filename, "filename");
+        final String[] relativeSegments = sanitizeRelativePath(filename, "filename");
         final Path base = getBaseDirPath().toAbsolutePath().normalize();
-        Path targetDir = base.resolve(safeRunId);
+        final Path runRoot = base.resolve(safeRunId);
+        Path targetDir = runRoot;
+        if (areaName != null && !areaName.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(areaName, "areaName"));
+        }
         if (testClass != null && !testClass.isBlank())
         {
             targetDir = targetDir.resolve(sanitizePathSegment(testClass, "testClass"));
         }
-        final Path targetFile = targetDir.resolve(safeFilename).normalize();
-        if (!targetFile.startsWith(base.resolve(safeRunId)))
+        Path targetFile = targetDir;
+        for (final String seg : relativeSegments)
+        {
+            targetFile = targetFile.resolve(seg);
+        }
+        targetFile = targetFile.normalize();
+        if (!targetFile.startsWith(runRoot) || targetFile.equals(runRoot))
         {
             throw new IOException("Attachment path escapes run directory for runId: " + runId);
         }
         Files.createDirectories(targetFile.getParent());
         Files.write(targetFile, content != null ? content : new byte[0]);
         return targetFile;
+    }
+
+    private static String[] sanitizeRelativePath(final String raw, final String fieldName) throws IOException
+    {
+        if (raw == null || raw.isBlank())
+        {
+            throw new IOException("Missing required path: " + fieldName);
+        }
+        final String trimmed = raw.trim();
+        if (trimmed.startsWith("/") || trimmed.contains("\\") || trimmed.contains(":") || trimmed.indexOf('\0') >= 0)
+        {
+            throw new IOException("Unsafe relative path for " + fieldName + ": " + raw);
+        }
+        final String[] parts = trimmed.split("/", -1);
+        for (final String part : parts)
+        {
+            if (part.isEmpty() || ".".equals(part) || "..".equals(part) || part.contains(".."))
+            {
+                throw new IOException("Unsafe relative path segment for " + fieldName + ": " + raw);
+            }
+        }
+        return parts;
     }
 
     private static String sanitizePathSegment(final String raw, final String fieldName) throws IOException

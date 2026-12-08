@@ -49,7 +49,9 @@ public final class ResultUploadTask
     private final String environment;
     private final String triggerSource;
     private final String testClass;
+    private final String areaName;
     private final Path executionJsonPath;
+    private final Path attachmentRootDir;
     private final List<Path> attachmentPaths;
 
     private ResultUploadTask(
@@ -59,8 +61,10 @@ public final class ResultUploadTask
         final String batchName,
         final String environment,
         final String triggerSource,
+        final String areaName,
         final String testClass,
         final Path executionJsonPath,
+        final Path attachmentRootDir,
         final List<Path> attachmentPaths)
     {
         this.type = type;
@@ -69,8 +73,10 @@ public final class ResultUploadTask
         this.batchName = batchName;
         this.environment = environment;
         this.triggerSource = triggerSource;
+        this.areaName = areaName;
         this.testClass = testClass;
         this.executionJsonPath = executionJsonPath;
+        this.attachmentRootDir = attachmentRootDir;
         this.attachmentPaths = attachmentPaths != null ? List.copyOf(attachmentPaths) : List.of();
     }
 
@@ -89,6 +95,8 @@ public final class ResultUploadTask
             triggerSource,
             null,
             null,
+            null,
+            null,
             List.of()
         );
     }
@@ -100,6 +108,19 @@ public final class ResultUploadTask
         final Path executionJsonPath,
         final List<Path> attachmentPaths)
     {
+        final Path defaultRoot = executionJsonPath != null ? executionJsonPath.getParent() : null;
+        return execution(runId, null, testClass, testLabel, executionJsonPath, defaultRoot, attachmentPaths);
+    }
+
+    public static ResultUploadTask execution(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String testLabel,
+        final Path executionJsonPath,
+        final Path attachmentRootDir,
+        final List<Path> attachmentPaths)
+    {
         return new ResultUploadTask(
             TaskType.EXECUTION,
             runId,
@@ -107,8 +128,10 @@ public final class ResultUploadTask
             null,
             null,
             null,
+            areaName,
             testClass,
             executionJsonPath,
+            attachmentRootDir,
             attachmentPaths
         );
     }
@@ -119,6 +142,8 @@ public final class ResultUploadTask
             TaskType.FINISH_RUN,
             runId,
             runId,
+            null,
+            null,
             null,
             null,
             null,
@@ -158,6 +183,11 @@ public final class ResultUploadTask
         return triggerSource;
     }
 
+    public String getAreaName()
+    {
+        return areaName;
+    }
+
     public String getTestClass()
     {
         return testClass;
@@ -166,6 +196,11 @@ public final class ResultUploadTask
     public Path getExecutionJsonPath()
     {
         return executionJsonPath;
+    }
+
+    public Path getAttachmentRootDir()
+    {
+        return attachmentRootDir;
     }
 
     public List<Path> getAttachmentPaths()

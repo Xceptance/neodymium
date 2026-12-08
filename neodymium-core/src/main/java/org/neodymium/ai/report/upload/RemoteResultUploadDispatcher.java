@@ -50,6 +50,7 @@ public final class RemoteResultUploadDispatcher
     private final long idleDrainTimeoutMs;
     private final long maxDrainTimeoutMs;
     private final Set<String> startedRuns = ConcurrentHashMap.newKeySet();
+    private final Object runStartLock = new Object();
     private final AtomicBoolean shutdownHookRegistered = new AtomicBoolean(false);
     private final AtomicBoolean shutdownExecuted = new AtomicBoolean(false);
 
@@ -80,7 +81,7 @@ public final class RemoteResultUploadDispatcher
     /**
      * Resets the singleton instance (intended for testing).
      */
-    static void resetInstanceForTests()
+    public static void resetInstanceForTests()
     {
         synchronized (RemoteResultUploadDispatcher.class)
         {
@@ -189,25 +190,77 @@ public final class RemoteResultUploadDispatcher
         final Path executionJsonPath,
         final List<Path> attachmentPaths)
     {
+        final Path defaultRoot = executionJsonPath != null ? executionJsonPath.getParent() : null;
+        enqueueExecution(
+            runId,
+            null,
+            testClass,
+            testLabel,
+            "Default",
+            "Default",
+            "remote",
+            executionJsonPath,
+            defaultRoot,
+            attachmentPaths
+        );
+    }
+
+    /**
+     * Enqueues a completed test execution and its attachments with full run and folder metadata.
+     * Automatically sends an idempotent {@code START_RUN} once per run ID before any {@code EXECUTION}
+     * task for that run can be queued by concurrent threads.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category folder name
+     * @param testClass the test class folder/name
+     * @param testLabel human-readable test label for console logs
+     * @param batchName batch display name for run initialization
+     * @param environment execution environment name
+     * @param triggerSource trigger source label (e.g. {@code local}, {@code ci}, {@code cli-upload})
+     * @param executionJsonPath path to the persisted execution JSON file on disk
+     * @param attachmentRootDir root directory used to compute relative attachment paths
+     * @param attachmentPaths list of attachment file paths on disk
+     */
+    public void enqueueExecution(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String testLabel,
+        final String batchName,
+        final String environment,
+        final String triggerSource,
+        final Path executionJsonPath,
+        final Path attachmentRootDir,
+        final List<Path> attachmentPaths)
+    {
         if (workers.isEmpty() || runId == null || runId.isBlank() || executionJsonPath == null)
         {
             return;
         }
 
-        if (startedRuns.add(runId))
+        final String effectiveBatch = (batchName != null && !batchName.isBlank()) ? batchName.trim() : "Default";
+        final String effectiveEnv = (environment != null && !environment.isBlank()) ? environment.trim() : "Default";
+        final String effectiveTrigger = (triggerSource != null && !triggerSource.isBlank()) ? triggerSource.trim() : "remote";
+
+        synchronized (runStartLock)
         {
-            final ResultUploadTask startTask = ResultUploadTask.startRun(runId, "Default", "Default", "remote");
-            for (final EndpointUploadWorker worker : workers)
+            if (startedRuns.add(runId))
             {
-                worker.enqueue(startTask);
+                final ResultUploadTask startTask = ResultUploadTask.startRun(runId, effectiveBatch, effectiveEnv, effectiveTrigger);
+                for (final EndpointUploadWorker worker : workers)
+                {
+                    worker.enqueue(startTask);
+                }
             }
         }
 
         final ResultUploadTask execTask = ResultUploadTask.execution(
             runId,
+            areaName,
             testClass,
             testLabel != null ? testLabel : testClass,
             executionJsonPath,
+            attachmentRootDir != null ? attachmentRootDir : executionJsonPath.getParent(),
             attachmentPaths
         );
         for (final EndpointUploadWorker worker : workers)

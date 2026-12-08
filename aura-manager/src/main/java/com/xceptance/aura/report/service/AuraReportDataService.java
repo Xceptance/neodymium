@@ -5193,7 +5193,31 @@ public class AuraReportDataService
                         }
                     }
 
+                    final String rawArea = objNode.path("areaName").asText("").trim();
                     final List<Path> pbCandidateDirs = new ArrayList<>();
+                    if (!rawArea.isBlank() && !rawArea.contains("..") && !rawArea.contains("/") && !rawArea.contains("\\"))
+                    {
+                        final Path areaDir = runDir.resolve(rawArea).normalize();
+                        if (areaDir.startsWith(runDir))
+                        {
+                            if (!cleanClass.isBlank())
+                            {
+                                final Path areaClassDir = areaDir.resolve(cleanClass).normalize();
+                                if (areaClassDir.startsWith(runDir))
+                                {
+                                    pbCandidateDirs.add(areaClassDir);
+                                }
+                            }
+                            if (!simpleClass.isBlank() && !simpleClass.equals(cleanClass))
+                            {
+                                final Path areaSimpleDir = areaDir.resolve(simpleClass).normalize();
+                                if (areaSimpleDir.startsWith(runDir))
+                                {
+                                    pbCandidateDirs.add(areaSimpleDir);
+                                }
+                            }
+                        }
+                    }
                     if (!cleanClass.isBlank())
                     {
                         final Path classDir = runDir.resolve(cleanClass).normalize();
@@ -5246,9 +5270,35 @@ public class AuraReportDataService
         final List<Path> candidateDirs = new ArrayList<>();
         if (Files.exists(runDir))
         {
-            if (testClass != null && !testClass.isBlank())
+            final String areaName = dto.getAreaName();
+            final String cleanClass = (testClass != null && !testClass.isBlank())
+                ? (testClass.contains("#") ? testClass.substring(0, testClass.indexOf('#')).trim() : testClass.trim())
+                : "";
+            if (areaName != null && !areaName.isBlank() && !areaName.contains("..") && !areaName.contains("/") && !areaName.contains("\\"))
             {
-                final String cleanClass = testClass.contains("#") ? testClass.substring(0, testClass.indexOf('#')).trim() : testClass.trim();
+                final Path areaDir = runDir.resolve(areaName.trim()).normalize();
+                if (areaDir.startsWith(runDir))
+                {
+                    if (!cleanClass.isEmpty())
+                    {
+                        final Path areaClassDir = areaDir.resolve(cleanClass).normalize();
+                        if (areaClassDir.startsWith(runDir))
+                        {
+                            candidateDirs.add(areaClassDir);
+                        }
+                    }
+                    if (!simpleClass.isEmpty() && !simpleClass.equals(cleanClass))
+                    {
+                        final Path areaSimpleDir = areaDir.resolve(simpleClass).normalize();
+                        if (areaSimpleDir.startsWith(runDir))
+                        {
+                            candidateDirs.add(areaSimpleDir);
+                        }
+                    }
+                }
+            }
+            if (!cleanClass.isEmpty())
+            {
                 candidateDirs.add(runDir.resolve(cleanClass));
             }
             if (!simpleClass.isEmpty() && !simpleClass.equals(testClass))

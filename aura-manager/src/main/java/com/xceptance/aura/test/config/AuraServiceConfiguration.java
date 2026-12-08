@@ -85,11 +85,17 @@ public class AuraServiceConfiguration
     @Bean(destroyMethod = "shutdown")
     public AuraQueueService auraQueueService(final AuraReportingService reportingService, final AuraInteractiveService interactiveService,
                                               final AuraFileService fileService,
+                                              final AuraManagerProperties properties,
                                               final RunStorageSyncService runStorageSyncService, final AuraReportDataService reportDataService,
                                               final ConfigurableApplicationContext applicationContext)
     {
         final AuraQueueService queueService = new AuraQueueService(reportingService, interactiveService);
         queueService.setFileService(fileService);
+        if (properties != null)
+        {
+            queueService.setWorkspaceRoot(properties.resolveWorkspaceRoot().toAbsolutePath().normalize());
+            queueService.setRunsBaseDir(properties.resolveRunsDir().toAbsolutePath().normalize());
+        }
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {
             @Override
