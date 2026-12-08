@@ -115,6 +115,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -563,7 +564,7 @@ public final class AgentToolLoopStep implements PipelineStep
         String pendingVisualNote = null;
         int visualScrollCount = 0;
         boolean domAttachedToCurrentTurn = true;
-        String safeInstruction = ExecuteActionsStep.maskSensitiveForDisplay(instruction, context.getSessionData());
+        String safeInstruction = LlmSanitizerHelper.maskSensitiveForDisplay(instruction, context.getSessionData());
 
         LOGGER.info("🚀 Starting Agent Tool Loop for instruction: \"{}\" (milestones: {})",
                 safeInstruction, milestones != null ? milestones.size() : 0);
@@ -623,7 +624,7 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 LOGGER.trace("Conversation context for Turn #{}:\n{}\n\nRegistered Native Tools ({}):\n{}",
                         turn,
-                        ExecuteActionsStep.maskSensitiveForDisplay(
+                        LlmSanitizerHelper.maskSensitiveForDisplay(
                                 ChatMessage.formatConversation(conversation),
                                 context.getSessionData()),
                         availableTools.size(),
@@ -672,7 +673,7 @@ public final class AgentToolLoopStep implements PipelineStep
             final String thought = extractThought(response);
             if (thought != null && !thought.isBlank())
             {
-                final String safeThought = ExecuteActionsStep.maskSensitiveForDisplay(thought, context.getSessionData());
+                final String safeThought = LlmSanitizerHelper.maskSensitiveForDisplay(thought, context.getSessionData());
                 if (safeThought.contains("\n"))
                 {
                     LOGGER.info("💭 Thought:\n{}", indent(safeThought, "   "));
@@ -732,7 +733,7 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 if (hasUnresolvedAssertion)
                 {
-                    final String safeAssertionMsg = ExecuteActionsStep.maskSensitiveForDisplay(
+                    final String safeAssertionMsg = LlmSanitizerHelper.maskSensitiveForDisplay(
                             lastAssertionFailureMessage, context.getSessionData());
                     LOGGER.info("🛑 Assertion failed and agent concluded failure without tool calls: {}", safeAssertionMsg);
                     if (isAssertionStepContext(step, instruction, rawInstruction, true, hasActionToolFailed))
@@ -751,7 +752,7 @@ public final class AgentToolLoopStep implements PipelineStep
                             : (response != null && response.content() != null && !response.content().isBlank()
                                     ? response.content().trim()
                                     : "Action failed");
-                    final String safeDetail = ExecuteActionsStep.maskSensitiveForDisplay(detail, context.getSessionData());
+                    final String safeDetail = LlmSanitizerHelper.maskSensitiveForDisplay(detail, context.getSessionData());
                     LOGGER.info("🛑 Action failed and agent concluded failure without tool calls: {}", safeDetail);
                     throw new ConclusiveFailureException("Cannot complete step: Action instruction '" + safeInstruction
                             + "' failed: " + safeDetail);
@@ -759,7 +760,7 @@ public final class AgentToolLoopStep implements PipelineStep
 
                 final String rawResponseContent = response != null ? response.content() : "empty response";
                 LOGGER.warn("LLM turn did not produce a valid tool call: {}",
-                        ExecuteActionsStep.maskSensitiveForDisplay(rawResponseContent, context.getSessionData()));
+                        LlmSanitizerHelper.maskSensitiveForDisplay(rawResponseContent, context.getSessionData()));
                 if (response != null && response.tokenUsage() != null)
                 {
                     final TokenUsage tu = response.tokenUsage();
@@ -778,7 +779,8 @@ public final class AgentToolLoopStep implements PipelineStep
                 {
                     throw new InvalidAgentResponseException(
                             "Agent turn did not produce a valid tool call after warning",
-                            response != null ? response.content() : "",
+                            LlmSanitizerHelper.maskSensitiveForDisplay(
+                                    response != null ? response.content() : "", context.getSessionData()),
                             turn,
                             invalidResponseCount + 1
                     );
@@ -893,7 +895,7 @@ public final class AgentToolLoopStep implements PipelineStep
                 {
                     if (step != null && step.getParent() != null)
                     {
-                        final String safeParentInstruction = ExecuteActionsStep.maskSensitiveForDisplay(
+                        final String safeParentInstruction = LlmSanitizerHelper.maskSensitiveForDisplay(
                                 step.getParent().getInstruction(), context.getSessionData());
                         LOGGER.warn("   ⏭️ Skipping sub-step execution per user request: \"{}\" (Parent include: \"{}\", includeFile={})",
                             safeInstruction, safeParentInstruction, step.getSourceFile());
@@ -929,7 +931,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     context.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", updatedInstruction);
                     context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, preparedInstruction);
                     instruction = preparedInstruction;
-                    safeInstruction = ExecuteActionsStep.maskSensitiveForDisplay(instruction, context.getSessionData());
+                    safeInstruction = LlmSanitizerHelper.maskSensitiveForDisplay(instruction, context.getSessionData());
                     rawInstruction = updatedInstruction;
 
                     if (step != null)
@@ -1017,7 +1019,7 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 for (final ToolCall singleShotCall : proposedCalls)
                 {
-                    logToolCall(singleShotCall);
+                    logToolCall(singleShotCall, context.getSessionData());
                     final InterceptionVerdict verdict = this.interceptor.intercept(singleShotCall, toolContext);
                     final ToolCall rawEffectiveCall = verdict.getEffectiveCall(singleShotCall);
                     final ToolCall effectiveCall = ToolCallVariableResolver.normalizePlaceholders(rawEffectiveCall, context.getSessionData());
@@ -1037,7 +1039,7 @@ public final class AgentToolLoopStep implements PipelineStep
                             isSingleShotAction = false;
                             break;
                         }
-                        throw new AssertionError("Policy violation: " + feedback);
+                        throw new AssertionError("Policy violation: " + LlmSanitizerHelper.maskSensitiveForDisplay(feedback, context.getSessionData()));
                     }
                     final Optional<AiTool> toolOpt = resolveTool(context, effectiveCall.toolName());
                     if (toolOpt.isPresent())
@@ -1056,19 +1058,21 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         catch (final AssertionError e)
                         {
-                            throw e;
+                            throw sanitizeBaseAssertionError(e, context.getSessionData());
                         }
                         catch (final Exception e)
                         {
-                            throw new ConclusiveFailureException("Action execution failed: " + e.getMessage(), e);
+                            throw new ConclusiveFailureException(
+                                    "Action execution failed: " + LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData()), e);
                         }
                         if (result != null && result.status() == ToolResult.Status.ERROR)
                         {
                             if (result.content().startsWith("AssertionError"))
                             {
-                                throw new AssertionError(result.content());
+                                throw new AssertionError(LlmSanitizerHelper.maskSensitiveForDisplay(result.content(), context.getSessionData()));
                             }
-                            throw new ConclusiveFailureException("Action execution failed: " + result.content());
+                            throw new ConclusiveFailureException(
+                                    "Action execution failed: " + LlmSanitizerHelper.maskSensitiveForDisplay(result.content(), context.getSessionData()));
                         }
                         ToolCall callToRecord = effectiveCall;
                         if (result != null && result.content() != null && !result.content().isBlank())
@@ -1145,11 +1149,12 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         catch (final AssertionError e)
                         {
-                            throw e;
+                            throw sanitizeBaseAssertionError(e, context.getSessionData());
                         }
                         catch (final Exception e)
                         {
-                            throw new ConclusiveFailureException("Action execution failed: " + e.getMessage(), e);
+                            throw new ConclusiveFailureException(
+                                    "Action execution failed: " + LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData()), e);
                         }
                         final int actionIdx = countNonControlCalls(executedCalls);
                         executedCalls.add(effectiveCall);
@@ -1227,7 +1232,7 @@ public final class AgentToolLoopStep implements PipelineStep
             for (final ToolCall currentCall : callsToExecute)
             {
                 executedInBatchCount++;
-                logToolCall(currentCall);
+                logToolCall(currentCall, context.getSessionData());
 
                 // Stop Criterion 3: Thrashing / Stagnation Breaker (3 consecutive identical calls, including complete_step)
                 if (currentCall.toolName().equals(lastToolName) && currentCall.arguments().equals(lastArguments))
@@ -1253,7 +1258,7 @@ public final class AgentToolLoopStep implements PipelineStep
                 {
                     if (hasUnresolvedAssertion)
                     {
-                        final String safeAssertionMsg = ExecuteActionsStep.maskSensitiveForDisplay(
+                        final String safeAssertionMsg = LlmSanitizerHelper.maskSensitiveForDisplay(
                                 lastAssertionFailureMessage, context.getSessionData());
                         if (!lastProposedToolWasCompleteStep)
                         {
@@ -1272,7 +1277,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     if (!isVisual && isInteractiveActionInstruction(rawInstruction, instruction, step)
                             && hasActionToolFailed)
                     {
-                        final String safeActionMsg = ExecuteActionsStep.maskSensitiveForDisplay(
+                        final String safeActionMsg = LlmSanitizerHelper.maskSensitiveForDisplay(
                                 lastActionFailureMessage, context.getSessionData());
                         throw new ConclusiveFailureException("Cannot complete step: Action instruction '" + safeInstruction
                                 + "' failed: " + safeActionMsg);
@@ -1343,7 +1348,10 @@ public final class AgentToolLoopStep implements PipelineStep
                         context.getTransientData().put(KEY_TOOL_LOOP_SUMMARY, summary);
                     }
                     finishLoop(context, executedCalls, summary);
-                    LOGGER.info("🎯 Goal Accomplished: {} (Turns: {}, Executed Calls: {})", summary != null ? summary : "Goal completed", turn, executedCalls.size());
+                    final String safeSummary = summary != null
+                            ? LlmSanitizerHelper.maskSensitiveForDisplay(summary, context.getSessionData())
+                            : "Goal completed";
+                    LOGGER.info("🎯 Goal Accomplished: {} (Turns: {}, Executed Calls: {})", safeSummary, turn, executedCalls.size());
                     if (response != null && response.tokenUsage() != null)
                     {
                         final TokenUsage tu = response.tokenUsage();
@@ -1458,15 +1466,17 @@ public final class AgentToolLoopStep implements PipelineStep
                                 ? verdict.rejectionResult()
                                 : ToolResult.error(currentCall.callId(), verdict.reason());
                         LOGGER.warn("⚠️ Guard advised retry with feedback for tool {}: {}",
-                                currentCall.toolName(), result.content());
+                                currentCall.toolName(),
+                                LlmSanitizerHelper.maskSensitiveForDisplay(result.content(), context.getSessionData()));
                     }
                     else
                     {
                         final ToolResult rejResult = verdict.rejectionResult();
                         final String rejContent = rejResult != null ? rejResult.content() : verdict.reason();
+                        final String safeRejContent = LlmSanitizerHelper.maskSensitiveForDisplay(rejContent, context.getSessionData());
                         LOGGER.error("❌ Guard rejected tool call {} due to policy violation: {}",
-                                currentCall.toolName(), rejContent);
-                        throw new AssertionError("Policy violation: " + rejContent);
+                                currentCall.toolName(), safeRejContent);
+                        throw new AssertionError("Policy violation: " + safeRejContent);
                     }
                 }
                 else
@@ -1494,14 +1504,15 @@ public final class AgentToolLoopStep implements PipelineStep
                     catch (final AssertionError e)
                     {
                         final boolean isMissingElement = isElementNotFoundFailure(e);
+                        final String safeMsg = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
                         if (isAssertionTool(effectiveCall.toolName()))
                         {
                             if (isMissingElement && !domAttachedToCurrentTurn)
                             {
                                 LOGGER.warn("⚠️ Assertion tool '{}' failed with missing element on omitted-DOM turn. Converting to tool error for JIT DOM recovery: {}",
-                                        effectiveCall.toolName(), e.getMessage());
+                                        effectiveCall.toolName(), safeMsg);
                                 toolExecResult = ToolResult.error(effectiveCall.callId(),
-                                        "Target element not found: " + e.getMessage() + ". Prior DOM snapshot was omitted; refreshing ground-truth DOM for inspection.");
+                                        "Target element not found: " + safeMsg + ". Prior DOM snapshot was omitted; refreshing ground-truth DOM for inspection.");
                                 if (activeContextLevel.escalate() != null)
                                 {
                                     activeContextLevel = activeContextLevel.escalate();
@@ -1512,15 +1523,15 @@ public final class AgentToolLoopStep implements PipelineStep
                             else
                             {
                                 // Stop Criterion 2: Immediate fail on real defects or when DOM was present!
-                                LOGGER.error("❌ Stop Criterion 2 triggered: Assertion failure: {}", e.getMessage());
+                                LOGGER.error("❌ Stop Criterion 2 triggered: Assertion failure: {}", safeMsg);
                                 recordAssertionFailureAndDispatch(effectiveCall, thought, step, context, executedCalls, executedActions);
-                                throw e;
+                                throw sanitizeBaseAssertionError(e, context.getSessionData());
                             }
                         }
                         else
                         {
-                            LOGGER.warn("Tool execution failed in '{}': {}", effectiveCall.toolName(), e.getMessage());
-                            toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool failed with error: " + e.getMessage());
+                            LOGGER.warn("Tool execution failed in '{}': {}", effectiveCall.toolName(), safeMsg);
+                            toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool failed with error: " + safeMsg);
                             if (activeContextLevel.escalate() != null)
                             {
                                 activeContextLevel = activeContextLevel.escalate();
@@ -1531,8 +1542,9 @@ public final class AgentToolLoopStep implements PipelineStep
                     }
                     catch (final JavascriptException | InvalidSelectorException | InvalidElementStateException e)
                     {
-                        LOGGER.warn("Tool syntax error in '{}': {}", effectiveCall.toolName(), e.getMessage());
-                        toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool failed with syntax error: " + e.getMessage());
+                        final String safeMsg = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
+                        LOGGER.warn("Tool syntax error in '{}': {}", effectiveCall.toolName(), safeMsg);
+                        toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool failed with syntax error: " + safeMsg);
                         if (activeContextLevel.escalate() != null)
                         {
                             activeContextLevel = activeContextLevel.escalate();
@@ -1543,8 +1555,9 @@ public final class AgentToolLoopStep implements PipelineStep
                     catch (final WebDriverException e)
                     {
                         // Stop Criterion 6: Fatal Environment Failure
-                        LOGGER.error("💀 Stop Criterion 6 triggered: Fatal environment failure: {}", e.getMessage());
-                        throw new ConclusiveFailureException("Fatal environment failure: " + e.getMessage(), e);
+                        final String safeMsg = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
+                        LOGGER.error("💀 Stop Criterion 6 triggered: Fatal environment failure: {}", safeMsg);
+                        throw new ConclusiveFailureException("Fatal environment failure: " + safeMsg, e);
                     }
                     catch (final Throwable e)
                     {
@@ -1571,14 +1584,15 @@ public final class AgentToolLoopStep implements PipelineStep
                         if (effectiveRoot instanceof AssertionError ae)
                         {
                             final boolean isMissingElement = isElementNotFoundFailure(ae);
+                            final String safeMsg = LlmSanitizerHelper.maskSensitiveForDisplay(ae.getMessage(), context.getSessionData());
                             if (isAssertionTool(effectiveCall.toolName()))
                             {
                                 if (isMissingElement && !domAttachedToCurrentTurn)
                                 {
                                     LOGGER.warn("⚠️ Assertion tool '{}' failed with root missing element on omitted-DOM turn. Converting to tool error for JIT DOM recovery: {}",
-                                            effectiveCall.toolName(), ae.getMessage());
+                                            effectiveCall.toolName(), safeMsg);
                                     toolExecResult = ToolResult.error(effectiveCall.callId(),
-                                            "Target element not found: " + ae.getMessage() + ". Prior DOM snapshot was omitted; refreshing ground-truth DOM for inspection.");
+                                            "Target element not found: " + safeMsg + ". Prior DOM snapshot was omitted; refreshing ground-truth DOM for inspection.");
                                     if (activeContextLevel.escalate() != null)
                                     {
                                         activeContextLevel = activeContextLevel.escalate();
@@ -1588,15 +1602,15 @@ public final class AgentToolLoopStep implements PipelineStep
                                 }
                                 else
                                 {
-                                    LOGGER.error("❌ Stop Criterion 2 triggered: Root assertion failure: {}", ae.getMessage());
+                                    LOGGER.error("❌ Stop Criterion 2 triggered: Root assertion failure: {}", safeMsg);
                                     recordAssertionFailureAndDispatch(effectiveCall, thought, step, context, executedCalls, executedActions);
-                                    throw ae;
+                                    throw sanitizeBaseAssertionError(ae, context.getSessionData());
                                 }
                             }
                             else
                             {
-                                LOGGER.warn("Tool execution failed in '{}': {}", effectiveCall.toolName(), ae.getMessage());
-                                toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool failed with error: " + ae.getMessage());
+                                LOGGER.warn("Tool execution failed in '{}': {}", effectiveCall.toolName(), safeMsg);
+                                toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool failed with error: " + safeMsg);
                                 if (activeContextLevel.escalate() != null)
                                 {
                                     activeContextLevel = activeContextLevel.escalate();
@@ -1608,8 +1622,16 @@ public final class AgentToolLoopStep implements PipelineStep
                         else
                         {
                             final String errorMsg = formatThrowableError(e, effectiveRoot);
-                            LOGGER.warn("Unexpected exception executing tool '{}': {}", effectiveCall.toolName(), errorMsg, e);
-                            toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool error: " + errorMsg);
+                            final String safeErrorMsg = LlmSanitizerHelper.maskSensitiveForDisplay(errorMsg, context.getSessionData());
+                            if (!Objects.equals(safeErrorMsg, errorMsg))
+                            {
+                                LOGGER.warn("Unexpected exception executing tool '{}': {}", effectiveCall.toolName(), safeErrorMsg);
+                            }
+                            else
+                            {
+                                LOGGER.warn("Unexpected exception executing tool '{}': {}", effectiveCall.toolName(), safeErrorMsg, e);
+                            }
+                            toolExecResult = ToolResult.error(effectiveCall.callId(), "Tool error: " + safeErrorMsg);
                         }
                     }
                     result = toolExecResult;
@@ -1878,7 +1900,7 @@ public final class AgentToolLoopStep implements PipelineStep
                 // Check if tool result content signals an assertion failure
                 if (result != null && result.status() == ToolResult.Status.ERROR && result.content().startsWith("AssertionError"))
                 {
-                    throw new AssertionError(result.content());
+                    throw new AssertionError(LlmSanitizerHelper.maskSensitiveForDisplay(result.content(), context.getSessionData()));
                 }
 
                 if (isAssertionTool(effectiveCall.toolName()))
@@ -1966,7 +1988,10 @@ public final class AgentToolLoopStep implements PipelineStep
                             context.getTransientData().put(KEY_TOOL_LOOP_SUMMARY, summary);
                         }
                         finishLoop(context, executedCalls, summary);
-                        LOGGER.info("🎯 Goal Accomplished via co-proposed complete_step: {} (Turn: #{}, Executed Calls: {})", summary != null ? summary : "Goal completed", turn, executedCalls.size());
+                        final String safeSummary = summary != null
+                                ? LlmSanitizerHelper.maskSensitiveForDisplay(summary, context.getSessionData())
+                                : "Goal completed";
+                        LOGGER.info("🎯 Goal Accomplished via co-proposed complete_step: {} (Turn: #{}, Executed Calls: {})", safeSummary, turn, executedCalls.size());
                         if (response != null && response.tokenUsage() != null)
                         {
                             final TokenUsage tu = response.tokenUsage();
@@ -4655,7 +4680,7 @@ public final class AgentToolLoopStep implements PipelineStep
             "(https?://)([^/?#\\s]+)@",
             Pattern.CASE_INSENSITIVE);
 
-    private static void logToolCall(final ToolCall call)
+    private static void logToolCall(final ToolCall call, final SessionData sessionData)
     {
         final String toolName = call.toolName();
         final JsonNode args = call.arguments();
@@ -4669,7 +4694,7 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             final String key = args.fieldNames().next();
             final JsonNode val = args.get(key);
-            final String valStr = formatToolCallArgForLog(key, val);
+            final String valStr = LlmSanitizerHelper.maskSensitiveForDisplay(formatToolCallArgForLog(key, val), sessionData);
             LOGGER.info("🔧 Tool Call: {}({}={})", toolName, key, valStr);
             return;
         }
@@ -4679,13 +4704,15 @@ public final class AgentToolLoopStep implements PipelineStep
             LOGGER.info("🔧 Tool Call: {}", toolName);
             for (final Map.Entry<String, JsonNode> entry : args.properties())
             {
-                final String valStr = formatToolCallArgForLog(entry.getKey(), entry.getValue());
+                final String valStr = LlmSanitizerHelper.maskSensitiveForDisplay(
+                        formatToolCallArgForLog(entry.getKey(), entry.getValue()), sessionData);
                 LOGGER.info("   • {}: {}", entry.getKey(), valStr);
             }
             return;
         }
 
-        LOGGER.info("🔧 Tool Call: {}\n{}", toolName, indent(prettyPrintJson(redactSensitiveArgsForLog(args)), "   "));
+        LOGGER.info("🔧 Tool Call: {}\n{}", toolName,
+                indent(LlmSanitizerHelper.maskSensitiveForDisplay(prettyPrintJson(redactSensitiveArgsForLog(args)), sessionData), "   "));
     }
 
     /**
@@ -5220,5 +5247,30 @@ public final class AgentToolLoopStep implements PipelineStep
         }
 
         return alert.length() > 0 ? alert.toString() : null;
+    }
+
+    /**
+     * Masks plaintext sensitive values inside an exact {@link AssertionError} instance while preserving
+     * concrete Selenide subclasses (such as {@link ElementNotFound}) intact for downstream type checks.
+     *
+     * @param error the caught assertion error
+     * @param sessionData active session data carrying sensitive keys, or {@code null}
+     * @return sanitized base {@link AssertionError} when masking modified the message, or the original error
+     */
+    private static AssertionError sanitizeBaseAssertionError(final AssertionError error, final SessionData sessionData)
+    {
+        if (error == null || error.getClass() != AssertionError.class)
+        {
+            return error;
+        }
+        final String original = error.getMessage();
+        final String masked = LlmSanitizerHelper.maskSensitiveForDisplay(original, sessionData);
+        if (masked == null || masked.equals(original))
+        {
+            return error;
+        }
+        final AssertionError sanitized = new AssertionError(masked);
+        sanitized.setStackTrace(error.getStackTrace());
+        return sanitized;
     }
 }

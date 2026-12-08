@@ -26,6 +26,7 @@ package org.neodymium.ai.pipeline.steps;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,11 +34,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.JsonObject;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.imageio.ImageIO;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -49,10 +57,12 @@ import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.LlmRegistry;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
+import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
@@ -66,10 +76,13 @@ import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.model.UnresolvableVariableException;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
+import org.neodymium.ai.pipeline.DivergenceException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.ExpectedBugNotReproducedException;
+import org.neodymium.ai.pipeline.HealingRequiredException;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
+import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.pipeline.StepTimeoutExceededException;
 import org.neodymium.ai.pipeline.StepTurnLimitExceededException;
 import org.neodymium.ai.runner.StateMachineRunner;
@@ -81,6 +94,8 @@ import org.neodymium.ai.tool.ToolDefinition;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
 import org.neodymium.ai.tool.guard.InterceptionVerdict;
+import org.neodymium.ai.util.ScreenshotHasher;
+import org.openqa.selenium.InvalidElementStateException;
 
 /**
  * Regression tests verifying sensitive session variable values are never leaked in plaintext
@@ -590,6 +605,283 @@ public final class SensitiveStepLogMaskingTest
         assertNoSecretInLogs(this.appender.snapshot());
     }
 
+    @Test
+    public void testStateMachineRunnerFailureSummaryBoxAndFailureReasonMaskSensitiveVariable()
+    {
+        final SessionData failData = createSessionData();
+        final MockTargetExecutor failExecutor = new MockTargetExecutor();
+        final LlmRegistry failLlmRegistry = new LlmRegistry();
+        failLlmRegistry.setDefaultProvider(new MockLlmProvider());
+        final AiSession failSession = AiSession.mock(ExecutionMode.REPLAY_STRICT, failData, failLlmRegistry, new ExecutionEventBus(), failExecutor);
+        final ExecutionContext failContext = failSession.getExecutionContext();
+
+        final PlaybookStep failStep = new PlaybookStep(STEP_TEMPLATE);
+        final PipelineStep failingStep = c ->
+        {
+            c.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, failStep);
+            @SuppressWarnings("unchecked")
+            final List<StepStats> statsList =
+                (List<StepStats>) c.getTransientData()
+                    .computeIfAbsent("execution.stepStatsList", k -> new ArrayList<>());
+            statsList.add(new StepStats(
+                "Type '[MASKED_VAR_" + SENSITIVE_KEY + "]' into the " + PUBLIC_VALUE + " input field",
+                System.currentTimeMillis()
+            ));
+            throw new ConclusiveFailureException(
+                "Outer failure wrapper",
+                new IllegalStateException("Element value '" + SECRET + "' did not match expected")
+            );
+        };
+        failContext.pushStep(failingStep);
+
+        assertThrows(ConclusiveFailureException.class, () -> new StateMachineRunner(failSession).run());
+
+        assertNotNull(failStep.getFailureReason());
+        assertFalse(failStep.getFailureReason().contains(SECRET),
+            "PlaybookStep.getFailureReason() must not contain plaintext secret");
+        assertLogFired(this.appender.snapshot(), Level.ERROR, StateMachineRunner.class.getName(), "Step Execution Failed:");
+        assertLogFired(this.appender.snapshot(), Level.DEBUG, StateMachineRunner.class.getName(), "Failure Reason:");
+        assertNoSecretInLogs(this.appender.snapshot());
+    }
+
+    @Test
+    public void testVisualBaselineGateStepMasksSensitiveInstructionAcrossLogsAndExceptions() throws Exception
+    {
+        final String whitePng = encodeSolidColorPng(Color.WHITE);
+        final String blackPng = encodeSolidColorPng(Color.BLACK);
+        final String whiteHash = ScreenshotHasher.computeSsimMatrix(whitePng);
+        final String rawSecretInstruction = "Verify login with '" + SECRET + "' (visual)";
+
+        // 1. Pure verification match in REPLAY_STRICT -> DEBUG + INFO bypass log
+        final SessionData matchData = createSessionData();
+        final MockTargetExecutor matchExecutor = new MockTargetExecutor();
+        final MockSutState whiteState = new MockSutState("<html></html>", List.of(new SutAttachment("image/png", "ok.png", whitePng)), "h1");
+        matchExecutor.enqueueState(whiteState);
+        matchExecutor.enqueueState(whiteState);
+        final AiSession matchSession = AiSession.mock(ExecutionMode.REPLAY_STRICT, matchData, new LlmRegistry(), new ExecutionEventBus(), matchExecutor);
+        final ExecutionContext matchCtx = matchSession.getExecutionContext();
+        matchCtx.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        matchCtx.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, matchExecutor);
+        matchCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, rawSecretInstruction);
+
+        final PlaybookStep matchStep = new PlaybookStep(STEP_TEMPLATE + " (visual)");
+        matchStep.setScreenshotHash(whiteHash);
+        assertTrue(new VisualBaselineGateStep(matchStep, matchSession).executeGate(matchCtx));
+        assertLogFired(this.appender.snapshot(), Level.DEBUG, VisualBaselineGateStep.class.getName(), "[Visual SSIM Check]");
+        assertLogFired(this.appender.snapshot(), Level.INFO, VisualBaselineGateStep.class.getName(), "Bypassing LLM call/actions");
+        assertNoSecretInLogs(this.appender.snapshot());
+        this.appender.clear();
+
+        // 2. Pure verification mismatch in REPLAY_STRICT -> WARN + DivergenceException
+        final SessionData divData = createSessionData();
+        final MockTargetExecutor divExecutor = new MockTargetExecutor();
+        final MockSutState blackState = new MockSutState("<html></html>", List.of(new SutAttachment("image/png", "bad.png", blackPng)), "h2");
+        for (int i = 0; i < 6; i++)
+        {
+            divExecutor.enqueueState(blackState);
+        }
+        final AiSession divSession = AiSession.mock(ExecutionMode.REPLAY_STRICT, divData, new LlmRegistry(), new ExecutionEventBus(), divExecutor);
+        final ExecutionContext divCtx = divSession.getExecutionContext();
+        divCtx.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        divCtx.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, divExecutor);
+        divCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, rawSecretInstruction);
+
+        final PlaybookStep divStep = new PlaybookStep(STEP_TEMPLATE + " (visual)");
+        divStep.setScreenshotHash(whiteHash);
+        final DivergenceException divEx = assertThrows(DivergenceException.class,
+            () -> new VisualBaselineGateStep(divStep, divSession).executeGate(divCtx));
+        assertFalse(divEx.getMessage().contains(SECRET), "DivergenceException must not leak plaintext secret");
+        assertLogFired(this.appender.snapshot(), Level.WARN, VisualBaselineGateStep.class.getName(), "SSIM score below threshold");
+        assertNoSecretInLogs(this.appender.snapshot());
+        this.appender.clear();
+
+        // 3. Pure verification mismatch in REPLAY_WITH_HEALING -> WARN + HealingRequiredException
+        final SessionData healData = createSessionData();
+        final MockTargetExecutor healExecutor = new MockTargetExecutor();
+        for (int i = 0; i < 6; i++)
+        {
+            healExecutor.enqueueState(blackState);
+        }
+        final AiSession healSession = AiSession.mock(ExecutionMode.REPLAY_WITH_HEALING, healData, new LlmRegistry(), new ExecutionEventBus(), healExecutor);
+        final ExecutionContext healCtx = healSession.getExecutionContext();
+        healCtx.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_WITH_HEALING);
+        healCtx.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, healExecutor);
+        healCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, rawSecretInstruction);
+
+        final PlaybookStep healStep = new PlaybookStep(STEP_TEMPLATE + " (visual)");
+        healStep.setScreenshotHash(whiteHash);
+        final HealingRequiredException healEx = assertThrows(HealingRequiredException.class,
+            () -> new VisualBaselineGateStep(healStep, healSession).executeGate(healCtx));
+        assertFalse(healEx.getMessage().contains(SECRET), "HealingRequiredException must not leak plaintext secret");
+        assertLogFired(this.appender.snapshot(), Level.WARN, VisualBaselineGateStep.class.getName(), "SSIM score below threshold");
+        assertNoSecretInLogs(this.appender.snapshot());
+        this.appender.clear();
+
+        // 4. executePostActionCheck: missing SSIM matrix WARN, match INFO, and mismatch DivergenceException
+        final PlaybookStep postStep = new PlaybookStep("Fill '" + SECRET + "' (visual)");
+        postStep.setScreenshotHash(whiteHash);
+        postStep.getActions().add(new Action("TYPE", "#password", "${" + SENSITIVE_KEY + "}"));
+
+        final SessionData postData = createSessionData();
+        final MockTargetExecutor postExecutor = new MockTargetExecutor();
+        final AiSession postSession = AiSession.mock(ExecutionMode.REPLAY_STRICT, postData, new LlmRegistry(), new ExecutionEventBus(), postExecutor);
+        final ExecutionContext postCtx = postSession.getExecutionContext();
+        postCtx.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.REPLAY_STRICT);
+        postCtx.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, postExecutor);
+        postCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, rawSecretInstruction);
+
+        // 4a. No image attachment -> Failed to extract SSIM matrix WARN
+        postCtx.getTransientData().put(ExecutionContext.KEY_POST_ACTION_STATE, new MockSutState("<html></html>", "no-img"));
+        new VisualBaselineGateStep(postStep, postSession).executePostActionCheck(postCtx);
+        assertLogFired(this.appender.snapshot(), Level.WARN, VisualBaselineGateStep.class.getName(), "Failed to extract SSIM matrix");
+        assertNoSecretInLogs(this.appender.snapshot());
+        this.appender.clear();
+
+        // 4b. Matching post-action screenshot -> DEBUG + INFO
+        postCtx.getTransientData().put(ExecutionContext.KEY_POST_ACTION_STATE, whiteState);
+        new VisualBaselineGateStep(postStep, postSession).executePostActionCheck(postCtx);
+        assertLogFired(this.appender.snapshot(), Level.DEBUG, VisualBaselineGateStep.class.getName(), "[Post-Action Visual SSIM Check]");
+        assertLogFired(this.appender.snapshot(), Level.INFO, VisualBaselineGateStep.class.getName(), "Post-action visual SSIM match");
+        assertNoSecretInLogs(this.appender.snapshot());
+        this.appender.clear();
+
+        // 4c. Mismatching post-action screenshot -> WARN + DivergenceException
+        postCtx.getTransientData().put(ExecutionContext.KEY_POST_ACTION_STATE, blackState);
+        final DivergenceException postDivEx = assertThrows(DivergenceException.class,
+            () -> new VisualBaselineGateStep(postStep, postSession).executePostActionCheck(postCtx));
+        assertFalse(postDivEx.getMessage().contains(SECRET), "Post-action DivergenceException must not leak plaintext secret");
+        assertLogFired(this.appender.snapshot(), Level.WARN, VisualBaselineGateStep.class.getName(), "SSIM score below threshold");
+        assertNoSecretInLogs(this.appender.snapshot());
+    }
+
+    @Test
+    public void testAgentToolLoopToolExecutionErrorsAndCompleteSummaryMaskSensitiveVariable() throws Exception
+    {
+        // 1. assert_text throwing base AssertionError with plaintext secret -> Stop Criterion 2 masked in log & exception
+        final SessionData assertData = createSessionData();
+        final ToolRegistry assertRegistry = new ToolRegistry();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        assertRegistry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_text", "Asserts text", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                throw new AssertionError("Expected text 'foo' but element had '" + SECRET + "'");
+            }
+        });
+
+        final ExecutionContext assertContext = new ExecutionContext(assertData);
+        assertContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, STEP_TEMPLATE);
+        final AgentLoopLlmCaller assertCaller = (req, ctx) -> new LlmResponse(
+            "{\"thought\":\"Asserting text\",\"tool_call\":{\"name\":\"assert_text\",\"arguments\":{\"selector\":\"#password\",\"text\":\"foo\"}}}",
+            new TokenUsage(10, 10, 20),
+            "mock"
+        );
+        final AgentToolLoopStep assertLoop = new AgentToolLoopStep(
+            assertRegistry,
+            (call, toolCtx) -> InterceptionVerdict.allow("ok"),
+            assertCaller,
+            30
+        );
+
+        final AssertionError thrownAssert = assertThrows(AssertionError.class, () -> assertLoop.execute(assertContext));
+        assertFalse(thrownAssert.getMessage().contains(SECRET),
+            "Sanitized base AssertionError must not leak plaintext secret");
+        assertLogFired(this.appender.snapshot(), Level.ERROR, AgentToolLoopStep.class.getName(), "Stop Criterion 2 triggered");
+        assertNoSecretInLogs(this.appender.snapshot());
+        this.appender.clear();
+
+        // 2. Mutating tool throwing InvalidElementStateException with plaintext secret, recovering on retry, followed by complete_step summary echoing secret
+        final SessionData editData = createSessionData();
+        final ToolRegistry editRegistry = new ToolRegistry();
+        final AtomicReference<Integer> fillAttempts = new AtomicReference<>(0);
+        editRegistry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fills field", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (fillAttempts.getAndSet(fillAttempts.get() + 1) == 0)
+                {
+                    throw new InvalidElementStateException("Cannot edit field holding '" + SECRET + "'");
+                }
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        editRegistry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final ExecutionContext editContext = new ExecutionContext(editData);
+        editContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, STEP_TEMPLATE);
+        final AtomicReference<Integer> turnRef = new AtomicReference<>(0);
+        final AgentLoopLlmCaller editCaller = (req, ctx) ->
+        {
+            final int t = turnRef.getAndSet(turnRef.get() + 1);
+            if (t == 0)
+            {
+                return new LlmResponse(
+                    "{\"thought\":\"Filling field\",\"tool_call\":{\"name\":\"fill\",\"arguments\":{\"selector\":\"#password\",\"text\":\"${" + SENSITIVE_KEY + "}\"}}}",
+                    new TokenUsage(10, 10, 20),
+                    "mock"
+                );
+            }
+            if (t == 1)
+            {
+                return new LlmResponse(
+                    "{\"thought\":\"Retrying active field\",\"tool_call\":{\"name\":\"fill\",\"arguments\":{\"selector\":\"#password-input\",\"text\":\"${" + SENSITIVE_KEY + "}\"}}}",
+                    new TokenUsage(10, 10, 20),
+                    "mock"
+                );
+            }
+            return new LlmResponse(
+                "{\"thought\":\"Finishing\",\"tool_call\":{\"name\":\"complete_step\",\"arguments\":{\"summary\":\"Filled value '" + SECRET + "' successfully\"}}}",
+                new TokenUsage(10, 10, 20),
+                "mock"
+            );
+        };
+        final AgentToolLoopStep editLoop = new AgentToolLoopStep(
+            editRegistry,
+            (call, toolCtx) -> InterceptionVerdict.allow("ok"),
+            editCaller,
+            30
+        );
+        editLoop.execute(editContext);
+
+        assertLogFired(this.appender.snapshot(), Level.WARN, AgentToolLoopStep.class.getName(), "Tool syntax error in 'fill'");
+        assertLogFired(this.appender.snapshot(), Level.INFO, AgentToolLoopStep.class.getName(), "Goal Accomplished:");
+        assertNoSecretInLogs(this.appender.snapshot());
+    }
+
     private static SessionData createSessionData()
     {
         final SessionData sessionData = new SessionData();
@@ -705,10 +997,12 @@ public final class SensitiveStepLogMaskingTest
             context.getTransientData().put("playbook.flatSteps", List.of(step));
         }
 
-        final Thread skipThread = startSkipSubmitter(engine);
+        final AtomicReference<AssertionError> timeoutError = new AtomicReference<>();
+        final Thread skipThread = startSkipSubmitter(engine, Thread.currentThread(), timeoutError);
         final PipelineStep mapped = ExecuteActionsStep.mapPlaybookStepToPipelineStep(step, session, context);
         drainSteps(mapped, context);
         joinThreadQuietly(skipThread);
+        assertNull(timeoutError.get());
     }
 
     private static void runStatusSkippedInExecuteActions(final boolean asSubStep) throws PipelineException
@@ -792,23 +1086,35 @@ public final class SensitiveStepLogMaskingTest
             context.getTransientData().put("playbook.flatSteps", List.of(step));
         }
 
-        final Thread skipThread = startSkipSubmitter(engine);
+        final AtomicReference<AssertionError> timeoutError = new AtomicReference<>();
+        final Thread skipThread = startSkipSubmitter(engine, Thread.currentThread(), timeoutError);
         final PipelineStep mapped = ExecuteActionsStep.mapPlaybookStepToPipelineStep(step, session, context);
         drainSteps(mapped, context);
         joinThreadQuietly(skipThread);
+        assertNull(timeoutError.get());
     }
 
-    private static Thread startSkipSubmitter(final InteractiveConsoleEngine engine)
+    private static Thread startSkipSubmitter(
+        final InteractiveConsoleEngine engine,
+        final Thread callerThread,
+        final AtomicReference<AssertionError> timeoutError
+    )
     {
         final Thread thread = new Thread(() ->
         {
             try
             {
                 int attempts = 0;
-                while (engine.getCurrentPauseId() == null && attempts < 100)
+                while (engine.getCurrentPauseId() == null && attempts < 400)
                 {
                     Thread.sleep(25L);
                     attempts++;
+                }
+                if (engine.getCurrentPauseId() == null)
+                {
+                    timeoutError.set(new AssertionError("Timed out waiting for InteractiveConsoleEngine pauseId"));
+                    callerThread.interrupt();
+                    return;
                 }
                 final JsonObject skipAction = new JsonObject();
                 skipAction.addProperty("runId", engine.getRunId());
@@ -823,6 +1129,18 @@ public final class SensitiveStepLogMaskingTest
         thread.setDaemon(true);
         thread.start();
         return thread;
+    }
+
+    private static String encodeSolidColorPng(final Color color) throws IOException
+    {
+        final BufferedImage img = new BufferedImage(200, 200, BufferedImage.TYPE_INT_RGB);
+        final Graphics2D g = img.createGraphics();
+        g.setColor(color);
+        g.fillRect(0, 0, 200, 200);
+        g.dispose();
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(img, "png", out);
+        return Base64.getEncoder().encodeToString(out.toByteArray());
     }
 
     private static void joinThreadQuietly(final Thread thread)

@@ -2,8 +2,8 @@
 
 - **Status:** `Resolved`
 - **Opened:** 2026-12-07 12:18
-- **Closed:** 2026-12-07 13:02
-- **Component:** `neodymium-core` (`ExecuteActionsStep`, `AgentToolLoopStep`, `StateMachineRunner`, `VisualBaselineGateStep`)
+- **Closed:** 2026-12-08 12:00
+- **Component:** `neodymium-core` (`LlmSanitizerHelper`, `ExecuteActionsStep`, `AgentToolLoopStep`, `StateMachineRunner`, `VisualBaselineGateStep`)
 - **Scope:** `Core Engine` & `Security / Sanitization`
 - **Issue:** [GitLab #166](https://gitlab.xceptance.de/testautomation/test-automation-team-tasks/-/work_items/166)
 - **Symptom:**
@@ -15,10 +15,12 @@
 - **Detection Gap ("What did we miss?"):**
   Existing sensitive-data unit tests (`AgentToolLoopStepTest#testSensitiveVariableMaskedOverWireAndUnmaskedInResponseThroughMockLlmProvider`, `AgentToolLoopStepLogRedactionTest`) only verified LLM wire masking, just-in-time secret resolution during tool execution, `${...}` placeholder recording, and static tool-call argument redaction. None captured Log4j2 `INFO`/`WARN`/`DEBUG`/`TRACE` output across `ExecuteActionsStep` → `AgentToolLoopStep` → `StateMachineRunner`, and `LogCaptureAppender` capped level filtering at `DEBUG` (missing `TRACE`).
 - **Resolution:**
-  1. In `ExecuteActionsStep.java`, added package-private `maskSensitiveForDisplay(String, SessionData)` delegating to `LlmSanitizerHelper.maskSensitiveValues(...)`, switched all instruction/milestone/`StepStats`/exception variable expansion calls to `resolveNonSensitiveVariables(...)` / `resolveAvailableNonSensitiveVariables(...)`, and applied `maskSensitiveForDisplay(...)` across skip (`INFO`/`WARN`), `DEBUG` step header, online-healing `WARN`, `StepStats`, `(bug)`, and `REPLAY_STRICT` exception boundaries.
-  2. In `AgentToolLoopStep.java`, switched parent scoping context and interactive edit re-evaluation to `resolveAvailableNonSensitiveVariables(...)` / `resolveNonSensitiveVariables(...)`, introduced and refreshed `safeInstruction` via `ExecuteActionsStep.maskSensitiveForDisplay(...)`, masked `ChatMessage.formatConversation(conversation)` in `TRACE` logs, masked `thought` and failure/rejection diagnostics, and passed `safeInstruction` to all step/turn/skip/optional logs and `StepTurnLimitExceededException` / `StepTimeoutExceededException` / `ConclusiveFailureException` constructors.
-  3. In `StateMachineRunner.java` and `VisualBaselineGateStep.java`, switched instruction resolution to `resolveAvailableNonSensitiveVariables(...)` and masked display/error strings via `LlmSanitizerHelper.maskSensitiveValues(...)` / `ExecuteActionsStep.maskSensitiveForDisplay(...)`.
+  1. In `LlmSanitizerHelper.java`, added `public static String maskSensitiveForDisplay(String, SessionData)` (distinct name from `maskSensitiveValues(String, Map)` to avoid overload ambiguity on `null`) to centralize null-safe `SessionData` secret masking at human-facing log and exception boundaries.
+  2. In `ExecuteActionsStep.java`, switched all instruction/milestone/`StepStats`/exception variable expansion calls to `resolveNonSensitiveVariables(...)` / `resolveAvailableNonSensitiveVariables(...)`, and applied `LlmSanitizerHelper.maskSensitiveForDisplay(...)` across skip (`INFO`/`WARN`), `DEBUG` step header, online-healing `WARN`, `StepStats`, `(bug)`, and `REPLAY_STRICT` exception boundaries.
+  3. In `AgentToolLoopStep.java`, switched parent scoping context and interactive edit re-evaluation to `resolveAvailableNonSensitiveVariables(...)` / `resolveNonSensitiveVariables(...)`, introduced and refreshed `safeInstruction` via `LlmSanitizerHelper.maskSensitiveForDisplay(...)`, masked `ChatMessage.formatConversation(conversation)` in `TRACE` logs, `logToolCall(...)`, `thought` and `complete_step` summary `INFO` logs, guard rejections, `InvalidAgentResponseException`, single-shot failure throws, and tool-execution catch blocks (using `sanitizeBaseAssertionError(...)` to mask exact `AssertionError` messages while preserving concrete Selenide subclasses such as `ElementNotFound`), and passed `safeInstruction` to all step/turn/skip/optional logs and `StepTurnLimitExceededException` / `StepTimeoutExceededException` / `ConclusiveFailureException` constructors.
+  4. In `StateMachineRunner.java` and `VisualBaselineGateStep.java`, switched instruction resolution to `resolveAvailableNonSensitiveVariables(...)`, masked `(bug)`/`(optional)`/interactive `SKIP` logs, `PlaybookStep.setFailureReason(...)`, `StepStats` failure reasons, `logFinalStatsSummary` `❌ Step Execution Failed` and `║ ❌ Failure Reason:` logs, and `runVisualRca` `TRACE` user prompts (guarded by `LOGGER.isTraceEnabled()`) in `StateMachineRunner`, and centralized `resolveMaskedInstruction(...)` across `executeGate` and `executePostActionCheck` (including the SSIM extraction failure warning) in `VisualBaselineGateStep`.
 - **Safety Net Added:**
+  - `LlmSanitizerHelperTest#testMaskSensitiveForDisplayHandlesNullEmptyAndSensitiveSessionData`
   - `SensitiveStepLogMaskingTest#testLiveExecutionMasksSensitiveVariableAcrossStepDebugAgentInfoAndTraceLogs`
   - `SensitiveStepLogMaskingTest#testExecuteActionsStepSkipLogsAndFailureExceptionsMaskSensitiveVariable`
   - `SensitiveStepLogMaskingTest#testAgentToolLoopInteractiveSkipLogsMaskSensitiveVariable`
@@ -26,5 +28,8 @@
   - `SensitiveStepLogMaskingTest#testDirectAgentLoopAndDomEchoInTraceLogMaskSensitiveVariable`
   - `SensitiveStepLogMaskingTest#testLeafStepStillThrowsUnresolvableVariableExceptionWhenSensitiveVariablePresent`
   - `SensitiveStepLogMaskingTest#testStateMachineRunnerStepStatsBugAndOptionalLogsMaskSensitiveVariable`
+  - `SensitiveStepLogMaskingTest#testStateMachineRunnerFailureSummaryBoxAndFailureReasonMaskSensitiveVariable`
+  - `SensitiveStepLogMaskingTest#testVisualBaselineGateStepMasksSensitiveInstructionAcrossLogsAndExceptions`
+  - `SensitiveStepLogMaskingTest#testAgentToolLoopToolExecutionErrorsAndCompleteSummaryMaskSensitiveVariable`
   - Verified post-cleanup via:
-    - `mvn -B test -pl neodymium-core -Dtest="SensitiveStepLogMaskingTest,ExecuteActionsStepTest,AgentToolLoopStepTest,AgentToolLoopStepLogRedactionTest,VisualBaselineGateStepTest,StateMachineRunnerTest,LlmSanitizerHelperTest,SessionDataTest"` (`Tests run: 250, Failures: 0, Errors: 0, Skipped: 0`; `SessionDataTest`: 25, `AgentToolLoopStepLogRedactionTest`: 3, `SensitiveStepLogMaskingTest`: 7, `ExecuteActionsStepTest`: 45, `VisualBaselineGateStepTest`: 19, `AgentToolLoopStepTest`: 120, `LlmSanitizerHelperTest`: 22, `StateMachineRunnerTest`: 9)
+    - `mvn -B test -pl neodymium-core -Dtest="SensitiveStepLogMaskingTest,ExecuteActionsStepTest,AgentToolLoopStepTest,AgentToolLoopStepLogRedactionTest,VisualBaselineGateStepTest,StateMachineRunnerTest,LlmSanitizerHelperTest,SessionDataTest"` (`Tests run: 262, Failures: 0, Errors: 0, Skipped: 0`; `StateMachineRunnerTest`: 9, `LlmSanitizerHelperTest`: 23, `VisualBaselineGateStepTest`: 22, `ExecuteActionsStepTest`: 45, `AgentToolLoopStepTest`: 125, `AgentToolLoopStepLogRedactionTest`: 3, `SensitiveStepLogMaskingTest`: 10, `SessionDataTest`: 25)

@@ -30,7 +30,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.neodymium.ai.action.Action;
@@ -337,9 +336,10 @@ public final class StateMachineRunner
                         }
 
                         // Mark step status on playbook step as FAILED so recorded playbook preserves the failure
+                        final String safeBugErrorMsg = maskSensitiveForDisplay(e.getMessage(), context);
                         playbookStep.setStatus(PlaybookStepStatus.FAILED);
                         playbookStep.setFailed(true);
-                        playbookStep.setFailureReason(e.getMessage());
+                        playbookStep.setFailureReason(safeBugErrorMsg);
 
                         if (playbookStep.hasSubSteps())
                         {
@@ -349,7 +349,7 @@ public final class StateMachineRunner
                                 {
                                     child.setStatus(PlaybookStepStatus.FAILED);
                                     child.setFailed(true);
-                                    child.setFailureReason(e.getMessage());
+                                    child.setFailureReason(safeBugErrorMsg);
                                 }
                             }
                         }
@@ -369,7 +369,7 @@ public final class StateMachineRunner
                             playbookStep.getSourceFile(),
                             playbookStep.getLineNumber(),
                             resolvedBugInstruction,
-                            maskSensitiveForDisplay(e.getMessage(), context));
+                            safeBugErrorMsg);
 
                         if (playbookStep.isContinueOnError())
                         {
@@ -403,7 +403,8 @@ public final class StateMachineRunner
                             {
                                 root = root.getCause();
                             }
-                            playbookStep.setFailureReason(root.getMessage() != null ? root.getMessage() : root.toString());
+                            playbookStep.setFailureReason(maskSensitiveForDisplay(
+                                root.getMessage() != null ? root.getMessage() : root.toString(), context));
                         }
 
                         if (playbookStep.hasSubSteps())
@@ -449,7 +450,7 @@ public final class StateMachineRunner
                     {
                         playbookStep.setStatus(PlaybookStepStatus.FAILED);
                         playbookStep.setFailed(true);
-                        playbookStep.setFailureReason(e.getMessage());
+                        playbookStep.setFailureReason(maskSensitiveForDisplay(e.getMessage(), context));
                     }
 
                     InteractiveConsoleListener interactiveListener = null;
@@ -501,14 +502,16 @@ public final class StateMachineRunner
                                 if (playbookStep != null)
                                 {
                                     playbookStep.setStatus(PlaybookStepStatus.SKIPPED);
+                                    final String safeSkipInstruction = maskSensitiveForDisplay(playbookStep.getInstruction(), context);
                                     if (playbookStep.getParent() != null)
                                     {
+                                        final String safeParentInstruction = maskSensitiveForDisplay(playbookStep.getParent().getInstruction(), context);
                                         LOGGER.warn("   ⏭️ Sub-step marked as SKIPPED per user interactive request: \"{}\" (Parent include: \"{}\", includeFile={}). Note: Sub-steps cannot be skipped individually without skipping the parent include block.",
-                                            playbookStep.getInstruction(), playbookStep.getParent().getInstruction(), playbookStep.getSourceFile());
+                                            safeSkipInstruction, safeParentInstruction, playbookStep.getSourceFile());
                                     }
                                     else
                                     {
-                                        LOGGER.info("   ⏭️ Step marked as SKIPPED per user interactive request: \"{}\"", playbookStep.getInstruction());
+                                        LOGGER.info("   ⏭️ Step marked as SKIPPED per user interactive request: \"{}\"", safeSkipInstruction);
                                     }
                                 }
                                 continue mainLoop;
@@ -588,7 +591,8 @@ public final class StateMachineRunner
                         {
                             root = root.getCause();
                         }
-                        currentStep.setFailureReason(root.getMessage() != null ? root.getMessage() : root.toString());
+                        currentStep.setFailureReason(maskSensitiveForDisplay(
+                            root.getMessage() != null ? root.getMessage() : root.toString(), context));
                     }
                     if (currentStep.hasSubSteps())
                     {
@@ -821,7 +825,8 @@ public final class StateMachineRunner
             {
                 root = root.getCause();
             }
-            LOGGER.debug("║ ❌ Failure Reason:      {}", root.getMessage() != null ? root.getMessage() : root.toString());
+            LOGGER.debug("║ ❌ Failure Reason:      {}",
+                maskSensitiveForDisplay(root.getMessage() != null ? root.getMessage() : root.toString(), context));
         }
         LOGGER.debug("║ ⏱️ Duration:            {} ms", String.format("%,d", durationMs));
         LOGGER.debug("║ 🎟️ Replays:             {}", replays);
@@ -964,8 +969,11 @@ public final class StateMachineRunner
             final String user = rcaPrompt.compileUserMessage(context);
 
             LOGGER.debug("Compiling prompt: VisualRcaPrompt");
-            LOGGER.trace("System Prompt:\n{}", system);
-            LOGGER.trace("User Prompt:\n{}", user);
+            if (LOGGER.isTraceEnabled())
+            {
+                LOGGER.trace("System Prompt:\n{}", system);
+                LOGGER.trace("User Prompt:\n{}", maskSensitiveForDisplay(user, context));
+            }
 
             final List<SutAttachment> imageAttachments = new ArrayList<>();
             if (state.getAttachments() != null)
@@ -1171,7 +1179,7 @@ public final class StateMachineRunner
 
     /**
      * Masks raw sensitive session variable values in log and warning strings using
-     * {@link LlmSanitizerHelper#maskSensitiveValues(String, Map)}.
+     * {@link LlmSanitizerHelper#maskSensitiveForDisplay}.
      *
      * @param text text to sanitize
      * @param context execution context carrying session data, or {@code null}
@@ -1179,16 +1187,7 @@ public final class StateMachineRunner
      */
     private static String maskSensitiveForDisplay(final String text, final ExecutionContext context)
     {
-        if (text == null || text.isEmpty() || context == null || context.getSessionData() == null)
-        {
-            return text;
-        }
-        final Map<String, String> sensitiveMap = context.getSessionData().getRawSensitiveData();
-        if (sensitiveMap == null || sensitiveMap.isEmpty())
-        {
-            return text;
-        }
-        return LlmSanitizerHelper.maskSensitiveValues(text, sensitiveMap);
+        return LlmSanitizerHelper.maskSensitiveForDisplay(text, context != null ? context.getSessionData() : null);
     }
 
     /**

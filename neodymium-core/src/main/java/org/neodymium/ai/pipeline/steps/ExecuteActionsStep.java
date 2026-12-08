@@ -425,10 +425,10 @@ public final class ExecuteActionsStep
                 }
                 if ("SKIP".equalsIgnoreCase(userAction) || step.getStatus() == PlaybookStepStatus.SKIPPED)
                 {
-                    final String safeInstructionForLog = maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
+                    final String safeInstructionForLog = LlmSanitizerHelper.maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
                     if (step.getParent() != null)
                     {
-                        final String safeParentForLog = maskSensitiveForDisplay(step.getParent().getInstruction(), contextState.getSessionData());
+                        final String safeParentForLog = LlmSanitizerHelper.maskSensitiveForDisplay(step.getParent().getInstruction(), contextState.getSessionData());
                         LOGGER.warn("   ⏭️ Skipping sub-step execution per user request: \"{}\" (Parent include: \"{}\", includeFile={})",
                             safeInstructionForLog, safeParentForLog, step.getSourceFile());
                     }
@@ -465,10 +465,10 @@ public final class ExecuteActionsStep
 
             if (step.getStatus() == PlaybookStepStatus.SKIPPED)
             {
-                final String safeInstructionForLog = maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
+                final String safeInstructionForLog = LlmSanitizerHelper.maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
                 if (step.getParent() != null)
                 {
-                    final String safeParentForLog = maskSensitiveForDisplay(step.getParent().getInstruction(), contextState.getSessionData());
+                    final String safeParentForLog = LlmSanitizerHelper.maskSensitiveForDisplay(step.getParent().getInstruction(), contextState.getSessionData());
                     LOGGER.warn("   ⏭️ Skipping sub-step execution per user request: \"{}\" (Parent include: \"{}\", includeFile={})",
                         safeInstructionForLog, safeParentForLog, step.getSourceFile());
                 }
@@ -483,7 +483,7 @@ public final class ExecuteActionsStep
                 return;
             }
 
-            final String safeInstructionForLog = maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
+            final String safeInstructionForLog = LlmSanitizerHelper.maskSensitiveForDisplay(resolvedInstruction, contextState.getSessionData());
             LOGGER.debug("================================================================================");
             if (step.getParent() != null && flatSteps != null)
             {
@@ -646,7 +646,7 @@ public final class ExecuteActionsStep
                         for (final PlaybookStep sub : leafSubSteps)
                         {
                             final String rawSub = sub.getInstruction();
-                            final String resSub = maskSensitiveForDisplay(
+                            final String resSub = LlmSanitizerHelper.maskSensitiveForDisplay(
                                 c.getSessionData() != null
                                     ? c.getSessionData().resolveAvailableNonSensitiveVariables(rawSub)
                                     : rawSub,
@@ -663,7 +663,7 @@ public final class ExecuteActionsStep
                 {
                     final String bugComment = step.getBugDetails();
                     final String bugStr = bugComment != null ? " (" + bugComment + ")" : "";
-                    final String resolvedBugInstruction = maskSensitiveForDisplay(
+                    final String resolvedBugInstruction = LlmSanitizerHelper.maskSensitiveForDisplay(
                         c.getSessionData() != null
                             ? c.getSessionData().resolveAvailableNonSensitiveVariables(step.getInstruction())
                             : step.getInstruction(),
@@ -782,7 +782,7 @@ public final class ExecuteActionsStep
                 {
                     prepareStepForOnlineHealing(step, contextState);
                     LOGGER.warn("⚠️ Visual gate requires online healing — launching AgentToolLoopStep for: \"{}\"",
-                        maskSensitiveForDisplay(step.getInstruction(), contextState.getSessionData()));
+                        LlmSanitizerHelper.maskSensitiveForDisplay(step.getInstruction(), contextState.getSessionData()));
                     final TargetExecutor executor = (TargetExecutor) contextState.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
                     if (executor != null && contextState.getTransientData().get(ExecutionContext.KEY_LAST_STATE) == null)
                     {
@@ -882,7 +882,7 @@ public final class ExecuteActionsStep
                     final boolean isCoalescedSubStep = step.getParent() != null;
                     if (mode == ExecutionMode.REPLAY_STRICT && !isRecorded && !isVisualOnly && !isComposite && !isRecordedCompletedStep && !isCoalescedSubStep)
                     {
-                        final String resolvedStrictStep = maskSensitiveForDisplay(
+                        final String resolvedStrictStep = LlmSanitizerHelper.maskSensitiveForDisplay(
                             c.getSessionData() != null
                                 ? c.getSessionData().resolveAvailableNonSensitiveVariables(step.getInstruction())
                                 : step.getInstruction(),
@@ -1024,7 +1024,7 @@ public final class ExecuteActionsStep
                 {
                     prepareStepForOnlineHealing(step, c);
                     LOGGER.warn("⚠️ Replay step requires online healing — launching AgentToolLoopStep for: \"{}\"",
-                        maskSensitiveForDisplay(step.getInstruction(), c.getSessionData()));
+                        LlmSanitizerHelper.maskSensitiveForDisplay(step.getInstruction(), c.getSessionData()));
                     final TargetExecutor executor = (TargetExecutor) c.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
                     if (executor != null && c.getTransientData().get(ExecutionContext.KEY_LAST_STATE) == null)
                     {
@@ -1174,7 +1174,7 @@ public final class ExecuteActionsStep
         {
             final String raw = step.getInstruction();
             final SessionData sessionData = contextState != null ? contextState.getSessionData() : null;
-            final String resolved = maskSensitiveForDisplay(
+            final String resolved = LlmSanitizerHelper.maskSensitiveForDisplay(
                 sessionData != null
                     ? sessionData.resolveAvailableNonSensitiveVariables(raw)
                     : raw,
@@ -1195,28 +1195,6 @@ public final class ExecuteActionsStep
             }
         }
         return stats;
-    }
-
-    /**
-     * Masks raw sensitive session variable values in human-facing log and exception strings
-     * using {@link LlmSanitizerHelper#maskSensitiveValues(String, Map)}.
-     *
-     * @param text the text to mask
-     * @param sessionData active session data carrying sensitive keys, or {@code null}
-     * @return the masked text, or the original text if no sensitive values apply
-     */
-    static String maskSensitiveForDisplay(final String text, final SessionData sessionData)
-    {
-        if (text == null || text.isEmpty() || sessionData == null)
-        {
-            return text;
-        }
-        final Map<String, String> sensitiveMap = sessionData.getRawSensitiveData();
-        if (sensitiveMap == null || sensitiveMap.isEmpty())
-        {
-            return text;
-        }
-        return LlmSanitizerHelper.maskSensitiveValues(text, sensitiveMap);
     }
 
     /**
