@@ -80,7 +80,7 @@ public final class AuraFileService
 
     private static final Pattern CONDITIONAL_INCLUDE_PATTERN = Pattern.compile("(?i)^if\\s+.*(?:_include|include):.*");
 
-    private static final Pattern DATASET_KEY_PATTERN = Pattern.compile("^[a-zA-Z_][a-zA-Z0-9_.-]*$");
+    private static final Pattern DATASET_KEY_PATTERN = Pattern.compile("^[\\p{L}\\p{N}_][\\p{L}\\p{N}_.-]*$");
 
     private static final List<String> BEFORE_STEP_KEYS = List.of("before", "beforeEach", "_beforeEach", "_beforeAll");
 
@@ -2814,8 +2814,27 @@ public final class AuraFileService
         return new UpdateFragmentRefsResult(updatedFiles.size(), List.copyOf(updatedFiles));
     }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * Parses YAML playbook content into editor sections without a source file context.
+     *
+     * @param content raw YAML or fragment content
+     * @return map of parsed sections, datasets, tags, and executability metadata
+     */
     public Map<String, Object> parsePlaybookSections(final String content)
+    {
+        return parsePlaybookSections(content, null);
+    }
+
+    /**
+     * Parses YAML playbook content into editor sections, using {@code sourceFile} when available
+     * to resolve relative root-level {@code _include}/{@code include} targets for executability checks.
+     *
+     * @param content raw YAML or fragment content
+     * @param sourceFile optional resolved file on disk for relative root include lookup
+     * @return map of parsed sections, datasets, tags, and executability metadata
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> parsePlaybookSections(final String content, final File sourceFile)
     {
         final Map<String, Object> result = new HashMap<>();
         final List<String> beforeSteps = new ArrayList<>();
@@ -2826,6 +2845,8 @@ public final class AuraFileService
         final Map<String, String> fragmentVarScopes = new HashMap<>();
         final Map<String, List<String>> rootTags = new LinkedHashMap<>();
         final List<Map<String, List<String>>> datasetTagsList = new ArrayList<>();
+        boolean rootIncludeOnly = false;
+        boolean rootIncludeResolvedExecutable = false;
 
         if (content != null && !content.trim().isEmpty())
         {
@@ -2867,10 +2888,11 @@ public final class AuraFileService
                     if (!root.containsKey("steps") && !root.containsKey("_steps") && beforeSteps.isEmpty() && afterSteps.isEmpty()
                             && (root.containsKey("_include") || root.containsKey("include")))
                     {
-                        final String incPath = root.containsKey("_include")
-                                ? String.valueOf(root.get("_include"))
-                                : String.valueOf(root.get("include"));
+                        final Object incObj = root.containsKey("_include") ? root.get("_include") : root.get("include");
+                        final String incPath = String.valueOf(incObj);
                         mainSteps.add("_include: " + incPath);
+                        rootIncludeOnly = true;
+                        rootIncludeResolvedExecutable = resolveRootIncludeExecutableSteps(sourceFile, incObj, new HashSet<>(), 0) > 0;
                     }
 
                     final String[] stepsAliases = {"steps", "_steps"};
@@ -3069,8 +3091,9 @@ public final class AuraFileService
         }
 
         final boolean hasParseError = Boolean.TRUE.equals(result.get("hasError"));
-        final boolean executable = !hasParseError
-                && (hasNonCommentStep(beforeSteps) || hasNonCommentStep(mainSteps) || hasNonCommentStep(afterSteps));
+        final boolean hasDirectSteps = hasNonCommentStep(beforeSteps) || hasNonCommentStep(afterSteps)
+                || (!rootIncludeOnly && hasNonCommentStep(mainSteps));
+        final boolean executable = !hasParseError && (hasDirectSteps || rootIncludeResolvedExecutable);
         final String nonExecutableReason;
         if (executable)
         {

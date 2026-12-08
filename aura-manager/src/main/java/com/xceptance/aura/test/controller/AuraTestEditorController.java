@@ -29,6 +29,7 @@ import com.xceptance.neodymium.aura.AuraFileService.IssueSeverity;
 import com.xceptance.neodymium.aura.AuraFileService.ValidationIssue;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -120,7 +121,10 @@ public class AuraTestEditorController
             model.addAttribute("fileContent", content);
             model.addAttribute("isFragment", isFragment);
 
-            final Map<String, Object> sections = fileService.parsePlaybookSections(content);
+            final File resolvedFile = fileService.findSourceTestFile(effectivePath);
+            final Map<String, Object> sections = resolvedFile != null
+                    ? fileService.parsePlaybookSections(content, resolvedFile)
+                    : fileService.parsePlaybookSections(content);
             final boolean hasParseError = Boolean.TRUE.equals(sections.get("hasError"));
             final String parseErrorMessage = (String) sections.get("error");
             model.addAttribute("hasParseError", hasParseError);

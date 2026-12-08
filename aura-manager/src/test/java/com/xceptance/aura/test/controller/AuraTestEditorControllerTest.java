@@ -27,6 +27,7 @@ import com.xceptance.neodymium.aura.AuraFileService;
 import com.xceptance.neodymium.aura.AuraFileService.IssueSeverity;
 import com.xceptance.neodymium.aura.AuraFileService.ValidationIssue;
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.File;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Assertions;
@@ -728,5 +729,34 @@ public class AuraTestEditorControllerTest
         Assertions.assertEquals(false, model.getAttribute("isDataOnlyYaml"));
         Assertions.assertEquals(false, model.getAttribute("activeEditingFileExecutable"));
         Assertions.assertEquals("visual", model.getAttribute("editorMode"));
+    }
+
+    @Test
+    public final void testGetEditorFragmentPassesResolvedFileForRootIncludeValidation() throws Exception
+    {
+        final Model model = new ConcurrentModel();
+        final String includeYaml = "_include: data_only.yaml\n";
+        final File resolvedFile = new File("tests/sub/wrapper.yaml");
+        Mockito.when(fileService.readYamlFileContent("tests/sub/wrapper.yaml")).thenReturn(includeYaml);
+        Mockito.when(fileService.findSourceTestFile("tests/sub/wrapper.yaml")).thenReturn(resolvedFile);
+        Mockito.when(fileService.parsePlaybookSections(includeYaml, resolvedFile)).thenReturn(Map.of(
+            "hasError", false,
+            "executable", false,
+            "nonExecutableReason", "No executable steps defined",
+            "beforeSteps", List.of(),
+            "mainSteps", List.of("_include: data_only.yaml"),
+            "afterSteps", List.of(),
+            "dataMatrix", List.of(),
+            "varKeys", List.of()
+        ));
+
+        final String view = controller.getEditorFragment("tests/sub/wrapper.yaml", model);
+
+        Assertions.assertEquals("fragments/editor :: editorPanelContent", view);
+        Assertions.assertEquals(false, model.getAttribute("isExecutable"));
+        Assertions.assertEquals(true, model.getAttribute("isDataOnlyYaml"));
+        Assertions.assertEquals(false, model.getAttribute("activeEditingFileExecutable"));
+        Assertions.assertEquals("raw", model.getAttribute("editorMode"));
+        Mockito.verify(fileService).parsePlaybookSections(includeYaml, resolvedFile);
     }
 }
