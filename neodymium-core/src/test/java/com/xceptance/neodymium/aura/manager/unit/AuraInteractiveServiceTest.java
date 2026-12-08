@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -99,6 +100,51 @@ public final class AuraInteractiveServiceTest
 
         final String stoppedStatus = interactiveService.pushState(validStateJson, true);
         Assertions.assertEquals("stopped", stoppedStatus);
+    }
+
+    @Test
+    public void testPushStateWhenStoppedRejectsBeforeWritingToDiskOrFiringListener(@TempDir final File tempDir)
+    {
+        final String runId = "run_stopped_reject_777";
+        final File storageRuns = new File(tempDir, "storage-runs");
+        final String origStorageDir = System.getProperty("neodymium.ai.storageRuns.directory");
+        final String origLogsDir = System.getProperty("neodymium.ai.consoleExecutionLogs.directory");
+        final String origReportsDir = System.getProperty("neodymium.ai.report.disk.directory");
+        final String origAllureDir = System.getProperty("allure.results.directory");
+        final String origConsoleLogs = System.getProperty("neodymium.ai.consoleExecutionLogs");
+
+        System.setProperty("neodymium.ai.storageRuns.directory", storageRuns.getAbsolutePath());
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", new File(tempDir, "console-logs").getAbsolutePath());
+        System.setProperty("neodymium.ai.report.disk.directory", new File(tempDir, "ai-reports").getAbsolutePath());
+        System.setProperty("allure.results.directory", new File(tempDir, "allure-results").getAbsolutePath());
+        System.setProperty("neodymium.ai.consoleExecutionLogs", "true");
+        AiConfiguration.resetInstance();
+
+        try
+        {
+            interactiveService.setLastProcessedRunId("previous_run");
+            final AtomicBoolean listenerCalled = new AtomicBoolean(false);
+            interactiveService.setStatePushListener(id -> listenerCalled.set(true));
+
+            final String payload = "{\"runId\":\"" + runId + "\",\"testClass\":\"SampleTest\",\"status\":\"running\",\"runActive\":true}";
+            final String result = interactiveService.pushState(payload, true);
+
+            Assertions.assertEquals("stopped", result);
+            Assertions.assertEquals("previous_run", interactiveService.getLastProcessedRunId(),
+                "Stopped pushState must not mutate lastProcessedRunId");
+            Assertions.assertFalse(listenerCalled.get(), "Stopped pushState must not trigger statePushListener");
+            Assertions.assertFalse(new File(storageRuns, runId).exists(),
+                "Stopped pushState must not write execution snapshots to disk");
+        }
+        finally
+        {
+            restoreOrClearProperty("neodymium.ai.storageRuns.directory", origStorageDir);
+            restoreOrClearProperty("neodymium.ai.consoleExecutionLogs.directory", origLogsDir);
+            restoreOrClearProperty("neodymium.ai.report.disk.directory", origReportsDir);
+            restoreOrClearProperty("allure.results.directory", origAllureDir);
+            restoreOrClearProperty("neodymium.ai.consoleExecutionLogs", origConsoleLogs);
+            AiConfiguration.resetInstance();
+        }
     }
 
     @Test

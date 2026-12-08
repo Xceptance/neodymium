@@ -35,9 +35,12 @@ import static java.util.logging.Logger.getLogger;
 import java.io.File;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Level;
 import org.apache.commons.io.IOUtils;
@@ -51,6 +54,7 @@ import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.chrome.ChromeDriver;
 import org.openqa.selenium.chrome.ChromeOptions;
+import org.openqa.selenium.chromium.ChromiumOptions;
 import org.openqa.selenium.edge.EdgeDriver;
 import org.openqa.selenium.edge.EdgeOptions;
 import org.openqa.selenium.firefox.FirefoxDriver;
@@ -454,6 +458,7 @@ public class BrowserRunnerHelper
                 {
                     options.addArguments(config.getArguments());
                 }
+                applyDesktopHeadlessHoverSettings(options, config, capabilities);
 
                 if (config.getPreferences() != null && !config.getPreferences().isEmpty())
                 {
@@ -578,6 +583,7 @@ public class BrowserRunnerHelper
                 {
                     options.addArguments(config.getArguments());
                 }
+                applyDesktopHeadlessHoverSettings(options, config, capabilities);
 
                 final EdgeBuilder edgeBuilder = createEdgeBuilder(config);
 
@@ -772,5 +778,127 @@ public class BrowserRunnerHelper
             return "text/plain;text/csv;application/zip;application/pdf;application/octet-stream;" +
                    "application/msword;application/vnd.ms-excel;text/css;text/html";
         }
+    }
+
+    /**
+     * Blink settings enabling desktop hover and fine-pointer CSS media queries
+     * ({@code (hover: hover)}, {@code (pointer: fine)}) in headless desktop Chromium
+     * sessions where Linux defaults otherwise report {@code hover: none}.
+     */
+    public static final String DESKTOP_HEADLESS_HOVER_BLINK_SETTINGS =
+            "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
+
+    /**
+     * Applies {@link #DESKTOP_HEADLESS_HOVER_BLINK_SETTINGS} to headless desktop Chromium
+     * options when mobile emulation is inactive and no explicit {@code --blink-settings}
+     * flag is already configured.
+     *
+     * @param options      target Chrome or Edge options instance
+     * @param config       resolved Neodymium browser configuration (may be {@code null})
+     * @param capabilities merged capabilities to inspect alongside {@code options} (may be {@code null})
+     */
+    public static void applyDesktopHeadlessHoverSettings(
+            final ChromiumOptions<?> options,
+            final BrowserConfiguration config,
+            final MutableCapabilities capabilities)
+    {
+        if (options == null)
+        {
+            return;
+        }
+
+        final List<String> allArgs = collectChromiumArgs(config, options, capabilities);
+        final boolean isHeadless = (config != null && config.isHeadless()) || hasArgPrefix(allArgs, "--headless");
+        if (!isHeadless)
+        {
+            return;
+        }
+
+        if (hasMobileEmulation(options) || hasMobileEmulation(capabilities))
+        {
+            return;
+        }
+
+        if (hasArgPrefix(allArgs, "--blink-settings"))
+        {
+            return;
+        }
+
+        options.addArguments(DESKTOP_HEADLESS_HOVER_BLINK_SETTINGS);
+    }
+
+    private static List<String> collectChromiumArgs(
+            final BrowserConfiguration config,
+            final MutableCapabilities options,
+            final MutableCapabilities capabilities)
+    {
+        final List<String> args = new ArrayList<>();
+        if (config != null && config.getArguments() != null)
+        {
+            args.addAll(config.getArguments());
+        }
+        args.addAll(extractChromiumArgs(options));
+        args.addAll(extractChromiumArgs(capabilities));
+        return args;
+    }
+
+    private static List<String> extractChromiumArgs(final MutableCapabilities capabilities)
+    {
+        if (capabilities == null)
+        {
+            return List.of();
+        }
+        final List<String> extracted = new ArrayList<>();
+        final Map<String, Object> capMap = capabilities.asMap();
+        for (final String optionKey : List.of("goog:chromeOptions", "ms:edgeOptions"))
+        {
+            final Object vendorObj = capMap.get(optionKey);
+            if (vendorObj instanceof final Map<?, ?> vendorMap)
+            {
+                final Object rawArgs = vendorMap.get("args");
+                if (rawArgs instanceof final List<?> argList)
+                {
+                    for (final Object arg : argList)
+                    {
+                        if (arg instanceof final String s)
+                        {
+                            extracted.add(s);
+                        }
+                    }
+                }
+            }
+        }
+        return extracted;
+    }
+
+    private static boolean hasMobileEmulation(final MutableCapabilities capabilities)
+    {
+        if (capabilities == null)
+        {
+            return false;
+        }
+        final Map<String, Object> capMap = capabilities.asMap();
+        for (final String optionKey : List.of("goog:chromeOptions", "ms:edgeOptions"))
+        {
+            final Object vendorObj = capMap.get(optionKey);
+            if (vendorObj instanceof final Map<?, ?> vendorMap && vendorMap.get("mobileEmulation") != null)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasArgPrefix(final List<String> args, final String prefix)
+    {
+        final String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+        for (final String arg : args)
+        {
+            if (arg != null && arg.trim().toLowerCase(Locale.ROOT).startsWith(lowerPrefix))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

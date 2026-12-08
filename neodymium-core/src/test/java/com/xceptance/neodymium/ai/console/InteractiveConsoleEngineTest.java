@@ -35,6 +35,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -2206,6 +2207,36 @@ public class InteractiveConsoleEngineTest
     }
 
     @Test
+    public void testPushStateWithExplicitRunActiveFalsePreservesFalseWhileJUnitRunActive(@TempDir final Path customDir) throws IOException
+    {
+        System.setProperty("neodymium.ai.consoleExecutionLogs", "true");
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", customDir.toAbsolutePath().toString());
+        AiConfiguration.resetInstance();
+
+        final String runId = "run_explicit_inactive_test";
+        try
+        {
+            final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+            InteractiveConsoleEngine.markRunActive(runId, engine);
+            assertTrue(InteractiveConsoleEngine.isJUnitRunActive(runId));
+
+            final String explicitInactivePayload = "{\"runId\":\"" + runId + "\",\"testName\":\"ExplicitInactiveTest\",\"testFile\":\"com.xceptance.ExplicitInactiveTest#run\",\"status\":\"skipped\",\"runActive\":false,\"steps\":[]}";
+            engine.pushState(explicitInactivePayload);
+
+            final File exec1File = new File(customDir.toFile(), runId + "/ExplicitInactiveTest/console-execution-1.json");
+            assertTrue(exec1File.exists(), "console-execution-1.json should exist");
+            final JsonNode exec1Node = new ObjectMapper().readTree(exec1File);
+            assertEquals("skipped", exec1Node.path("status").asText());
+            assertTrue(exec1Node.has("runActive"), "runActive property should be present");
+            assertFalse(exec1Node.get("runActive").asBoolean(true), "Explicit runActive=false must not be overwritten back to true");
+        }
+        finally
+        {
+            InteractiveConsoleEngine.markRunFinished(runId);
+        }
+    }
+
+    @Test
     public void testBuildStateJsonFailedAndRunningStepsWithHealedActionsDoNotOverwriteStatus() throws Exception
     {
         final ExecutionContext context = new ExecutionContext(null);
@@ -2346,6 +2377,29 @@ public class InteractiveConsoleEngineTest
             "Payload without runId must increment within runFolder namespace to console-execution-2.json");
         assertTrue(Files.exists(logsDir.resolve(activeRunFolder + "/ConsistentIndexTest/console-execution-3.json")),
             "Payload with matching runId must share runFolder index namespace and write console-execution-3.json");
+    }
+
+    @Test
+    public void testBuildStateJsonSerializesExecutionThreadName() throws InterruptedException
+    {
+        final AtomicReference<ExecutionContext> contextRef = new AtomicReference<>();
+        final Thread worker = new Thread(() -> contextRef.set(new ExecutionContext(null)), "neo-worker-7");
+        worker.start();
+        worker.join();
+
+        final ExecutionContext workerContext = contextRef.get();
+        assertEquals("neo-worker-7", workerContext.getThreadName());
+
+        final String stateJson = InteractiveStateBuilder.buildStateJson(null, workerContext, "test-run-thread", 0, "running");
+        final JsonObject root = JsonParser.parseString(stateJson).getAsJsonObject();
+        assertTrue(root.has("threadName"), "State JSON should serialize threadName");
+        assertEquals("neo-worker-7", root.get("threadName").getAsString(),
+            "threadName should reflect the context's initializing execution thread rather than the caller thread");
+
+        final String fallbackJson = InteractiveStateBuilder.buildStateJson(null, null, "test-run-thread-null", 0, "running");
+        final JsonObject fallbackRoot = JsonParser.parseString(fallbackJson).getAsJsonObject();
+        assertEquals(Thread.currentThread().getName(), fallbackRoot.get("threadName").getAsString(),
+            "When context is null, threadName should fall back to current thread name");
     }
 }
 

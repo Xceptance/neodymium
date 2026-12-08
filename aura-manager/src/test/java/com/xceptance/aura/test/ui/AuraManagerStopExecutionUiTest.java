@@ -34,6 +34,7 @@ import com.xceptance.aura.test.controller.AuraTestQueueController;
 import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import java.io.File;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -56,6 +57,10 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, classes = AuraManagerApplication.class)
 public final class AuraManagerStopExecutionUiTest
 {
+    private static String previousAiTestProp;
+
+    private static String previousSimDelayProp;
+
     @LocalServerPort
     private int port;
 
@@ -68,8 +73,29 @@ public final class AuraManagerStopExecutionUiTest
     @BeforeAll
     public static void beforeAll()
     {
+        previousAiTestProp = System.getProperty("neodymium.ai.test");
+        previousSimDelayProp = System.getProperty("neodymium.ai.test.simulation.delayMs");
         System.setProperty("neodymium.ai.test", "true");
         System.setProperty("neodymium.ai.test.simulation.delayMs", "2500");
+    }
+
+    @AfterAll
+    public static void afterAll()
+    {
+        restoreSystemProperty("neodymium.ai.test", previousAiTestProp);
+        restoreSystemProperty("neodymium.ai.test.simulation.delayMs", previousSimDelayProp);
+    }
+
+    private static void restoreSystemProperty(final String key, final String previousValue)
+    {
+        if (previousValue == null)
+        {
+            System.clearProperty(key);
+        }
+        else
+        {
+            System.setProperty(key, previousValue);
+        }
     }
 
     @BeforeEach
@@ -114,7 +140,11 @@ public final class AuraManagerStopExecutionUiTest
     private void openPlaybooksAndSuppressPrompt()
     {
         open("http://localhost:" + this.port + "/playbooks");
-        Selenide.executeJavaScript("const style = document.createElement('style'); style.id = 'test-suppress-modal'; style.innerHTML = '#runFinishedModal { display: none !important; }'; document.head.appendChild(style);");
+        Selenide.executeJavaScript(
+            "window.AURA_API_KEY_WARNING_IGNORED = true;"
+                + "const style = document.createElement('style'); style.id = 'test-suppress-modal';"
+                + "style.innerHTML = '#runFinishedModal { display: none !important; }'; document.head.appendChild(style);"
+        );
     }
 
     @Test
@@ -125,7 +155,7 @@ public final class AuraManagerStopExecutionUiTest
         $("#stopQueueBtn").should(Condition.exist);
         $("#stopQueueBtn").shouldNotBe(Condition.visible);
         $("#stopQueueBtn").shouldHave(Condition.attribute("onclick", "stopQueue()"));
-        $("#stopQueueBtn").shouldHave(Condition.attribute("hx-post", "/api/stop"));
+        $("#stopQueueBtn").shouldNotHave(Condition.attribute("hx-post"));
         $("#runQueueBtn").should(Condition.exist);
     }
 

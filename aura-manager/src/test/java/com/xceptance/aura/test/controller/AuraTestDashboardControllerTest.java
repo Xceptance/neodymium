@@ -228,12 +228,12 @@ public class AuraTestDashboardControllerTest
                 : Paths.get("aura-manager/src/main/resources/templates/index.html");
         final String html = Files.readString(indexPath, StandardCharsets.UTF_8);
 
-        Assertions.assertTrue(html.contains("dashboard-styles.css?v=1.2.8"),
-                "dashboard-styles.css must carry the updated ?v=1.2.8 cache-busting query parameter in index.html");
+        Assertions.assertTrue(html.contains("dashboard-styles.css?v=1.2.10"),
+                "dashboard-styles.css must carry the updated ?v=1.2.10 cache-busting query parameter in index.html");
         Assertions.assertTrue(html.contains("dashboard-core.js?v="),
                 "dashboard-core.js must carry a ?v= cache-busting query parameter in index.html");
-        Assertions.assertTrue(html.contains("dashboard-chat.js?v="),
-                "dashboard-chat.js must carry a ?v= cache-busting query parameter in index.html");
+        Assertions.assertTrue(html.contains("dashboard-chat.js?v=1.2.9"),
+                "dashboard-chat.js must carry the updated ?v=1.2.9 cache-busting query parameter in index.html");
         Assertions.assertTrue(html.contains("dashboard-runner.js?v="),
                 "dashboard-runner.js must carry a ?v= cache-busting query parameter in index.html");
         Assertions.assertTrue(html.contains("dashboard-settings.js?v="),

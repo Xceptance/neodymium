@@ -2340,4 +2340,155 @@ public class RunStorageSyncServiceTest
             runRepository.deleteById(runId);
         }
     }
+
+    @Test
+    public void testOnStartupReconcilesOrphanedQueueAndEmptyInProgressRunsWhilePreservingActiveCliRun() throws IOException
+    {
+        final String orphanQueueRunId = "run_startup_orphan_queue";
+        final String orphanEmptyRunId = "run_startup_orphan_empty";
+        final String activeCliRunId = "run_startup_active_cli";
+
+        final Path queueRunDir = Paths.get("storage", "runs", orphanQueueRunId);
+        final Path queueClassDir = queueRunDir.resolve("OrphanQueueTest");
+        Files.createDirectories(queueClassDir);
+        final Path queueExecFile = queueClassDir.resolve("console-execution-1.json");
+        Files.writeString(queueExecFile, """
+            {
+              "runId": "%s",
+              "testClass": "OrphanQueueTest",
+              "title": "Dataset 1",
+              "status": "running",
+              "runActive": true
+            }
+            """.formatted(orphanQueueRunId), StandardCharsets.UTF_8);
+
+        final Path cliRunDir = Paths.get("storage", "runs", activeCliRunId);
+        final Path cliClassDir = cliRunDir.resolve("ExternalCliTest");
+        Files.createDirectories(cliClassDir);
+        Files.writeString(cliClassDir.resolve("console-execution-1.json"), """
+            {
+              "runId": "%s",
+              "testClass": "ExternalCliTest",
+              "title": "Dataset 1",
+              "status": "running",
+              "runActive": true
+            }
+            """.formatted(activeCliRunId), StandardCharsets.UTF_8);
+
+        try
+        {
+            final TestRunEntity orphanQueue = new TestRunEntity(
+                orphanQueueRunId, "Smoke", "IN_PROGRESS", "queue", "DEV", "Default", "Chrome", "Just Now", System.currentTimeMillis()
+            );
+            orphanQueue.setRunningCount(1);
+            orphanQueue.setTotalTests(1);
+            runRepository.save(orphanQueue);
+
+            final TestRunEntity orphanEmpty = new TestRunEntity(
+                orphanEmptyRunId, "Smoke", "IN_PROGRESS", "Unknown", "DEV", "Default", "Chrome", "Just Now", System.currentTimeMillis()
+            );
+            orphanEmpty.setRunningCount(1);
+            runRepository.save(orphanEmpty);
+
+            final TestRunEntity activeCli = new TestRunEntity(
+                activeCliRunId, "CliSuite", "IN_PROGRESS", "CLI", "DEV", "Default", "Chrome", "Just Now", System.currentTimeMillis()
+            );
+            activeCli.setRunningCount(1);
+            activeCli.setTotalTests(1);
+            runRepository.save(activeCli);
+
+            syncService.onStartup();
+
+            final TestRunEntity reconciledQueue = runRepository.findById(orphanQueueRunId).orElseThrow();
+            Assertions.assertEquals("CANCELLED", reconciledQueue.getStatus(),
+                "Orphaned queue IN_PROGRESS run from previous server instance must be reconciled to CANCELLED on startup");
+            Assertions.assertEquals(0, reconciledQueue.getRunningCountSafe());
+            Assertions.assertFalse(storageService.isRunCurrentlyActiveOnDisk(orphanQueueRunId),
+                "Disk active lease for orphaned queue run must be cleared on startup");
+            final JsonNode queueExecJson = new ObjectMapper().readTree(queueExecFile.toFile());
+            Assertions.assertEquals("skipped", queueExecJson.path("status").asText());
+            Assertions.assertFalse(queueExecJson.path("runActive").asBoolean(true));
+
+            final TestRunEntity reconciledEmpty = runRepository.findById(orphanEmptyRunId).orElseThrow();
+            Assertions.assertEquals("CANCELLED", reconciledEmpty.getStatus(),
+                "Orphaned IN_PROGRESS run with no execution JSONs on disk must be marked CANCELLED on startup");
+            Assertions.assertEquals(0, reconciledEmpty.getRunningCountSafe());
+
+            final TestRunEntity remainingCli = runRepository.findById(activeCliRunId).orElseThrow();
+            Assertions.assertEquals("IN_PROGRESS", remainingCli.getStatus(),
+                "Active non-queue external CLI run with fresh disk snapshot must remain IN_PROGRESS");
+        }
+        finally
+        {
+            FileSystemUtils.deleteRecursively(queueRunDir.toFile());
+            FileSystemUtils.deleteRecursively(cliRunDir.toFile());
+            runRepository.deleteById(orphanQueueRunId);
+            runRepository.deleteById(orphanEmptyRunId);
+            runRepository.deleteById(activeCliRunId);
+        }
+    }
+
+    @Test
+    public void testBuildRunJsonContentPreservesThreadNameAndNumericStartTimestamp() throws IOException
+    {
+        final String runId = "run_timeline_meta_preserve_test";
+        final Path runDir = Paths.get("storage", "runs", runId);
+        final Path classDir = runDir.resolve("TimelineMetaTest");
+        Files.createDirectories(classDir);
+
+        try
+        {
+            final String exec1Json = """
+                {
+                  "id": "exec-meta-1",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.TimelineMetaTest",
+                  "testMethod": "testOne",
+                  "title": "DS1",
+                  "status": "passed",
+                  "startTimeMs": 1790000010000,
+                  "durationMs": 2500,
+                  "threadName": "Surefire-Worker-1"
+                }
+                """.formatted(runId);
+            final String exec2Json = """
+                {
+                  "id": "exec-meta-2",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.TimelineMetaTest",
+                  "testMethod": "testTwo",
+                  "title": "DS2",
+                  "status": "passed",
+                  "timestampMs": 1790000015000,
+                  "durationMs": 3000,
+                  "worker": "Surefire-Worker-2"
+                }
+                """.formatted(runId);
+
+            Files.writeString(classDir.resolve("console-execution-1.json"), exec1Json, StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("console-execution-2.json"), exec2Json, StandardCharsets.UTF_8);
+
+            final Optional<String> runJsonOpt = storageService.buildRunJsonContent(runDir.toFile(), runId, true);
+            Assertions.assertTrue(runJsonOpt.isPresent(), "run.json content must be generated");
+
+            final ObjectMapper mapper = new ObjectMapper();
+            final JsonNode execMetrics = mapper.readTree(runJsonOpt.get()).path("executionMetrics");
+            Assertions.assertEquals(2, execMetrics.size());
+
+            final List<JsonNode> metricNodes = new ArrayList<>();
+            execMetrics.elements().forEachRemaining(metricNodes::add);
+
+            final JsonNode m1 = metricNodes.stream().filter(n -> "exec-meta-1".equals(n.path("id").asText())).findFirst().orElseThrow();
+            Assertions.assertEquals(1790000010000L, m1.path("timestampMs").asLong());
+            Assertions.assertEquals("Surefire-Worker-1", m1.path("threadName").asText());
+
+            final JsonNode m2 = metricNodes.stream().filter(n -> "exec-meta-2".equals(n.path("id").asText())).findFirst().orElseThrow();
+            Assertions.assertEquals(1790000015000L, m2.path("timestampMs").asLong());
+            Assertions.assertEquals("Surefire-Worker-2", m2.path("threadName").asText());
+        }
+        finally
+        {
+            FileSystemUtils.deleteRecursively(runDir.toFile());
+        }
+    }
 }

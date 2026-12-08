@@ -24,11 +24,13 @@
 package com.xceptance.aura.controller;
 
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.xceptance.aura.report.entity.TestRunEntity;
+import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import com.xceptance.neodymium.aura.AuraInteractiveService;
 import com.xceptance.neodymium.aura.AuraQueueService;
 import java.io.File;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.concurrent.CountDownLatch;
@@ -75,6 +77,9 @@ public class AuraInteractiveControllerTest
 
     @Autowired
     private AuraQueueService queueService;
+
+    @Autowired
+    private TestRunRepository runRepository;
 
     private MockMvc mockMvc;
     private final File sandboxResultsDir = new File("target/aura-sandbox/allure-results");
@@ -151,6 +156,128 @@ public class AuraInteractiveControllerTest
         if (baseDir.exists())
         {
             FileSystemUtils.deleteRecursively(new File("storage/runs/run-102"));
+        }
+    }
+
+    @Test
+    public void handlePushStateRejectsCancelledDatabaseRunAfterRestartWithoutWritingToDisk() throws Exception
+    {
+        final String cancelledRunId = "run_cancelled_db_restart_201";
+        final TestRunEntity cancelledEntity = new TestRunEntity(
+            cancelledRunId,
+            "Default",
+            "CANCELLED",
+            "queue",
+            "Default",
+            "Default",
+            "Chrome",
+            "Recently",
+            System.currentTimeMillis()
+        );
+        runRepository.save(cancelledEntity);
+
+        try
+        {
+            queueService.setManuallyStopped(false);
+
+            final JsonObject orphanPayload = new JsonObject();
+            orphanPayload.addProperty("runId", cancelledRunId);
+            orphanPayload.addProperty("testClass", "OrphanAfterRestartTest");
+            orphanPayload.addProperty("testName", "OrphanAfterRestartTest · ds1");
+            orphanPayload.addProperty("status", "running");
+            orphanPayload.addProperty("runActive", true);
+
+            mockMvc.perform(post("/api/console/internal/pushState")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(orphanPayload.toString()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("stopped"));
+
+            final File runDir = new File("storage/runs/" + cancelledRunId);
+            assertFalse(runDir.exists(), "Orphan pushState for CANCELLED DB run must not write execution snapshots to disk");
+        }
+        finally
+        {
+            runRepository.deleteById(cancelledRunId);
+            FileSystemUtils.deleteRecursively(new File("storage/runs/" + cancelledRunId));
+        }
+    }
+
+    @Test
+    public void handlePushStateAllowsUnrelatedCliRunWhenAnotherQueueRunWasStopped() throws Exception
+    {
+        final String cliRunId = "run_cli_unrelated_202";
+        try
+        {
+            final Field currentRunIdField = AuraQueueService.class.getDeclaredField("currentRunId");
+            currentRunIdField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<String> curRef =
+                (AtomicReference<String>) currentRunIdField.get(queueService);
+            curRef.set("run_stopped_queue_200");
+            queueService.stopProcess();
+            curRef.set("");
+
+            final JsonObject cliPayload = new JsonObject();
+            cliPayload.addProperty("runId", cliRunId);
+            cliPayload.addProperty("testClass", "ExternalCliTest");
+            cliPayload.addProperty("testName", "ExternalCliTest · ds1");
+            cliPayload.addProperty("status", "running");
+
+            mockMvc.perform(post("/api/console/internal/pushState")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(cliPayload.toString()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("ok"));
+        }
+        finally
+        {
+            queueService.setManuallyStopped(false);
+            runRepository.deleteById(cliRunId);
+            FileSystemUtils.deleteRecursively(new File("storage/runs/" + cliRunId));
+        }
+    }
+
+    @Test
+    public void handlePushStateAllowsExternalCliRunAfterIdleStopProcess() throws Exception
+    {
+        final String cliRunId = "run_cli_after_idle_stop_203";
+        try
+        {
+            // Simulate post-restart / idle Stop Execution (no active or previously stopped queue runId)
+            final Field currentRunIdField = AuraQueueService.class.getDeclaredField("currentRunId");
+            currentRunIdField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<String> curRef =
+                (AtomicReference<String>) currentRunIdField.get(queueService);
+            curRef.set("");
+
+            final Field lastStoppedRunIdField = AuraQueueService.class.getDeclaredField("lastStoppedRunId");
+            lastStoppedRunIdField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<String> lastRef =
+                (AtomicReference<String>) lastStoppedRunIdField.get(queueService);
+            lastRef.set("");
+
+            queueService.stopProcess();
+
+            final JsonObject cliPayload = new JsonObject();
+            cliPayload.addProperty("runId", cliRunId);
+            cliPayload.addProperty("testClass", "ExternalCliAfterIdleStopTest");
+            cliPayload.addProperty("testName", "ExternalCliAfterIdleStopTest · ds1");
+            cliPayload.addProperty("status", "running");
+
+            mockMvc.perform(post("/api/console/internal/pushState")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(cliPayload.toString()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("ok"));
+        }
+        finally
+        {
+            queueService.setManuallyStopped(false);
+            runRepository.deleteById(cliRunId);
+            FileSystemUtils.deleteRecursively(new File("storage/runs/" + cliRunId));
         }
     }
 

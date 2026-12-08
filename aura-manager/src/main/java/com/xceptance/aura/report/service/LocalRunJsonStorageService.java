@@ -266,6 +266,140 @@ public class LocalRunJsonStorageService
         return latestRunActiveTrueMs > 0L && latestRunActiveTrueMs > latestRunActiveFalseMs;
     }
 
+    /**
+     * Checks whether any execution JSON files (excluding {@code run.json} and {@code batch.json})
+     * exist on disk inside the run directory.
+     *
+     * @param runId the unique run identifier
+     * @return {@code true} if at least one execution JSON file exists on disk
+     */
+    public boolean hasExecutionJsonFilesOnDisk(final String runId)
+    {
+        if (runId == null || runId.isBlank())
+        {
+            return false;
+        }
+        final Path runDir = getRunDir(runId);
+        if (runDir == null || !Files.exists(runDir) || !Files.isDirectory(runDir))
+        {
+            return false;
+        }
+        final List<File> candidateFiles = new ArrayList<>();
+        scanForTestExecJsonFiles(runDir.toFile(), candidateFiles);
+        return !candidateFiles.isEmpty();
+    }
+
+    /**
+     * Marks any non-final execution JSON snapshots under the given run directory as skipped/cancelled,
+     * clears active {@code runActive} leases on all execution JSONs, and rebuilds or updates {@code run.json}
+     * with {@code CANCELLED} status so the run cannot revert to {@code IN_PROGRESS}.
+     *
+     * @param runId the unique run identifier
+     */
+    public void cancelRunOnDisk(final String runId)
+    {
+        finalizeActiveDiskSnapshots(runId, true);
+    }
+
+    /**
+     * Clears stale {@code runActive} leases and finalizes any lingering non-final execution JSON snapshots
+     * under the given run directory without forcing the parent {@code run.json} status to {@code CANCELLED}.
+     * Used when clearing stale disk activity on an already-{@code COMPLETED} run so its history is preserved.
+     *
+     * @param runId the unique run identifier
+     */
+    public void clearActiveDiskLease(final String runId)
+    {
+        finalizeActiveDiskSnapshots(runId, false);
+    }
+
+    private void finalizeActiveDiskSnapshots(final String runId, final boolean markRunCancelled)
+    {
+        if (runId == null || runId.isBlank())
+        {
+            return;
+        }
+        final Path runDir = getRunDir(runId);
+        if (runDir == null || !Files.exists(runDir) || !Files.isDirectory(runDir))
+        {
+            return;
+        }
+
+        final List<File> candidateFiles = new ArrayList<>();
+        scanForTestExecJsonFiles(runDir.toFile(), candidateFiles);
+
+        for (final File f : candidateFiles)
+        {
+            try
+            {
+                final JsonNode node = objectMapper.readTree(f);
+                if (node instanceof ObjectNode objNode)
+                {
+                    final String status = objNode.path("status").asText("").trim();
+                    final boolean isNonFinal = status.isEmpty()
+                        || "running".equalsIgnoreCase(status)
+                        || "in_progress".equalsIgnoreCase(status)
+                        || "executing".equalsIgnoreCase(status)
+                        || "pending".equalsIgnoreCase(status);
+                    final boolean hadRunActiveTrue = objNode.has("runActive")
+                        && objNode.get("runActive").isBoolean()
+                        && objNode.get("runActive").asBoolean();
+
+                    if (isNonFinal || hadRunActiveTrue)
+                    {
+                        objNode.put("runActive", false);
+                        if (isNonFinal)
+                        {
+                            objNode.put("status", "skipped");
+                            objNode.put("runnerStatus", "cancelled");
+                            objNode.put("message", "Test execution cancelled by user.");
+                        }
+                        AtomicFileUtils.writeStringAtomic(
+                            f.toPath(),
+                            objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(objNode));
+                    }
+                }
+            }
+            catch (final Exception e)
+            {
+                LOG.warn("Failed to finalize execution JSON {} on disk: {}", f.getAbsolutePath(), e.getMessage());
+            }
+        }
+
+        if (!candidateFiles.isEmpty())
+        {
+            buildRunJsonContent(runDir.toFile(), runId, true, false, markRunCancelled);
+        }
+        else if (markRunCancelled)
+        {
+            final Path runJsonPath = getRunJsonPath(runId);
+            if (Files.exists(runJsonPath))
+            {
+                try
+                {
+                    final JsonNode root = objectMapper.readTree(runJsonPath.toFile());
+                    if (root instanceof ObjectNode objNode)
+                    {
+                        final String status = objNode.path("status").asText("");
+                        if ("IN_PROGRESS".equalsIgnoreCase(status)
+                                || "running".equalsIgnoreCase(status)
+                                || "executing".equalsIgnoreCase(status))
+                        {
+                            objNode.put("status", "CANCELLED");
+                            AtomicFileUtils.writeStringAtomic(
+                                runJsonPath,
+                                objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(objNode));
+                        }
+                    }
+                }
+                catch (final Exception e)
+                {
+                    LOG.warn("Failed to mark run.json CANCELLED for {}: {}", runId, e.getMessage());
+                }
+            }
+        }
+    }
+
     public Path getRunJsonPath(final String runId)
     {
         final Path dirPath = Paths.get(baseDir, runId, "run.json");
@@ -348,6 +482,16 @@ public class LocalRunJsonStorageService
 
     public Optional<String> buildRunJsonContent(final File runDir, final String runId, final boolean writeToDisk, final boolean isRunActive)
     {
+        return buildRunJsonContent(runDir, runId, writeToDisk, isRunActive, false);
+    }
+
+    public Optional<String> buildRunJsonContent(
+            final File runDir,
+            final String runId,
+            final boolean writeToDisk,
+            final boolean isRunActive,
+            final boolean forceCancelled)
+    {
         try
         {
             final List<File> testExecJsonFiles = new ArrayList<>();
@@ -419,12 +563,14 @@ public class LocalRunJsonStorageService
                 {
                 }
             }
+            boolean existingCancelled = false;
             final File runJsonFile = new File(runDir, "run.json");
             if (runJsonFile.exists())
             {
                 try
                 {
                     final JsonNode existingRoot = objectMapper.readTree(runJsonFile);
+                    existingCancelled = "CANCELLED".equalsIgnoreCase(existingRoot.path("status").asText(""));
                     if (existingRoot.has("tags") && existingRoot.path("tags").isObject())
                     {
                         existingRoot.path("tags").fields().forEachRemaining(entry -> {
@@ -485,6 +631,8 @@ public class LocalRunJsonStorageService
                 {
                 }
             }
+            final boolean effectiveCancelled = forceCancelled || existingCancelled;
+            final boolean effectiveRunActive = !effectiveCancelled && isRunActive;
 
             for (final File f : testExecJsonFiles)
             {
@@ -860,7 +1008,7 @@ public class LocalRunJsonStorageService
                         final String failureText = AuraReportDataService.extractFailureText(node);
                         final int failedSteps = extractStepsFailed(node);
                         final int totalSteps = node.has("totalStepsCount") ? node.path("totalStepsCount").asInt(0) : 0;
-                        final String eff = AuraReportDataService.computeEffectiveStatus(rawStatus, totalSteps, failedSteps, hasBugs, failureText, isRunActive);
+                        final String eff = AuraReportDataService.computeEffectiveStatus(rawStatus, totalSteps, failedSteps, hasBugs, failureText, effectiveRunActive);
 
                         if ("failed-known".equals(eff))
                         {
@@ -1089,16 +1237,31 @@ public class LocalRunJsonStorageService
                     final String failureText = AuraReportDataService.extractFailureText(objNode);
                     final int failedSteps = extractStepsFailed(objNode);
                     final int totalSteps = objNode.has("totalStepsCount") ? objNode.path("totalStepsCount").asInt(0) : 0;
-                    final String effStatus = AuraReportDataService.computeEffectiveStatus(baseStatus, totalSteps, failedSteps, hasBugsNode, failureText, isRunActive);
+                    final String effStatus = AuraReportDataService.computeEffectiveStatus(baseStatus, totalSteps, failedSteps, hasBugsNode, failureText, effectiveRunActive);
                     metricObj.put("status", effStatus);
                     metricObj.put("areaName", objNode.path("areaName").asText("Default"));
                     if (objNode.has("startTime"))
                     {
                         metricObj.put("startTime", objNode.path("startTime").asText(""));
-                        final Long parsedStartMs = RunStorageSyncService.parseStartTimeMs(objNode);
-                        if (parsedStartMs != null)
+                    }
+                    final Long parsedStartMs = RunStorageSyncService.parseStartTimeMs(objNode);
+                    final long resolvedTimestampMs = (parsedStartMs != null && parsedStartMs > 0L)
+                        ? parsedStartMs
+                        : objNode.path("timestampMs").asLong(0L);
+                    if (resolvedTimestampMs > 0L)
+                    {
+                        metricObj.put("timestampMs", resolvedTimestampMs);
+                    }
+                    for (final String threadKey : List.of("threadName", "thread", "worker", "workerName"))
+                    {
+                        if (objNode.hasNonNull(threadKey))
                         {
-                            metricObj.put("timestampMs", parsedStartMs);
+                            final String threadVal = objNode.path(threadKey).asText("").trim();
+                            if (!threadVal.isEmpty())
+                            {
+                                metricObj.put("threadName", threadVal);
+                                break;
+                            }
                         }
                     }
                     final String execMode = objNode.hasNonNull("executionMode")
@@ -1177,8 +1340,10 @@ public class LocalRunJsonStorageService
             {
                 compactRootNode.put("startTimeMs", earliestMs);
             }
-            final boolean isStillActive = isRunCurrentlyActiveOnDisk(runId);
-            final String runStatus = (isStillActive || runningCount > 0) ? "IN_PROGRESS" : "COMPLETED";
+            final boolean isStillActive = effectiveRunActive && isRunCurrentlyActiveOnDisk(runId);
+            final String runStatus = effectiveCancelled
+                ? "CANCELLED"
+                : ((isStillActive || runningCount > 0) ? "IN_PROGRESS" : "COMPLETED");
             compactRootNode.put("status", runStatus);
             compactRootNode.set("summary", summaryNode);
             compactRootNode.set("executionMetrics", executionMetricsNode);

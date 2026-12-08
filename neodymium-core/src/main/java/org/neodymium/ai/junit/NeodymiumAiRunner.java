@@ -62,6 +62,7 @@ import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.event.InteractiveConsoleListener;
 import org.neodymium.ai.event.structural.SessionFinishedEvent;
+import org.neodymium.ai.executor.selenide.HoverStateManager;
 import org.neodymium.ai.executor.selenide.SelenideTargetExecutor;
 import org.neodymium.ai.executor.selenide.frame.FrameContextManager;
 import org.neodymium.ai.model.Playbook;
@@ -1956,6 +1957,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                     }
                 }
                 FrameContextManager.resetActiveFramePath();
+                HoverStateManager.clear();
                 if (WebDriverRunner.hasWebDriverStarted())
                 {
                     WebDriver currentDriver = null;

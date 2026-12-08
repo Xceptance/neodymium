@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.util.CategoricalColorPalette;
 import java.util.ArrayList;
@@ -59,6 +60,7 @@ public final class RunReportDto
     private final double totalLlmCost;
     private final Map<String, String> tags;
     private final String environment;
+    private transient volatile ExecutionTimelineDto cachedExecutionTimeline;
 
     public RunReportDto(
         final String runId,
@@ -308,6 +310,23 @@ public final class RunReportDto
     public List<TestExecutionDto> getExecutions()
     {
         return executions;
+    }
+
+    /**
+     * Returns the computed execution timeline view model for this run report.
+     *
+     * @return immutable execution timeline model
+     */
+    @JsonIgnore
+    public ExecutionTimelineDto getExecutionTimeline()
+    {
+        ExecutionTimelineDto timeline = this.cachedExecutionTimeline;
+        if (timeline == null)
+        {
+            timeline = ExecutionTimelineDto.fromExecutions(this.executions);
+            this.cachedExecutionTimeline = timeline;
+        }
+        return timeline;
     }
 
     public List<AreaSummaryDto> getAreaSummaries()

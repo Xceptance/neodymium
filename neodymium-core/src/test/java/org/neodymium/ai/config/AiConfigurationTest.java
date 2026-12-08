@@ -77,6 +77,7 @@ public class AiConfigurationTest
         System.clearProperty("neodymium.ai.replay.delayScale");
         System.clearProperty("neodymium.ai.replay.useRecordedDelays");
         System.clearProperty("neodymium.ai.ssim.minScore");
+        System.clearProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE);
         System.clearProperty("neodymium.ai.visual.threshold");
         System.clearProperty("neodymium.ai.visual.minScore");
         System.clearProperty("neodymium.ai.reasoningEffort");
@@ -702,6 +703,62 @@ public class AiConfigurationTest
 
         // Verify guard was cleaned up so subsequent calls resolve normally
         assertEquals("value-fallback", AiConfiguration.getInstance().getProperty("neodymium.ai.reentrantKey", "default"));
+    }
+
+    @Test
+    public void testCoordinateSsimMinScoreDefaultsAndOverridePrecedence()
+    {
+        final AiConfiguration defaultConfig = AiConfiguration.getInstance();
+        assertEquals(0.90, defaultConfig.getCoordinateSsimMinScore(true), 0.0001,
+            "Verified strong DOM identity coordinate threshold should default to 0.90.");
+        assertEquals(0.95, defaultConfig.getCoordinateSsimMinScore(false), 0.0001,
+            "Textless/graphic/unverified coordinate threshold should default to 0.95.");
+
+        System.setProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, "0.97");
+        AiConfiguration.resetInstance();
+        assertEquals(0.97, AiConfiguration.getInstance().getCoordinateSsimMinScore(true), 0.0001);
+        assertEquals(0.97, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001);
+
+        final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+        staticMap.put(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, new SessionData.DataEntry(0.88, false));
+        final SessionData sessionData = new SessionData(staticMap);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+        assertEquals(0.88, AiConfiguration.getInstance().getCoordinateSsimMinScore(true), 0.0001,
+            "Static SessionData should override System property for coordinate SSIM min score.");
+        assertEquals(0.88, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001);
+
+        Neodymium.getData().put(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, "0.92");
+        assertEquals(0.92, AiConfiguration.getInstance().getCoordinateSsimMinScore(true), 0.0001,
+            "Neodymium.getData() should override static SessionData for coordinate SSIM min score.");
+        assertEquals(0.92, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001);
+
+        sessionData.putDynamic(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, 0.96, false);
+        assertEquals(0.96, AiConfiguration.getInstance().getCoordinateSsimMinScore(true), 0.0001,
+            "Dynamic SessionData should override Neodymium.getData() for coordinate SSIM min score.");
+        assertEquals(0.96, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001);
+
+        sessionData.putDynamic(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, "0.0", false);
+        assertEquals(0.0, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001,
+            "Lower boundary 0.0 must be accepted.");
+
+        sessionData.putDynamic(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, "1.0", false);
+        assertEquals(1.0, AiConfiguration.getInstance().getCoordinateSsimMinScore(true), 0.0001,
+            "Upper boundary 1.0 must be accepted.");
+    }
+
+    @Test
+    public void testCoordinateSsimMinScoreInvalidAndOutOfRangeValuesFallBackToContextDefaults()
+    {
+        final String[] invalidValues = {"-0.1", "1.5", "NaN", "Infinity", "not-a-number", "   "};
+        for (final String invalid : invalidValues)
+        {
+            System.setProperty(AiConfiguration.PROP_COORDINATE_SSIM_MIN_SCORE, invalid);
+            AiConfiguration.resetInstance();
+            assertEquals(0.90, AiConfiguration.getInstance().getCoordinateSsimMinScore(true), 0.0001,
+                "Invalid value '" + invalid + "' should fall back to 0.90 when strong DOM identity is verified.");
+            assertEquals(0.95, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001,
+                "Invalid value '" + invalid + "' should fall back to 0.95 when strong DOM identity is unverified.");
+        }
     }
 }
 

@@ -397,10 +397,9 @@
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
                             <excludes combine.self="override">
-                                <exclude>**/*UiTest.java</exclude>
-                                <exclude>**/ui/**</exclude>
                                 <exclude>**/WikipediaSearchTest.java</exclude>
                             </excludes>
+                            <excludedGroups>LiveAPI,LiveLlm,ExternalSite</excludedGroups>
                         </configuration>
                     </plugin>
                 </plugins>
