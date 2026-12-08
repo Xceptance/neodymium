@@ -7229,9 +7229,10 @@ function renderStepsForExecution(activeRow) {
             }
             videoPlayer.style.display = 'block';
 
+            const encodedVideoPath = videoUrlAttr.split('/').map(encodeURIComponent).join('/');
             const src = (videoUrlAttr.startsWith('http') || videoUrlAttr.startsWith('/'))
                 ? videoUrlAttr
-                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodeURIComponent(videoUrlAttr)}`;
+                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodedVideoPath}`;
 
             videoPlayer.onerror = function() {
                 console.warn('[Report] Video playback error for:', src);
@@ -7261,9 +7262,10 @@ function renderStepsForExecution(activeRow) {
             }
             gifPlayer.style.display = 'block';
 
+            const encodedGifPath = gifUrlAttr.split('/').map(encodeURIComponent).join('/');
             const gifSrc = (gifUrlAttr.startsWith('http') || gifUrlAttr.startsWith('/'))
                 ? gifUrlAttr
-                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodeURIComponent(gifUrlAttr)}`;
+                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodedGifPath}`;
 
             if (gifPlayer.getAttribute('src') !== gifSrc) {
                 gifPlayer.src = gifSrc;
@@ -7443,7 +7445,8 @@ function openAttachmentWindow(type, url) {
         if (!runId || runId === '#RUN_ID') return;
 
         const testClass = resolveSimpleTestClassName(activeRow);
-        targetUrl = `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodeURIComponent(filename)}`;
+        const encodedFilename = filename.split('/').map(encodeURIComponent).join('/');
+        targetUrl = `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodedFilename}`;
     }
     const win = window.open(targetUrl, '_blank', 'width=1000,height=700,resizable=yes,scrollbars=yes');
     if (!win || win.closed || typeof win.closed === 'undefined') {

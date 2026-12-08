@@ -5902,7 +5902,7 @@ public class AuraReportDataService
         );
 
         runRepository.save(newRun);
-        liveRunBuffer.put(effectiveRunId, new java.util.concurrent.CopyOnWriteArrayList<>());
+        liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
         runReportCache.remove(effectiveRunId);
 
         LOG.info("Started new test run: runId={}, batch={}", effectiveRunId, batchName);
@@ -6026,7 +6026,10 @@ public class AuraReportDataService
                 {
                     var.setDataSetLabel(dto.getTitle());
                 }
-                var.setTotalExecutionsCount(var.getTotalExecutionsCount() + 1);
+                if (!replaced)
+                {
+                    var.setTotalExecutionsCount(var.getTotalExecutionsCount() + 1);
+                }
                 var.setLastStatus(dto.getStatus());
                 var.setLastExecutedAt(System.currentTimeMillis());
                 variationRepository.save(var);
@@ -6218,11 +6221,12 @@ public class AuraReportDataService
             {
                 try
                 {
-                    final String execArea = (dto.getAreaName() != null && !dto.getAreaName().isBlank()) ? dto.getAreaName() : null;
-                    final String execClass = (dto.getTestClass() != null && !dto.getTestClass().isBlank()) ? dto.getTestClass() : "DefaultClass";
-                    final String effectiveExecId = (execId != null && !execId.isBlank())
+                    final String execArea = sanitizeDiskSegment(dto.getAreaName(), null);
+                    final String execClass = sanitizeDiskSegment(dto.getTestClass(), "DefaultClass");
+                    final String rawExecId = (execId != null && !execId.isBlank())
                         ? execId
                         : ((varId != null && !varId.isBlank()) ? varId : "exec-" + list.size());
+                    final String effectiveExecId = sanitizeDiskSegment(rawExecId, "exec-" + list.size());
                     final String rawJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload);
                     localRunJsonStorageService.writeExecutionJson(runId, execArea, execClass, effectiveExecId, rawJson);
                 }
@@ -6237,6 +6241,25 @@ public class AuraReportDataService
         {
             LOG.error("Failed to ingest test execution for runId {}: {}", runId, e.getMessage(), e);
         }
+    }
+
+    private static String sanitizeDiskSegment(final String raw, final String fallback)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return fallback;
+        }
+        String sanitized = raw.trim()
+            .replace("..", "_")
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace(':', '_')
+            .replace('\0', '_');
+        while (sanitized.startsWith("."))
+        {
+            sanitized = sanitized.substring(1);
+        }
+        return sanitized.isBlank() ? fallback : sanitized;
     }
 
     @Transactional

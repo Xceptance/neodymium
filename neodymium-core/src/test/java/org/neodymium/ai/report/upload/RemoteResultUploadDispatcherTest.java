@@ -441,6 +441,60 @@ public class RemoteResultUploadDispatcherTest
         }
     }
 
+    @Test
+    public void testRunDirectoryUploaderDoesNotStealSubdirectoryAttachmentsFromFlatRootExecution() throws Exception
+    {
+        final List<String> capturedAttachments = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/attachments"))
+            {
+                capturedAttachments.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path runDir = tempDir.resolve("mixed-root-run-5");
+            final Path classDir = runDir.resolve("Checkout").resolve("ClassA");
+            final Path screenshotsDir = classDir.resolve("screenshots");
+            Files.createDirectories(screenshotsDir);
+
+            Files.writeString(runDir.resolve("root-exec.json"), "{\"id\":\"root-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(runDir.resolve("root-note.txt"), "root note", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("console-execution-1.json"), "{\"id\":\"class-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(screenshotsDir.resolve("step1.png"), "class-a-screenshot", StandardCharsets.UTF_8);
+
+            final int uploaded = RunDirectoryUploader.uploadRunDirectory(runDir, List.of(url));
+            Assertions.assertEquals(2, uploaded);
+            Assertions.assertEquals(2, capturedAttachments.size());
+
+            Assertions.assertTrue(
+                capturedAttachments.stream().anyMatch(b ->
+                    b.contains("name=\"testClass\"\r\n\r\nDefaultClass") && b.contains("name=\"filename\"\r\n\r\nroot-note.txt")),
+                "Root execution should only upload direct root attachments"
+            );
+            Assertions.assertTrue(
+                capturedAttachments.stream().anyMatch(b ->
+                    b.contains("name=\"areaName\"\r\n\r\nCheckout")
+                    && b.contains("name=\"testClass\"\r\n\r\nClassA")
+                    && b.contains("name=\"filename\"\r\n\r\nscreenshots/step1.png")),
+                "ClassA's nested screenshot must be uploaded under Checkout/ClassA, not stolen by DefaultClass"
+            );
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
     private static HttpServer startMockServer(final List<String> receivedPaths, final long delayMs, final int statusCode) throws IOException
     {
         final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

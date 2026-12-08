@@ -481,17 +481,35 @@ public final class EndpointUploadWorker
 
     private void tripCircuitBreaker(final String reason)
     {
-        if (state.getAndSet(EndpointState.TRIPPED) != EndpointState.TRIPPED)
+        final boolean tripped;
+        progressLock.lock();
+        try
+        {
+            if (state.getAndSet(EndpointState.TRIPPED) != EndpointState.TRIPPED)
+            {
+                final List<ResultUploadTask> drained = new ArrayList<>();
+                queue.drainTo(drained);
+                if (!drained.isEmpty())
+                {
+                    pendingCount.addAndGet(-drained.size());
+                }
+                lastProgressMs.set(System.currentTimeMillis());
+                progressCondition.signalAll();
+                tripped = true;
+            }
+            else
+            {
+                tripped = false;
+            }
+        }
+        finally
+        {
+            progressLock.unlock();
+        }
+        if (tripped)
         {
             LOG.warn("[Aura Upload] Endpoint {} unreachable ({}) — disabling uploads for this run (results saved locally).",
                 endpointUrl, reason);
-            final List<ResultUploadTask> drained = new ArrayList<>();
-            queue.drainTo(drained);
-            if (!drained.isEmpty())
-            {
-                pendingCount.addAndGet(-drained.size());
-            }
-            recordProgress();
         }
     }
 

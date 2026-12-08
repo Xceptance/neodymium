@@ -200,6 +200,15 @@ public final class RunDirectoryUploader
                 })
                 .toList();
 
+            final Set<Path> executionParentDirs = new HashSet<>();
+            for (final Path execJson : execJsonFiles)
+            {
+                if (execJson.getParent() != null)
+                {
+                    executionParentDirs.add(execJson.getParent().toAbsolutePath().normalize());
+                }
+            }
+
             final Set<Path> seenAttachments = new HashSet<>();
             for (final Path execJson : execJsonFiles)
             {
@@ -229,7 +238,7 @@ public final class RunDirectoryUploader
                 }
 
                 final Path attachmentRootDir = parentDir != null ? parentDir : normRunDir;
-                final List<Path> attachments = collectSiblingAttachments(attachmentRootDir, seenAttachments);
+                final List<Path> attachments = collectSiblingAttachments(attachmentRootDir, normRunDir, executionParentDirs, seenAttachments);
                 dispatcher.enqueueExecution(
                     runId,
                     areaName,
@@ -299,24 +308,72 @@ public final class RunDirectoryUploader
         return null;
     }
 
-    private static List<Path> collectSiblingAttachments(final Path dir, final Set<Path> seenAttachments) throws IOException
+    private static List<Path> collectSiblingAttachments(
+        final Path dir,
+        final Path normRunDir,
+        final Set<Path> executionParentDirs,
+        final Set<Path> seenAttachments) throws IOException
     {
         if (dir == null || !Files.isDirectory(dir))
         {
             return List.of();
         }
+        final Path normDir = dir.toAbsolutePath().normalize();
         final List<Path> attachments = new ArrayList<>();
-        try (final Stream<Path> files = Files.walk(dir))
+        if (normDir.equals(normRunDir))
         {
-            for (final Path p : files.toList())
+            try (final Stream<Path> files = Files.list(normDir))
+            {
+                for (final Path p : files.toList())
+                {
+                    final Path normalized = p.toAbsolutePath().normalize();
+                    if (Files.isRegularFile(p) && !p.getFileName().toString().endsWith(".json") && seenAttachments.add(normalized))
+                    {
+                        attachments.add(p);
+                    }
+                }
+            }
+            return attachments;
+        }
+        collectAttachmentsRecursive(normDir, executionParentDirs, seenAttachments, attachments);
+        return attachments;
+    }
+
+    private static void collectAttachmentsRecursive(
+        final Path currentDir,
+        final Set<Path> executionParentDirs,
+        final Set<Path> seenAttachments,
+        final List<Path> results) throws IOException
+    {
+        try (final Stream<Path> entries = Files.list(currentDir))
+        {
+            for (final Path p : entries.toList())
             {
                 final Path normalized = p.toAbsolutePath().normalize();
-                if (Files.isRegularFile(p) && !p.getFileName().toString().endsWith(".json") && seenAttachments.add(normalized))
+                if (Files.isRegularFile(p))
                 {
-                    attachments.add(p);
+                    if (!p.getFileName().toString().endsWith(".json") && seenAttachments.add(normalized))
+                    {
+                        results.add(p);
+                    }
+                }
+                else if (Files.isDirectory(p) && !containsExecutionDirBelow(normalized, executionParentDirs))
+                {
+                    collectAttachmentsRecursive(normalized, executionParentDirs, seenAttachments, results);
                 }
             }
         }
-        return attachments;
+    }
+
+    private static boolean containsExecutionDirBelow(final Path subDir, final Set<Path> executionParentDirs)
+    {
+        for (final Path execDir : executionParentDirs)
+        {
+            if (execDir.startsWith(subDir))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

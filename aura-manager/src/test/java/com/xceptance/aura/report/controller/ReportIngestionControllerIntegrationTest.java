@@ -23,8 +23,11 @@
  */
 package com.xceptance.aura.report.controller;
 
+import com.xceptance.aura.report.entity.TestBaseVariationEntity;
 import com.xceptance.aura.report.entity.TestRunEntity;
+import com.xceptance.aura.report.repository.TestBaseVariationRepository;
 import com.xceptance.aura.report.repository.TestRunRepository;
+import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -73,6 +76,9 @@ public class ReportIngestionControllerIntegrationTest
 
     @Autowired
     private TestRunRepository runRepository;
+
+    @Autowired
+    private TestBaseVariationRepository variationRepository;
 
     @Autowired
     private LocalRunJsonStorageService runJsonStorageService;
@@ -289,5 +295,68 @@ public class ReportIngestionControllerIntegrationTest
                 .param("testClass", "NestedUiTest")
                 .param("filename", "screenshots/../../escape.txt"))
             .andExpect(MockMvcResultMatchers.status().isBadRequest());
+    }
+
+    @Test
+    public void testSlashContainingTestClassPersistsToDiskAndRetryDoesNotDoubleCountVariation() throws Exception
+    {
+        final String runId = "remote-slash-dedup-run-11";
+        final String initialExec = """
+            {
+              "id": "exec-slash-1",
+              "areaName": "Checkout/Cart",
+              "testClass": "tests/checkout/guest.yaml",
+              "testMethod": "executeYaml",
+              "title": "Guest_US",
+              "status": "passed",
+              "browser": "Chrome_1920x1080",
+              "location": "US",
+              "durationMs": 1500
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(initialExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        // Simulate post-video re-upload of the same execution
+        final String updatedExec = """
+            {
+              "id": "exec-slash-1",
+              "areaName": "Checkout/Cart",
+              "testClass": "tests/checkout/guest.yaml",
+              "testMethod": "executeYaml",
+              "title": "Guest_US",
+              "status": "passed",
+              "browser": "Chrome_1920x1080",
+              "location": "US",
+              "durationMs": 1500,
+              "videoUrl": "video-1.mp4"
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(updatedExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final Path persistedExec = tempHome.resolve("storage/runs").resolve(runId)
+            .resolve("Checkout_Cart").resolve("tests_checkout_guest.yaml").resolve("exec-slash-1.json");
+        Assertions.assertTrue(Files.exists(persistedExec), "Slash-containing area/class must be sanitized and persisted");
+        Assertions.assertTrue(runJsonStorageService.hasRunJsonFile(runId));
+
+        final Optional<TestRunEntity> runOpt = runRepository.findById(runId);
+        Assertions.assertTrue(runOpt.isPresent());
+        Assertions.assertEquals(1, runOpt.get().getTotalTests());
+
+        final String varId = AuraReportDataService.generateVariationId(
+            "tests/checkout/guest.yaml", "executeYaml", "Guest_US", "US", "Chrome_1920x1080"
+        );
+        final Optional<TestBaseVariationEntity> varOpt = variationRepository.findById(varId);
+        Assertions.assertTrue(varOpt.isPresent());
+        Assertions.assertEquals(1, varOpt.get().getTotalExecutionsCount(),
+            "Replacing an already-ingested execution in the same run must not double-count variation history");
     }
 }
