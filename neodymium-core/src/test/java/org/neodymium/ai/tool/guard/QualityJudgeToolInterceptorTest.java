@@ -27,15 +27,20 @@ import com.codeborne.selenide.WebDriverRunner;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.LocatorCandidate;
+import org.neodymium.ai.client.LlmCapability;
+import org.neodymium.ai.client.LlmProvider;
 import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
 import org.neodymium.ai.client.TokenUsage;
@@ -481,6 +486,9 @@ public class QualityJudgeToolInterceptorTest
             final SessionData sessionData = new SessionData(new HashMap<>());
             final ExecutionEventBus eventBus = new ExecutionEventBus();
             final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("div.attempt-two", LocatorProbeResult.supported(
+                    "div.attempt-two", 1, List.of(new ProbeElementSummary(
+                            0, "div", "Attempt Two", true, true, new ProbeBoundingRect(10.0, 20.0, 100.0, 40.0)))));
             final AiSession session = AiSession.mock(sessionData, registry, eventBus, targetExecutor);
 
             final ExecutionContext execContext = session.getExecutionContext();
@@ -1351,6 +1359,745 @@ public class QualityJudgeToolInterceptorTest
         {
             System.clearProperty("neodymium.ai.locatorImprover.enabled");
             WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionRejectsZeroMatchLastProposalAndRetainsOriginal()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "3");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button:text-is(\\"CHECKOUT\\")",
+                  "reasoning": "Try exact uppercase text"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "//button[normalize-space()='CHECKOUT']",
+                  "reasoning": "Try XPath normalize-space"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "REFINED",
+                  "chosenLocator": "button:text-is(\\"CHECKOUT\\")",
+                  "reasoning": "Retry exact uppercase text"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("button.emotion-168g49t", LocatorProbeResult.supported(
+                    "button.emotion-168g49t", 1, List.of(new ProbeElementSummary(
+                            0, "button", "CHECKOUT", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 40.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "button.emotion-168g49t");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "button.emotion-168g49t");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-zero-exhaust", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, verdict.decision());
+            Assertions.assertNull(verdict.adjustedCall());
+            Assertions.assertTrue(verdict.reason().contains("retaining original locator: button.emotion-168g49t"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionFallsBackToHighestScoringEarlierVerifiedCandidate()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "2");
+        System.setProperty("neodymium.ai.judge.discussion.fastPath", "false");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button.dead-one",
+                  "reasoning": "Try another class"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button.dead-two",
+                  "reasoning": "Try second class"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("button.brittle", LocatorProbeResult.supported(
+                    "button.brittle", 1, List.of(new ProbeElementSummary(
+                            0, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 100.0, 40.0)))));
+            targetExecutor.registerProbeResult("button[aria-label='Checkout']", LocatorProbeResult.supported(
+                    "button[aria-label='Checkout']", 1, List.of(new ProbeElementSummary(
+                            0, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 100.0, 40.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "button.brittle");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "button.brittle");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+            final ObjectNode c2 = candidates.addObject();
+            c2.put("locator", "button[aria-label='Checkout']");
+            c2.put("strategy", "ARIA");
+            c2.put("score", 0.80);
+
+            final ToolCall call = new ToolCall("call-best-fallback", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.DELIBERATED, verdict.decision());
+            Assertions.assertNotNull(verdict.adjustedCall());
+            Assertions.assertEquals("button[aria-label='Checkout']", verdict.adjustedCall().arguments().path("selector").asText());
+            Assertions.assertTrue(verdict.reason().contains("fell back to verified candidate: button[aria-label='Checkout']"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+            System.clearProperty("neodymium.ai.judge.discussion.fastPath");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionPrefersUniqueOriginalOverAmbiguousLastProposal()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button",
+                  "reasoning": "Broaden to button tag"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("button.unique-btn", LocatorProbeResult.supported(
+                    "button.unique-btn", 1, List.of(new ProbeElementSummary(
+                            0, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 100.0, 40.0)))));
+            targetExecutor.registerProbeResult("button", LocatorProbeResult.supported(
+                    "button", 4, List.of(
+                            new ProbeElementSummary(0, "button", "Menu", true, true, new ProbeBoundingRect(0.0, 0.0, 40.0, 40.0)),
+                            new ProbeElementSummary(1, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 100.0, 40.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "button.unique-btn");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "button.unique-btn");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-ambiguous-exhaust", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, verdict.decision());
+            Assertions.assertTrue(verdict.reason().contains("retaining original locator: button.unique-btn"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionPrefersVisibleOriginalOverHiddenLastProposal()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button.hidden-duplicate",
+                  "reasoning": "Try hidden duplicate"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("button.visible-btn", LocatorProbeResult.supported(
+                    "button.visible-btn", 1, List.of(new ProbeElementSummary(
+                            0, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 100.0, 40.0)))));
+            targetExecutor.registerProbeResult("button.hidden-duplicate", LocatorProbeResult.supported(
+                    "button.hidden-duplicate", 1, List.of(new ProbeElementSummary(
+                            0, "button", "Checkout", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "button.visible-btn");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "button.visible-btn");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-hidden-exhaust", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, verdict.decision());
+            Assertions.assertTrue(verdict.reason().contains("retaining original locator: button.visible-btn"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionWhenProbingUnsupportedFallsBackToLastProposal()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button.unprobed-proposal",
+                  "reasoning": "Propose refined locator"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.setProbingSupported(false);
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", ".initial");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", ".initial");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-unsupported-exhaust", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.DELIBERATED, verdict.decision());
+            Assertions.assertNotNull(verdict.adjustedCall());
+            Assertions.assertEquals("button.unprobed-proposal", verdict.adjustedCall().arguments().path("selector").asText());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeApprovedZeroMatchLocatorIsRejectedWhenProbingSupported()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "APPROVED",
+                  "chosenLocator": "button:text-is(\\"CHECKOUT\\")",
+                  "reasoning": "Approved exact uppercase locator"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("button.emotion-168g49t", LocatorProbeResult.supported(
+                    "button.emotion-168g49t", 1, List.of(new ProbeElementSummary(
+                            0, "button", "CHECKOUT", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 40.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "button.emotion-168g49t");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "button.emotion-168g49t");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-dead-approved", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, verdict.decision());
+            Assertions.assertNull(verdict.adjustedCall());
+            Assertions.assertTrue(verdict.reason().contains("retaining original locator: button.emotion-168g49t"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testJudgeDeliberationDurationRecordedInExecutionContext()
+    {
+        for (final String mode : new String[] { "DISCUSSION", "ON_AMBIGUITY" })
+        {
+            System.setProperty("neodymium.ai.judge.enabled", "true");
+            System.setProperty("neodymium.ai.judge.mode", mode);
+            try
+            {
+                final MockLlmProvider delegate = new MockLlmProvider();
+                delegate.addResponse(new LlmResponse("""
+                    {
+                      "status": "APPROVED",
+                      "judgment": "APPROVED",
+                      "chosenLocator": "#submit-btn",
+                      "reasoning": "Verified unique ID"
+                    }
+                    """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+                final LlmProvider slowJudge = new LlmProvider()
+                {
+                    @Override
+                    public LlmResponse chat(final LlmRequest request) throws IOException
+                    {
+                        try
+                        {
+                            Thread.sleep(50L);
+                        }
+                        catch (final InterruptedException e)
+                        {
+                            Thread.currentThread().interrupt();
+                        }
+                        return delegate.chat(request);
+                    }
+
+                    @Override
+                    public Set<LlmCapability> getCapabilities()
+                    {
+                        return delegate.getCapabilities();
+                    }
+                };
+
+                final LlmRegistry registry = new LlmRegistry();
+                registry.setDefaultProvider(slowJudge);
+                registry.registerProvider(slowJudge);
+
+                final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+                targetExecutor.registerProbeResult("#submit-btn", LocatorProbeResult.supported(
+                        "#submit-btn", 1, List.of(new ProbeElementSummary(
+                                0, "button", "Submit", true, true, new ProbeBoundingRect(10.0, 10.0, 80.0, 30.0)))));
+
+                final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+                final ExecutionContext execContext = session.getExecutionContext();
+                execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+                execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click submit");
+                ExecutionContext.setActiveContext(execContext);
+
+                final ObjectNode args = MAPPER.createObjectNode();
+                args.put("selector", ".brittle-btn");
+                final ArrayNode candidates = args.putArray("candidates");
+                final ObjectNode c1 = candidates.addObject();
+                c1.put("locator", ".brittle-btn");
+                c1.put("strategy", "CLASS");
+                c1.put("score", 0.60);
+
+                final InterceptionVerdict verdict = this.interceptor.intercept(new ToolCall("call-dur-" + mode, "browser_click", args), this.context);
+                Assertions.assertTrue(verdict.isAllowed());
+
+                final long stepDuration = execContext.getStepJudgeDurationMs();
+                final long totalDuration = execContext.getTotalJudgeDurationMs();
+                Assertions.assertTrue(stepDuration >= 40L, "Expected step Judge duration >= 40ms in mode " + mode + ", got " + stepDuration);
+                Assertions.assertTrue(totalDuration >= stepDuration, "Total Judge duration must be >= step Judge duration");
+
+                execContext.resetStepJudgeDuration();
+                Assertions.assertEquals(0L, execContext.getStepJudgeDurationMs());
+                Assertions.assertEquals(totalDuration, execContext.getTotalJudgeDurationMs());
+            }
+            finally
+            {
+                ExecutionContext.setActiveContext(null);
+                System.clearProperty("neodymium.ai.judge.enabled");
+                System.clearProperty("neodymium.ai.judge.mode");
+            }
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionDoesNotResurrectRejectedIntermediateProposal()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "3");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "#newsletter-btn",
+                  "reasoning": "Try ID selector from context"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button:text-is(\\"CHECKOUT\\")",
+                  "reasoning": "Newsletter button is wrong element; try exact checkout text"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "REFINED",
+                  "chosenLocator": "button:text-is(\\"CHECKOUT\\")",
+                  "reasoning": "Retry checkout text"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("button.emotion-168g49t", LocatorProbeResult.supported(
+                    "button.emotion-168g49t", 1, List.of(new ProbeElementSummary(
+                            0, "button", "CHECKOUT", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 40.0)))));
+            targetExecutor.registerProbeResult("#newsletter-btn", LocatorProbeResult.supported(
+                    "#newsletter-btn", 1, List.of(new ProbeElementSummary(
+                            0, "button", "Subscribe", true, true, new ProbeBoundingRect(10.0, 200.0, 120.0, 40.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "button.emotion-168g49t");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "button.emotion-168g49t");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-no-resurrect", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, verdict.decision());
+            Assertions.assertNull(verdict.adjustedCall());
+            Assertions.assertTrue(verdict.reason().contains("retaining original locator: button.emotion-168g49t"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeApprovedAmbiguousAndHiddenLocatorsAreRejectedWhenProbingSupported()
+    {
+        final MockTargetExecutor sharedExecutor = new MockTargetExecutor();
+        sharedExecutor.registerProbeResult("button.unique-btn", LocatorProbeResult.supported(
+                "button.unique-btn", 1, List.of(new ProbeElementSummary(
+                        0, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 40.0)))));
+        sharedExecutor.registerProbeResult("button", LocatorProbeResult.supported(
+                "button", 4, List.of(
+                        new ProbeElementSummary(0, "button", "Menu", true, true, new ProbeBoundingRect(0.0, 0.0, 40.0, 40.0)),
+                        new ProbeElementSummary(1, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 40.0)))));
+        sharedExecutor.registerProbeResult("button.hidden-only", LocatorProbeResult.supported(
+                "button.hidden-only", 1, List.of(new ProbeElementSummary(
+                        0, "button", "Checkout", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)))));
+        sharedExecutor.registerProbeResult("button[data-testid='checkout']", LocatorProbeResult.supported(
+                "button[data-testid='checkout']", 1, List.of(new ProbeElementSummary(
+                        0, "button", "Checkout", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 40.0)))));
+
+        // Scenario 1: maxTurns=1, APPROVED ambiguous (Tier 2) -> retains unique original
+        final InterceptionVerdict ambiguousVerdict = runDiscussionScenario(
+                1,
+                sharedExecutor,
+                "button.unique-btn",
+                List.of("""
+                    {
+                      "status": "APPROVED",
+                      "chosenLocator": "button",
+                      "reasoning": "Broad button selector"
+                    }
+                    """));
+        Assertions.assertTrue(ambiguousVerdict.isAllowed());
+        Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, ambiguousVerdict.decision());
+        Assertions.assertNull(ambiguousVerdict.adjustedCall());
+        Assertions.assertTrue(ambiguousVerdict.reason().contains("retaining original locator: button.unique-btn"));
+
+        // Scenario 2: maxTurns=1, APPROVED hidden (Tier 1) -> retains unique original
+        final InterceptionVerdict hiddenVerdict = runDiscussionScenario(
+                1,
+                sharedExecutor,
+                "button.unique-btn",
+                List.of("""
+                    {
+                      "status": "APPROVED",
+                      "chosenLocator": "button.hidden-only",
+                      "reasoning": "Hidden duplicate selector"
+                    }
+                    """));
+        Assertions.assertTrue(hiddenVerdict.isAllowed());
+        Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, hiddenVerdict.decision());
+        Assertions.assertNull(hiddenVerdict.adjustedCall());
+        Assertions.assertTrue(hiddenVerdict.reason().contains("retaining original locator: button.unique-btn"));
+
+        // Scenario 3: maxTurns=2, Turn 1 APPROVED ambiguous -> rejected & fed back; Turn 2 APPROVED Tier 3 -> DELIBERATED
+        final ExecutionContext multiTurnContext = runDiscussionScenarioCapturingContext(
+                2,
+                sharedExecutor,
+                "button.unique-btn",
+                List.of(
+                        """
+                        {
+                          "status": "APPROVED",
+                          "chosenLocator": "button",
+                          "reasoning": "Broad button selector"
+                        }
+                        """,
+                        """
+                        {
+                          "status": "APPROVED",
+                          "chosenLocator": "button[data-testid='checkout']",
+                          "reasoning": "Scoped unique testid selector"
+                        }
+                        """));
+        final InterceptionVerdict recoveredVerdict = (InterceptionVerdict) multiTurnContext.getTransientData().get("testVerdict");
+        Assertions.assertTrue(recoveredVerdict.isAllowed());
+        Assertions.assertEquals(InterceptionVerdict.Decision.DELIBERATED, recoveredVerdict.decision());
+        Assertions.assertNotNull(recoveredVerdict.adjustedCall());
+        Assertions.assertEquals("button[data-testid='checkout']", recoveredVerdict.adjustedCall().arguments().path("selector").asText());
+        Assertions.assertEquals(2, multiTurnContext.getTransientData().get(ExecutionContext.KEY_JUDGE_CALL_COUNT));
+    }
+
+    @Test
+    public void testDiscussionModeFinalTurnRefinedTier3PreservesChosenValueAndRegex()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "REFINED",
+                  "chosenLocator": "#verified-label",
+                  "chosenValue": ".*Updated.*",
+                  "isRegex": true,
+                  "reasoning": "Unique ID with regex expectation"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("#verified-label", LocatorProbeResult.supported(
+                    "#verified-label", 1, List.of(new ProbeElementSummary(
+                            0, "span", "Updated Status", true, true, new ProbeBoundingRect(10.0, 20.0, 120.0, 30.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Assert label shows Updated");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", ".brittle-label");
+            args.put("expectedText", "Old");
+            args.put("regex", false);
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", ".brittle-label");
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-final-refined-regex", "browser_assert_text", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertEquals(InterceptionVerdict.Decision.DELIBERATED, verdict.decision());
+            Assertions.assertNotNull(verdict.adjustedCall());
+            Assertions.assertEquals("#verified-label", verdict.adjustedCall().arguments().path("selector").asText());
+            Assertions.assertEquals(".*Updated.*", verdict.adjustedCall().arguments().path("expectedText").asText());
+            Assertions.assertTrue(verdict.adjustedCall().arguments().path("regex").asBoolean(false));
+            Assertions.assertTrue(verdict.reason().contains("LLM Quality Judge selected verified"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    private InterceptionVerdict runDiscussionScenario(
+            final int maxTurns,
+            final MockTargetExecutor targetExecutor,
+            final String selector,
+            final List<String> judgeResponses)
+    {
+        final ExecutionContext execContext = runDiscussionScenarioCapturingContext(maxTurns, targetExecutor, selector, judgeResponses);
+        return (InterceptionVerdict) execContext.getTransientData().get("testVerdict");
+    }
+
+    private ExecutionContext runDiscussionScenarioCapturingContext(
+            final int maxTurns,
+            final MockTargetExecutor targetExecutor,
+            final String selector,
+            final List<String> judgeResponses)
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", String.valueOf(maxTurns));
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            for (final String responseJson : judgeResponses)
+            {
+                mockLlm.addResponse(new LlmResponse(responseJson, new TokenUsage(20, 10, 30), "mock-judge"));
+            }
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click checkout button.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", selector);
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", selector);
+            c1.put("strategy", "CLASS");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-scenario-" + maxTurns, "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+            execContext.getTransientData().put("testVerdict", verdict);
+            return execContext;
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
         }
     }
 }

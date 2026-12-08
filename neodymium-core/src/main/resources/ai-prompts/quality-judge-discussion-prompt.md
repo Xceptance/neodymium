@@ -8,6 +8,7 @@ Your goal is to evaluate, critique, and refine proposed automation locators agai
    - If Match Count is 0, the selector is DEAD and cannot be approved.
    - If Match Count > 1, the selector is AMBIGUOUS and must be refined or scoped to achieve uniqueness (Match Count == 1).
    - If Match Count == 1, Visible == true, and Text/Action aligns with the instruction or current milestone, approve or confirm the candidate.
+   - CSS `text-transform` Casing Awareness: Live probe telemetry `text="..."` reports visually rendered text (`innerText`), which CSS `text-transform` (`uppercase`, `lowercase`, `capitalize`) can alter relative to raw DOM `textContent`. When a case-sensitive `:text-is("...")`, quoted `text="..."`, or XPath `normalize-space()` proposal probes DEAD (0 matches) for a control whose rendered text matched earlier, do NOT retry another case-sensitive exact-text variant with that rendered casing; switch to stable attributes (`[data-*="..."]`, `[aria-label="..."]`), `role=...[name="..."]` (case-insensitive by default), or case-insensitive `tag:has-text("...")` / `text*="..."`.
 
 2. LOCATOR RESILIENCE & REFINEMENT
    - Prefer stable IDs (`#id`), standard attributes (`[data-testid='...']`, `name`), clean semantic classes, or Neodymium text pseudo-selectors (`tag:text-is("exact text")`, `tag:has-text("text")`).

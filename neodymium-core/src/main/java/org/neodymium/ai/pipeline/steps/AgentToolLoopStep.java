@@ -146,6 +146,7 @@ public final class AgentToolLoopStep implements PipelineStep
     private static final Pattern IF_IS_VISIBLE_PATTERN = Pattern.compile("(?i)\\bif\\s+is\\s+visible\\b");
     private static final int COMPOUND_TOKEN_BUDGET_INCREMENT_DIVISOR = 4;
     private static final int COMPOUND_TOKEN_BUDGET_MAX_MULTIPLIER = 2;
+    private static final long JUDGE_TIMEOUT_EXCLUSION_MAX_MULTIPLIER = 1L;
 
     private final ToolRegistry toolRegistry;
     private final boolean defaultToolRegistry;
@@ -257,6 +258,28 @@ public final class AgentToolLoopStep implements PipelineStep
         return (int) Math.min(Integer.MAX_VALUE, scaled);
     }
 
+    /**
+     * Calculates the bounded Quality Judge deliberation duration in milliseconds that may be
+     * excluded from the step wall-clock timeout. Excluded time is capped at
+     * {@code 1x effectiveTimeoutSeconds} so normal Judge deliberations do not prematurely expire
+     * the step while runaway stalls still fail safely.
+     *
+     * @param judgeDurationMs         cumulative Judge deliberation duration recorded during this step loop in milliseconds
+     * @param effectiveTimeoutSeconds effective wall-clock timeout for the step in seconds
+     * @return bounded Judge duration to exclude in milliseconds
+     */
+    static long calculateExcludedJudgeDurationMs(final long judgeDurationMs, final long effectiveTimeoutSeconds)
+    {
+        if (judgeDurationMs <= 0L || effectiveTimeoutSeconds <= 0L)
+        {
+            return 0L;
+        }
+        final long maxSafeSeconds = Long.MAX_VALUE / (1000L * JUDGE_TIMEOUT_EXCLUSION_MAX_MULTIPLIER);
+        final long clampedSeconds = Math.min(effectiveTimeoutSeconds, maxSafeSeconds);
+        final long capMs = clampedSeconds * 1000L * JUDGE_TIMEOUT_EXCLUSION_MAX_MULTIPLIER;
+        return Math.min(judgeDurationMs, capMs);
+    }
+
     @Override
     public void execute(final ExecutionContext context) throws PipelineException
     {
@@ -276,6 +299,7 @@ public final class AgentToolLoopStep implements PipelineStep
     private void executeLoop(final ExecutionContext context) throws PipelineException
     {
         final long startTimeMs = System.currentTimeMillis();
+        final long initialJudgeDurationMs = context.getStepJudgeDurationMs();
         final ToolContext toolContext = new SimpleToolContext(resolveEffectiveToolRegistry(context));
         toolContext.setVariable("neodymium.executionContext", context);
         final List<ToolCall> executedCalls = new ArrayList<>();
@@ -606,17 +630,24 @@ public final class AgentToolLoopStep implements PipelineStep
                 throw new StepTurnLimitExceededException(safeInstruction, turn, effectiveMaxTurns);
             }
 
-            // Stop Criterion 5: Step Wall-Clock Timeout (compensated for interactive pause durations)
-            final long stepPauseMs = Math.max(totalPauseDurationMs, context.getStepInteractivePauseMs());
-            final long elapsedSeconds = Math.max(0L, (System.currentTimeMillis() - startTimeMs - stepPauseMs) / 1000);
+            // Stop Criterion 5: Step Wall-Clock Timeout (compensated for interactive pauses and bounded Judge deliberation)
             final long baseTimeoutSeconds = (step != null && step.getTimeoutMs() != null && step.getTimeoutMs() > 0)
                     ? (step.getTimeoutMs() + 999L) / 1000L
                     : this.timeoutSeconds;
             final long effectiveTimeoutSeconds = (step != null && step.hasSubSteps())
                     ? baseTimeoutSeconds * step.getSubSteps().size()
                     : baseTimeoutSeconds;
+            final long stepPauseMs = Math.max(totalPauseDurationMs, context.getStepInteractivePauseMs());
+            final long stepJudgeDurationMs = Math.max(0L, context.getStepJudgeDurationMs() - initialJudgeDurationMs);
+            final long excludedJudgeMs = calculateExcludedJudgeDurationMs(stepJudgeDurationMs, effectiveTimeoutSeconds);
+            final long elapsedSeconds = Math.max(0L, (System.currentTimeMillis() - startTimeMs - stepPauseMs - excludedJudgeMs) / 1000);
             if (elapsedSeconds >= effectiveTimeoutSeconds)
             {
+                if (stepJudgeDurationMs > 0L)
+                {
+                    LOGGER.warn("⏱️ Step timeout exceeded (compensated elapsed: {}s >= {}s; Judge deliberation: {}ms, excluded: {}ms)",
+                            elapsedSeconds, effectiveTimeoutSeconds, stepJudgeDurationMs, excludedJudgeMs);
+                }
                 throw new StepTimeoutExceededException(safeInstruction, elapsedSeconds, (int) effectiveTimeoutSeconds);
             }
 
