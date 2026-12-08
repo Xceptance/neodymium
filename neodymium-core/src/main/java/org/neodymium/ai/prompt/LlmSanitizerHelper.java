@@ -43,6 +43,7 @@ import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.executor.SutState;
+import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.util.WireImageOptimizer;
@@ -329,6 +330,28 @@ public final class LlmSanitizerHelper
 
         final MaskingContext context = createMaskingContext(sensitiveMap);
         return context != null ? context.mask(content) : content;
+    }
+
+    /**
+     * Masks raw sensitive session variable values in human-facing log, warning, and exception strings
+     * using {@link #maskSensitiveValues(String, Map)}.
+     *
+     * @param content the text to mask
+     * @param sessionData active session data carrying sensitive keys, or {@code null}
+     * @return the masked text, or the original text if {@code content} or {@code sessionData} is null/empty or has no sensitive entries
+     */
+    public static String maskSensitiveForDisplay(final String content, final SessionData sessionData)
+    {
+        if (content == null || content.isEmpty() || sessionData == null)
+        {
+            return content;
+        }
+        final Map<String, String> sensitiveMap = sessionData.getRawSensitiveData();
+        if (sensitiveMap == null || sensitiveMap.isEmpty())
+        {
+            return content;
+        }
+        return maskSensitiveValues(content, sensitiveMap);
     }
 
     /**
