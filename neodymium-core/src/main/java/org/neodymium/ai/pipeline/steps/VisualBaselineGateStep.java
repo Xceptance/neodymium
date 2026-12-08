@@ -678,8 +678,7 @@ public final class VisualBaselineGateStep implements PipelineStep
         }
 
         LOGGER.debug("   🖼️ [Post-Action Visual SSIM Check] Instruction: \"{}\" | Dimensions: {} | SSIM Score: {} | Required Min Score: {}",
-            resolvedInstruction,
-            replayDims != null ? replayDims : "unknown", String.format("%.4f", ssimScore), minScore);
+            resolvedInstruction, replayDims != null ? replayDims : "unknown", String.format("%.4f", ssimScore), minScore);
 
         if (ssimScore >= minScore)
         {

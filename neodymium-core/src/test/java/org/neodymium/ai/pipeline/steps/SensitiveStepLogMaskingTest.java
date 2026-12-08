@@ -1000,8 +1000,15 @@ public final class SensitiveStepLogMaskingTest
         final AtomicReference<AssertionError> timeoutError = new AtomicReference<>();
         final Thread skipThread = startSkipSubmitter(engine, Thread.currentThread(), timeoutError);
         final PipelineStep mapped = ExecuteActionsStep.mapPlaybookStepToPipelineStep(step, session, context);
-        drainSteps(mapped, context);
-        joinThreadQuietly(skipThread);
+        try
+        {
+            drainSteps(mapped, context);
+        }
+        finally
+        {
+            skipThread.interrupt();
+            joinThreadQuietly(skipThread);
+        }
         assertNull(timeoutError.get());
     }
 
@@ -1089,8 +1096,15 @@ public final class SensitiveStepLogMaskingTest
         final AtomicReference<AssertionError> timeoutError = new AtomicReference<>();
         final Thread skipThread = startSkipSubmitter(engine, Thread.currentThread(), timeoutError);
         final PipelineStep mapped = ExecuteActionsStep.mapPlaybookStepToPipelineStep(step, session, context);
-        drainSteps(mapped, context);
-        joinThreadQuietly(skipThread);
+        try
+        {
+            drainSteps(mapped, context);
+        }
+        finally
+        {
+            skipThread.interrupt();
+            joinThreadQuietly(skipThread);
+        }
         assertNull(timeoutError.get());
     }
 

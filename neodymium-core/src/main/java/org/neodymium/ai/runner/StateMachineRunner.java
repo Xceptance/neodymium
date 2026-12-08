@@ -946,8 +946,10 @@ public final class StateMachineRunner
                 return;
             }
 
-            final String failedInstruction = (String) context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
-            final String errorMessage = exception != null ? exception.getMessage() : "Unknown execution error";
+            final String failedInstruction = maskSensitiveForDisplay(
+                (String) context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION), context);
+            final String errorMessage = maskSensitiveForDisplay(
+                exception != null ? exception.getMessage() : "Unknown execution error", context);
 
             String pageUrl = null;
             String pageTitle = null;
