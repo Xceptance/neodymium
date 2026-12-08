@@ -1798,6 +1798,7 @@ public class AuraTestQueueController
         if (reportDataService != null)
         {
             final Set<String> runsToCancel = new LinkedHashSet<>();
+            final Set<String> runsToClearDiskLease = new LinkedHashSet<>();
             if (curRunId != null && !curRunId.isBlank())
             {
                 runsToCancel.add(curRunId);
@@ -1819,12 +1820,14 @@ public class AuraTestQueueController
                         {
                             runsToCancel.add(run.getId());
                         }
-                        else if (!"CANCELLED".equalsIgnoreCase(run.getStatus()) && diskCheckedCount < 5)
+                        else if (!"CANCELLED".equalsIgnoreCase(run.getStatus())
+                                && !runsToCancel.contains(run.getId())
+                                && diskCheckedCount < 5)
                         {
                             diskCheckedCount++;
                             if (reportDataService.isRunCurrentlyActiveOnDisk(run.getId()))
                             {
-                                runsToCancel.add(run.getId());
+                                runsToClearDiskLease.add(run.getId());
                             }
                         }
                     }
@@ -1833,6 +1836,10 @@ public class AuraTestQueueController
             for (final String runIdToCancel : runsToCancel)
             {
                 reportDataService.cancelRun(runIdToCancel);
+            }
+            for (final String runIdToClear : runsToClearDiskLease)
+            {
+                reportDataService.clearRunActiveOnDisk(runIdToClear);
             }
         }
         return renderExecutionStatePanels(model);

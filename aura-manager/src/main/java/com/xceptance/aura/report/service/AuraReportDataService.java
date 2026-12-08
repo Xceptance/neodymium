@@ -6270,6 +6270,26 @@ public class AuraReportDataService
         runReportCache.remove(runId);
     }
 
+    /**
+     * Clears stale active disk leases and non-final execution snapshots for an already-finished run
+     * without overwriting its persisted {@code COMPLETED} status to {@code CANCELLED}.
+     *
+     * @param runId the unique run identifier
+     */
+    public void clearRunActiveOnDisk(final String runId)
+    {
+        if (runId == null || runId.isBlank())
+        {
+            return;
+        }
+        if (localRunJsonStorageService != null)
+        {
+            localRunJsonStorageService.clearActiveDiskLease(runId);
+        }
+        liveRunBuffer.remove(runId);
+        runReportCache.remove(runId);
+    }
+
     @Transactional
     public TestExecutionDto addBugToExecution(final String runId, final String rowId, final String bugTicket)
     {

@@ -1175,8 +1175,10 @@ public final class AuraTestQueueControllerTest
         testController.stopExecution(model);
 
         Mockito.verify(this.reportDataService).cancelRun("run-post-restart-1");
-        Mockito.verify(this.reportDataService).cancelRun("run-orphan-disk-2");
+        Mockito.verify(this.reportDataService).clearRunActiveOnDisk("run-orphan-disk-2");
+        Mockito.verify(this.reportDataService, Mockito.never()).cancelRun("run-orphan-disk-2");
         Mockito.verify(this.reportDataService, Mockito.never()).cancelRun("run-finished-3");
+        Mockito.verify(this.reportDataService, Mockito.never()).clearRunActiveOnDisk("run-finished-3");
         Assertions.assertEquals(Boolean.FALSE, model.getAttribute("running"));
     }
 

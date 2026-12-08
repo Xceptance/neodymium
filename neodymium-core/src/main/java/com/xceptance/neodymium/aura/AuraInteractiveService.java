@@ -193,7 +193,7 @@ public final class AuraInteractiveService
             }
         }
 
-        return isStopped ? "stopped" : "ok";
+        return "ok";
     }
 
     /**

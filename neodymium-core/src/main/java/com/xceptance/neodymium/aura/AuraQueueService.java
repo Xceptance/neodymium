@@ -261,7 +261,7 @@ public final class AuraQueueService
 
     /**
      * Checks whether manual stop applies to the given run identifier, preserving isolation
-     * for unrelated external runs when a previous queue run was stopped.
+     * for unrelated external runs when a previous queue run was stopped or when Stop was clicked while idle.
      *
      * @param runId the run identifier to check
      * @return {@code true} if execution is manually stopped for the given run (or no runId context is specified)
@@ -272,12 +272,18 @@ public final class AuraQueueService
         {
             return false;
         }
+        if (runId == null || runId.isBlank())
+        {
+            return true;
+        }
         final String cur = currentRunId.get();
         final String last = lastStoppedRunId.get();
         final String target = (cur != null && !cur.isBlank()) ? cur : last;
-        if (target == null || target.isBlank() || runId == null || runId.isBlank())
+        if (target == null || target.isBlank())
         {
-            return true;
+            // No specific queue run was stopped (e.g. Stop was invoked while idle / post-restart).
+            // Avoid rejecting unrelated external runs that identify themselves with a concrete runId.
+            return runningQueue.get();
         }
         final String trimmedTarget = target.trim();
         final String trimmedRunId = runId.trim();

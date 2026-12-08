@@ -467,6 +467,78 @@ public class AuraReportStalenessRecoveryTest
             "getRunReport must never overwrite CANCELLED back to IN_PROGRESS or COMPLETED");
     }
 
+    @Test
+    public void testClearRunActiveOnDiskPreservesCompletedStatusAndClearsStaleLease() throws IOException
+    {
+        final Path runDir = storageService.getRunDir(TEST_RUN_ID);
+        final Path classDir = runDir.resolve("Aura_tests_completed_lease_Test");
+        Files.createDirectories(classDir);
+
+        final ObjectNode passedWithActiveLease = mapper.createObjectNode();
+        passedWithActiveLease.put("id", "console-execution-1");
+        passedWithActiveLease.put("testClass", "Aura_tests_completed_lease_Test");
+        passedWithActiveLease.put("testMethod", "executeYamlTest");
+        passedWithActiveLease.put("title", "PassedWithLease");
+        passedWithActiveLease.put("status", "passed");
+        passedWithActiveLease.put("runActive", true);
+        passedWithActiveLease.put("durationMs", 1200L);
+        final Path execFile1 = classDir.resolve("console-execution-1.json");
+        Files.writeString(execFile1, mapper.writeValueAsString(passedWithActiveLease));
+
+        final ObjectNode lingeringRunningExec = mapper.createObjectNode();
+        lingeringRunningExec.put("id", "console-execution-2");
+        lingeringRunningExec.put("testClass", "Aura_tests_completed_lease_Test");
+        lingeringRunningExec.put("testMethod", "executeYamlTest");
+        lingeringRunningExec.put("title", "LingeringRunning");
+        lingeringRunningExec.put("status", "running");
+        lingeringRunningExec.put("runActive", true);
+        lingeringRunningExec.put("durationMs", 0L);
+        final Path execFile2 = classDir.resolve("console-execution-2.json");
+        Files.writeString(execFile2, mapper.writeValueAsString(lingeringRunningExec));
+
+        final TestRunEntity completedRun = new TestRunEntity(
+            TEST_RUN_ID,
+            "Default",
+            "COMPLETED",
+            "queue",
+            "DEV",
+            "Default",
+            "Chrome_1920x1080",
+            "Recently",
+            System.currentTimeMillis()
+        );
+        completedRun.setTotalTests(2);
+        completedRun.setPassedCount(1);
+        completedRun.setRunningCount(0);
+        runRepository.save(completedRun);
+
+        Assertions.assertTrue(storageService.isRunCurrentlyActiveOnDisk(TEST_RUN_ID));
+
+        reportDataService.clearRunActiveOnDisk(TEST_RUN_ID);
+
+        Assertions.assertFalse(storageService.isRunCurrentlyActiveOnDisk(TEST_RUN_ID),
+            "Clearing active disk lease must make COMPLETED run inactive on disk immediately");
+
+        final ObjectNode updatedExec1 = (ObjectNode) mapper.readTree(execFile1.toFile());
+        Assertions.assertEquals("passed", updatedExec1.path("status").asText(),
+            "Passed execution status must remain passed");
+        Assertions.assertFalse(updatedExec1.path("runActive").asBoolean(true),
+            "runActive must be cleared to false on passed execution");
+
+        final ObjectNode updatedExec2 = (ObjectNode) mapper.readTree(execFile2.toFile());
+        Assertions.assertEquals("skipped", updatedExec2.path("status").asText(),
+            "Lingering non-final execution must be finalized to skipped so disk lease drops");
+        Assertions.assertFalse(updatedExec2.path("runActive").asBoolean(true));
+
+        final ObjectNode runJsonNode = (ObjectNode) mapper.readTree(runDir.resolve("run.json").toFile());
+        Assertions.assertEquals("COMPLETED", runJsonNode.path("status").asText(),
+            "run.json status must remain COMPLETED instead of being overwritten to CANCELLED");
+
+        final TestRunEntity dbEntity = runRepository.findById(TEST_RUN_ID).orElseThrow();
+        Assertions.assertEquals("COMPLETED", dbEntity.getStatus(),
+            "DB entity status must remain COMPLETED");
+    }
+
     private ObjectNode buildPushPayload(
         final String testClass,
         final String testMethod,

@@ -239,6 +239,49 @@ public class AuraInteractiveControllerTest
     }
 
     @Test
+    public void handlePushStateAllowsExternalCliRunAfterIdleStopProcess() throws Exception
+    {
+        final String cliRunId = "run_cli_after_idle_stop_203";
+        try
+        {
+            // Simulate post-restart / idle Stop Execution (no active or previously stopped queue runId)
+            final Field currentRunIdField = AuraQueueService.class.getDeclaredField("currentRunId");
+            currentRunIdField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<String> curRef =
+                (AtomicReference<String>) currentRunIdField.get(queueService);
+            curRef.set("");
+
+            final Field lastStoppedRunIdField = AuraQueueService.class.getDeclaredField("lastStoppedRunId");
+            lastStoppedRunIdField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<String> lastRef =
+                (AtomicReference<String>) lastStoppedRunIdField.get(queueService);
+            lastRef.set("");
+
+            queueService.stopProcess();
+
+            final JsonObject cliPayload = new JsonObject();
+            cliPayload.addProperty("runId", cliRunId);
+            cliPayload.addProperty("testClass", "ExternalCliAfterIdleStopTest");
+            cliPayload.addProperty("testName", "ExternalCliAfterIdleStopTest · ds1");
+            cliPayload.addProperty("status", "running");
+
+            mockMvc.perform(post("/api/console/internal/pushState")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(cliPayload.toString()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("ok"));
+        }
+        finally
+        {
+            queueService.setManuallyStopped(false);
+            runRepository.deleteById(cliRunId);
+            FileSystemUtils.deleteRecursively(new File("storage/runs/" + cliRunId));
+        }
+    }
+
+    @Test
     public void handleWaitForActionStoppedAndManual() throws Exception
     {
         queueService.setManuallyStopped(true);

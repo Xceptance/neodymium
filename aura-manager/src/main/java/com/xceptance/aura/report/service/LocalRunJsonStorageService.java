@@ -298,6 +298,23 @@ public class LocalRunJsonStorageService
      */
     public void cancelRunOnDisk(final String runId)
     {
+        finalizeActiveDiskSnapshots(runId, true);
+    }
+
+    /**
+     * Clears stale {@code runActive} leases and finalizes any lingering non-final execution JSON snapshots
+     * under the given run directory without forcing the parent {@code run.json} status to {@code CANCELLED}.
+     * Used when clearing stale disk activity on an already-{@code COMPLETED} run so its history is preserved.
+     *
+     * @param runId the unique run identifier
+     */
+    public void clearActiveDiskLease(final String runId)
+    {
+        finalizeActiveDiskSnapshots(runId, false);
+    }
+
+    private void finalizeActiveDiskSnapshots(final String runId, final boolean markRunCancelled)
+    {
         if (runId == null || runId.isBlank())
         {
             return;
@@ -345,15 +362,15 @@ public class LocalRunJsonStorageService
             }
             catch (final Exception e)
             {
-                LOG.warn("Failed to cancel execution JSON {} on disk: {}", f.getAbsolutePath(), e.getMessage());
+                LOG.warn("Failed to finalize execution JSON {} on disk: {}", f.getAbsolutePath(), e.getMessage());
             }
         }
 
         if (!candidateFiles.isEmpty())
         {
-            buildRunJsonContent(runDir.toFile(), runId, true, false, true);
+            buildRunJsonContent(runDir.toFile(), runId, true, false, markRunCancelled);
         }
-        else
+        else if (markRunCancelled)
         {
             final Path runJsonPath = getRunJsonPath(runId);
             if (Files.exists(runJsonPath))

@@ -86,6 +86,18 @@ public final class AuraQueueServiceTest
     }
 
     @Test
+    public void testIsRunManuallyStoppedAfterIdleStopDoesNotRejectExternalRunId()
+    {
+        queueService.stopProcess();
+
+        Assertions.assertTrue(queueService.isManuallyStopped());
+        Assertions.assertTrue(queueService.isRunManuallyStopped(null),
+            "Blank or null runId should still report manually stopped when queue was stopped");
+        Assertions.assertFalse(queueService.isRunManuallyStopped("run_external_cli_999"),
+            "Idle stop with no active queue runId must not reject unrelated external runs with a concrete runId");
+    }
+
+    @Test
     public void testStopCurrentTestWhenNoActiveProcess()
     {
         Assertions.assertDoesNotThrow(() -> {
