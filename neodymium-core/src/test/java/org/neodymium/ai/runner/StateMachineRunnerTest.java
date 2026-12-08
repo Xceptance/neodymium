@@ -31,13 +31,18 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.codeborne.selenide.WebDriverRunner;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
 import org.neodymium.ai.client.TokenUsage;
@@ -55,6 +60,9 @@ import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
 import org.neodymium.ai.pipeline.steps.ExecuteActionsStep;
 import org.neodymium.ai.session.AiSession;
+import org.openqa.selenium.JavascriptExecutor;
+import org.openqa.selenium.NoAlertPresentException;
+import org.openqa.selenium.WebDriver;
 
 /**
  * Dedicated unit tests for {@link StateMachineRunner}.
@@ -78,6 +86,10 @@ public class StateMachineRunnerTest
     @AfterEach
     public void tearDown()
     {
+        if (WebDriverRunner.hasWebDriverStarted())
+        {
+            WebDriverRunner.closeWebDriver();
+        }
         ExecutionContext.setActiveContext(null);
         System.clearProperty("neodymium.ai.visualRca.enabled");
         AiConfiguration.resetInstance();
@@ -408,6 +420,90 @@ public class StateMachineRunnerTest
             "Outer ThreadLocal ExecutionContext must be restored.");
         assertTrue(AiConfiguration.getInstance().isVisualRcaEnabled(),
             "Outer context without override must still observe Visual RCA enabled.");
+    }
+
+    @Test
+    public void testStateMachineRunnerVisualRcaIncludesActiveFormValidationMetadata()
+    {
+        final Map<String, Object> invalidField = new LinkedHashMap<>();
+        invalidField.put("label", "Province");
+        invalidField.put("tag", "input");
+        invalidField.put("type", "text");
+        invalidField.put("name", "state");
+        invalidField.put("id", "shipping-state");
+        invalidField.put("validationMessage", "Please fill out this field.");
+        invalidField.put("focused", true);
+
+        WebDriverRunner.setWebDriver(createMockJsDriver(List.of(invalidField)));
+
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        mockProvider.addResponse(new LlmResponse("Checkout blocked on required Province field.", new TokenUsage(25, 12, 37), "mock-model"));
+        final LlmRegistry registry = new LlmRegistry();
+        registry.setDefaultProvider(mockProvider);
+        registry.registerProvider(mockProvider);
+
+        final MockTargetExecutor mockExecutor = new MockTargetExecutor();
+        final AiSession session = AiSession.mock(new SessionData(), registry, new ExecutionEventBus(), mockExecutor);
+        final StateMachineRunner runner = new StateMachineRunner(session);
+
+        final ExecutionContext innerContext = session.getExecutionContext();
+        innerContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, mockExecutor);
+        innerContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Wait for confirmation message");
+        innerContext.pushStep(ctx -> {
+            throw new ConclusiveFailureException("Timed out waiting for confirmation");
+        });
+
+        assertThrows(ConclusiveFailureException.class, runner::run);
+
+        final LlmRequest sentRequest = mockProvider.getLastRequest();
+        assertTrue(sentRequest != null, "StateMachineRunner must invoke LLM provider for Visual RCA");
+        assertTrue(sentRequest.userMessage().contains("## Active Form Validation State"),
+            "Visual RCA prompt must contain Active Form Validation State section");
+        assertTrue(sentRequest.userMessage().contains("label=\"Province\""),
+            "Visual RCA prompt must include invalid field label metadata");
+        assertTrue(sentRequest.userMessage().contains("id=\"shipping-state\""),
+            "Visual RCA prompt must include invalid field id metadata");
+        assertTrue(sentRequest.userMessage().contains("[focused]"),
+            "Visual RCA prompt must preserve focused indicator");
+    }
+
+    private interface MockJsDriver extends WebDriver, JavascriptExecutor
+    {
+    }
+
+    private WebDriver createMockJsDriver(final Object scriptResult)
+    {
+        final WebDriver.TargetLocator noAlertLocator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+            getClass().getClassLoader(),
+            new Class<?>[] { WebDriver.TargetLocator.class },
+            (proxy, method, args) -> {
+                if ("alert".equals(method.getName()))
+                {
+                    throw new NoAlertPresentException("No alert");
+                }
+                return null;
+            }
+        );
+
+        return (MockJsDriver) Proxy.newProxyInstance(
+            getClass().getClassLoader(),
+            new Class<?>[] { MockJsDriver.class },
+            (proxy, method, args) -> {
+                switch (method.getName())
+                {
+                    case "getCurrentUrl":
+                        return "https://localhost:8543/verla-perfect/checkout.html";
+                    case "getTitle":
+                        return "Paiement";
+                    case "switchTo":
+                        return noAlertLocator;
+                    case "executeScript":
+                        return scriptResult;
+                    default:
+                        return null;
+                }
+            }
+        );
     }
 }
 

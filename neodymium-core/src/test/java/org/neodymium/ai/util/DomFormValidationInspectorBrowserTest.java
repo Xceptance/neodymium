@@ -1,0 +1,263 @@
+/*
+ * Neodymium AI — Dual-Licensed: GNU AGPLv3 + Commercial
+ *
+ * Copyright (c) 2026 Xceptance Software Technologies GmbH
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Alternatively, this program may be used under the terms of a commercial
+ * license agreement provided by Xceptance Software Technologies GmbH.
+ * For commercial licensing terms, please visit https://www.xceptance.com/
+ * or contact support@xceptance.com.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+package org.neodymium.ai.util;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+
+import com.codeborne.selenide.Configuration;
+import com.codeborne.selenide.Selenide;
+import com.codeborne.selenide.WebDriverRunner;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Headless Chrome integration tests for {@link DomFormValidationInspector}, verifying real
+ * browser HTML5 {@code :invalid} detection, label resolution, visibility filtering, prioritization,
+ * and strict non-leakage of sensitive input values.
+ *
+ * @author AI-generated: Orchestrator (Neon)
+ * @author Xceptance GmbH 2026
+ */
+public final class DomFormValidationInspectorBrowserTest
+{
+    private boolean previousHeadless;
+    private String previousBrowser;
+
+    @BeforeEach
+    public void setUp()
+    {
+        this.previousHeadless = Configuration.headless;
+        this.previousBrowser = Configuration.browser;
+        Configuration.headless = true;
+        Configuration.browser = "chrome";
+    }
+
+    @AfterEach
+    public void tearDown()
+    {
+        try
+        {
+            Selenide.closeWebDriver();
+        }
+        finally
+        {
+            Configuration.headless = this.previousHeadless;
+            Configuration.browser = this.previousBrowser;
+        }
+    }
+
+    private static void openHtml(final String html)
+    {
+        final String base64 = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+        Selenide.open("data:text/html;charset=utf-8;base64," + base64);
+    }
+
+    @Test
+    public void testDetectsFocusedRequiredFieldAfterSubmitAttempt()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Checkout</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label for="shipping-city">Ville</label>
+                <input type="text" id="shipping-city" name="city" value="Montréal" required>
+
+                <label for="shipping-state">Province</label>
+                <input type="text" id="shipping-state" name="state" required>
+
+                <button id="submit-btn" type="submit">Acheter</button>
+              </form>
+            </body>
+            </html>
+            """);
+
+        Selenide.$("#submit-btn").click();
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+        Assertions.assertTrue(state.contains("label=\"Province\""), "Expected label Province in: " + state);
+        Assertions.assertTrue(state.contains("tag=input"));
+        Assertions.assertTrue(state.contains("type=text"));
+        Assertions.assertTrue(state.contains("name=\"state\""));
+        Assertions.assertTrue(state.contains("id=\"shipping-state\""));
+        Assertions.assertTrue(state.contains("validationMessage=\""));
+        Assertions.assertTrue(state.contains("[focused]"), "Submit validation focuses the invalid control: " + state);
+        Assertions.assertFalse(state.contains("shipping-city"), "Filled valid control must not be reported.");
+        Assertions.assertFalse(state.contains("Montréal"), "Filled valid value must not appear.");
+    }
+
+    @Test
+    public void testResolvesWrappingLabelAriaAttributesPlaceholderSelectAndTextarea()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Label Variants</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label>Postal Code <input type="text" id="zip" name="zip" placeholder="Ignored Placeholder" required></label>
+
+                <span id="lbl-phone">Phone Number</span>
+                <input type="tel" id="phone" name="phone" aria-labelledby="lbl-phone" required>
+
+                <input type="email" id="contact" name="contact" aria-label="Contact Email" required>
+
+                <input type="text" id="coupon" name="coupon" placeholder="Promo Code" required>
+
+                <label for="country">Country</label>
+                <select id="country" name="country" required>
+                  <option value="">--Select--</option>
+                  <option value="ca">Canada</option>
+                </select>
+
+                <label for="notes">Delivery Notes</label>
+                <textarea id="notes" name="notes" required></textarea>
+              </form>
+            </body>
+            </html>
+            """);
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState(WebDriverRunner.getWebDriver(), 10);
+        Assertions.assertNotNull(state);
+        Assertions.assertTrue(state.contains("label=\"Postal Code\" | tag=input | type=text | name=\"zip\" | id=\"zip\""));
+        Assertions.assertFalse(state.contains("Ignored Placeholder"), "Placeholder should not be emitted when label exists.");
+        Assertions.assertTrue(state.contains("label=\"Phone Number\" | tag=input | type=tel | name=\"phone\" | id=\"phone\""));
+        Assertions.assertTrue(state.contains("label=\"Contact Email\" | tag=input | type=email | name=\"contact\" | id=\"contact\""));
+        Assertions.assertTrue(state.contains("placeholder=\"Promo Code\" | tag=input | type=text | name=\"coupon\" | id=\"coupon\""));
+        Assertions.assertTrue(state.contains("label=\"Country\" | tag=select | name=\"country\" | id=\"country\""));
+        Assertions.assertTrue(state.contains("label=\"Delivery Notes\" | tag=textarea | name=\"notes\" | id=\"notes\""));
+    }
+
+    @Test
+    public void testExcludesHiddenInvalidControlsAndReturnsNullForValidForm()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Visibility Filter</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label for="ok-field">Valid Field</label>
+                <input type="text" id="ok-field" name="ok" value="filled" required>
+
+                <input type="hidden" id="h-type" name="hType" required>
+                <input type="text" id="h-attr" name="hAttr" hidden required>
+                <input type="text" id="h-display" name="hDisplay" style="display: none;" required>
+                <input type="text" id="h-vis" name="hVis" style="visibility: hidden;" required>
+                <input type="text" id="h-opacity" name="hOpacity" style="opacity: 0;" required>
+              </form>
+            </body>
+            </html>
+            """);
+
+        Assertions.assertNull(DomFormValidationInspector.collectActiveFormValidationState());
+    }
+
+    @Test
+    public void testCapsAtFiveEntriesAndPrioritizesFocusedControl()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Cap & Priority</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label for="f1">Field One</label><input id="f1" required>
+                <label for="f2">Field Two</label><input id="f2" required>
+                <label for="f3">Field Three</label><input id="f3" required>
+                <label for="f4">Field Four</label><input id="f4" required>
+                <label for="f5">Field Five</label><input id="f5" required>
+                <label for="f6">Field Six</label><input id="f6" required>
+                <label for="f7">Field Seven</label><input id="f7" required>
+              </form>
+            </body>
+            </html>
+            """);
+
+        Selenide.executeJavaScript("document.getElementById('f7').focus();");
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+
+        final String[] lines = state.split("\n");
+        Assertions.assertEquals(5, lines.length, "Expected exactly 5 capped entries:\n" + state);
+        Assertions.assertTrue(lines[0].contains("label=\"Field Seven\""), "Focused control must appear first: " + lines[0]);
+        Assertions.assertTrue(lines[0].contains("id=\"f7\""));
+        Assertions.assertTrue(lines[0].contains("[focused]"));
+    }
+
+    @Test
+    public void testSensitiveValuesNeverIncludedInExtractedMetadata()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Sensitive Inputs</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label for="pwd">Password</label>
+                <input type="password" id="pwd" name="password" required minlength="20">
+
+                <label for="tax">Tax ID</label>
+                <input type="text" id="tax" name="taxId" required pattern="[0-9]+">
+
+                <label>Private Notes
+                  <textarea id="notes" name="notes" required minlength="50">SECRET_TEXTAREA_BODY</textarea>
+                </label>
+
+                <label>Tier
+                  <select id="tier" name="tier" required>
+                    <option value="">Choose</option>
+                    <option value="vip">SECRET_OPTION_TEXT</option>
+                  </select>
+                </label>
+              </form>
+            </body>
+            </html>
+            """);
+
+        // Trigger dirty flag so minlength / pattern constraints evaluate to :invalid in Chrome
+        Selenide.$("#pwd").sendKeys("TopSecretPass123!");
+        Selenide.$("#tax").sendKeys("SECRET_TAX_ABC");
+        Selenide.$("#notes").sendKeys("!");
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+        Assertions.assertTrue(state.contains("label=\"Password\""), "Expected Password control metadata: " + state);
+        Assertions.assertTrue(state.contains("label=\"Tax ID\""), "Expected Tax ID control metadata: " + state);
+        Assertions.assertTrue(state.contains("label=\"Private Notes\""), "Expected Private Notes control metadata: " + state);
+        Assertions.assertTrue(state.contains("label=\"Tier\""), "Expected Tier select metadata: " + state);
+
+        Assertions.assertFalse(state.contains("TopSecretPass123!"), "Password value must never leak.");
+        Assertions.assertFalse(state.contains("SECRET_TAX_ABC"), "Text input value must never leak.");
+        Assertions.assertFalse(state.contains("SECRET_TEXTAREA_BODY"), "Textarea body inside wrapping label must never leak.");
+        Assertions.assertFalse(state.contains("SECRET_OPTION_TEXT"), "Select option text inside wrapping label must never leak.");
+        Assertions.assertFalse(state.contains("Choose"), "Select placeholder option text inside wrapping label must never leak.");
+    }
+}

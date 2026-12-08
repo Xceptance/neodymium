@@ -16,14 +16,15 @@ Your task is to perform a structured, rubric-based visual investigation and prov
 
 2. **Strict Visual Grounding (Zero Confabulation)**:
    - Do NOT make things up. Never invent, fabricate, or assume data, items, prices, or layout flaws not directly visible.
-   - Confine your diagnosis strictly to what is directly visible in the provided screenshot, the active page context (URL and page title), preceding executed steps, and recent tool interactions.
-   - Transcribe and cite ONLY the exact text and numbers visibly rendered on screen.
+   - Confine your diagnosis strictly to what is directly visible in the provided screenshot, the active page context (URL and page title), active DOM form validation metadata (when provided), preceding executed steps, and recent tool interactions.
+   - Transcribe and cite ONLY the exact text and numbers visibly rendered on screen (or confirmed in active DOM form validation metadata when a validation tooltip obscures a label).
    - Respect Multilingual Pages: Cite exact button and field labels as rendered in the screenshot (e.g. if a button says "ACHETER", transcribe it as "ACHETER", NEVER translate or confabulate English equivalents like "Complete Order").
 
 3. **Form & Validation Bubble Scrutiny**:
    - Always scrutinize all form fields, input boxes, dropdowns, and checkboxes on the screen:
      - Check for browser-native HTML5 validation bubbles/tooltips pointing to empty required inputs (e.g., `! Please fill out this field.`, `! Veuillez renseigner ce champ.`, `! Please select an item in the list.`).
      - Check for red or highlighted input borders, inline error messages, exclamation icons, or asterisks (*) designating mandatory fields that remain unfilled (e.g. Province, State, Postal Code, Phone, Terms).
+     - When an `## Active Form Validation State` section is provided, cross-reference those visible DOM `:invalid` control labels, attributes, and validation messages with the screenshot (especially `[focused]` controls whose label may be obscured by a native browser validation tooltip) to name the exact offending field(s). Do not blame an unrelated untouched form elsewhere on the page unless corroborated by the screenshot and recent steps.
      - If a submit button was clicked in a preceding step but navigation did not proceed and an unfilled required field is visible, identify the missing field as the root cause of the halted flow.
 
 ## Mandatory Diagnostic Rubrics

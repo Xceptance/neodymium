@@ -23,14 +23,19 @@
  */
 package org.neodymium.ai.pipeline.steps;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
+import com.codeborne.selenide.WebDriverRunner;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
 import org.neodymium.ai.client.SutAttachment;
@@ -47,6 +52,9 @@ import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.session.AiSession;
+import org.openqa.selenium.JavascriptExecutor;
+import org.openqa.selenium.NoAlertPresentException;
+import org.openqa.selenium.WebDriver;
 
 /**
  * Unit test suite for {@link VisualRcaStep}.
@@ -78,6 +86,10 @@ public class VisualRcaStepTest
     @AfterEach
     public void tearDown()
     {
+        if (WebDriverRunner.hasWebDriverStarted())
+        {
+            WebDriverRunner.closeWebDriver();
+        }
         ExecutionContext.setActiveContext(null);
         System.clearProperty("neodymium.ai.visualRca.enabled");
         AiConfiguration.resetInstance();
@@ -271,5 +283,117 @@ public class VisualRcaStepTest
         Assertions.assertEquals("Submit button is disabled.",
             context.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
         Assertions.assertEquals(1, context.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT));
+    }
+
+    /**
+     * Goal: Verifies that when WebDriver has visible {@code :invalid} form controls,
+     * {@link VisualRcaStep} injects {@code ## Active Form Validation State} into the outbound
+     * {@link LlmRequest} user prompt.
+     */
+    @Test
+    public void testVisualRcaIncludesActiveFormValidationMetadataFromWebDriver() throws Exception
+    {
+        final Map<String, Object> invalidField = new LinkedHashMap<>();
+        invalidField.put("label", "Province");
+        invalidField.put("tag", "input");
+        invalidField.put("type", "text");
+        invalidField.put("name", "state");
+        invalidField.put("id", "shipping-state");
+        invalidField.put("validationMessage", "Please fill out this field.");
+        invalidField.put("focused", true);
+
+        WebDriverRunner.setWebDriver(createMockJsDriver(List.of(invalidField), false));
+
+        final PlaybookStep step = new PlaybookStep("Wait for confirmation");
+        context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+
+        mockLlmProvider.addResponse(new LlmResponse("Missing Province field blocked checkout.", new TokenUsage(30, 15, 45), "mock-model"));
+
+        final VisualRcaStep rcaStep = new VisualRcaStep("TimeoutException");
+        rcaStep.execute(context);
+
+        final LlmRequest sentRequest = mockLlmProvider.getLastRequest();
+        Assertions.assertNotNull(sentRequest);
+        Assertions.assertTrue(sentRequest.userMessage().contains("Current Page URL: https://localhost:8543/verla-perfect/checkout.html"));
+        Assertions.assertTrue(sentRequest.userMessage().contains("Current Page Title: Paiement"));
+        Assertions.assertTrue(sentRequest.userMessage().contains("## Active Form Validation State"));
+        Assertions.assertTrue(sentRequest.userMessage().contains("label=\"Province\""));
+        Assertions.assertTrue(sentRequest.userMessage().contains("id=\"shipping-state\""));
+        Assertions.assertTrue(sentRequest.userMessage().contains("[focused]"));
+    }
+
+    /**
+     * Goal: Verifies that when WebDriver reports no {@code :invalid} controls or when DOM
+     * inspection throws, {@link VisualRcaStep} omits the section and still completes gracefully.
+     */
+    @Test
+    public void testVisualRcaOmitsFormValidationSectionWhenEmptyOrScriptFails() throws Exception
+    {
+        WebDriverRunner.setWebDriver(createMockJsDriver(List.of(), false));
+
+        final PlaybookStep step = new PlaybookStep("Click checkout");
+        context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        mockLlmProvider.addResponse(new LlmResponse("Checkout button missing.", new TokenUsage(20, 10, 30), "mock-model"));
+
+        new VisualRcaStep("Element not found").execute(context);
+
+        final LlmRequest emptyRequest = mockLlmProvider.getLastRequest();
+        Assertions.assertNotNull(emptyRequest);
+        Assertions.assertFalse(emptyRequest.userMessage().contains("## Active Form Validation State"));
+
+        WebDriverRunner.closeWebDriver();
+        WebDriverRunner.setWebDriver(createMockJsDriver(null, true));
+        mockLlmProvider.addResponse(new LlmResponse("Checkout still blocked.", new TokenUsage(20, 10, 30), "mock-model"));
+
+        new VisualRcaStep("Element not found").execute(context);
+
+        final LlmRequest fallbackRequest = mockLlmProvider.getLastRequest();
+        Assertions.assertNotNull(fallbackRequest);
+        Assertions.assertTrue(fallbackRequest.userMessage().contains("Current Page URL: https://localhost:8543/verla-perfect/checkout.html"));
+        Assertions.assertFalse(fallbackRequest.userMessage().contains("## Active Form Validation State"));
+        Assertions.assertEquals("Checkout still blocked.", context.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
+    }
+
+    private interface MockJsDriver extends WebDriver, JavascriptExecutor
+    {
+    }
+
+    private WebDriver createMockJsDriver(final Object scriptResult, final boolean throwOnScript)
+    {
+        final WebDriver.TargetLocator noAlertLocator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+            getClass().getClassLoader(),
+            new Class<?>[] { WebDriver.TargetLocator.class },
+            (proxy, method, args) -> {
+                if ("alert".equals(method.getName()))
+                {
+                    throw new NoAlertPresentException("No alert");
+                }
+                return null;
+            }
+        );
+
+        return (MockJsDriver) Proxy.newProxyInstance(
+            getClass().getClassLoader(),
+            new Class<?>[] { MockJsDriver.class },
+            (proxy, method, args) -> {
+                switch (method.getName())
+                {
+                    case "getCurrentUrl":
+                        return "https://localhost:8543/verla-perfect/checkout.html";
+                    case "getTitle":
+                        return "Paiement";
+                    case "switchTo":
+                        return noAlertLocator;
+                    case "executeScript":
+                        if (throwOnScript)
+                        {
+                            throw new RuntimeException("Simulated DOM inspection failure");
+                        }
+                        return scriptResult;
+                    default:
+                        return null;
+                }
+            }
+        );
     }
 }

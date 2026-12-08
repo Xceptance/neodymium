@@ -50,6 +50,7 @@ import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.prompt.VisualRcaPrompt;
 import org.neodymium.ai.prompt.VisualRcaResult;
 import org.neodymium.ai.session.AiSession;
+import org.neodymium.ai.util.DomFormValidationInspector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -137,9 +138,10 @@ public final class VisualRcaStep implements PipelineStep
         final String instruction = context.getSessionData() != null ? context.getSessionData().resolveAvailableVariables(rawInstruction) : rawInstruction;
         final String err = this.errorMessage != null ? this.errorMessage : "Execution error occurred";
 
-        // 3. Extract page URL and title if browser is active to ground analysis in SUT state
+        // 3. Extract page URL, title, and active DOM form validation metadata if browser is active to ground analysis in SUT state
         String pageUrl = null;
         String pageTitle = null;
+        String activeFormValidationState = null;
         if (WebDriverRunner.hasWebDriverStarted())
         {
             try
@@ -151,10 +153,18 @@ public final class VisualRcaStep implements PipelineStep
             {
                 LOGGER.debug("Could not extract page URL/title for Visual RCA: {}", e.getMessage());
             }
+            activeFormValidationState = DomFormValidationInspector.collectActiveFormValidationState();
         }
 
         // 4. Construct VisualRcaPrompt template with step instruction, error context, and page grounding
-        final VisualRcaPrompt rcaPrompt = new VisualRcaPrompt(instruction, err, pageUrl, pageTitle);
+        final VisualRcaPrompt rcaPrompt = new VisualRcaPrompt(
+            instruction,
+            err,
+            pageUrl,
+            pageTitle,
+            null,
+            activeFormValidationState
+        );
         final String system = rcaPrompt.compileSystemMessage(context);
         final String user = rcaPrompt.compileUserMessage(context);
 
