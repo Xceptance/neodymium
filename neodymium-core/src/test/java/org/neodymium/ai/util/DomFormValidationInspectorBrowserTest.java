@@ -357,4 +357,42 @@ public final class DomFormValidationInspectorBrowserTest
         Assertions.assertTrue(lines[1].contains("label=\"Footer Newsletter\""), "Off-screen field should appear second:\n" + state);
         Assertions.assertTrue(lines[1].contains("[off-screen]"), "Off-screen field must be marked [off-screen]:\n" + state);
     }
+
+    @Test
+    public void testUserInvalidControlBeyondMaxScanIsStillCaptured()
+    {
+        final StringBuilder html = new StringBuilder("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Large Form</title></head>
+            <body>
+              <form onsubmit="return false;">
+            """);
+        for (int i = 1; i <= 210; i++)
+        {
+            html.append("<input type=\"text\" id=\"u").append(i).append("\" required>\n");
+        }
+        html.append("""
+                <label for="late-field">Late Province</label>
+                <input type="text" id="late-field" name="lateState" required pattern="[A-Z]{2}">
+                <button id="blur-btn" type="button">Other</button>
+              </form>
+            </body>
+            </html>
+            """);
+
+        openHtml(html.toString());
+
+        Selenide.$("#late-field").sendKeys("invalid");
+        Selenide.$("#blur-btn").click();
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+
+        final String[] lines = state.split("\n");
+        Assertions.assertTrue(lines[0].contains("label=\"Late Province\""), "Expected late :user-invalid control first:\n" + state);
+        Assertions.assertTrue(lines[0].contains("id=\"late-field\""), state);
+        Assertions.assertTrue(lines[0].contains("[user-invalid]"), state);
+        Assertions.assertFalse(lines[0].contains("[focused]"), "Blurred control must not be marked [focused]:\n" + state);
+    }
 }

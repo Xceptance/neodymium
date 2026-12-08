@@ -119,17 +119,20 @@ public final class DomFormValidationInspector
           return parts.join('').replace(/\\s+/g, ' ').trim();
         }
 
-        function isVisible(el) {
+        const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+        const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+
+        function getVisibleRect(el) {
           if (!el || el.disabled || el.hidden || el.willValidate === false) {
-            return false;
+            return null;
           }
           const tag = (el.tagName || '').toUpperCase();
           if (tag === 'INPUT' && ((el.type || el.getAttribute('type') || '').toLowerCase() === 'hidden')) {
-            return false;
+            return null;
           }
           try {
             if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
-              return false;
+              return null;
             }
           } catch (e) {
             // Ignore checkVisibility errors on unusual DOM nodes
@@ -137,7 +140,7 @@ public final class DomFormValidationInspector
           try {
             const style = window.getComputedStyle(el);
             if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || parseFloat(style.opacity) === 0) {
-              return false;
+              return null;
             }
           } catch (e) {
             // Ignore computed style lookup failures
@@ -145,12 +148,12 @@ public final class DomFormValidationInspector
           try {
             const rect = el.getBoundingClientRect();
             if (!rect || rect.width <= 0 || rect.height <= 0) {
-              return false;
+              return null;
             }
+            return rect;
           } catch (e) {
-            return false;
+            return null;
           }
-          return true;
         }
 
         function resolveLabel(el) {
@@ -220,19 +223,8 @@ public final class DomFormValidationInspector
           return '';
         }
 
-        function isInViewport(el) {
-          try {
-            const rect = el.getBoundingClientRect();
-            const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
-            const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
-            return Boolean(
-              rect && rect.width > 0 && rect.height > 0
-                && rect.bottom > 0 && rect.right > 0
-                && rect.top < vh && rect.left < vw
-            );
-          } catch (e) {
-            return true;
-          }
+        function isInViewport(rect) {
+          return Boolean(rect && rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw);
         }
 
         const selector = 'input:invalid, select:invalid, textarea:invalid';
@@ -248,22 +240,40 @@ public final class DomFormValidationInspector
         const candidates = [];
         let order = 0;
 
-        function addCandidate(el) {
+        function addCandidate(el, knownUserInvalid) {
           if (!el || seen.has(el)) {
             return;
           }
+
+          const tag = (el.tagName || '').toLowerCase();
+          const type = tag === 'input' ? ((el.type || el.getAttribute('type') || 'text').toLowerCase()) : '';
+          const name = el.getAttribute('name') || el.name || '';
+          const isNamedRadio = (tag === 'input' && type === 'radio' && Boolean(name));
+          const radioScope = isNamedRadio ? (el.form || document) : null;
+          let radioByName = isNamedRadio ? radioGroups.get(radioScope) : null;
+          const existingRadio = (radioByName && radioByName.has(name)) ? radioByName.get(name) : null;
+
+          if (candidates.length >= MAX_SCAN && !existingRadio) {
+            return;
+          }
+
           seen.add(el);
-          if (!isVisible(el)) {
+          const rect = getVisibleRect(el);
+          if (!rect) {
             return;
           }
 
           let userInvalid = false;
-          try {
-            userInvalid = el.matches(':user-invalid');
-          } catch (e) {
-            // :user-invalid may be unsupported in older browsers
+          if (knownUserInvalid === true) {
+            userInvalid = true;
+          } else if (knownUserInvalid !== false) {
+            try {
+              userInvalid = el.matches(':user-invalid');
+            } catch (e) {
+              // :user-invalid may be unsupported in older browsers
+            }
           }
-          const inViewport = isInViewport(el);
+          const inViewport = isInViewport(rect);
           const noValidate = Boolean(el.form && el.form.noValidate);
 
           let priority = 4;
@@ -277,63 +287,63 @@ public final class DomFormValidationInspector
             priority = 3;
           }
 
-          const tag = (el.tagName || '').toLowerCase();
-          const type = tag === 'input' ? ((el.type || el.getAttribute('type') || 'text').toLowerCase()) : '';
-          const name = el.getAttribute('name') || el.name || '';
-          if (tag === 'input' && type === 'radio' && name) {
-            const scope = el.form || document;
-            let byName = radioGroups.get(scope);
-            if (byName && byName.has(name)) {
-              const existing = byName.get(name);
-              if (priority < existing.priority) {
-                existing.el = el;
-                existing.priority = priority;
-                existing.userInvalid = userInvalid;
-                existing.inViewport = inViewport;
-              }
-              return;
+          if (existingRadio) {
+            if (priority < existingRadio.priority) {
+              existingRadio.el = el;
+              existingRadio.priority = priority;
+              existingRadio.userInvalid = userInvalid;
+              existingRadio.inViewport = inViewport;
             }
-            if (candidates.length >= MAX_SCAN) {
-              return;
-            }
-            const entry = {
-              el: el,
-              priority: priority,
-              order: order++,
-              userInvalid: userInvalid,
-              inViewport: inViewport
-            };
-            candidates.push(entry);
-            if (!byName) {
-              byName = new Map();
-              radioGroups.set(scope, byName);
-            }
-            byName.set(name, entry);
             return;
           }
 
-          if (candidates.length >= MAX_SCAN) {
-            return;
-          }
-          candidates.push({
+          const entry = {
             el: el,
             priority: priority,
             order: order++,
             userInvalid: userInvalid,
             inViewport: inViewport
-          });
+          };
+          candidates.push(entry);
+          if (isNamedRadio) {
+            if (!radioByName) {
+              radioByName = new Map();
+              radioGroups.set(radioScope, radioByName);
+            }
+            radioByName.set(name, entry);
+          }
         }
 
+        // Pass 1: Focused invalid control (O(1))
         if (activeEl) {
           try {
             if (typeof activeEl.matches === 'function' && activeEl.matches(selector)) {
-              addCandidate(activeEl);
+              addCandidate(activeEl, undefined);
             }
           } catch (e) {
             // Ignore activeElement matching errors
           }
         }
 
+        // Pass 2: User-interacted / submitted invalid controls across the entire document (bounded by MAX_SCAN)
+        const userInvalidSelector = 'input:user-invalid, select:user-invalid, textarea:user-invalid';
+        let userInvalidPassCompleted = false;
+        try {
+          const userInvalidMatched = document.querySelectorAll(userInvalidSelector);
+          for (let i = 0; i < userInvalidMatched.length; i++) {
+            if (candidates.length >= MAX_SCAN && radioGroups.size === 0) {
+              break;
+            }
+            addCandidate(userInvalidMatched[i], true);
+          }
+          if (candidates.length < MAX_SCAN) {
+            userInvalidPassCompleted = true;
+          }
+        } catch (e) {
+          // :user-invalid selector may be unsupported in older browsers
+        }
+
+        // Pass 3: Remaining untouched :invalid controls (bounded by MAX_SCAN)
         let matched = [];
         try {
           matched = document.querySelectorAll(selector);
@@ -341,7 +351,10 @@ public final class DomFormValidationInspector
           return [];
         }
         for (let i = 0; i < matched.length; i++) {
-          addCandidate(matched[i]);
+          if (candidates.length >= MAX_SCAN && radioGroups.size === 0) {
+            break;
+          }
+          addCandidate(matched[i], userInvalidPassCompleted ? false : undefined);
         }
 
         candidates.sort(function(a, b) {
