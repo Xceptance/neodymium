@@ -416,11 +416,11 @@ public final class ExecutionContext
         this.transientData.merge(
                 KEY_STEP_JUDGE_DURATION_MS,
                 durationMs,
-                (existing, added) -> ((Number) existing).longValue() + ((Number) added).longValue());
+                (existing, added) -> (existing instanceof final Number num ? num.longValue() : 0L) + ((Number) added).longValue());
         this.transientData.merge(
                 KEY_TOTAL_JUDGE_DURATION_MS,
                 durationMs,
-                (existing, added) -> ((Number) existing).longValue() + ((Number) added).longValue());
+                (existing, added) -> (existing instanceof final Number num ? num.longValue() : 0L) + ((Number) added).longValue());
     }
 
     /**
