@@ -47,7 +47,6 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -55,7 +54,9 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -106,6 +107,8 @@ public final class AuraQueueService
 
     private final Set<File> createdTempFiles = Collections.synchronizedSet(new HashSet<>());
     private final Set<String> ingestedExecutionKeys = Collections.synchronizedSet(new HashSet<>());
+    private final Object processLifecycleLock = new Object();
+    private final AtomicReference<String> lastStoppedRunId = new AtomicReference<>("");
 
     private final AuraInteractiveService interactiveService;
     private QueueRunProgressListener queueRunProgressListener;
@@ -251,6 +254,232 @@ public final class AuraQueueService
         return currentBatchName.get();
     }
 
+    public String getLastStoppedRunId()
+    {
+        return lastStoppedRunId.get();
+    }
+
+    /**
+     * Checks whether manual stop applies to the given run identifier, preserving isolation
+     * for unrelated external runs when a previous queue run was stopped or when Stop was clicked while idle.
+     *
+     * @param runId the run identifier to check
+     * @return {@code true} if execution is manually stopped for the given run (or no runId context is specified)
+     */
+    public boolean isRunManuallyStopped(final String runId)
+    {
+        if (!manuallyStopped.get())
+        {
+            return false;
+        }
+        if (runId == null || runId.isBlank())
+        {
+            return true;
+        }
+        final String cur = currentRunId.get();
+        final String last = lastStoppedRunId.get();
+        final String target = (cur != null && !cur.isBlank()) ? cur : last;
+        if (target == null || target.isBlank())
+        {
+            // No specific queue run was stopped (e.g. Stop was invoked while idle / post-restart).
+            // Avoid rejecting unrelated external runs that identify themselves with a concrete runId.
+            return runningQueue.get();
+        }
+        final String trimmedTarget = target.trim();
+        final String trimmedRunId = runId.trim();
+        return trimmedTarget.equals(trimmedRunId)
+            || InteractiveConsoleEngine.normalizeRunFolder(trimmedTarget)
+                .equals(InteractiveConsoleEngine.normalizeRunFolder(trimmedRunId));
+    }
+
+    /**
+     * Terminates any active queue execution and its subprocess tree during container shutdown.
+     * Safe no-op when the queue is idle.
+     */
+    public void shutdown()
+    {
+        if (!runningQueue.get() && activeProcess.get() == null)
+        {
+            return;
+        }
+        LOGGER.info("[Aura Server] Shutting down active queue execution and subprocess tree...");
+        final Process p;
+        synchronized (processLifecycleLock)
+        {
+            manuallyStopped.set(true);
+            final String activeRun = currentRunId.get();
+            if (activeRun != null && !activeRun.isBlank())
+            {
+                lastStoppedRunId.set(activeRun);
+            }
+            p = activeProcess.getAndSet(null);
+        }
+        final InteractiveConsoleEngine engine = interactiveService.getCurrentConsoleEngine();
+        if (engine != null)
+        {
+            engine.abort();
+        }
+        if (p != null)
+        {
+            terminateProcessTree(p);
+        }
+        cleanupCreatedTempFiles();
+    }
+
+    /**
+     * Terminates a spawned subprocess along with its entire descendant process tree (e.g., wrapper shell,
+     * Maven, Surefire ForkedBooter, and browser drivers) to prevent orphaned background executions.
+     *
+     * @param process the root subprocess to terminate
+     */
+    public static void terminateProcessTree(final Process process)
+    {
+        if (process == null)
+        {
+            return;
+        }
+
+        final List<ProcessHandle> descendants = new ArrayList<>();
+        ProcessHandle rootHandle = null;
+        try
+        {
+            rootHandle = process.toHandle();
+            if (rootHandle != null)
+            {
+                rootHandle.descendants().forEach(descendants::add);
+            }
+        }
+        catch (final UnsupportedOperationException ignored)
+        {
+        }
+
+        Collections.reverse(descendants);
+        for (final ProcessHandle descendant : descendants)
+        {
+            if (descendant.isAlive())
+            {
+                try
+                {
+                    descendant.destroy();
+                }
+                catch (final Exception ignored)
+                {
+                }
+            }
+        }
+        if (process.isAlive())
+        {
+            process.destroy();
+        }
+
+        final long graceDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        try
+        {
+            final long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(graceDeadlineNanos - System.nanoTime()));
+            if (process.isAlive())
+            {
+                process.waitFor(remainingMs, TimeUnit.MILLISECONDS);
+            }
+            for (final ProcessHandle descendant : descendants)
+            {
+                if (descendant.isAlive())
+                {
+                    final long descRemainingMs = TimeUnit.NANOSECONDS.toMillis(graceDeadlineNanos - System.nanoTime());
+                    if (descRemainingMs <= 0L)
+                    {
+                        break;
+                    }
+                    try
+                    {
+                        descendant.onExit().get(descRemainingMs, TimeUnit.MILLISECONDS);
+                    }
+                    catch (final TimeoutException | ExecutionException ignored)
+                    {
+                    }
+                }
+            }
+        }
+        catch (final InterruptedException e)
+        {
+            Thread.currentThread().interrupt();
+        }
+
+        final List<ProcessHandle> survivingDescendants = new ArrayList<>();
+        if (rootHandle != null)
+        {
+            try
+            {
+                rootHandle.descendants().filter(ProcessHandle::isAlive).forEach(survivingDescendants::add);
+            }
+            catch (final UnsupportedOperationException ignored)
+            {
+            }
+        }
+        for (final ProcessHandle descendant : descendants)
+        {
+            if (descendant.isAlive() && !survivingDescendants.contains(descendant))
+            {
+                survivingDescendants.add(descendant);
+            }
+        }
+        Collections.reverse(survivingDescendants);
+
+        if (process.isAlive() || !survivingDescendants.isEmpty())
+        {
+            LOGGER.warn("[Aura Server] Subprocess tree did not stop gracefully on destroy, forcing termination...");
+            for (final ProcessHandle descendant : survivingDescendants)
+            {
+                if (descendant.isAlive())
+                {
+                    try
+                    {
+                        descendant.destroyForcibly();
+                    }
+                    catch (final Exception ignored)
+                    {
+                    }
+                }
+            }
+            if (process.isAlive())
+            {
+                process.destroyForcibly();
+            }
+
+            final long forceDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            try
+            {
+                final long forceRemainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(forceDeadlineNanos - System.nanoTime()));
+                if (process.isAlive())
+                {
+                    process.waitFor(forceRemainingMs, TimeUnit.MILLISECONDS);
+                }
+                for (final ProcessHandle descendant : survivingDescendants)
+                {
+                    if (descendant.isAlive())
+                    {
+                        final long descForceMs = TimeUnit.NANOSECONDS.toMillis(forceDeadlineNanos - System.nanoTime());
+                        if (descForceMs <= 0L)
+                        {
+                            break;
+                        }
+                        try
+                        {
+                            descendant.onExit().get(descForceMs, TimeUnit.MILLISECONDS);
+                        }
+                        catch (final TimeoutException | ExecutionException ignored)
+                        {
+                        }
+                    }
+                }
+            }
+            catch (final InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+            }
+        }
+        LOGGER.info("[Aura Server] Active test subprocess tree terminated.");
+    }
+
     public void stopCurrentTest()
     {
         LOGGER.info("[Aura Server] Aborting active test subprocess...");
@@ -259,52 +488,84 @@ public final class AuraQueueService
         if (engine != null)
         {
             engine.abort();
-            final String activeRunId = currentRunId.get() != null ? currentRunId.get() : engine.getRunId();
-            final String activeFileStr = activeFile.get() != null ? activeFile.get() : "";
-            final String runnerClass;
-            if (!activeFileStr.isBlank())
+            final String activeRunId = (currentRunId.get() != null && !currentRunId.get().isBlank())
+                ? currentRunId.get()
+                : engine.getRunId();
+            final String existingJson = engine.getCurrentStateJson();
+            if (existingJson != null && !existingJson.isBlank() && !"{}".equals(existingJson.trim()))
             {
-                final String safeName = activeFileStr.replaceAll("[^a-zA-Z0-9]", "_");
-                runnerClass = "Aura_" + safeName + "_Test";
-            }
-            else
-            {
-                runnerClass = "DefaultTestClass";
-            }
-            final String cancelStateJson = String.format(
-                "{\"runId\":\"%s\",\"status\":\"skipped\",\"runnerStatus\":\"cancelled\",\"currentStepIndex\":0,\"testClass\":\"%s\",\"testName\":\"%s\",\"message\":\"Test execution cancelled by user.\"}",
-                activeRunId != null ? activeRunId : "",
-                runnerClass,
-                activeFileStr
-            );
-            engine.pushState(cancelStateJson);
-        }
-        broadcastLog("[WARN] Test execution cancelled by user.");
-        final Process p = activeProcess.getAndSet(null);
-        if (p != null && p.isAlive())
-        {
-            p.destroy();
-            try
-            {
-                if (!p.waitFor(3, TimeUnit.SECONDS))
+                try
                 {
-                    LOGGER.warn("[Aura Server] Subprocess did not stop on destroy, forcing termination...");
-                    p.destroyForcibly();
+                    final ObjectMapper mapper = new ObjectMapper();
+                    final JsonNode parsedNode = mapper.readTree(existingJson);
+                    if (parsedNode instanceof ObjectNode objNode)
+                    {
+                        final String payloadRunId = objNode.path("runId").asText("");
+                        final boolean runIdMatches = activeRunId == null || activeRunId.isBlank()
+                            || payloadRunId.isBlank()
+                            || payloadRunId.equals(activeRunId)
+                            || InteractiveConsoleEngine.normalizeRunFolder(payloadRunId)
+                                .equals(InteractiveConsoleEngine.normalizeRunFolder(activeRunId));
+                        if (runIdMatches)
+                        {
+                            if (payloadRunId.isBlank() && activeRunId != null && !activeRunId.isBlank())
+                            {
+                                objNode.put("runId", activeRunId);
+                            }
+                            final String existingStatus = objNode.path("status").asText("");
+                            final boolean existingRunActive = objNode.has("runActive")
+                                && objNode.get("runActive").isBoolean()
+                                && objNode.get("runActive").asBoolean();
+                            if (!isFinalExecutionStatus(existingStatus) || existingRunActive)
+                            {
+                                objNode.put("runActive", false);
+                                if (!isFinalExecutionStatus(existingStatus))
+                                {
+                                    objNode.put("status", "skipped");
+                                    objNode.put("runnerStatus", "cancelled");
+                                    objNode.put("message", "Test execution cancelled by user.");
+                                }
+                                engine.pushState(mapper.writeValueAsString(objNode));
+                            }
+                        }
+                    }
+                }
+                catch (final Exception e)
+                {
+                    LOGGER.warn("[Aura Server] Failed to update active console engine state on stop: {}", e.getMessage());
                 }
             }
-            catch (final InterruptedException e)
-            {
-                Thread.currentThread().interrupt();
-            }
-            LOGGER.info("[Aura Server] Active test subprocess terminated.");
+        }
+        broadcastLog("[WARN] Test execution cancelled by user.");
+        final Process p;
+        synchronized (processLifecycleLock)
+        {
+            p = activeProcess.getAndSet(null);
+        }
+        if (p != null)
+        {
+            terminateProcessTree(p);
         }
     }
 
     public void stopProcess()
     {
         LOGGER.info("[Aura Server] Setting manuallyStopped=true.");
-        manuallyStopped.set(true);
+        synchronized (processLifecycleLock)
+        {
+            manuallyStopped.set(true);
+            final String activeRun = currentRunId.get();
+            if (activeRun != null && !activeRun.isBlank())
+            {
+                lastStoppedRunId.set(activeRun);
+            }
+        }
         stopCurrentTest();
+        cleanupCreatedTempFiles();
+    }
+
+    private void cleanupCreatedTempFiles()
+    {
         synchronized (createdTempFiles)
         {
             for (final File f : createdTempFiles)
@@ -312,7 +573,7 @@ public final class AuraQueueService
                 if (f != null && f.exists())
                 {
                     f.delete();
-                    LOGGER.info("[Aura Server] Deleted temporary test runner on stopProcess: {}", f.getAbsolutePath());
+                    LOGGER.info("[Aura Server] Deleted temporary test runner: {}", f.getAbsolutePath());
                 }
             }
             createdTempFiles.clear();
@@ -340,6 +601,28 @@ public final class AuraQueueService
             LOGGER.warn("[Aura Server] Cannot execute run queue: execution already in progress!");
             return;
         }
+
+        globalTestsRun.set(0);
+        globalPassed.set(0);
+        globalFailed.set(0);
+        globalSkipped.set(0);
+        manuallyStopped.set(false);
+        cancelledCurrentTest.set(false);
+        lastStoppedRunId.set("");
+        currentRunLogs.clear();
+        currentRunEvents.clear();
+        completedFiles.clear();
+        ingestedExecutionKeys.clear();
+        interactiveService.resetExecutionIndexes();
+
+        final long startTime = System.currentTimeMillis();
+        runStartTimeMs.set(startTime);
+        lastRunDurationMs.set(0);
+        final String generatedRunId = (req.targetRunId != null && !req.targetRunId.isBlank())
+                ? req.targetRunId
+                : "run_" + new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date(startTime));
+        currentRunId.set(generatedRunId);
+        lastRunRequest.set(req);
 
         final Thread thread = new Thread(() -> {
             final File tempRunnerDir = new File("src/test/java/com/xceptance/neodymium/aura/sandbox").getAbsoluteFile();
@@ -428,24 +711,6 @@ public final class AuraQueueService
 
                 LOGGER.info("[Aura Server] Starting execution of {} dataset(s) across {} batch(es) in queue.",
                         req.datasets.size(), batches.size());
-                globalTestsRun.set(0);
-                globalPassed.set(0);
-                globalFailed.set(0);
-                globalSkipped.set(0);
-                manuallyStopped.set(false);
-                currentRunLogs.clear();
-                currentRunEvents.clear();
-                completedFiles.clear();
-                ingestedExecutionKeys.clear();
-                interactiveService.resetExecutionIndexes();
-
-                runStartTimeMs.set(System.currentTimeMillis());
-                lastRunDurationMs.set(0);
-                final String generatedRunId = (req.targetRunId != null && !req.targetRunId.isBlank())
-                        ? req.targetRunId
-                        : "run_" + new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date(runStartTimeMs.get()));
-                currentRunId.set(generatedRunId);
-                lastRunRequest.set(req);
 
                 String suiteTagVal = "";
                 if (req.tags != null)
@@ -500,60 +765,82 @@ public final class AuraQueueService
                         ? req.environment.trim()
                         : System.getProperty("environment", System.getProperty("neodymium.environment", null));
 
-                if (queueRunProgressListener != null)
+                final String runId = generatedRunId;
+                final List<File> runStorageDirs = List.of(
+                    new File(AiConfiguration.getInstance().getAuraStorageRunsDirectory(), runId),
+                    new File(AiConfiguration.getInstance().getConsoleExecutionLogsDirectory(), runId)
+                );
+
+                boolean runStarted = false;
+                if (!manuallyStopped.get())
                 {
-                    try
+                    runStarted = true;
+                    if (queueRunProgressListener != null)
                     {
-                        queueRunProgressListener.onRunStarted(generatedRunId, effectiveBatchName, effectiveEnv, req.tags);
-                    }
-                    catch (final Exception e)
-                    {
-                        LOGGER.warn("[Aura Server] QueueRunProgressListener.onRunStarted failed: {}", e.getMessage());
+                        try
+                        {
+                            queueRunProgressListener.onRunStarted(generatedRunId, effectiveBatchName, effectiveEnv, req.tags);
+                        }
+                        catch (final Exception e)
+                        {
+                            LOGGER.warn("[Aura Server] QueueRunProgressListener.onRunStarted failed: {}", e.getMessage());
+                        }
                     }
                 }
 
-                for (int i = 0; i < batches.size(); i++)
+                if (runStarted)
                 {
-                    if (manuallyStopped.get())
+                    for (int i = 0; i < batches.size(); i++)
                     {
-                        break;
-                    }
-
-                    final ExecutionBatch batch = batches.get(i);
-                    final String file = batch.file;
-                    final List<String> ids = batch.datasetIds;
-                    final List<String> targetProfiles = batch.targetProfiles;
-
-                    activeFile.set(file);
-
-                    final boolean isTestMode = Boolean.getBoolean("neodymium.ai.test");
-                    if (isTestMode)
-                    {
-                        LOGGER.info("[AI Manager Server] Test mode active. Simulating queue execution for {} with profiles {}", file, targetProfiles);
-                        final long delayMs = Long.getLong("neodymium.ai.test.simulation.delayMs", 0L);
-                        if (delayMs > 0)
-                        {
-                            try
-                            {
-                                Thread.sleep(delayMs);
-                            }
-                            catch (final InterruptedException e)
-                            {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
                         if (manuallyStopped.get())
                         {
+                            if (!Boolean.getBoolean("neodymium.ai.test"))
+                            {
+                                finalizeCancelledRunSnapshots(batches, i, runId, runStorageDirs, null, null);
+                            }
+                            else
+                            {
+                                clearRunActiveOnExistingSnapshots(runStorageDirs);
+                            }
                             break;
                         }
-                        broadcastLog("[INFO] Test mode active: simulating Maven subprocess for " + file + " [Profiles: " + targetProfiles + "]");
-                        final int simRuns = Math.max(1, ids.size()) * Math.max(1, targetProfiles.size());
-                        broadcastLog("[INFO] Tests run: " + simRuns + ", Failures: 0, Errors: 0, Skipped: 0");
-                        globalTestsRun.addAndGet(simRuns);
-                        globalPassed.addAndGet(simRuns);
-                        completedFiles.add(file);
-                        continue;
-                    }
+
+                        final ExecutionBatch batch = batches.get(i);
+                        final String file = batch.file;
+                        final List<String> ids = batch.datasetIds;
+                        final List<String> targetProfiles = batch.targetProfiles;
+
+                        activeFile.set(file);
+
+                        final boolean isTestMode = Boolean.getBoolean("neodymium.ai.test");
+                        if (isTestMode)
+                        {
+                            LOGGER.info("[AI Manager Server] Test mode active. Simulating queue execution for {} with profiles {}", file, targetProfiles);
+                            final long delayMs = Long.getLong("neodymium.ai.test.simulation.delayMs", 0L);
+                            if (delayMs > 0)
+                            {
+                                try
+                                {
+                                    Thread.sleep(delayMs);
+                                }
+                                catch (final InterruptedException e)
+                                {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                            if (manuallyStopped.get())
+                            {
+                                clearRunActiveOnExistingSnapshots(runStorageDirs);
+                                break;
+                            }
+                            broadcastLog("[INFO] Test mode active: simulating Maven subprocess for " + file + " [Profiles: " + targetProfiles + "]");
+                            final int simRuns = Math.max(1, ids.size()) * Math.max(1, targetProfiles.size());
+                            broadcastLog("[INFO] Tests run: " + simRuns + ", Failures: 0, Errors: 0, Skipped: 0");
+                            globalTestsRun.addAndGet(simRuns);
+                            globalPassed.addAndGet(simRuns);
+                            completedFiles.add(file);
+                            continue;
+                        }
 
                     // Generate temporary runner
                     final String safeName = file.replaceAll("[^a-zA-Z0-9]", "_");
@@ -617,14 +904,9 @@ public final class AuraQueueService
                             + "]...");
 
                     final List<String> command = new ArrayList<>();
-                    final String runId = currentRunId.get();
                     final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
                     interactiveService.setCurrentConsoleEngine(engine);
 
-                    final List<File> runStorageDirs = List.of(
-                        new File(AiConfiguration.getInstance().getAuraStorageRunsDirectory(), runId),
-                        new File(AiConfiguration.getInstance().getConsoleExecutionLogsDirectory(), runId)
-                    );
                     final ObjectNode preBatchNode = new ObjectMapper().createObjectNode();
                     preBatchNode.put("name", effectiveBatchName);
                     preBatchNode.put("description", "");
@@ -780,21 +1062,44 @@ public final class AuraQueueService
                             "-Dfile.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8");
                     pb.redirectErrorStream(true);
 
-                    final Process p;
-                    try
+                    Process startedProcess = null;
+                    IOException startError = null;
+                    boolean abortedBeforeStart = false;
+                    synchronized (processLifecycleLock)
                     {
-                        p = pb.start();
-                        activeProcess.set(p);
+                        if (manuallyStopped.get())
+                        {
+                            abortedBeforeStart = true;
+                        }
+                        else
+                        {
+                            try
+                            {
+                                startedProcess = pb.start();
+                                activeProcess.set(startedProcess);
+                            }
+                            catch (final IOException e)
+                            {
+                                startError = e;
+                            }
+                        }
                     }
-                    catch (final IOException e)
+                    if (abortedBeforeStart)
                     {
-                        LOGGER.error("[Aura Server] Failed to start subprocess for " + file, e);
-                        broadcastLog("[ERROR] Failed to start process: " + e.getMessage());
+                        broadcastLog("[WARN] Process execution aborted by user before subprocess startup.");
+                        finalizeCancelledRunSnapshots(batches, i, runId, runStorageDirs, null, null);
+                        break;
+                    }
+                    if (startError != null)
+                    {
+                        LOGGER.error("[Aura Server] Failed to start subprocess for " + file, startError);
+                        broadcastLog("[ERROR] Failed to start process: " + startError.getMessage());
                         globalTestsRun.incrementAndGet();
                         globalFailed.incrementAndGet();
                         completedFiles.add(file);
                         continue;
                     }
+                    final Process p = startedProcess;
 
                     // Scan for finished execution JSONs while the subprocess is still alive, so that
                     // completed tests show up in the run report without waiting for the whole batch
@@ -966,30 +1271,11 @@ public final class AuraQueueService
                     if (manuallyStopped.get())
                     {
                         broadcastLog("[WARN] Process execution aborted by user.");
-                        activeProcess.set(null);
-
-                        for (int k = i; k < batches.size(); k++)
+                        synchronized (processLifecycleLock)
                         {
-                            final ExecutionBatch stopBatch = batches.get(k);
-                            final String stopFile = stopBatch.file;
-                            final String stopSafeName = stopFile.replaceAll("[^a-zA-Z0-9]", "_");
-                            final String stopClassName = "Aura_" + stopSafeName + "_Test";
-                            final String stopBrowser = (!stopBatch.targetProfiles.isEmpty()) ? stopBatch.targetProfiles.get(0) : "Default";
-
-                            markRunningOrMissingExecutionsAsSkipped(runStorageDirs, runId, stopClassName, stopBrowser);
-
-                            if (queueRunProgressListener != null)
-                            {
-                                try
-                                {
-                                    ingestBatchExecutionFiles(queueRunProgressListener, runId, stopClassName, runStorageDirs, false, batchIngestedRuns, batchReportedSurefireRuns);
-                                }
-                                catch (final Exception e)
-                                {
-                                    LOGGER.warn("[Aura Server] QueueRunProgressListener.onTestExecutionCompleted failed for batch {}: {}", stopFile, e.getMessage());
-                                }
-                            }
+                            activeProcess.set(null);
                         }
+                        finalizeCancelledRunSnapshots(batches, i, runId, runStorageDirs, batchIngestedRuns, batchReportedSurefireRuns);
                         break;
                     }
 
@@ -1018,7 +1304,10 @@ public final class AuraQueueService
                     }
 
                     completedFiles.add(file);
-                    activeProcess.set(null);
+                    synchronized (processLifecycleLock)
+                    {
+                        activeProcess.set(null);
+                    }
 
                     final boolean isFailedRun = exitCode != 0 || fileFailures.get() > 0 || fileErrors.get() > 0;
                     final String extractedError = isFailedRun ? extractSubprocessErrorMessage(fileSubprocessLogs) : null;
@@ -1045,30 +1334,56 @@ public final class AuraQueueService
                         }
                     }
                 }
-
-                final String completedRunId = currentRunId.get();
-                final Map<String, Object> event = new HashMap<>();
-                event.put("type", "reportReady");
-                event.put("reportId", completedRunId);
-                synchronized (currentRunEvents)
-                {
-                    currentRunEvents.add(event);
                 }
 
-                LOGGER.info("[Aura Server] Queue execution completed. Total: {}, Passed: {}, Failed: {}",
-                        globalTestsRun.get(), globalPassed.get(), globalFailed.get());
-                broadcastLog("\n[INFO] Queue execution completed.");
-
-                if (queueRunProgressListener != null)
+                if (runStarted)
                 {
-                    try
+                    final String completedRunId = currentRunId.get();
+                    final Map<String, Object> event = new HashMap<>();
+                    event.put("type", "reportReady");
+                    event.put("reportId", completedRunId);
+                    synchronized (currentRunEvents)
                     {
-                        queueRunProgressListener.onRunFinished(completedRunId);
+                        currentRunEvents.add(event);
                     }
-                    catch (final Exception e)
+
+                    final boolean stopped = manuallyStopped.get();
+                    if (stopped)
                     {
-                        LOGGER.warn("[Aura Server] QueueRunProgressListener.onRunFinished failed: {}", e.getMessage());
+                        LOGGER.info("[Aura Server] Queue execution cancelled. Total: {}, Passed: {}, Failed: {}, Skipped: {}",
+                                globalTestsRun.get(), globalPassed.get(), globalFailed.get(), globalSkipped.get());
+                        broadcastLog("\n[WARN] Queue execution cancelled by user.");
                     }
+                    else
+                    {
+                        LOGGER.info("[Aura Server] Queue execution completed. Total: {}, Passed: {}, Failed: {}",
+                                globalTestsRun.get(), globalPassed.get(), globalFailed.get());
+                        broadcastLog("\n[INFO] Queue execution completed.");
+                    }
+
+                    if (queueRunProgressListener != null)
+                    {
+                        try
+                        {
+                            if (stopped)
+                            {
+                                queueRunProgressListener.onRunCancelled(completedRunId);
+                            }
+                            else
+                            {
+                                queueRunProgressListener.onRunFinished(completedRunId);
+                            }
+                        }
+                        catch (final Exception e)
+                        {
+                            LOGGER.warn("[Aura Server] QueueRunProgressListener completion callback failed: {}", e.getMessage());
+                        }
+                    }
+                }
+                else
+                {
+                    LOGGER.info("[Aura Server] Queue execution cancelled prior to startup for runId: {}", generatedRunId);
+                    broadcastLog("\n[WARN] Queue execution cancelled before startup.");
                 }
             }
             catch (final Exception e)
@@ -1078,18 +1393,7 @@ public final class AuraQueueService
             }
             finally
             {
-                synchronized (createdTempFiles)
-                {
-                    for (final File f : createdTempFiles)
-                    {
-                        if (f != null && f.exists())
-                        {
-                            f.delete();
-                            LOGGER.info("[Aura Server] Deleted temporary test runner: {}", f.getAbsolutePath());
-                        }
-                    }
-                    createdTempFiles.clear();
-                }
+                cleanupCreatedTempFiles();
                 File parent = tempRunnerDir;
                 while (parent != null && parent.getPath().contains("src/test/java/com/xceptance/neodymium/aura/sandbox"))
                 {
@@ -1108,10 +1412,17 @@ public final class AuraQueueService
                 {
                     lastRunDurationMs.set(Math.max(0, System.currentTimeMillis() - runStartTimeMs.get()));
                 }
+                final String completedRunId = currentRunId.get();
+                synchronized (processLifecycleLock)
+                {
+                    if (manuallyStopped.get() && completedRunId != null && !completedRunId.isBlank())
+                    {
+                        lastStoppedRunId.set(completedRunId);
+                    }
+                    activeProcess.set(null);
+                }
                 runningQueue.set(false);
                 activeFile.set("");
-
-                final String completedRunId = currentRunId.get();
                 currentRunId.set("");
                 currentBatchName.set("");
                 for (final Consumer<String> listener : onRunCompletedListeners)
@@ -1189,11 +1500,15 @@ public final class AuraQueueService
                             final boolean isFinalStatus = isFinalExecutionStatus(currentStatus);
                             final boolean lacksFailureReason = !objNode.hasNonNull("failureReason")
                                     || objNode.get("failureReason").asText("").isBlank();
+                            final boolean hasRunActiveTrue = objNode.has("runActive")
+                                    && objNode.get("runActive").isBoolean()
+                                    && objNode.get("runActive").asBoolean();
 
                             if (!isFinalStatus)
                             {
                                 objNode.put("status", statusStr);
                                 objNode.put("runnerStatus", testWasCancelled ? "cancelled" : statusStr);
+                                objNode.put("runActive", false);
                                 if (extractedError != null)
                                 {
                                     objNode.put("failureReason", extractedError);
@@ -1207,14 +1522,27 @@ public final class AuraQueueService
                                 }
                                 AtomicFileUtils.writeStringAtomic(existingFile.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(objNode));
                             }
-                            else if (isFailedRun && isActualFailure && lacksFailureReason)
+                            else
                             {
-                                final String fallbackMessage = extractedError != null
-                                        ? extractedError
-                                        : "Test execution failed (exit code " + exitCode + "). Check process logs or API configuration.";
-                                objNode.put("failureReason", fallbackMessage);
-                                objNode.put("error", fallbackMessage);
-                                AtomicFileUtils.writeStringAtomic(existingFile.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(objNode));
+                                boolean modified = false;
+                                if (hasRunActiveTrue)
+                                {
+                                    objNode.put("runActive", false);
+                                    modified = true;
+                                }
+                                if (isFailedRun && isActualFailure && lacksFailureReason)
+                                {
+                                    final String fallbackMessage = extractedError != null
+                                            ? extractedError
+                                            : "Test execution failed (exit code " + exitCode + "). Check process logs or API configuration.";
+                                    objNode.put("failureReason", fallbackMessage);
+                                    objNode.put("error", fallbackMessage);
+                                    modified = true;
+                                }
+                                if (modified)
+                                {
+                                    AtomicFileUtils.writeStringAtomic(existingFile.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(objNode));
+                                }
                             }
                         }
                     }
@@ -1243,7 +1571,7 @@ public final class AuraQueueService
                         escapedReason = "\"" + fallbackReason.replace("\"", "\\\"") + "\"";
                     }
                     final String fallbackJson = String.format(
-                        "{\"runId\":\"%s\",\"status\":\"%s\",\"runnerStatus\":\"%s\",\"currentStepIndex\":0,\"testName\":\"%s\",\"browser\":\"%s\",\"timestamp\":\"%s\",\"failureReason\":%s,\"error\":%s}",
+                        "{\"runId\":\"%s\",\"status\":\"%s\",\"runnerStatus\":\"%s\",\"runActive\":false,\"currentStepIndex\":0,\"testName\":\"%s\",\"browser\":\"%s\",\"timestamp\":\"%s\",\"failureReason\":%s,\"error\":%s}",
                         runId, statusStr, testWasCancelled ? "cancelled" : statusStr, className, primaryBrowser, new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").format(new Date()), escapedReason, escapedReason
                     );
                     try
@@ -1259,10 +1587,100 @@ public final class AuraQueueService
         }
     }
 
+    private void finalizeCancelledRunSnapshots(
+            final List<ExecutionBatch> batches,
+            final int fromBatchIndex,
+            final String runId,
+            final List<File> runStorageDirs,
+            final AtomicInteger batchIngestedRuns,
+            final AtomicInteger batchReportedSurefireRuns)
+    {
+        clearRunActiveOnExistingSnapshots(runStorageDirs);
+
+        for (int k = fromBatchIndex; k < batches.size(); k++)
+        {
+            final ExecutionBatch stopBatch = batches.get(k);
+            final String stopFile = stopBatch.file;
+            final String stopSafeName = stopFile.replaceAll("[^a-zA-Z0-9]", "_");
+            final String stopClassName = "Aura_" + stopSafeName + "_Test";
+            final String stopBrowser = (!stopBatch.targetProfiles.isEmpty()) ? stopBatch.targetProfiles.get(0) : "Default";
+
+            markRunningOrMissingExecutionsAsSkipped(runStorageDirs, runId, stopClassName, stopBrowser);
+
+            if (queueRunProgressListener != null)
+            {
+                try
+                {
+                    ingestBatchExecutionFiles(queueRunProgressListener, runId, stopClassName, runStorageDirs, false, batchIngestedRuns, batchReportedSurefireRuns);
+                }
+                catch (final Exception e)
+                {
+                    LOGGER.warn("[Aura Server] QueueRunProgressListener.onTestExecutionCompleted failed for batch {}: {}", stopFile, e.getMessage());
+                }
+            }
+        }
+    }
+
+    private void clearRunActiveOnExistingSnapshots(final List<File> runStorageDirs)
+    {
+        if (runStorageDirs == null || runStorageDirs.isEmpty())
+        {
+            return;
+        }
+        final ObjectMapper mapper = new ObjectMapper();
+        for (final File baseDir : runStorageDirs)
+        {
+            if (baseDir != null && baseDir.isDirectory())
+            {
+                clearRunActiveInDirectoryTree(baseDir, mapper);
+            }
+        }
+    }
+
+    private void clearRunActiveInDirectoryTree(final File dir, final ObjectMapper mapper)
+    {
+        final File[] children = dir.listFiles();
+        if (children == null)
+        {
+            return;
+        }
+        for (final File child : children)
+        {
+            if (child.isDirectory())
+            {
+                clearRunActiveInDirectoryTree(child, mapper);
+            }
+            else if (child.isFile() && child.getName().endsWith(".json")
+                    && !"run.json".equalsIgnoreCase(child.getName())
+                    && !"batch.json".equalsIgnoreCase(child.getName()))
+            {
+                try
+                {
+                    final JsonNode node = mapper.readTree(child);
+                    if (node instanceof ObjectNode rootNode)
+                    {
+                        final boolean hadRunActiveTrue = rootNode.has("runActive")
+                                && rootNode.get("runActive").isBoolean()
+                                && rootNode.get("runActive").asBoolean();
+                        if (hadRunActiveTrue)
+                        {
+                            rootNode.put("runActive", false);
+                            AtomicFileUtils.writeStringAtomic(child.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(rootNode));
+                        }
+                    }
+                }
+                catch (final Exception e)
+                {
+                    LOGGER.warn("[Aura Server] Failed to clear runActive flag in {}: {}", child.getAbsolutePath(), e.getMessage());
+                }
+            }
+        }
+    }
+
     /**
      * Inspects execution snapshots in storage for the given class and marks any non-final (running/in-progress)
-     * execution as skipped/cancelled while leaving finished (passed/failed) test executions untouched.
-     * If no execution snapshots exist, creates a fallback skipped snapshot.
+     * execution as skipped/cancelled while clearing active run leases across finished executions.
+     * If no execution snapshots exist, creates a fallback skipped snapshot with {@code runActive=false}.
      */
     private void markRunningOrMissingExecutionsAsSkipped(
             final List<File> runStorageDirs,
@@ -1290,17 +1708,29 @@ public final class AuraQueueService
                 {
                     try
                     {
-                        final ObjectNode rootNode = (ObjectNode) mapper.readTree(execJson);
-                        final String currentStatus = rootNode.has("status") ? rootNode.get("status").asText() : "";
-
-                        if (!isFinalExecutionStatus(currentStatus))
+                        final JsonNode parsed = mapper.readTree(execJson);
+                        if (parsed instanceof ObjectNode rootNode)
                         {
-                            rootNode.put("status", "skipped");
-                            rootNode.put("runnerStatus", "cancelled");
-                            rootNode.put("message", "Test execution cancelled by user.");
-                            AtomicFileUtils.writeStringAtomic(execJson.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(rootNode));
+                            final String currentStatus = rootNode.has("status") ? rootNode.get("status").asText() : "";
+                            final boolean hadRunActiveTrue = rootNode.has("runActive")
+                                    && rootNode.get("runActive").isBoolean()
+                                    && rootNode.get("runActive").asBoolean();
+
+                            if (!isFinalExecutionStatus(currentStatus))
+                            {
+                                rootNode.put("status", "skipped");
+                                rootNode.put("runnerStatus", "cancelled");
+                                rootNode.put("runActive", false);
+                                rootNode.put("message", "Test execution cancelled by user.");
+                                AtomicFileUtils.writeStringAtomic(execJson.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(rootNode));
+                            }
+                            else if (hadRunActiveTrue)
+                            {
+                                rootNode.put("runActive", false);
+                                AtomicFileUtils.writeStringAtomic(execJson.toPath(), mapper.writerWithDefaultPrettyPrinter().writeValueAsString(rootNode));
+                            }
+                            markedAny = true;
                         }
-                        markedAny = true;
                     }
                     catch (final Exception e)
                     {
@@ -1315,7 +1745,7 @@ public final class AuraQueueService
                 if (!fallbackFile.exists())
                 {
                     final String fallbackJson = String.format(
-                        "{\"runId\":\"%s\",\"status\":\"skipped\",\"runnerStatus\":\"cancelled\",\"currentStepIndex\":0,\"testClass\":\"%s\",\"testName\":\"%s\",\"browser\":\"%s\",\"timestamp\":\"%s\",\"message\":\"Test execution cancelled by user.\"}",
+                        "{\"runId\":\"%s\",\"status\":\"skipped\",\"runnerStatus\":\"cancelled\",\"runActive\":false,\"currentStepIndex\":0,\"testClass\":\"%s\",\"testName\":\"%s\",\"browser\":\"%s\",\"timestamp\":\"%s\",\"message\":\"Test execution cancelled by user.\"}",
                         runId, className, className, primaryBrowser, timestamp
                     );
                     try

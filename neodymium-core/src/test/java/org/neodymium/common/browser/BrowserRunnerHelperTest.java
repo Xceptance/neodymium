@@ -28,6 +28,7 @@ import java.lang.reflect.Proxy;
 import java.net.MalformedURLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -38,9 +39,12 @@ import org.junit.jupiter.api.Test;
 import org.neodymium.common.browser.BrowserRunnerHelper.Sleeper;
 import org.neodymium.common.browser.BrowserRunnerHelper.WebDriverStateContainerSupplier;
 import org.neodymium.util.Neodymium;
+import org.openqa.selenium.MutableCapabilities;
 import org.openqa.selenium.SessionNotCreatedException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
+import org.openqa.selenium.chrome.ChromeOptions;
+import org.openqa.selenium.edge.EdgeOptions;
 
 import com.browserup.bup.BrowserUpProxy;
 import org.neodymium.common.browser.configuration.BrowserConfiguration;
@@ -444,5 +448,75 @@ public class BrowserRunnerHelperTest
         final IEBuilder builder = BrowserRunnerHelper.createIEBuilder(config);
 
         Assertions.assertEquals(new File(customPath), builder.exe);
+    }
+
+    @Test
+    public void testApplyDesktopHeadlessHoverSettingsAppliesForHeadlessDesktopChromeAndEdge()
+    {
+        final BrowserConfiguration headlessConfig = new BrowserConfiguration();
+        headlessConfig.setHeadless(true);
+        final ChromeOptions chromeOptions = new ChromeOptions();
+
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(chromeOptions, headlessConfig, null);
+
+        Assertions.assertEquals(
+                List.of(BrowserRunnerHelper.DESKTOP_HEADLESS_HOVER_BLINK_SETTINGS),
+                extractArgs(chromeOptions, "goog:chromeOptions"));
+
+        final BrowserConfiguration argHeadlessConfig = new BrowserConfiguration();
+        argHeadlessConfig.setHeadless(false);
+        argHeadlessConfig.setArguments(List.of("--headless=new"));
+        final EdgeOptions edgeOptions = new EdgeOptions();
+
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(edgeOptions, argHeadlessConfig, null);
+
+        Assertions.assertEquals(
+                List.of(BrowserRunnerHelper.DESKTOP_HEADLESS_HOVER_BLINK_SETTINGS),
+                extractArgs(edgeOptions, "ms:edgeOptions"));
+    }
+
+    @Test
+    public void testApplyDesktopHeadlessHoverSettingsSkipsNonHeadlessMobileEmulationAndExplicitBlinkSettings()
+    {
+        // 1. Non-headless desktop Chrome
+        final BrowserConfiguration headedConfig = new BrowserConfiguration();
+        headedConfig.setHeadless(false);
+        final ChromeOptions headedOptions = new ChromeOptions();
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(headedOptions, headedConfig, null);
+        Assertions.assertTrue(extractArgs(headedOptions, "goog:chromeOptions").isEmpty());
+
+        // 2. Mobile emulation profile preserves touch media query semantics
+        final BrowserConfiguration headlessConfig = new BrowserConfiguration();
+        headlessConfig.setHeadless(true);
+        final ChromeOptions mobileCapabilities = new ChromeOptions();
+        mobileCapabilities.setExperimentalOption("mobileEmulation", Map.of("deviceName", "iPhone 12"));
+        final ChromeOptions targetForMobile = new ChromeOptions();
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(targetForMobile, headlessConfig, mobileCapabilities);
+        Assertions.assertTrue(extractArgs(targetForMobile, "goog:chromeOptions").isEmpty());
+
+        // 3. Explicit --blink-settings in config.getArguments() or capabilities is respected
+        final BrowserConfiguration customBlinkConfig = new BrowserConfiguration();
+        customBlinkConfig.setHeadless(true);
+        customBlinkConfig.setArguments(List.of("--blink-settings=primaryHoverType=1"));
+        final ChromeOptions targetWithConfigBlink = new ChromeOptions();
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(targetWithConfigBlink, customBlinkConfig, null);
+        Assertions.assertTrue(extractArgs(targetWithConfigBlink, "goog:chromeOptions").isEmpty());
+
+        final ChromeOptions capWithBlink = new ChromeOptions();
+        capWithBlink.addArguments("--blink-settings=primaryPointerType=2");
+        final ChromeOptions targetWithCapBlink = new ChromeOptions();
+        BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(targetWithCapBlink, headlessConfig, capWithBlink);
+        Assertions.assertTrue(extractArgs(targetWithCapBlink, "goog:chromeOptions").isEmpty());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> extractArgs(final MutableCapabilities options, final String vendorKey)
+    {
+        final Object vendorObj = options.asMap().get(vendorKey);
+        if (vendorObj instanceof final Map<?, ?> map && map.get("args") instanceof final List<?> args)
+        {
+            return (List<String>) args;
+        }
+        return List.of();
     }
 }

@@ -430,8 +430,8 @@ public final class StaticResourceSyntaxTest
             "index.html must reference report-manager.js with cache buster ?v=1.1.10"
         );
         Assertions.assertTrue(
-            indexContent.contains("dashboard-styles.css?v=1.2.9"),
-            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.9"
+            indexContent.contains("dashboard-styles.css?v=1.2.10"),
+            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.10"
         );
         Assertions.assertTrue(
             indexContent.contains("dashboard-chat.js?v=1.2.9"),
@@ -5978,6 +5978,51 @@ public final class StaticResourceSyntaxTest
         final String blockquoteRule = cssContent.substring(blockquoteIdx, cssContent.indexOf('}', blockquoteIdx));
         Assertions.assertTrue(blockquoteRule.contains("min-width: 0"), ".chat-markdown blockquote must set min-width: 0");
         Assertions.assertTrue(blockquoteRule.contains("max-width: 100%"), ".chat-markdown blockquote must set max-width: 100%");
+    }
+
+    @Test
+    public void testRawYamlEditorScrollContainmentCssRules() throws Exception
+    {
+        final Path cssPath = Paths.get("src/main/resources/static/dashboard-styles.css");
+        Assertions.assertTrue(Files.exists(cssPath), "dashboard-styles.css must exist: " + cssPath.toAbsolutePath());
+        final String cssContent = Files.readString(cssPath, StandardCharsets.UTF_8);
+
+        final int editorHeaderIdx = cssContent.indexOf(".editor-container > .panel-header {");
+        Assertions.assertTrue(editorHeaderIdx >= 0, "CSS must define .editor-container > .panel-header");
+        final String editorHeaderRule = cssContent.substring(editorHeaderIdx, cssContent.indexOf('}', editorHeaderIdx));
+        Assertions.assertTrue(editorHeaderRule.contains("flex-shrink: 0"), ".editor-container > .panel-header must set flex-shrink: 0");
+
+        final int bannerIdx = cssContent.indexOf(".editor-parse-error-banner {");
+        Assertions.assertTrue(bannerIdx >= 0, "CSS must define .editor-parse-error-banner");
+        final String bannerRule = cssContent.substring(bannerIdx, cssContent.indexOf('}', bannerIdx));
+        Assertions.assertTrue(bannerRule.contains("flex-shrink: 0"), ".editor-parse-error-banner must set flex-shrink: 0");
+
+        final int bannerMsgIdx = cssContent.indexOf(".editor-parse-error-message {");
+        Assertions.assertTrue(bannerMsgIdx >= 0, "CSS must define .editor-parse-error-message");
+        final String bannerMsgRule = cssContent.substring(bannerMsgIdx, cssContent.indexOf('}', bannerMsgIdx));
+        Assertions.assertTrue(bannerMsgRule.contains("max-height:"), ".editor-parse-error-message must bound max-height");
+        Assertions.assertTrue(bannerMsgRule.contains("overflow-y: auto"), ".editor-parse-error-message must allow vertical scrolling via overflow-y: auto");
+
+        final int rawCodePanelIdx = cssContent.indexOf(".editor-raw-panel > .editor-code-panel {");
+        Assertions.assertTrue(rawCodePanelIdx >= 0, "CSS must define .editor-raw-panel > .editor-code-panel");
+        final String rawCodePanelRule = cssContent.substring(rawCodePanelIdx, cssContent.indexOf('}', rawCodePanelIdx));
+        Assertions.assertTrue(rawCodePanelRule.contains("min-height: 0"), ".editor-raw-panel > .editor-code-panel must set min-height: 0");
+        Assertions.assertTrue(rawCodePanelRule.contains("overflow: hidden"), ".editor-raw-panel > .editor-code-panel must set overflow: hidden");
+
+        final int rawTextareaIdx = cssContent.indexOf(".raw-yaml-textarea {");
+        Assertions.assertTrue(rawTextareaIdx >= 0, "CSS must define .raw-yaml-textarea");
+        final String rawTextareaRule = cssContent.substring(rawTextareaIdx, cssContent.indexOf('}', rawTextareaIdx));
+        Assertions.assertTrue(rawTextareaRule.contains("min-height: 0"), ".raw-yaml-textarea must set min-height: 0");
+        Assertions.assertTrue(rawTextareaRule.contains("overflow-y: auto"), ".raw-yaml-textarea must set overflow-y: auto");
+        Assertions.assertFalse(rawTextareaRule.contains("min-height: 400px"), ".raw-yaml-textarea must not hardcode min-height: 400px");
+
+        final Path editorTemplatePath = Paths.get("src/main/resources/templates/fragments/editor.html");
+        Assertions.assertTrue(Files.exists(editorTemplatePath), "editor.html must exist: " + editorTemplatePath.toAbsolutePath());
+        final String editorTemplate = Files.readString(editorTemplatePath, StandardCharsets.UTF_8);
+        Assertions.assertTrue(editorTemplate.contains("id=\"editorParseErrorBanner\" class=\"editor-parse-error-banner\""),
+            "#editorParseErrorBanner must use editor-parse-error-banner class");
+        Assertions.assertTrue(editorTemplate.contains("class=\"editor-parse-error-message\" th:text=\"${parseErrorMessage}\""),
+            "parseErrorMessage block must use editor-parse-error-message class");
     }
 }
 
