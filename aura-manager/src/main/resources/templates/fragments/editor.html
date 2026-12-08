@@ -120,7 +120,7 @@
     </div>
 
     <!-- Non-Executable Data-Only YAML Info Banner -->
-    <div id="editorNonExecutableBanner" th:if="${isDataOnlyYaml != null and isDataOnlyYaml}" style="margin: 10px 16px 0 16px; padding: 10px 14px; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.35); border-left: 4px solid var(--text-secondary, #64748b); border-radius: 6px; color: var(--text-primary); font-size: 12px; display: flex; flex-direction: column; gap: 4px;">
+    <div id="editorNonExecutableBanner" th:if="${isDataOnlyYaml != null and isDataOnlyYaml}" style="flex-shrink: 0; margin: 10px 16px 0 16px; padding: 10px 14px; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.35); border-left: 4px solid var(--text-secondary, #64748b); border-radius: 6px; color: var(--text-primary); font-size: 12px; display: flex; flex-direction: column; gap: 4px;">
         <div style="display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px;">
             <span class="material-symbols-outlined" style="font-size: 18px; color: var(--text-secondary);">table_chart</span>
             <span>Non-Executable Data YAML &mdash; Opened in Raw YAML Mode</span>
