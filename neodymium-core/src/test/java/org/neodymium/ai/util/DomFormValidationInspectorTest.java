@@ -152,6 +152,46 @@ public final class DomFormValidationInspectorTest
     }
 
     @Test
+    public void testFormatInvalidControlsEmitsValidityAndUserInvalidAndOffScreenFlags()
+    {
+        final Map<String, Object> typeMismatchEntry = new LinkedHashMap<>();
+        typeMismatchEntry.put("label", "Work Email");
+        typeMismatchEntry.put("tag", "input");
+        typeMismatchEntry.put("type", "email");
+        typeMismatchEntry.put("name", "email");
+        typeMismatchEntry.put("id", "work-email");
+        typeMismatchEntry.put("validationMessage", "");
+        typeMismatchEntry.put("validity", "typeMismatch");
+        typeMismatchEntry.put("focused", true);
+        typeMismatchEntry.put("userInvalid", true);
+        typeMismatchEntry.put("inViewport", true);
+
+        final Map<String, Object> offScreenEntry = new LinkedHashMap<>();
+        offScreenEntry.put("label", "Newsletter");
+        offScreenEntry.put("tag", "input");
+        offScreenEntry.put("type", "email");
+        offScreenEntry.put("id", "footer-email");
+        offScreenEntry.put("validationMessage", "Please fill out this field.");
+        offScreenEntry.put("focused", false);
+        offScreenEntry.put("userInvalid", false);
+        offScreenEntry.put("inViewport", false);
+
+        final String formatted = DomFormValidationInspector.formatInvalidControls(List.of(typeMismatchEntry, offScreenEntry), 5);
+        Assertions.assertNotNull(formatted);
+
+        final String[] lines = formatted.split("\n");
+        Assertions.assertEquals(2, lines.length);
+        Assertions.assertEquals(
+            "- label=\"Work Email\" | tag=input | type=email | name=\"email\" | id=\"work-email\" | validity=typeMismatch [focused] [user-invalid]",
+            lines[0]
+        );
+        Assertions.assertEquals(
+            "- label=\"Newsletter\" | tag=input | type=email | id=\"footer-email\" | validationMessage=\"Please fill out this field.\" [off-screen]",
+            lines[1]
+        );
+    }
+
+    @Test
     public void testDriverGuardsNullNonJsAlertAndJsException()
     {
         Assertions.assertNull(DomFormValidationInspector.collectActiveFormValidationState(null));

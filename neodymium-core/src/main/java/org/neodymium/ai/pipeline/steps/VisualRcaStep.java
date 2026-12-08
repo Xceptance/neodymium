@@ -47,6 +47,7 @@ import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
 import org.neodymium.ai.pipeline.StepStats;
+import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.prompt.VisualRcaPrompt;
 import org.neodymium.ai.prompt.VisualRcaResult;
 import org.neodymium.ai.session.AiSession;
@@ -135,8 +136,10 @@ public final class VisualRcaStep implements PipelineStep
         final SutState lastState = (SutState) context.getTransientData().get(ExecutionContext.KEY_LAST_STATE);
 
         final String rawInstruction = currentStep != null ? currentStep.getInstruction() : "Unknown step";
-        final String instruction = context.getSessionData() != null ? context.getSessionData().resolveAvailableVariables(rawInstruction) : rawInstruction;
-        final String err = this.errorMessage != null ? this.errorMessage : "Execution error occurred";
+        final String resolvedInstruction = context.getSessionData() != null ? context.getSessionData().resolveAvailableVariables(rawInstruction) : rawInstruction;
+        final String instruction = LlmSanitizerHelper.maskSensitiveForDisplay(resolvedInstruction, context.getSessionData());
+        final String err = LlmSanitizerHelper.maskSensitiveForDisplay(
+            this.errorMessage != null ? this.errorMessage : "Execution error occurred", context.getSessionData());
 
         // 3. Extract page URL, title, and active DOM form validation metadata if browser is active to ground analysis in SUT state
         String pageUrl = null;
@@ -153,7 +156,8 @@ public final class VisualRcaStep implements PipelineStep
             {
                 LOGGER.debug("Could not extract page URL/title for Visual RCA: {}", e.getMessage());
             }
-            activeFormValidationState = DomFormValidationInspector.collectActiveFormValidationState();
+            activeFormValidationState = LlmSanitizerHelper.maskSensitiveForDisplay(
+                DomFormValidationInspector.collectActiveFormValidationState(), context.getSessionData());
         }
 
         // 4. Construct VisualRcaPrompt template with step instruction, error context, and page grounding
@@ -169,8 +173,11 @@ public final class VisualRcaStep implements PipelineStep
         final String user = rcaPrompt.compileUserMessage(context);
 
         LOGGER.debug("Compiling prompt: VisualRcaPrompt");
-        LOGGER.trace("System Prompt:\n{}", system);
-        LOGGER.trace("User Prompt:\n{}", user);
+        if (LOGGER.isTraceEnabled())
+        {
+            LOGGER.trace("System Prompt:\n{}", system);
+            LOGGER.trace("User Prompt:\n{}", LlmSanitizerHelper.maskSensitiveForDisplay(user, context.getSessionData()));
+        }
 
         // 4. Extract image attachments (screenshots) for multimodal vision analysis
         final List<SutAttachment> imageAttachments = new ArrayList<>();

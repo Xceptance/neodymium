@@ -966,7 +966,8 @@ public final class StateMachineRunner
                 {
                     LOGGER.debug("Could not extract page URL/title for Visual RCA in StateMachineRunner: {}", e.getMessage());
                 }
-                activeFormValidationState = DomFormValidationInspector.collectActiveFormValidationState();
+                activeFormValidationState = maskSensitiveForDisplay(
+                    DomFormValidationInspector.collectActiveFormValidationState(), context);
             }
 
             final VisualRcaPrompt rcaPrompt = new VisualRcaPrompt(

@@ -354,6 +354,39 @@ public class VisualRcaStepTest
         Assertions.assertEquals("Checkout still blocked.", context.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
     }
 
+    /**
+     * Goal: Verifies that sensitive {@link SessionData} values appearing in DOM form validation
+     * metadata are masked before reaching {@link LlmRequest}.
+     */
+    @Test
+    public void testVisualRcaStepMasksSensitiveValueInsideActiveFormValidationMetadata() throws Exception
+    {
+        context.getSessionData().putDynamic("secretToken", "SuperSecretValidity999!", true);
+
+        final Map<String, Object> invalidField = new LinkedHashMap<>();
+        invalidField.put("label", "Token");
+        invalidField.put("tag", "input");
+        invalidField.put("type", "text");
+        invalidField.put("id", "token-input");
+        invalidField.put("validationMessage", "Value 'SuperSecretValidity999!' is invalid");
+        invalidField.put("focused", true);
+
+        WebDriverRunner.setWebDriver(createMockJsDriver(List.of(invalidField), false));
+
+        final PlaybookStep step = new PlaybookStep("Submit form");
+        context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        mockLlmProvider.addResponse(new LlmResponse("Token validation failed.", new TokenUsage(30, 15, 45), "mock-model"));
+
+        new VisualRcaStep("TimeoutException").execute(context);
+
+        final LlmRequest sentRequest = mockLlmProvider.getLastRequest();
+        Assertions.assertNotNull(sentRequest);
+        Assertions.assertTrue(sentRequest.userMessage().contains("[MASKED_VAR_secretToken]"),
+            "Sensitive value in activeFormValidationState must be masked");
+        Assertions.assertFalse(sentRequest.userMessage().contains("SuperSecretValidity999!"),
+            "Raw sensitive value must never reach VisualRcaPrompt");
+    }
+
     private interface MockJsDriver extends WebDriver, JavascriptExecutor
     {
     }

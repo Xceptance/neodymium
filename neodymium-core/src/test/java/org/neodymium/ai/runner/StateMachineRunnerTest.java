@@ -467,6 +467,49 @@ public class StateMachineRunnerTest
             "Visual RCA prompt must preserve focused indicator");
     }
 
+    @Test
+    public void testStateMachineRunnerMasksSensitiveValueInsideActiveFormValidationMetadata()
+    {
+        final Map<String, Object> invalidField = new LinkedHashMap<>();
+        invalidField.put("label", "Token");
+        invalidField.put("tag", "input");
+        invalidField.put("type", "text");
+        invalidField.put("id", "token-input");
+        invalidField.put("validationMessage", "Value 'SuperSecretValidity999!' is invalid");
+        invalidField.put("focused", true);
+
+        WebDriverRunner.setWebDriver(createMockJsDriver(List.of(invalidField)));
+
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secretToken", "SuperSecretValidity999!", true);
+
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        mockProvider.addResponse(new LlmResponse("Token validation failed.", new TokenUsage(25, 12, 37), "mock-model"));
+        final LlmRegistry registry = new LlmRegistry();
+        registry.setDefaultProvider(mockProvider);
+        registry.registerProvider(mockProvider);
+
+        final MockTargetExecutor mockExecutor = new MockTargetExecutor();
+        final AiSession session = AiSession.mock(sessionData, registry, new ExecutionEventBus(), mockExecutor);
+        final StateMachineRunner runner = new StateMachineRunner(session);
+
+        final ExecutionContext innerContext = session.getExecutionContext();
+        innerContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, mockExecutor);
+        innerContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Submit form");
+        innerContext.pushStep(ctx -> {
+            throw new ConclusiveFailureException("Timed out waiting for confirmation");
+        });
+
+        assertThrows(ConclusiveFailureException.class, runner::run);
+
+        final LlmRequest sentRequest = mockProvider.getLastRequest();
+        assertTrue(sentRequest != null, "StateMachineRunner must invoke LLM provider for Visual RCA");
+        assertTrue(sentRequest.userMessage().contains("[MASKED_VAR_secretToken]"),
+            "Sensitive value in activeFormValidationState must be masked");
+        assertFalse(sentRequest.userMessage().contains("SuperSecretValidity999!"),
+            "Raw sensitive value must never reach VisualRcaPrompt");
+    }
+
     private interface MockJsDriver extends WebDriver, JavascriptExecutor
     {
     }

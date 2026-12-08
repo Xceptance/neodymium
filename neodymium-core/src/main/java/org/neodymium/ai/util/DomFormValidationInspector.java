@@ -41,7 +41,10 @@ import org.slf4j.LoggerFactory;
  * Visual Root Cause Analysis (RCA) when native browser validation tooltips obscure labels.
  * <p>
  * Security invariant: input values ({@code .value}, {@code .defaultValue}, value attributes,
- * and nested form-control text inside wrapping labels) are never read or serialized.
+ * and nested form-control text inside wrapping labels) are never read or serialized. When
+ * {@code validity.typeMismatch} is active (for example, Chromium {@code input[type="email"]} /
+ * {@code input[type="url"]} messages that echo typed input verbatim), {@code validationMessage}
+ * is suppressed and {@code validity=typeMismatch} is emitted instead.
  * </p>
  *
  * @author AI-generated: Orchestrator (Neon)
@@ -68,6 +71,13 @@ public final class DomFormValidationInspector
         const MAX_SCAN = %d;
         const limit = (typeof arguments[0] === 'number' && arguments[0] > 0) ? Math.floor(arguments[0]) : %d;
         const SKIP_TAGS = { INPUT: true, SELECT: true, TEXTAREA: true, BUTTON: true, SCRIPT: true, STYLE: true, NOSCRIPT: true };
+        const BLOCK_TAGS = {
+          ADDRESS: true, ARTICLE: true, ASIDE: true, BLOCKQUOTE: true, BR: true, DD: true,
+          DIV: true, DL: true, DT: true, FIELDSET: true, FIGCAPTION: true, FIGURE: true,
+          FOOTER: true, FORM: true, H1: true, H2: true, H3: true, H4: true, H5: true, H6: true,
+          HEADER: true, HR: true, LI: true, MAIN: true, NAV: true, OL: true, P: true,
+          PRE: true, SECTION: true, TABLE: true, TD: true, TH: true, TR: true, UL: true
+        };
 
         function extractSafeText(root) {
           if (!root) {
@@ -85,20 +95,28 @@ public final class DomFormValidationInspector
               return;
             }
             if (node.nodeType === 1 || node.nodeType === 11) {
+              let isBlock = false;
               if (node.nodeType === 1) {
                 const tag = (node.tagName || '').toUpperCase();
                 if (SKIP_TAGS[tag]) {
                   return;
+                }
+                isBlock = Boolean(BLOCK_TAGS[tag]);
+                if (isBlock) {
+                  parts.push(' ');
                 }
               }
               const children = node.childNodes;
               for (let i = 0; i < children.length; i++) {
                 walk(children[i]);
               }
+              if (isBlock) {
+                parts.push(' ');
+              }
             }
           }
           walk(root);
-          return parts.join(' ').replace(/\\s+/g, ' ').trim();
+          return parts.join('').replace(/\\s+/g, ' ').trim();
         }
 
         function isVisible(el) {
@@ -106,7 +124,7 @@ public final class DomFormValidationInspector
             return false;
           }
           const tag = (el.tagName || '').toUpperCase();
-          if (tag === 'INPUT' && ((el.getAttribute('type') || el.type || '').toLowerCase() === 'hidden')) {
+          if (tag === 'INPUT' && ((el.type || el.getAttribute('type') || '').toLowerCase() === 'hidden')) {
             return false;
           }
           try {
@@ -202,6 +220,21 @@ public final class DomFormValidationInspector
           return '';
         }
 
+        function isInViewport(el) {
+          try {
+            const rect = el.getBoundingClientRect();
+            const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+            const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+            return Boolean(
+              rect && rect.width > 0 && rect.height > 0
+                && rect.bottom > 0 && rect.right > 0
+                && rect.top < vh && rect.left < vw
+            );
+          } catch (e) {
+            return true;
+          }
+        }
+
         const selector = 'input:invalid, select:invalid, textarea:invalid';
         let activeEl = null;
         try {
@@ -211,30 +244,84 @@ public final class DomFormValidationInspector
         }
 
         const seen = new Set();
+        const radioGroups = new Map();
         const candidates = [];
         let order = 0;
 
         function addCandidate(el) {
-          if (!el || seen.has(el) || candidates.length >= MAX_SCAN) {
+          if (!el || seen.has(el)) {
             return;
           }
           seen.add(el);
           if (!isVisible(el)) {
             return;
           }
-          let priority = 2;
+
+          let userInvalid = false;
+          try {
+            userInvalid = el.matches(':user-invalid');
+          } catch (e) {
+            // :user-invalid may be unsupported in older browsers
+          }
+          const inViewport = isInViewport(el);
+          const noValidate = Boolean(el.form && el.form.noValidate);
+
+          let priority = 4;
           if (el === activeEl) {
             priority = 0;
-          } else {
-            try {
-              if (el.matches(':user-invalid')) {
-                priority = 1;
-              }
-            } catch (e) {
-              // :user-invalid may be unsupported in older browsers
-            }
+          } else if (userInvalid && inViewport) {
+            priority = 1;
+          } else if (userInvalid) {
+            priority = 2;
+          } else if (inViewport && !noValidate) {
+            priority = 3;
           }
-          candidates.push({ el: el, priority: priority, order: order++ });
+
+          const tag = (el.tagName || '').toLowerCase();
+          const type = tag === 'input' ? ((el.type || el.getAttribute('type') || 'text').toLowerCase()) : '';
+          const name = el.getAttribute('name') || el.name || '';
+          if (tag === 'input' && type === 'radio' && name) {
+            const scope = el.form || document;
+            let byName = radioGroups.get(scope);
+            if (byName && byName.has(name)) {
+              const existing = byName.get(name);
+              if (priority < existing.priority) {
+                existing.el = el;
+                existing.priority = priority;
+                existing.userInvalid = userInvalid;
+                existing.inViewport = inViewport;
+              }
+              return;
+            }
+            if (candidates.length >= MAX_SCAN) {
+              return;
+            }
+            const entry = {
+              el: el,
+              priority: priority,
+              order: order++,
+              userInvalid: userInvalid,
+              inViewport: inViewport
+            };
+            candidates.push(entry);
+            if (!byName) {
+              byName = new Map();
+              radioGroups.set(scope, byName);
+            }
+            byName.set(name, entry);
+            return;
+          }
+
+          if (candidates.length >= MAX_SCAN) {
+            return;
+          }
+          candidates.push({
+            el: el,
+            priority: priority,
+            order: order++,
+            userInvalid: userInvalid,
+            inViewport: inViewport
+          });
         }
 
         if (activeEl) {
@@ -253,7 +340,7 @@ public final class DomFormValidationInspector
         } catch (e) {
           return [];
         }
-        for (let i = 0; i < matched.length && candidates.length < MAX_SCAN; i++) {
+        for (let i = 0; i < matched.length; i++) {
           addCandidate(matched[i]);
         }
 
@@ -264,10 +351,12 @@ public final class DomFormValidationInspector
         const result = [];
         const count = Math.min(limit, candidates.length);
         for (let i = 0; i < count; i++) {
-          const el = candidates[i].el;
+          const candidate = candidates[i];
+          const el = candidate.el;
           const tag = (el.tagName || '').toLowerCase();
-          const type = tag === 'input' ? ((el.getAttribute('type') || el.type || 'text').toLowerCase()) : '';
+          const type = tag === 'input' ? ((el.type || el.getAttribute('type') || 'text').toLowerCase()) : '';
           const placeholder = (el.getAttribute('placeholder') || el.placeholder || '').replace(/\\s+/g, ' ').trim();
+          const typeMismatch = Boolean(el.validity && el.validity.typeMismatch);
           result.push({
             label: resolveLabel(el),
             placeholder: placeholder,
@@ -275,8 +364,11 @@ public final class DomFormValidationInspector
             type: type,
             name: el.getAttribute('name') || el.name || '',
             id: el.id || '',
-            validationMessage: el.validationMessage || '',
-            focused: el === activeEl
+            validationMessage: typeMismatch ? '' : (el.validationMessage || ''),
+            validity: typeMismatch ? 'typeMismatch' : '',
+            focused: el === activeEl,
+            userInvalid: candidate.userInvalid,
+            inViewport: candidate.inViewport
           });
         }
         return result;
@@ -386,7 +478,10 @@ public final class DomFormValidationInspector
             final String name = sanitizeValue(map.get("name"));
             final String id = sanitizeValue(map.get("id"));
             final String validationMessage = sanitizeValue(map.get("validationMessage"));
+            final String validity = sanitizeValue(map.get("validity"));
             final boolean focused = Boolean.TRUE.equals(map.get("focused"));
+            final boolean userInvalid = Boolean.TRUE.equals(map.get("userInvalid"));
+            final boolean offScreen = Boolean.FALSE.equals(map.get("inViewport"));
 
             final List<String> parts = new ArrayList<>();
             if (!label.isEmpty())
@@ -417,6 +512,10 @@ public final class DomFormValidationInspector
             {
                 parts.add("validationMessage=\"" + validationMessage + "\"");
             }
+            if (!validity.isEmpty())
+            {
+                parts.add("validity=" + validity);
+            }
 
             if (parts.isEmpty())
             {
@@ -427,6 +526,14 @@ public final class DomFormValidationInspector
             if (focused)
             {
                 line.append(" [focused]");
+            }
+            if (userInvalid)
+            {
+                line.append(" [user-invalid]");
+            }
+            if (offScreen)
+            {
+                line.append(" [off-screen]");
             }
             lines.add(line.toString());
         }

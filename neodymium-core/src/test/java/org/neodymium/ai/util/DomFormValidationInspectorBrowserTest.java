@@ -237,27 +237,124 @@ public final class DomFormValidationInspectorBrowserTest
                     <option value="vip">SECRET_OPTION_TEXT</option>
                   </select>
                 </label>
+
+                <label for="email">Work Email</label>
+                <input type="email" id="email" name="email" required>
               </form>
             </body>
             </html>
             """);
 
-        // Trigger dirty flag so minlength / pattern constraints evaluate to :invalid in Chrome
+        // Trigger dirty flag / typeMismatch constraints in Chrome
         Selenide.$("#pwd").sendKeys("TopSecretPass123!");
         Selenide.$("#tax").sendKeys("SECRET_TAX_ABC");
         Selenide.$("#notes").sendKeys("!");
+        Selenide.$("#email").sendKeys("SecretEmailValueNoAtSign");
 
-        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        final String state = DomFormValidationInspector.collectActiveFormValidationState(WebDriverRunner.getWebDriver(), 10);
         Assertions.assertNotNull(state);
         Assertions.assertTrue(state.contains("label=\"Password\""), "Expected Password control metadata: " + state);
         Assertions.assertTrue(state.contains("label=\"Tax ID\""), "Expected Tax ID control metadata: " + state);
         Assertions.assertTrue(state.contains("label=\"Private Notes\""), "Expected Private Notes control metadata: " + state);
         Assertions.assertTrue(state.contains("label=\"Tier\""), "Expected Tier select metadata: " + state);
+        Assertions.assertTrue(state.contains("label=\"Work Email\""), "Expected Work Email control metadata: " + state);
+        Assertions.assertTrue(state.contains("validity=typeMismatch"), "Expected typeMismatch validity flag for invalid email: " + state);
 
         Assertions.assertFalse(state.contains("TopSecretPass123!"), "Password value must never leak.");
         Assertions.assertFalse(state.contains("SECRET_TAX_ABC"), "Text input value must never leak.");
         Assertions.assertFalse(state.contains("SECRET_TEXTAREA_BODY"), "Textarea body inside wrapping label must never leak.");
         Assertions.assertFalse(state.contains("SECRET_OPTION_TEXT"), "Select option text inside wrapping label must never leak.");
         Assertions.assertFalse(state.contains("Choose"), "Select placeholder option text inside wrapping label must never leak.");
+        Assertions.assertFalse(state.contains("SecretEmailValueNoAtSign"), "Invalid email input value must never leak via Chromium validationMessage.");
+    }
+
+    @Test
+    public void testRadioGroupDeduplicationPreventsSlotStarvation()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Radio Group</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label><input type="radio" id="ship-1" name="shippingMethod" value="std" required> Standard</label>
+                <label><input type="radio" id="ship-2" name="shippingMethod" value="exp" required> Express</label>
+                <label><input type="radio" id="ship-3" name="shippingMethod" value="ond" required> Overnight</label>
+                <label><input type="radio" id="ship-4" name="shippingMethod" value="pck" required> Pickup</label>
+                <label><input type="radio" id="ship-5" name="shippingMethod" value="cur" required> Courier</label>
+                <label><input type="radio" id="ship-6" name="shippingMethod" value="int" required> International</label>
+
+                <label for="shipping-state">Province</label>
+                <input type="text" id="shipping-state" name="state" required>
+              </form>
+            </body>
+            </html>
+            """);
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+
+        final String[] lines = state.split("\n");
+        Assertions.assertEquals(2, lines.length, "6-option radio group should deduplicate to 1 entry plus Province:\n" + state);
+        Assertions.assertTrue(state.contains("name=\"shippingMethod\""), "Expected radio group representative: " + state);
+        Assertions.assertTrue(state.contains("label=\"Province\""), "Radio group must not starve Province: " + state);
+    }
+
+    @Test
+    public void testInlineMarkupInLabelDoesNotSplitWordsAndNormalizesType()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Inline Markup</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <label for="prov"><u>P</u>rovince</label>
+                <input id="prov" type="foo bar" required>
+
+                <label for="full"><div>First</div><div>Name</div></label>
+                <input id="full" required>
+              </form>
+            </body>
+            </html>
+            """);
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+        Assertions.assertTrue(state.contains("label=\"Province\" | tag=input | type=text | id=\"prov\""), state);
+        Assertions.assertTrue(state.contains("label=\"First Name\" | tag=input | type=text | id=\"full\""), state);
+    }
+
+    @Test
+    public void testPrioritizesInViewportAndMarksOffScreenControls()
+    {
+        openHtml("""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Viewport Priority</title></head>
+            <body>
+              <form onsubmit="return false;">
+                <div style="margin-top: 3000px;">
+                  <label for="footer-email">Footer Newsletter</label>
+                  <input type="email" id="footer-email" name="footerEmail" required>
+                </div>
+                <div style="position: fixed; top: 10px; left: 10px;">
+                  <label for="visible-prov">Province</label>
+                  <input type="text" id="visible-prov" name="state" required>
+                </div>
+              </form>
+            </body>
+            </html>
+            """);
+
+        final String state = DomFormValidationInspector.collectActiveFormValidationState();
+        Assertions.assertNotNull(state);
+
+        final String[] lines = state.split("\n");
+        Assertions.assertEquals(2, lines.length, state);
+        Assertions.assertTrue(lines[0].contains("label=\"Province\""), "In-viewport field must sort first:\n" + state);
+        Assertions.assertFalse(lines[0].contains("[off-screen]"), "In-viewport field must not be marked off-screen:\n" + state);
+        Assertions.assertTrue(lines[1].contains("label=\"Footer Newsletter\""), "Off-screen field should appear second:\n" + state);
+        Assertions.assertTrue(lines[1].contains("[off-screen]"), "Off-screen field must be marked [off-screen]:\n" + state);
     }
 }
