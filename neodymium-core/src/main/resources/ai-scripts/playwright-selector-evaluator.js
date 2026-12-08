@@ -1325,8 +1325,8 @@ return (function(contextRoot, rawSelector) {
         return inputs;
     }
 
-    // Execute a single step on current set of elements
-    function executeStep(currentNodes, stepClause) {
+    // Parse a single selector step clause into capture flag, engine prefix/shorthand, and body
+    function parseStepClause(stepClause) {
         var s = stepClause.trim();
         var captured = false;
         if (s.startsWith('*')) {
@@ -1369,6 +1369,25 @@ return (function(contextRoot, rawSelector) {
                 body = s;
             }
         }
+
+        return {
+            captured: captured,
+            engine: engine,
+            body: body
+        };
+    }
+
+    // Returns true for engines that filter the current collection in place rather than querying descendants
+    function isCollectionFilterEngine(engine) {
+        return engine === 'nth' || engine === 'visible';
+    }
+
+    // Execute a single step on current set of elements
+    function executeStep(currentNodes, stepClause) {
+        var parsed = parseStepClause(stepClause);
+        var captured = parsed.captured;
+        var engine = parsed.engine;
+        var body = parsed.body;
 
         var matched = [];
         if (engine === 'css') {
@@ -1438,30 +1457,35 @@ return (function(contextRoot, rawSelector) {
         currentNodes = stepResult.elements;
         if (currentNodes.length === 0) break;
         if (i < clauses.length - 1 && currentNodes.length > 1) {
-            var productiveNodes = [];
-            for (var c = 0; c < currentNodes.length; c++) {
-                var testSubRes = executeStep([currentNodes[c]], clauses[i + 1]);
-                if (testSubRes.elements.length > 0) {
-                    productiveNodes.push(currentNodes[c]);
+            var nextClause = parseStepClause(clauses[i + 1]);
+            // Collection-filtering engines (nth=, visible=) operate on currentNodes directly rather than
+            // querying descendants; single-node probes trivially match nth=0/nth=-1/visible=* and would prune outer containers.
+            if (!isCollectionFilterEngine(nextClause.engine)) {
+                var productiveNodes = [];
+                for (var c = 0; c < currentNodes.length; c++) {
+                    var testSubRes = executeStep([currentNodes[c]], clauses[i + 1]);
+                    if (testSubRes.elements.length > 0) {
+                        productiveNodes.push(currentNodes[c]);
+                    }
                 }
-            }
 
-            if (productiveNodes.length > 1) {
-                var innermostProductive = productiveNodes.filter(function(a) {
-                    return !productiveNodes.some(function(b) {
-                        return a !== b && composedContains(a, b);
+                if (productiveNodes.length > 1) {
+                    var innermostProductive = productiveNodes.filter(function(a) {
+                        return !productiveNodes.some(function(b) {
+                            return a !== b && composedContains(a, b);
+                        });
                     });
-                });
-                if (innermostProductive.length > 0) {
-                    currentNodes = innermostProductive;
+                    if (innermostProductive.length > 0) {
+                        currentNodes = innermostProductive;
+                        if (stepResult.captured) {
+                            capturedElements = currentNodes;
+                        }
+                    }
+                } else if (productiveNodes.length === 1) {
+                    currentNodes = productiveNodes;
                     if (stepResult.captured) {
                         capturedElements = currentNodes;
                     }
-                }
-            } else if (productiveNodes.length === 1) {
-                currentNodes = productiveNodes;
-                if (stepResult.captured) {
-                    capturedElements = currentNodes;
                 }
             }
         }

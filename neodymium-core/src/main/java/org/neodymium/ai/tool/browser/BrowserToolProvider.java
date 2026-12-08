@@ -128,6 +128,13 @@ public final class BrowserToolProvider
 
     private static final long ASSERT_COUNT_STALE_RETRY_MS = 25L;
 
+    /**
+     * Domain-neutral CSS selector list matching single-field form wrappers for guarded
+     * {@code assert_text} container fallback via browser-native {@code Element.closest(...)}.
+     */
+    static final String ASSERT_TEXT_FIELD_WRAPPER_SELECTORS =
+            ".form-group, .form-floating, .form-row, .field, .input-group";
+
     private static final String COUNT_VISIBLE_ELEMENTS_SCRIPT = """
             var els = arguments[0];
             if (!els) return 0;
@@ -2723,6 +2730,119 @@ public final class BrowserToolProvider
         }
     }
 
+    private static boolean isNullOrBlank(final String value)
+    {
+        return value == null || value.isBlank();
+    }
+
+    private static void rethrowIfStale(final Throwable t)
+    {
+        if (isStaleException(t))
+        {
+            throw (t instanceof StaleElementReferenceException sere ? sere : new StaleElementReferenceException(t.getMessage(), t));
+        }
+    }
+
+    /**
+     * Checks whether an element represents the root document ({@code html}, {@code body}, or unknown tag)
+     * so container-widening fallbacks never escalate to page-wide root elements.
+     *
+     * @param el the DOM element to inspect
+     * @return {@code true} if {@code el} is {@code null}, lacks a tag name, or is {@code body}/{@code html}
+     */
+    private static boolean isDocumentRootTag(final WebElement el)
+    {
+        if (el == null)
+        {
+            return true;
+        }
+        try
+        {
+            final String tag = el.getTagName();
+            return tag == null || "body".equalsIgnoreCase(tag) || "html".equalsIgnoreCase(tag);
+        }
+        catch (final Throwable t)
+        {
+            rethrowIfStale(t);
+            return true;
+        }
+    }
+
+    /**
+     * Determines whether a matched element that failed direct text matching is eligible for guarded
+     * wrapper/parent container text fallback. Hidden elements and non-control elements that carry
+     * their own non-blank text or value are excluded to prevent false positives on mismatched values
+     * or hidden DOM duplicates.
+     *
+     * @param el the primary matched element
+     * @return {@code true} if guarded container/parent fallback may be evaluated
+     */
+    private static boolean isEligibleForContainerTextFallback(final WebElement el)
+    {
+        if (el == null || !isElementDisplayedOrUnknown(el))
+        {
+            return false;
+        }
+        try
+        {
+            final String tag = el.getTagName();
+            if ("input".equalsIgnoreCase(tag) || "select".equalsIgnoreCase(tag) || "textarea".equalsIgnoreCase(tag))
+            {
+                return true;
+            }
+            final String value = el instanceof SelenideElement se ? se.getValue() : el.getAttribute("value");
+            return isNullOrBlank(el.getText())
+                    && isNullOrBlank(el.getAttribute("innerText"))
+                    && isNullOrBlank(el.getAttribute("textContent"))
+                    && isNullOrBlank(value);
+        }
+        catch (final Throwable t)
+        {
+            rethrowIfStale(t);
+            return false;
+        }
+    }
+
+    /**
+     * Finds the nearest ancestor matching any selector in a comma-separated CSS selector list
+     * using browser-native {@code Element.closest(...)} starting from {@code el.parentElement}.
+     *
+     * @param driver active WebDriver instance
+     * @param rawPrimary matched element whose ancestors should be searched
+     * @param cssSelectorList comma-separated CSS selector list
+     * @return matching ancestor {@link WebElement}, or {@code null} if unavailable or unmatched
+     */
+    private static WebElement findClosestContainerElement(
+            final WebDriver driver,
+            final WebElement rawPrimary,
+            final String cssSelectorList)
+    {
+        if (!(driver instanceof JavascriptExecutor js) || rawPrimary == null || isNullOrBlank(cssSelectorList))
+        {
+            return null;
+        }
+        final WebElement unwrapped = rawPrimary instanceof SelenideElement se ? se.toWebElement() : rawPrimary;
+        final Object result = js.executeScript(
+                "var el = arguments[0], sel = arguments[1];"
+                        + " if (!el || !el.parentElement || typeof el.parentElement.closest !== 'function') { return null; }"
+                        + " return el.parentElement.closest(sel);",
+                unwrapped,
+                cssSelectorList);
+        return result instanceof WebElement matchedEl ? matchedEl : null;
+    }
+
+    private static boolean matchesVisibleNonRootContainerText(
+            final WebElement container,
+            final String expectedText,
+            final boolean regex,
+            final boolean exact)
+    {
+        return container != null
+                && !isDocumentRootTag(container)
+                && isElementDisplayedOrUnknown(container)
+                && matchesElementText(container, expectedText, regex, exact);
+    }
+
     static boolean matchesElementOrAssociatedLabel(final SelenideElement el, final String expectedText, final boolean regex, final boolean exact)
     {
         return matchesElementOrAssociatedLabel((WebElement) el, expectedText, regex, exact);
@@ -3050,22 +3170,46 @@ public final class BrowserToolProvider
                                         matchedElement = singleEl;
                                     }
 
-                                    if (!matched && !negated)
+                                    if (!matched && !negated && !exact)
                                     {
-                                        final List<WebElement> currentElements = driver.findElements(by);
-                                        final SelenideElement primary = currentElements.isEmpty() ? resolveLazyElement(selector) : Selenide.$(currentElements.get(0));
-                                        if (primary.exists())
+                                        final WebElement rawPrimary = !elements.isEmpty()
+                                                ? elements.get(0)
+                                                : (singleEl != null && singleEl.exists() ? singleEl : null);
+                                        if (rawPrimary != null && isEligibleForContainerTextFallback(rawPrimary))
                                         {
-                                            final SelenideElement container = primary.closest(".form-group, .form-floating, .form-row, .field, .input-group, form, [class*='checkout'], [class*='order'], [class*='summary'], [class*='card'], [class*='table']");
-                                            if (container.exists() && matchesElementText(container, expectedText, regex, exact))
+                                            try
                                             {
-                                                matched = true;
-                                                matchedElement = container;
+                                                final WebElement containerEl = findClosestContainerElement(
+                                                        driver, rawPrimary, ASSERT_TEXT_FIELD_WRAPPER_SELECTORS);
+                                                if (matchesVisibleNonRootContainerText(containerEl, expectedText, regex, exact))
+                                                {
+                                                    matched = true;
+                                                    matchedElement = Selenide.$(containerEl);
+                                                }
                                             }
-                                            else if (primary.parent().exists() && matchesElementText(primary.parent(), expectedText, regex, exact))
+                                            catch (final Exception | AssertionError closestError)
                                             {
-                                                matched = true;
-                                                matchedElement = primary.parent();
+                                                rethrowIfStale(closestError);
+                                            }
+
+                                            if (!matched)
+                                            {
+                                                try
+                                                {
+                                                    final SelenideElement primarySelenide = rawPrimary instanceof SelenideElement se
+                                                            ? se
+                                                            : Selenide.$(rawPrimary);
+                                                    final SelenideElement parentEl = primarySelenide.parent();
+                                                    if (parentEl.exists() && matchesVisibleNonRootContainerText(parentEl, expectedText, regex, exact))
+                                                    {
+                                                        matched = true;
+                                                        matchedElement = parentEl;
+                                                    }
+                                                }
+                                                catch (final Exception | AssertionError parentError)
+                                                {
+                                                    rethrowIfStale(parentError);
+                                                }
                                             }
                                         }
                                     }

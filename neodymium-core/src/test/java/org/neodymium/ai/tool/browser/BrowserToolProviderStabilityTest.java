@@ -4292,5 +4292,299 @@ public class BrowserToolProviderStabilityTest
             WebDriverRunner.closeWebDriver();
         }
     }
+
+    @Test
+    public void testAssertTextWrapperSelectorListIsDomainNeutral()
+    {
+        final List<String> tokens = List.of(BrowserToolProvider.ASSERT_TEXT_FIELD_WRAPPER_SELECTORS.split(","))
+                .stream()
+                .map(String::trim)
+                .toList();
+
+        Assertions.assertEquals(
+                List.of(".form-group", ".form-floating", ".form-row", ".field", ".input-group"),
+                tokens,
+                "Container fallback selectors must stay limited to domain-neutral field wrappers");
+
+        final String lower = BrowserToolProvider.ASSERT_TEXT_FIELD_WRAPPER_SELECTORS.toLowerCase();
+        for (final String forbidden : List.of("form,", "checkout", "order", "summary", "card", "table"))
+        {
+            Assertions.assertFalse(lower.contains(forbidden),
+                    "Container fallback selector list must not contain broad/domain token: " + forbidden);
+        }
+        Assertions.assertFalse(tokens.contains("form"), "Bare 'form' wrapper must not be included");
+    }
+
+    @Test
+    public void testAssertTextGuardedClosestFallbackUsesJsAndHandlesErrorsWithoutBypassingParent() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 100;
+        try
+        {
+            final AtomicBoolean xpathClosestInvoked = new AtomicBoolean(false);
+            final AtomicReference<String> capturedClosestArg = new AtomicReference<>();
+            final AtomicBoolean jsShouldThrow = new AtomicBoolean(false);
+
+            final WebElement formGroupContainer = createMockDomElement("div", "Invalid email", null, true, null, null);
+            final WebElement priceBoxParent = createMockDomElement("div", "$15.99", null, true, null, null);
+
+            final WebElement emailInput = createProxy(WebElement.class, (proxy, method, args) ->
+            {
+                final String name = method.getName();
+                if ("getTagName".equals(name))
+                {
+                    return "input";
+                }
+                if ("isDisplayed".equals(name))
+                {
+                    return true;
+                }
+                if ("getAttribute".equals(name))
+                {
+                    return "value".equals(args[0]) ? "bad" : null;
+                }
+                if ("getText".equals(name))
+                {
+                    return "";
+                }
+                if ("findElement".equals(name) || "findElements".equals(name))
+                {
+                    final String locatorStr = String.valueOf(args[0]);
+                    if (locatorStr.contains("ancestor::") && !locatorStr.contains("ancestor::label"))
+                    {
+                        xpathClosestInvoked.set(true);
+                    }
+                    if ("findElements".equals(name))
+                    {
+                        return Collections.emptyList();
+                    }
+                    throw new NoSuchElementException("No child/ancestor element for " + locatorStr);
+                }
+                return null;
+            });
+
+            final WebElement emptyWrapper = createMockDomElement("div", "", "", true, null, priceBoxParent);
+
+            final AtomicReference<WebElement> activeTarget = new AtomicReference<>(emailInput);
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class, (proxy, method, args) ->
+            {
+                final String name = method.getName();
+                if ("findElements".equals(name))
+                {
+                    return List.of(activeTarget.get());
+                }
+                if ("findElement".equals(name))
+                {
+                    return activeTarget.get();
+                }
+                if ("executeScript".equals(name))
+                {
+                    final String script = args != null && args.length > 0 ? String.valueOf(args[0]) : "";
+                    if (script.contains("parentElement.closest"))
+                    {
+                        if (jsShouldThrow.get())
+                        {
+                            throw new RuntimeException("Simulated closest JS failure");
+                        }
+                        if (args.length > 1 && args[1] instanceof Object[] varargs && varargs.length > 1)
+                        {
+                            capturedClosestArg.set(String.valueOf(varargs[1]));
+                        }
+                        return formGroupContainer;
+                    }
+                }
+                return null;
+            });
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final AiTool assertTextTool = this.registry.getTool("assert_text").orElseThrow();
+
+            // 1. Native JS Element.closest succeeds for visible form input without Selenide closest() XPath
+            final ObjectNode closestArgs = MAPPER.createObjectNode();
+            closestArgs.put("selector", "#email");
+            closestArgs.put("expectedText", "Invalid email");
+            final ToolResult closestRes = assertTextTool.execute(
+                    new ToolCall("call-closest-ok", "assert_text", closestArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, closestRes.status());
+            Assertions.assertEquals(BrowserToolProvider.ASSERT_TEXT_FIELD_WRAPPER_SELECTORS, capturedClosestArg.get());
+            Assertions.assertFalse(xpathClosestInvoked.get(), "Selenide closest() XPath must never be invoked");
+
+            // 2. Even if JS closest throws, isolated try/catch falls through to primary.parent()
+            jsShouldThrow.set(true);
+            activeTarget.set(emptyWrapper);
+            final ObjectNode parentArgs = MAPPER.createObjectNode();
+            parentArgs.put("selector", "#empty-icon");
+            parentArgs.put("expectedText", "$15.99");
+            final ToolResult parentRes = assertTextTool.execute(
+                    new ToolCall("call-parent-fallback", "assert_text", parentArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, parentRes.status());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertTextFallbackGuardsBlockMismatchedNonEmptyTextHiddenElementsExactAndRoot() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 80;
+        try
+        {
+            final AtomicBoolean closestScriptCalled = new AtomicBoolean(false);
+            final AtomicReference<WebElement> activeTarget = new AtomicReference<>();
+            final AtomicReference<WebElement> activeClosestResult = new AtomicReference<>();
+
+            final WebElement matchingContainer = createMockDomElement("div", "$15.99 $25.99 Invalid email Visible Error", null, true, null, null);
+            final WebElement bodyContainer = createMockDomElement("body", "Page Level Text", null, true, null, null);
+
+            final WebElement nonEmptySpan = createMockDomElement("span", "$15.99", "$15.99", true, null, matchingContainer);
+            final WebElement hiddenInput = createMockDomElement("input", "", "Hidden Input", false, "", matchingContainer);
+            final WebElement visibleEmptyInput = createMockDomElement("input", "", "", true, "", matchingContainer);
+            final WebElement blankDivWithBodyParent = createMockDomElement("div", "", "", true, null, bodyContainer);
+
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class, (proxy, method, args) ->
+            {
+                final String name = method.getName();
+                if ("findElements".equals(name))
+                {
+                    return List.of(activeTarget.get());
+                }
+                if ("findElement".equals(name))
+                {
+                    return activeTarget.get();
+                }
+                if ("executeScript".equals(name))
+                {
+                    final String script = args != null && args.length > 0 ? String.valueOf(args[0]) : "";
+                    if (script.contains("parentElement.closest"))
+                    {
+                        closestScriptCalled.set(true);
+                        return activeClosestResult.get();
+                    }
+                }
+                return null;
+            });
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final AiTool assertTextTool = this.registry.getTool("assert_text").orElseThrow();
+
+            // 1. Non-empty mismatched element must NOT widen to parent/closest container
+            activeTarget.set(nonEmptySpan);
+            activeClosestResult.set(matchingContainer);
+            closestScriptCalled.set(false);
+            final ObjectNode nonEmptyArgs = MAPPER.createObjectNode();
+            nonEmptyArgs.put("selector", "#subtotal");
+            nonEmptyArgs.put("expectedText", "$25.99");
+            Assertions.assertThrows(AssertionError.class, () ->
+                    assertTextTool.execute(new ToolCall("call-nonempty-mismatch", "assert_text", nonEmptyArgs), null));
+            Assertions.assertFalse(closestScriptCalled.get(),
+                    "Non-empty element mismatch must not invoke container fallback");
+
+            // 2. Hidden element inside visible container must NOT widen (preserves DEF-20261204-1228)
+            activeTarget.set(hiddenInput);
+            activeClosestResult.set(matchingContainer);
+            closestScriptCalled.set(false);
+            final ObjectNode hiddenArgs = MAPPER.createObjectNode();
+            hiddenArgs.put("selector", "#hidden-email");
+            hiddenArgs.put("expectedText", "Visible Error");
+            final ToolResult hiddenRes = assertTextTool.execute(
+                    new ToolCall("call-hidden-guard", "assert_text", hiddenArgs), null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, hiddenRes.status());
+            Assertions.assertTrue(hiddenRes.content().contains("displayed=false"), hiddenRes.content());
+            Assertions.assertFalse(closestScriptCalled.get(),
+                    "Hidden element must not trigger container fallback");
+
+            // 3. exact=true must NOT widen to container/parent
+            activeTarget.set(visibleEmptyInput);
+            activeClosestResult.set(matchingContainer);
+            closestScriptCalled.set(false);
+            final ObjectNode exactArgs = MAPPER.createObjectNode();
+            exactArgs.put("selector", "#email");
+            exactArgs.put("expectedText", "Invalid email");
+            exactArgs.put("exact", true);
+            Assertions.assertThrows(AssertionError.class, () ->
+                    assertTextTool.execute(new ToolCall("call-exact-guard", "assert_text", exactArgs), null));
+            Assertions.assertFalse(closestScriptCalled.get(),
+                    "exact=true assertion must not invoke container fallback");
+
+            // 4. Root <body>/<html> elements must never be treated as fallback containers
+            activeTarget.set(blankDivWithBodyParent);
+            activeClosestResult.set(bodyContainer);
+            final ObjectNode rootArgs = MAPPER.createObjectNode();
+            rootArgs.put("selector", "#empty-leaf");
+            rootArgs.put("expectedText", "Page Level Text");
+            Assertions.assertThrows(AssertionError.class, () ->
+                    assertTextTool.execute(new ToolCall("call-root-guard", "assert_text", rootArgs), null));
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    private static WebElement createMockDomElement(
+            final String tagName,
+            final String text,
+            final String textContentOverride,
+            final boolean displayed,
+            final String value,
+            final WebElement parentTarget)
+    {
+        return createProxy(WebElement.class, (proxy, method, args) ->
+        {
+            final String name = method.getName();
+            if ("getTagName".equals(name))
+            {
+                return tagName;
+            }
+            if ("isDisplayed".equals(name))
+            {
+                return displayed;
+            }
+            if ("getText".equals(name))
+            {
+                return text;
+            }
+            if ("getAttribute".equals(name))
+            {
+                final String attr = args != null && args.length > 0 ? String.valueOf(args[0]) : "";
+                if ("value".equals(attr))
+                {
+                    return value;
+                }
+                if ("innerText".equals(attr))
+                {
+                    return text;
+                }
+                if ("textContent".equals(attr))
+                {
+                    return textContentOverride != null ? textContentOverride : text;
+                }
+                return null;
+            }
+            if ("findElement".equals(name))
+            {
+                if (parentTarget != null && args != null && args.length > 0 && String.valueOf(args[0]).endsWith(": .."))
+                {
+                    return parentTarget;
+                }
+                throw new NoSuchElementException("No match for " + String.valueOf(args != null && args.length > 0 ? args[0] : ""));
+            }
+            if ("findElements".equals(name))
+            {
+                if (parentTarget != null && args != null && args.length > 0 && String.valueOf(args[0]).endsWith(": .."))
+                {
+                    return List.of(parentTarget);
+                }
+                return Collections.emptyList();
+            }
+            return null;
+        });
+    }
 }
 
