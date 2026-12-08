@@ -3113,6 +3113,139 @@ public class BrowserToolsTest
             Configuration.timeout = originalTimeout;
         }
     }
+
+    @Test
+    public void testAssertTextChainedNthZeroAndGuardedClosestFallback() throws Exception
+    {
+        final String originalBrowser = Configuration.browser;
+        final boolean originalHeadless = Configuration.headless;
+        final long originalTimeout = Configuration.timeout;
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Configuration.timeout = 400;
+
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="UTF-8"><title>Chained nth=0 and Closest Fallback</title></head>
+            <body>
+                <div id="plp-product-grid">
+                    <div class="product-card-bad" id="prod-info">
+                        <div onclick="void(0)" style="height:40px;"><svg width="12" height="12" style="display:block"></svg></div>
+                        <div>
+                            <div class="product-title-bad">Linen Shirt</div>
+                            <div class="product-price-bad">$15.99</div>
+                        </div>
+                    </div>
+                </div>
+                <form>
+                    <div class="form-group">
+                        <div class="input-col">
+                            <input id="email" class="field" value="bad" type="text" />
+                        </div>
+                        <span class="invalid-feedback">Invalid email</span>
+                    </div>
+                </form>
+                <div class="price-box">
+                    <div id="empty-icon"><svg width="12" height="12" style="display:block"></svg></div>
+                    <span>$15.99</span>
+                </div>
+                <div class="border order-summary">
+                    <span id="subtotal">$15.99</span>
+                    <span id="total">$25.99</span>
+                </div>
+                <div class="form-group">
+                    <input id="hidden-email" style="display:none" type="text" />
+                    <span class="invalid-feedback">Visible Error</span>
+                </div>
+                <div class="form-group">
+                    <label for="valid-email">Email</label>
+                    <input id="valid-email" value="ok@example.com" type="text" />
+                    <span class="invalid-feedback" style="display:none">Invalid email</span>
+                </div>
+                <div class="form-row">
+                    <div class="col">
+                        <input id="first-name" value="Alice" type="text" />
+                    </div>
+                    <div class="col">
+                        <input id="last-name" value="" type="text" />
+                        <span class="invalid-feedback">Last name required</span>
+                    </div>
+                </div>
+            </body>
+            </html>
+            """;
+
+        try
+        {
+            final String encodedHtml = Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8));
+            Selenide.open("data:text/html;charset=utf-8;base64," + encodedHtml);
+
+            final AiTool assertTextTool = this.registry.getTool("assert_text").orElseThrow();
+            final ObjectMapper mapper = new ObjectMapper();
+
+            // 1. #plp-product-grid >> div >> nth=0 resolves the outer product card and passes assert_text
+            final ToolResult nthZeroRes = assertTextTool.execute(
+                    new ToolCall("call-nth-zero", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#plp-product-grid >> div >> nth=0")
+                            .put("expectedText", "$15.99")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, nthZeroRes.status());
+
+            // 2. Native JS Element.closest(.form-group...) rescues visible form control without InvalidSelectorException
+            final ToolResult closestRes = assertTextTool.execute(
+                    new ToolCall("call-closest", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#email")
+                            .put("expectedText", "Invalid email")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, closestRes.status());
+
+            // 3. Isolated parent() fallback rescues visible blank wrapper without matching closest()
+            final ToolResult parentRes = assertTextTool.execute(
+                    new ToolCall("call-parent", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#empty-icon")
+                            .put("expectedText", "$15.99")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, parentRes.status());
+
+            // 4. Non-empty mismatch inside .border.order-summary must NOT falsely pass via parent/closest
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-mismatch", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#subtotal")
+                            .put("expectedText", "$25.99")),
+                    null));
+
+            // 5. Hidden input inside visible .form-group still returns recoverable hidden-element error (DEF-20261204-1228)
+            final ToolResult hiddenRes = assertTextTool.execute(
+                    new ToolCall("call-hidden", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#hidden-email")
+                            .put("expectedText", "Visible Error")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, hiddenRes.status());
+            Assertions.assertTrue(hiddenRes.content().contains("displayed=false"), hiddenRes.content());
+
+            // 6. Visible .form-group with display:none feedback must NOT falsely match via textContent
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-hidden-feedback", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#valid-email")
+                            .put("expectedText", "Invalid email")),
+                    null));
+
+            // 7. Multi-field .form-row must NOT widen across sibling fields
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-form-row", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#first-name")
+                            .put("expectedText", "Last name required")),
+                    null));
+        }
+        finally
+        {
+            Selenide.closeWebDriver();
+            Configuration.browser = originalBrowser;
+            Configuration.headless = originalHeadless;
+            Configuration.timeout = originalTimeout;
+        }
+    }
 }
 
 

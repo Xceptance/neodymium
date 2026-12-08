@@ -45,6 +45,7 @@ import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.HealingRequiredException;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
+import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.replay.PlaybookToolReplayer;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.session.AiSession;
@@ -141,12 +142,7 @@ public final class VisualBaselineGateStep implements PipelineStep
             return false;
         }
 
-        final Object currentInstructionObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
-        final String resolvedInstruction = currentInstructionObj instanceof String s && !s.isBlank()
-            ? s
-            : (context.getSessionData() != null && this.step.getInstruction() != null
-                ? context.getSessionData().resolveAvailableVariables(this.step.getInstruction())
-                : this.step.getInstruction());
+        final String resolvedInstruction = resolveMaskedInstruction(context);
         final ExecutionMode mode = (ExecutionMode) context.getTransientData()
             .computeIfAbsent(ExecutionContext.KEY_EXECUTION_MODE, k -> AiConfiguration.getInstance().getExecutionMode());
 
@@ -641,7 +637,8 @@ public final class VisualBaselineGateStep implements PipelineStep
         }
         if (currentSsimMatrix == null)
         {
-            LOGGER.warn("Failed to extract SSIM matrix from post-action state for: \"{}\"", this.step.getInstruction());
+            LOGGER.warn("Failed to extract SSIM matrix from post-action state for: \"{}\"",
+                LlmSanitizerHelper.maskSensitiveForDisplay(this.step.getInstruction(), context.getSessionData()));
             return;
         }
 
@@ -663,12 +660,7 @@ public final class VisualBaselineGateStep implements PipelineStep
             this.step.setScreenshotHashDim(coordinateTarget != null ? ScreenshotHasher.TILE_SSIM_MATRIX_DIM : ScreenshotHasher.DEFAULT_SSIM_MATRIX_DIM);
         }
 
-        final Object currentInstructionObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
-        final String resolvedInstruction = currentInstructionObj instanceof String s && !s.isBlank()
-            ? s
-            : (context.getSessionData() != null && this.step.getInstruction() != null
-                ? context.getSessionData().resolveAvailableVariables(this.step.getInstruction())
-                : this.step.getInstruction());
+        final String resolvedInstruction = resolveMaskedInstruction(context);
 
         String replayDims = null;
         if (postState.getAttachments() != null)
@@ -712,6 +704,17 @@ public final class VisualBaselineGateStep implements PipelineStep
                 throw new DivergenceException(msg);
             }
         }
+    }
+
+    private String resolveMaskedInstruction(final ExecutionContext context)
+    {
+        final Object currentInstructionObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION);
+        final String raw = currentInstructionObj instanceof String s && !s.isBlank()
+            ? s
+            : (context.getSessionData() != null && this.step.getInstruction() != null
+                ? context.getSessionData().resolveAvailableNonSensitiveVariables(this.step.getInstruction())
+                : this.step.getInstruction());
+        return LlmSanitizerHelper.maskSensitiveForDisplay(raw, context.getSessionData());
     }
 
     private double resolveGateMinScore(

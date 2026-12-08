@@ -681,6 +681,134 @@ public class PlaywrightSelectorEvaluatorBrowserTest
         Assertions.assertTrue(invalidLeadingCombinatorNot.isEmpty(), "Invalid leading relative combinator inside :not(...) must fail closed");
     }
 
+    @Test
+    public void testChainedNthAndVisiblePreserveOuterContainersAndDescendantPruning()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="plp-product-grid">
+                <div class="product-card-bad" id="prod-info-1" data-card="1">
+                  <div id="img-wrap-1" onclick="void(0)" style="height:40px;"><svg viewBox="0 0 100 100"></svg></div>
+                  <div id="body-wrap-1">
+                    <div class="product-title-bad">Linen Shirt</div>
+                    <div class="product-price-bad">$15.99</div>
+                    <div class="add-btn product-quick-add" id="add-1">Add</div>
+                  </div>
+                </div>
+                <div class="product-card-bad" id="prod-info-2" data-card="2">
+                  <div id="img-wrap-2" onclick="void(0)" style="height:40px;"><svg viewBox="0 0 100 100"></svg></div>
+                  <div id="body-wrap-2">
+                    <div class="product-title-bad">Wool Coat</div>
+                    <div class="product-price-bad">$25.99</div>
+                    <div class="add-btn product-quick-add" id="add-2">Add</div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="plp-product-grid-with-hidden">
+                <div id="hidden-banner" style="display:none">
+                  <div id="hidden-inner">Hidden Promo</div>
+                </div>
+                <div class="product-card-bad" id="vis-card-1">
+                  <div id="vis-img-wrap-1" style="height:40px;"><svg viewBox="0 0 100 100"></svg></div>
+                  <div id="vis-price-1">$15.99</div>
+                </div>
+                <div class="product-card-bad" id="vis-card-2">
+                  <div id="vis-price-2">$25.99</div>
+                </div>
+              </div>
+
+              <div id="virtual-list-container">
+                <div id="virtual-content">
+                  <div class="virtual-item" id="item-38">
+                    <div class="item-title">Product #38</div>
+                    <button id="select-product-38" type="button">Select</button>
+                  </div>
+                  <div class="virtual-item" id="item-42">
+                    <div class="item-title">Product #42</div>
+                    <button id="select-product-42" type="button">Select</button>
+                  </div>
+                </div>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        // 1. Chained >> nth=0 must NOT prune outer product card divs to inner leaf divs
+        final List<WebElement> firstGridDiv = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> div >> nth=0");
+        Assertions.assertEquals(1, firstGridDiv.size(), "Chained >> nth=0 must resolve exactly one element");
+        Assertions.assertEquals("prod-info-1", firstGridDiv.get(0).getAttribute("id"),
+                "#plp-product-grid >> div >> nth=0 must return the first outer product card, not an inner empty div");
+        Assertions.assertTrue(firstGridDiv.get(0).getText().contains("$15.99"),
+                "First product card must contain $15.99 text");
+
+        // 2. Chained >> nth=1 resolves 2nd div in DOM order (#img-wrap-1), and >> *nth=0 / >> NTH= 0 also preserve outer card
+        final List<WebElement> secondGridDiv = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> div >> nth=1");
+        Assertions.assertEquals(1, secondGridDiv.size());
+        Assertions.assertEquals("img-wrap-1", secondGridDiv.get(0).getAttribute("id"));
+
+        final List<WebElement> capturedNthZero = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> div >> *nth=0");
+        Assertions.assertEquals(1, capturedNthZero.size());
+        Assertions.assertEquals("prod-info-1", capturedNthZero.get(0).getAttribute("id"));
+
+        final List<WebElement> upperNthZero = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> div >> NTH= 0");
+        Assertions.assertEquals(1, upperNthZero.size());
+        Assertions.assertEquals("prod-info-1", upperNthZero.get(0).getAttribute("id"));
+
+        // 3. Chained >> nth=-1 resolves the last div and *div >> nth=-1 / >> nth=0 propagate collection filtering to capture
+        final List<WebElement> lastGridDiv = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> div >> nth=-1");
+        Assertions.assertEquals(1, lastGridDiv.size());
+        Assertions.assertEquals("add-2", lastGridDiv.get(0).getAttribute("id"));
+
+        final List<WebElement> capturedWithNthMinusOne = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> *div >> nth=-1");
+        Assertions.assertEquals(1, capturedWithNthMinusOne.size(),
+                "*div >> nth=-1 must propagate nth=-1 filter to captured elements without pruning outer containers first");
+        Assertions.assertEquals("add-2", capturedWithNthMinusOne.get(0).getAttribute("id"));
+
+        final List<WebElement> capturedWithNthZero = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> *div >> nth=0");
+        Assertions.assertEquals(1, capturedWithNthZero.size());
+        Assertions.assertEquals("prod-info-1", capturedWithNthZero.get(0).getAttribute("id"));
+
+        final List<WebElement> capturedOutOfBounds = evaluateViaPlaywrightBy(driver, "#plp-product-grid >> *div >> nth=999");
+        Assertions.assertTrue(capturedOutOfBounds.isEmpty(),
+                "Out-of-bounds >> nth=999 after *div must return empty captured list");
+
+        // 4. Chained >> visible=true >> nth=0 skips hidden div without pruning outer visible product card
+        final List<WebElement> firstVisibleCard = evaluateViaPlaywrightBy(driver, "#plp-product-grid-with-hidden >> div >> visible=true >> nth=0");
+        Assertions.assertEquals(1, firstVisibleCard.size());
+        Assertions.assertEquals("vis-card-1", firstVisibleCard.get(0).getAttribute("id"),
+                ">> visible=true must skip hidden divs without pruning outer visible product cards");
+        Assertions.assertTrue(firstVisibleCard.get(0).getText().contains("$15.99"));
+
+        final List<WebElement> capturedVisibleDivs = evaluateViaPlaywrightBy(driver, "#plp-product-grid-with-hidden >> *div >> visible=true");
+        Assertions.assertEquals(5, capturedVisibleDivs.size(),
+                "*div >> visible=true must exclude hidden divs while preserving outer visible cards");
+        Assertions.assertEquals("vis-card-1", capturedVisibleDivs.get(0).getAttribute("id"));
+        final List<String> capturedVisibleIds = capturedVisibleDivs.stream().map(e -> e.getAttribute("id")).toList();
+        Assertions.assertFalse(capturedVisibleIds.contains("hidden-banner"));
+        Assertions.assertFalse(capturedVisibleIds.contains("hidden-inner"));
+
+        final List<WebElement> firstHiddenDiv = evaluateViaPlaywrightBy(driver, "#plp-product-grid-with-hidden >> div >> visible=false >> nth=0");
+        Assertions.assertEquals(1, firstHiddenDiv.size());
+        Assertions.assertEquals("hidden-banner", firstHiddenDiv.get(0).getAttribute("id"),
+                ">> visible=false >> nth=0 must preserve outer hidden container");
+
+        // 5. Descendant queries (including after >> visible=true) still prune outer containers per DEF-20261015-1825
+        final List<WebElement> virtualButton = evaluateViaPlaywrightBy(driver, "div:has-text(\"Product #42\") >> visible=true >> button:has-text(\"Select\")");
+        Assertions.assertEquals(1, virtualButton.size(),
+                "div:has-text(...) >> visible=true >> button:... must still prune outer virtual-list containers");
+        Assertions.assertEquals("select-product-42", virtualButton.get(0).getAttribute("id"));
+
+        final List<WebElement> capturedVirtualItem = evaluateViaPlaywrightBy(driver, "*div:has-text(\"Product #42\") >> visible=true >> button:has-text(\"Select\")");
+        Assertions.assertEquals(1, capturedVirtualItem.size(),
+                "*div:has-text(...) >> visible=true >> button:... must propagate pruning to captured element");
+        Assertions.assertEquals("item-42", capturedVirtualItem.get(0).getAttribute("id"));
+    }
+
     private static WebDriver openBase64Html(final String html)
     {
         Selenide.open("data:text/html;base64," + Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8)));
