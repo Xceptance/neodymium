@@ -1438,7 +1438,8 @@ return (function(contextRoot, rawSelector) {
 
         return {
             elements: matched,
-            captured: captured
+            captured: captured,
+            engine: engine
         };
     }
 
@@ -1448,11 +1449,17 @@ return (function(contextRoot, rawSelector) {
 
     var currentNodes = [root];
     var capturedElements = null;
+    var captureTracksCurrent = false;
 
     for (var i = 0; i < clauses.length; i++) {
         var stepResult = executeStep(currentNodes, clauses[i]);
         if (stepResult.captured) {
             capturedElements = stepResult.elements;
+            captureTracksCurrent = true;
+        } else if (captureTracksCurrent && isCollectionFilterEngine(stepResult.engine)) {
+            capturedElements = stepResult.elements;
+        } else {
+            captureTracksCurrent = false;
         }
         currentNodes = stepResult.elements;
         if (currentNodes.length === 0) break;
@@ -1477,13 +1484,13 @@ return (function(contextRoot, rawSelector) {
                     });
                     if (innermostProductive.length > 0) {
                         currentNodes = innermostProductive;
-                        if (stepResult.captured) {
+                        if (captureTracksCurrent) {
                             capturedElements = currentNodes;
                         }
                     }
                 } else if (productiveNodes.length === 1) {
                     currentNodes = productiveNodes;
-                    if (stepResult.captured) {
+                    if (captureTracksCurrent) {
                         capturedElements = currentNodes;
                     }
                 }

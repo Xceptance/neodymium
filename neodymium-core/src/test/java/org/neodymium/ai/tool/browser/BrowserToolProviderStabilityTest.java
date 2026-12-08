@@ -4302,17 +4302,18 @@ public class BrowserToolProviderStabilityTest
                 .toList();
 
         Assertions.assertEquals(
-                List.of(".form-group", ".form-floating", ".form-row", ".field", ".input-group"),
+                List.of(".form-group", ".form-floating", ".field", ".input-group"),
                 tokens,
                 "Container fallback selectors must stay limited to domain-neutral field wrappers");
 
         final String lower = BrowserToolProvider.ASSERT_TEXT_FIELD_WRAPPER_SELECTORS.toLowerCase();
-        for (final String forbidden : List.of("form,", "checkout", "order", "summary", "card", "table"))
+        for (final String forbidden : List.of("form,", "form-row", "checkout", "order", "summary", "card", "table"))
         {
             Assertions.assertFalse(lower.contains(forbidden),
                     "Container fallback selector list must not contain broad/domain token: " + forbidden);
         }
         Assertions.assertFalse(tokens.contains("form"), "Bare 'form' wrapper must not be included");
+        Assertions.assertFalse(tokens.contains(".form-row"), "Multi-field '.form-row' wrapper must not be included");
     }
 
     @Test
@@ -4519,6 +4520,139 @@ public class BrowserToolProviderStabilityTest
             rootArgs.put("expectedText", "Page Level Text");
             Assertions.assertThrows(AssertionError.class, () ->
                     assertTextTool.execute(new ToolCall("call-root-guard", "assert_text", rootArgs), null));
+
+            // 5. Visible .form-group with rendered "Email" and hidden textContent "Email Invalid email" must NOT falsely pass
+            final WebElement hiddenFeedbackFormGroup = createMockDomElement(
+                    "div", "Email", "Email Invalid email", true, null, null);
+            final WebElement validEmailInput = createMockDomElement(
+                    "input", "", "", true, "ok@example.com", hiddenFeedbackFormGroup);
+            activeTarget.set(validEmailInput);
+            activeClosestResult.set(hiddenFeedbackFormGroup);
+            final ObjectNode hiddenDescendantArgs = MAPPER.createObjectNode();
+            hiddenDescendantArgs.put("selector", "#email");
+            hiddenDescendantArgs.put("expectedText", "Invalid email");
+            Assertions.assertThrows(AssertionError.class, () ->
+                    assertTextTool.execute(new ToolCall("call-hidden-descendant-guard", "assert_text", hiddenDescendantArgs), null));
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertTextFallbackRethrowsStaleFromIsDisplayedAndRetries() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 500;
+        try
+        {
+            final AtomicInteger containerDisplayedAttempts = new AtomicInteger(0);
+            final AtomicBoolean parentLookupInvoked = new AtomicBoolean(false);
+
+            final WebElement fallbackParent = createMockDomElement("div", "Invalid email", null, true, null, null);
+            final WebElement formGroupContainer = createProxy(WebElement.class, (proxy, method, args) ->
+            {
+                final String name = method.getName();
+                if ("getTagName".equals(name))
+                {
+                    return "div";
+                }
+                if ("isDisplayed".equals(name))
+                {
+                    if (containerDisplayedAttempts.incrementAndGet() == 1)
+                    {
+                        throw new StaleElementReferenceException("Simulated stale container on isDisplayed");
+                    }
+                    return true;
+                }
+                if ("getText".equals(name))
+                {
+                    return "Invalid email";
+                }
+                if ("getAttribute".equals(name))
+                {
+                    final String attr = args != null && args.length > 0 ? String.valueOf(args[0]) : "";
+                    return ("innerText".equals(attr) || "textContent".equals(attr)) ? "Invalid email" : null;
+                }
+                return null;
+            });
+
+            final WebElement emailInput = createProxy(WebElement.class, (proxy, method, args) ->
+            {
+                final String name = method.getName();
+                if ("getTagName".equals(name))
+                {
+                    return "input";
+                }
+                if ("isDisplayed".equals(name))
+                {
+                    return true;
+                }
+                if ("getAttribute".equals(name))
+                {
+                    return "value".equals(args[0]) ? "bad" : null;
+                }
+                if ("getText".equals(name))
+                {
+                    return "";
+                }
+                if ("findElements".equals(name))
+                {
+                    if (args != null && args.length > 0 && String.valueOf(args[0]).endsWith(": .."))
+                    {
+                        parentLookupInvoked.set(true);
+                        return List.of(fallbackParent);
+                    }
+                    return Collections.emptyList();
+                }
+                if ("findElement".equals(name))
+                {
+                    if (args != null && args.length > 0 && String.valueOf(args[0]).endsWith(": .."))
+                    {
+                        parentLookupInvoked.set(true);
+                        return fallbackParent;
+                    }
+                    throw new NoSuchElementException("No match");
+                }
+                return null;
+            });
+
+            final MockJsDriver mockDriver = createProxy(MockJsDriver.class, (proxy, method, args) ->
+            {
+                final String name = method.getName();
+                if ("findElements".equals(name))
+                {
+                    return List.of(emailInput);
+                }
+                if ("findElement".equals(name))
+                {
+                    return emailInput;
+                }
+                if ("executeScript".equals(name))
+                {
+                    final String script = args != null && args.length > 0 ? String.valueOf(args[0]) : "";
+                    if (script.contains("parentElement.closest"))
+                    {
+                        return formGroupContainer;
+                    }
+                }
+                return null;
+            });
+            WebDriverRunner.setWebDriver(mockDriver);
+
+            final AiTool assertTextTool = this.registry.getTool("assert_text").orElseThrow();
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "#email");
+            args.put("expectedText", "Invalid email");
+            final ToolResult res = assertTextTool.execute(new ToolCall("call-stale-retry", "assert_text", args), null);
+
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, res.status());
+            Assertions.assertTrue(containerDisplayedAttempts.get() >= 2,
+                    "StaleElementReferenceException from container isDisplayed() must trigger outer polling retry");
+            Assertions.assertFalse(parentLookupInvoked.get(),
+                    "Rethrown stale exception in closest() must abort poll iteration instead of falling through to parent()");
         }
         finally
         {

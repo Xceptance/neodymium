@@ -133,7 +133,7 @@ public final class BrowserToolProvider
      * {@code assert_text} container fallback via browser-native {@code Element.closest(...)}.
      */
     static final String ASSERT_TEXT_FIELD_WRAPPER_SELECTORS =
-            ".form-group, .form-floating, .form-row, .field, .input-group";
+            ".form-group, .form-floating, .field, .input-group";
 
     private static final String COUNT_VISIBLE_ELEMENTS_SCRIPT = """
             var els = arguments[0];
@@ -2682,6 +2682,19 @@ public final class BrowserToolProvider
      */
     private static boolean isElementDisplayedOrUnknown(final WebElement el)
     {
+        return isElementDisplayedOrUnknown(el, false);
+    }
+
+    /**
+     * Checks whether a matched DOM element is displayed, optionally rethrowing stale-element exceptions
+     * so polling loops can trigger fast stale retries instead of sleeping a full poll interval.
+     *
+     * @param el the DOM element to inspect
+     * @param rethrowStale whether stale-element failures should be rethrown
+     * @return {@code true} if the element is displayed or its display state cannot be mocked
+     */
+    private static boolean isElementDisplayedOrUnknown(final WebElement el, final boolean rethrowStale)
+    {
         if (el == null)
         {
             return false;
@@ -2695,8 +2708,12 @@ public final class BrowserToolProvider
             // Mock WebElement proxies in unit tests that do not stub isDisplayed() return null for boolean unboxing.
             return true;
         }
-        catch (final Exception | AssertionError ignored)
+        catch (final Exception | AssertionError t)
         {
+            if (rethrowStale)
+            {
+                rethrowIfStale(t);
+            }
             return false;
         }
     }
@@ -2779,7 +2796,7 @@ public final class BrowserToolProvider
      */
     private static boolean isEligibleForContainerTextFallback(final WebElement el)
     {
-        if (el == null || !isElementDisplayedOrUnknown(el))
+        if (el == null || !isElementDisplayedOrUnknown(el, true))
         {
             return false;
         }
@@ -2831,16 +2848,44 @@ public final class BrowserToolProvider
         return result instanceof WebElement matchedEl ? matchedEl : null;
     }
 
+    /**
+     * Checks whether a candidate ancestor container is visible, non-root, and matches the expected text
+     * using rendered text only ({@code getText()} / {@code innerText}). Deliberately avoids {@code textContent}
+     * so hidden descendants (e.g. {@code display: none} validation feedback) never cause false positives.
+     *
+     * @param container ancestor container element
+     * @param expectedText expected substring or regex pattern
+     * @param regex whether to evaluate {@code expectedText} as a regex
+     * @param exact whether to require an exact match
+     * @return {@code true} if the visible non-root container's rendered text matches
+     */
     private static boolean matchesVisibleNonRootContainerText(
             final WebElement container,
             final String expectedText,
             final boolean regex,
             final boolean exact)
     {
-        return container != null
-                && !isDocumentRootTag(container)
-                && isElementDisplayedOrUnknown(container)
-                && matchesElementText(container, expectedText, regex, exact);
+        if (container == null || expectedText == null || expectedText.isEmpty())
+        {
+            return false;
+        }
+        if (!isElementDisplayedOrUnknown(container, true) || isDocumentRootTag(container))
+        {
+            return false;
+        }
+        try
+        {
+            if (matchesCandidate(container.getText(), expectedText, regex, exact))
+            {
+                return true;
+            }
+            return matchesCandidate(container.getAttribute("innerText"), expectedText, regex, exact);
+        }
+        catch (final Throwable t)
+        {
+            rethrowIfStale(t);
+            return false;
+        }
     }
 
     static boolean matchesElementOrAssociatedLabel(final SelenideElement el, final String expectedText, final boolean regex, final boolean exact)

@@ -3158,6 +3158,20 @@ public class BrowserToolsTest
                     <input id="hidden-email" style="display:none" type="text" />
                     <span class="invalid-feedback">Visible Error</span>
                 </div>
+                <div class="form-group">
+                    <label for="valid-email">Email</label>
+                    <input id="valid-email" value="ok@example.com" type="text" />
+                    <span class="invalid-feedback" style="display:none">Invalid email</span>
+                </div>
+                <div class="form-row">
+                    <div class="col">
+                        <input id="first-name" value="Alice" type="text" />
+                    </div>
+                    <div class="col">
+                        <input id="last-name" value="" type="text" />
+                        <span class="invalid-feedback">Last name required</span>
+                    </div>
+                </div>
             </body>
             </html>
             """;
@@ -3209,6 +3223,20 @@ public class BrowserToolsTest
                     null);
             Assertions.assertEquals(ToolResult.Status.ERROR, hiddenRes.status());
             Assertions.assertTrue(hiddenRes.content().contains("displayed=false"), hiddenRes.content());
+
+            // 6. Visible .form-group with display:none feedback must NOT falsely match via textContent
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-hidden-feedback", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#valid-email")
+                            .put("expectedText", "Invalid email")),
+                    null));
+
+            // 7. Multi-field .form-row must NOT widen across sibling fields
+            Assertions.assertThrows(AssertionError.class, () -> assertTextTool.execute(
+                    new ToolCall("call-form-row", "assert_text", mapper.createObjectNode()
+                            .put("selector", "#first-name")
+                            .put("expectedText", "Last name required")),
+                    null));
         }
         finally
         {
