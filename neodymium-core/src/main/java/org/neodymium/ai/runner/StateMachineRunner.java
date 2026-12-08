@@ -76,6 +76,7 @@ import org.neodymium.ai.prompt.VisualRcaResult;
 import org.neodymium.ai.playbook.linter.PostFlightPlaybookLinter;
 import org.neodymium.ai.prompt.VisualRcaPrompt;
 import org.neodymium.ai.session.AiSession;
+import org.neodymium.ai.util.DomFormValidationInspector;
 import org.neodymium.util.Neodymium;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -953,6 +954,7 @@ public final class StateMachineRunner
 
             String pageUrl = null;
             String pageTitle = null;
+            String activeFormValidationState = null;
             if (WebDriverRunner.hasWebDriverStarted())
             {
                 try
@@ -964,9 +966,18 @@ public final class StateMachineRunner
                 {
                     LOGGER.debug("Could not extract page URL/title for Visual RCA in StateMachineRunner: {}", e.getMessage());
                 }
+                activeFormValidationState = maskSensitiveForDisplay(
+                    DomFormValidationInspector.collectActiveFormValidationState(), context);
             }
 
-            final VisualRcaPrompt rcaPrompt = new VisualRcaPrompt(failedInstruction, errorMessage, pageUrl, pageTitle);
+            final VisualRcaPrompt rcaPrompt = new VisualRcaPrompt(
+                failedInstruction,
+                errorMessage,
+                pageUrl,
+                pageTitle,
+                null,
+                activeFormValidationState
+            );
             final String system = rcaPrompt.compileSystemMessage(context);
             final String user = rcaPrompt.compileUserMessage(context);
 

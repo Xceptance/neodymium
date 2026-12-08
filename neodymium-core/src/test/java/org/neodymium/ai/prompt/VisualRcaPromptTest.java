@@ -217,4 +217,47 @@ public final class VisualRcaPromptTest
         Assertions.assertEquals(parsed.getRubrics().targetPresence().score(), roundTrip.getRubrics().targetPresence().score());
         Assertions.assertEquals(parsed.getRubrics().flowState().score(), roundTrip.getRubrics().flowState().score());
     }
+
+    @Test
+    public void testVisualRcaPromptOmitsActiveFormValidationStateWhenNullOrBlank()
+    {
+        final VisualRcaPrompt twoArg = new VisualRcaPrompt("Click submit", "TimeoutException");
+        final VisualRcaPrompt fourArg = new VisualRcaPrompt("Click submit", "TimeoutException", "https://example.com", "Checkout");
+        final VisualRcaPrompt fiveArg = new VisualRcaPrompt("Click submit", "TimeoutException", "https://example.com", "Checkout", "1. click()");
+        final VisualRcaPrompt sixArgNull = new VisualRcaPrompt("Click submit", "TimeoutException", "https://example.com", "Checkout", null, null);
+        final VisualRcaPrompt sixArgBlank = new VisualRcaPrompt("Click submit", "TimeoutException", "https://example.com", "Checkout", null, "   \n  ");
+
+        Assertions.assertNull(twoArg.getActiveFormValidationState());
+        Assertions.assertNull(fourArg.getActiveFormValidationState());
+        Assertions.assertNull(fiveArg.getActiveFormValidationState());
+        Assertions.assertNull(sixArgNull.getActiveFormValidationState());
+
+        Assertions.assertFalse(twoArg.compileUserMessage(null).contains("## Active Form Validation State"));
+        Assertions.assertFalse(fourArg.compileUserMessage(null).contains("## Active Form Validation State"));
+        Assertions.assertFalse(fiveArg.compileUserMessage(null).contains("## Active Form Validation State"));
+        Assertions.assertFalse(sixArgNull.compileUserMessage(null).contains("## Active Form Validation State"));
+        Assertions.assertFalse(sixArgBlank.compileUserMessage(null).contains("## Active Form Validation State"));
+    }
+
+    @Test
+    public void testVisualRcaPromptIncludesActiveFormValidationStateWhenPresent()
+    {
+        final String validationState = "- label=\"Province\" | tag=input | type=text | name=\"state\" | id=\"shipping-state\" | validationMessage=\"Please fill out this field.\" [focused]";
+        final VisualRcaPrompt prompt = new VisualRcaPrompt(
+            "Verify confirmation",
+            "TimeoutException",
+            "https://example.com/checkout",
+            "Paiement",
+            null,
+            validationState
+        );
+
+        Assertions.assertEquals(validationState, prompt.getActiveFormValidationState());
+
+        final String userMessage = prompt.compileUserMessage(null);
+        Assertions.assertTrue(userMessage.contains("## Active Form Validation State"));
+        Assertions.assertTrue(userMessage.contains("label=\"Province\""));
+        Assertions.assertTrue(userMessage.contains("id=\"shipping-state\""));
+        Assertions.assertTrue(userMessage.contains("[focused]"));
+    }
 }

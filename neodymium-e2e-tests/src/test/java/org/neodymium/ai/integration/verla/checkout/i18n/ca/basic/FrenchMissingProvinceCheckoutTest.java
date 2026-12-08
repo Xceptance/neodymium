@@ -129,10 +129,16 @@ public class FrenchMissingProvinceCheckoutTest extends BaseAiTest
         Assertions.assertNotNull(rcaResult.getRubrics(), "Visual RCA rubrics container should not be null.");
         Assertions.assertNotNull(rcaResult.getRubrics().formValidation(), "Form validation rubric should be evaluated.");
         Assertions.assertEquals("ERROR_PRESENT", rcaResult.getRubrics().formValidation().score(), "Form validation rubric should report ERROR_PRESENT.");
+        final String rootCause = rcaResult.getRootCause();
+        final String formValidationAnalysis = rcaResult.getRubrics().formValidation().analysis();
         Assertions.assertTrue(
-            rcaResult.getRootCause().toLowerCase().contains("province") ||
-            rcaResult.getRubrics().formValidation().analysis().toLowerCase().contains("province"),
-            "Visual RCA diagnosis should explicitly identify the omitted province field as the root cause."
+            rootCause.toLowerCase().contains("province")
+                || (formValidationAnalysis != null && formValidationAnalysis.toLowerCase().contains("province")),
+            () -> String.format(
+                "Visual RCA diagnosis should explicitly identify the omitted province field as the root cause. Actual rootCause=[%s], formValidation.analysis=[%s]",
+                rootCause,
+                formValidationAnalysis
+            )
         );
     }
 }
