@@ -221,4 +221,44 @@ public class QualityJudgePromptTest
         assertTrue(userMsg.contains("## Compound Step Milestones"), "User message should contain Compound Step Milestones");
         assertTrue(userMsg.contains("Click its 'Add to Cart' button"), "User message should contain milestone text");
     }
+
+    @Test
+    public void testDiscussionPromptAndSelenideRuleDocumentCssTextTransformCasing()
+    {
+        final QualityJudgePrompt prompt = new QualityJudgePrompt();
+        final ExecutionContext selenideContext = new ExecutionContext(null);
+        selenideContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, new SelenideTargetExecutor());
+        ExecutionContext.setActiveContext(selenideContext);
+        try
+        {
+            final LocatorProbeResult p1 = LocatorProbeResult.supported(
+                    "button:text-is(\"CHECKOUT\")", 0, List.of());
+
+            final LlmRequest req = prompt.compileDiscussionRequest(
+                    "Click checkout button.",
+                    "click",
+                    "button:text-is(\"CHECKOUT\")",
+                    "",
+                    List.of(),
+                    List.of(p1),
+                    List.of(),
+                    1,
+                    3,
+                    "=== DOM Context ===",
+                    AiConfiguration.getInstance());
+
+            final String systemMsg = req.systemMessage();
+            assertTrue(systemMsg.contains("text-transform"), "System prompt should explain CSS text-transform effects");
+            assertTrue(systemMsg.contains("textContent"), "System prompt should distinguish innerText from DOM textContent");
+            assertTrue(systemMsg.contains(":has-text"), "System prompt should recommend case-insensitive :has-text recovery");
+            assertTrue(systemMsg.contains("quoted `text=\"exact text\"`") || systemMsg.contains("text=\"exact text\"` (case-sensitive"),
+                    "System prompt must clarify quoted text= is case-sensitive exact matching");
+            assertFalse(systemMsg.contains("case-insensitive :has-text(...) / text=\"...\""),
+                    "System prompt must not misclassify quoted text=\"...\" as case-insensitive");
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
 }
