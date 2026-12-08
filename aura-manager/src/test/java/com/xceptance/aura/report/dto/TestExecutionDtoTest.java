@@ -816,5 +816,28 @@ public final class TestExecutionDtoTest
         Assertions.assertFalse(dto.isAiDriven(),
             "Healed replay test using online LLM healing must not be double-counted as AI-driven");
     }
+
+    @Test
+    public void testThreadNameDeserializationAliasesAndSerialization() throws Exception
+    {
+        for (final String fieldName : List.of("threadName", "thread", "worker", "workerName"))
+        {
+            final String json = """
+                {
+                    "id": "exec-thread-1",
+                    "testClass": "com.xceptance.test.ThreadTest",
+                    "%s": "  pool-1-thread-4  "
+                }
+                """.formatted(fieldName);
+
+            final TestExecutionDto dto = this.objectMapper.readValue(json, TestExecutionDto.class);
+            Assertions.assertEquals("pool-1-thread-4", dto.getThreadName(),
+                "Expected field '" + fieldName + "' to deserialize into trimmed threadName");
+
+            final JsonNode tree = this.objectMapper.readTree(this.objectMapper.writeValueAsString(dto));
+            Assertions.assertEquals("pool-1-thread-4", tree.path("threadName").asText(),
+                "Expected threadName to serialize consistently");
+        }
+    }
 }
 

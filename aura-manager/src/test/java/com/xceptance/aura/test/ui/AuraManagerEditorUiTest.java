@@ -34,6 +34,7 @@ import com.codeborne.selenide.ElementsCollection;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.WebDriverConditions;
+import com.codeborne.selenide.WebDriverRunner;
 import com.xceptance.aura.AuraManagerApplication;
 import com.xceptance.neodymium.aura.AuraFileService;
 import java.io.File;
@@ -59,6 +60,7 @@ import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.playbook.YamlPlaybookParser;
 import org.neodymium.ai.report.DiskReportFormat;
 import org.neodymium.ai.report.PreliminaryReportListener;
+import org.openqa.selenium.Dimension;
 import org.openqa.selenium.Keys;
 import org.openqa.selenium.WebElement;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -125,7 +127,8 @@ public final class AuraManagerEditorUiTest
             "CleanStepsSaveTest.yaml", "PlaybookPropertiesTest.yaml", "PlaybookAddPropsTest.yaml",
             "MarkerChipTest.yaml", "MetaPreservationTest.yaml",
             "AllControlTagsTest.yaml", "AllActionChipsTest.yaml", "InsertSubstepRowTest.yaml", "EditorSubstepMockRunTest.yaml",
-            "UndoRedoFullTest.yaml", "UndoRedoIntegrityTest.yaml", "ScrollPaletteTest.yaml"
+            "UndoRedoFullTest.yaml", "UndoRedoIntegrityTest.yaml", "ScrollPaletteTest.yaml",
+            "RawYamlErrorScrollTest.yaml", "RawYamlNormalScrollTest.yaml"
         };
 
         for (final String dirPath : dirPaths)
@@ -155,6 +158,7 @@ public final class AuraManagerEditorUiTest
         $("#newTestName").shouldBe(Condition.visible).setValue("New Interactive Aura Test");
         $("#submitCreateTestBtn").shouldBe(Condition.visible).click();
         $("#createTestModal").shouldNotBe(Condition.visible);
+        $("#editorPanel").shouldBe(Condition.visible);
 
         // Close editor to return to test selection view
         Selenide.executeJavaScript("closeEditor(true);");
@@ -2171,6 +2175,7 @@ public final class AuraManagerEditorUiTest
         $("#newTestName").shouldBe(Condition.visible).setValue("New Interactive Aura Test");
         $("#submitCreateTestBtn").shouldBe(Condition.visible).click();
         $("#createTestModal").shouldNotBe(Condition.visible);
+        $("#editorPanel").shouldBe(Condition.visible);
 
         // Close editor to return to test selection view
         Selenide.executeJavaScript("closeEditor(true);");
@@ -2976,6 +2981,250 @@ public final class AuraManagerEditorUiTest
             Assertions.assertEquals(Boolean.TRUE, isCategoryVisible,
                 "Category 4 should remain visible in sidebar palette viewport after collapsing folder");
         }
+    }
+
+    @Test
+    public final void testRawYamlEditorScrollNotClippedWhenParseErrorBannerDisplayed() throws IOException
+    {
+        final StringBuilder brokenYamlBuilder = new StringBuilder();
+        brokenYamlBuilder.append("steps:\n");
+        brokenYamlBuilder.append("  - Open https://example.com\n");
+        brokenYamlBuilder.append("  - Invalid: [unclosed bracket\n");
+        for (int i = 1; i <= 55; i++)
+        {
+            brokenYamlBuilder.append("  - Verify step ").append(i).append(" is visible\n");
+        }
+        brokenYamlBuilder.append("data:\n");
+        brokenYamlBuilder.append("  - testId: \"Iter1\"\n");
+        brokenYamlBuilder.append("    lastKey: \"END_OF_FILE_SENTINEL\"\n");
+        final String brokenYaml = brokenYamlBuilder.toString();
+
+        fileService.saveYamlFileContent("RawYamlErrorScrollTest.yaml", brokenYaml);
+
+        // Standard laptop viewport (~757px inner viewport) where parse error banner + old min-height: 400px clipped bottom
+        Configuration.browserSize = "1440x900";
+        open("http://localhost:" + port + "/playbooks?file=RawYamlErrorScrollTest.yaml");
+
+        $("#editorPanel").shouldBe(Condition.visible);
+        $("#editorParseErrorBanner").shouldBe(Condition.visible);
+        $("#rawEditorPanel").shouldBe(Condition.visible);
+        final SelenideElement rawTextarea = $("#rawYamlTextarea").shouldBe(Condition.visible);
+        Assertions.assertTrue(rawTextarea.getValue().contains("END_OF_FILE_SENTINEL"),
+            "Raw YAML textarea must load the full file including trailing data section");
+
+        final Map<String, Object> errorLayout = Selenide.executeJavaScript(
+            "const editor = document.getElementById('editorPanel').getBoundingClientRect();" +
+            "const rawPanel = document.getElementById('rawEditorPanel').getBoundingClientRect();" +
+            "const codePanel = document.querySelector('#rawEditorPanel .editor-code-panel').getBoundingClientRect();" +
+            "const taEl = document.getElementById('rawYamlTextarea');" +
+            "const ta = taEl.getBoundingClientRect();" +
+            "taEl.scrollTop = taEl.scrollHeight;" +
+            "return {" +
+            "  taHeight: ta.height," +
+            "  taBottom: ta.bottom," +
+            "  codeBottom: codePanel.bottom," +
+            "  rawBottom: rawPanel.bottom," +
+            "  editorBottom: editor.bottom," +
+            "  viewportHeight: window.innerHeight," +
+            "  scrollTop: taEl.scrollTop," +
+            "  clientHeight: taEl.clientHeight," +
+            "  scrollHeight: taEl.scrollHeight" +
+            "};"
+        );
+
+        final double taHeight = ((Number) errorLayout.get("taHeight")).doubleValue();
+        final double taBottom = ((Number) errorLayout.get("taBottom")).doubleValue();
+        final double codeBottom = ((Number) errorLayout.get("codeBottom")).doubleValue();
+        final double rawBottom = ((Number) errorLayout.get("rawBottom")).doubleValue();
+        final double editorBottom = ((Number) errorLayout.get("editorBottom")).doubleValue();
+        final double viewportHeight = ((Number) errorLayout.get("viewportHeight")).doubleValue();
+        final double scrollTop = ((Number) errorLayout.get("scrollTop")).doubleValue();
+        final double clientHeight = ((Number) errorLayout.get("clientHeight")).doubleValue();
+        final double scrollHeight = ((Number) errorLayout.get("scrollHeight")).doubleValue();
+
+        Assertions.assertTrue(taHeight >= 100.0,
+            "Raw YAML textarea must retain usable height at 1440x900, layout=" + errorLayout);
+        Assertions.assertTrue(taBottom <= codeBottom + 2.0,
+            "Raw YAML textarea bottom (" + taBottom + ") must not overflow .editor-code-panel bottom (" + codeBottom + "), layout=" + errorLayout);
+        Assertions.assertTrue(codeBottom <= rawBottom + 2.0,
+            ".editor-code-panel bottom (" + codeBottom + ") must not overflow #rawEditorPanel bottom (" + rawBottom + "), layout=" + errorLayout);
+        Assertions.assertTrue(rawBottom <= editorBottom + 2.0,
+            "#rawEditorPanel bottom (" + rawBottom + ") must not overflow #editorPanel bottom (" + editorBottom + "), layout=" + errorLayout);
+        Assertions.assertTrue(taBottom <= viewportHeight + 2.0,
+            "Raw YAML textarea bottom (" + taBottom + ") must stay within viewport (" + viewportHeight + "), layout=" + errorLayout);
+        Assertions.assertTrue(scrollHeight > clientHeight,
+            "Long YAML file must overflow textarea vertically to exercise scrolling (scrollHeight=" + scrollHeight + ", clientHeight=" + clientHeight + ")");
+        Assertions.assertTrue(scrollTop > 0.0,
+            "Scrolling textarea to bottom must advance scrollTop, got: " + scrollTop);
+        Assertions.assertTrue(Math.abs((scrollTop + clientHeight) - scrollHeight) <= 2.0,
+            "Scrolling textarea to bottom must reach end of file (scrollTop=" + scrollTop + ", clientHeight=" + clientHeight + ", scrollHeight=" + scrollHeight + ")");
+
+        // Oversized multi-line parse error banner must scroll internally instead of squeezing the textarea out
+        final Map<String, Object> oversizedErrorLayout = Selenide.executeJavaScript(
+            "const banner = document.getElementById('editorParseErrorBanner');" +
+            "const msgEl = banner.querySelector('.editor-parse-error-message');" +
+            "const lines = [];" +
+            "for (let i = 1; i <= 30; i++) { lines.push('Line ' + i + ': expected <block end>, but found Scalar'); }" +
+            "msgEl.textContent = lines.join('\\n');" +
+            "const msgRect = msgEl.getBoundingClientRect();" +
+            "const rawRect = document.getElementById('rawEditorPanel').getBoundingClientRect();" +
+            "const taRect = document.getElementById('rawYamlTextarea').getBoundingClientRect();" +
+            "return {" +
+            "  msgHeight: msgRect.height," +
+            "  msgScrollHeight: msgEl.scrollHeight," +
+            "  msgClientHeight: msgEl.clientHeight," +
+            "  taHeight: taRect.height," +
+            "  taBottom: taRect.bottom," +
+            "  rawBottom: rawRect.bottom" +
+            "};"
+        );
+
+        final double msgHeight = ((Number) oversizedErrorLayout.get("msgHeight")).doubleValue();
+        final double msgScrollHeight = ((Number) oversizedErrorLayout.get("msgScrollHeight")).doubleValue();
+        final double msgClientHeight = ((Number) oversizedErrorLayout.get("msgClientHeight")).doubleValue();
+        final double oversizedTaHeight = ((Number) oversizedErrorLayout.get("taHeight")).doubleValue();
+        final double oversizedTaBottom = ((Number) oversizedErrorLayout.get("taBottom")).doubleValue();
+        final double oversizedRawBottom = ((Number) oversizedErrorLayout.get("rawBottom")).doubleValue();
+
+        Assertions.assertTrue(msgHeight <= 115.0,
+            "Oversized parse error message box must be height-bounded, got: " + msgHeight);
+        Assertions.assertTrue(msgScrollHeight > msgClientHeight,
+            "Oversized parse error message box must scroll internally");
+        Assertions.assertTrue(oversizedTaHeight >= 100.0,
+            "Raw YAML textarea must keep usable height under oversized error banner, got: " + oversizedTaHeight);
+        Assertions.assertTrue(oversizedTaBottom <= oversizedRawBottom + 2.0,
+            "Raw YAML textarea must remain unclipped under oversized error banner");
+
+        // Expanded console panel (200px in editor mode) must still keep raw YAML textarea unclipped inside #editorPanel
+        final Map<String, Object> expandedConsoleLayout = Selenide.executeJavaScript(
+            "const cp = document.getElementById('consolePanel');" +
+            "cp.classList.remove('console-collapsed');" +
+            "cp.style.height = '200px';" +
+            "const editor = document.getElementById('editorPanel').getBoundingClientRect();" +
+            "const rawPanel = document.getElementById('rawEditorPanel').getBoundingClientRect();" +
+            "const ta = document.getElementById('rawYamlTextarea').getBoundingClientRect();" +
+            "return {" +
+            "  taHeight: ta.height," +
+            "  taBottom: ta.bottom," +
+            "  rawBottom: rawPanel.bottom," +
+            "  editorBottom: editor.bottom" +
+            "};"
+        );
+
+        final double consoleTaHeight = ((Number) expandedConsoleLayout.get("taHeight")).doubleValue();
+        final double consoleTaBottom = ((Number) expandedConsoleLayout.get("taBottom")).doubleValue();
+        final double consoleRawBottom = ((Number) expandedConsoleLayout.get("rawBottom")).doubleValue();
+        final double consoleEditorBottom = ((Number) expandedConsoleLayout.get("editorBottom")).doubleValue();
+
+        Assertions.assertTrue(consoleTaHeight >= 60.0,
+            "Raw YAML textarea must remain visible when console is expanded, got: " + consoleTaHeight);
+        Assertions.assertTrue(consoleTaBottom <= consoleRawBottom + 2.0,
+            "Raw YAML textarea bottom (" + consoleTaBottom + ") must not overflow #rawEditorPanel (" + consoleRawBottom + ") with console expanded");
+        Assertions.assertTrue(consoleRawBottom <= consoleEditorBottom + 2.0,
+            "#rawEditorPanel bottom (" + consoleRawBottom + ") must not overflow #editorPanel (" + consoleEditorBottom + ") with console expanded");
+
+        // Compact-viewport resilience (1280x720 outer window / ~577px inner viewport) with console collapsed
+        Selenide.executeJavaScript(
+            "const cp = document.getElementById('consolePanel');" +
+            "cp.classList.add('console-collapsed');" +
+            "cp.style.height = '38px';"
+        );
+        WebDriverRunner.getWebDriver().manage().window().setSize(new Dimension(1280, 720));
+        rawTextarea.shouldBe(Condition.visible);
+
+        final Map<String, Object> compactLayout = Selenide.executeJavaScript(
+            "const editor = document.getElementById('editorPanel').getBoundingClientRect();" +
+            "const rawPanel = document.getElementById('rawEditorPanel').getBoundingClientRect();" +
+            "const codePanel = document.querySelector('#rawEditorPanel .editor-code-panel').getBoundingClientRect();" +
+            "const taEl = document.getElementById('rawYamlTextarea');" +
+            "const ta = taEl.getBoundingClientRect();" +
+            "taEl.scrollTop = taEl.scrollHeight;" +
+            "return {" +
+            "  taHeight: ta.height," +
+            "  taBottom: ta.bottom," +
+            "  codeBottom: codePanel.bottom," +
+            "  rawBottom: rawPanel.bottom," +
+            "  editorBottom: editor.bottom," +
+            "  scrollTop: taEl.scrollTop," +
+            "  clientHeight: taEl.clientHeight," +
+            "  scrollHeight: taEl.scrollHeight" +
+            "};"
+        );
+
+        final double compactTaHeight = ((Number) compactLayout.get("taHeight")).doubleValue();
+        final double compactTaBottom = ((Number) compactLayout.get("taBottom")).doubleValue();
+        final double compactCodeBottom = ((Number) compactLayout.get("codeBottom")).doubleValue();
+        final double compactRawBottom = ((Number) compactLayout.get("rawBottom")).doubleValue();
+        final double compactEditorBottom = ((Number) compactLayout.get("editorBottom")).doubleValue();
+        final double compactScrollTop = ((Number) compactLayout.get("scrollTop")).doubleValue();
+        final double compactClientHeight = ((Number) compactLayout.get("clientHeight")).doubleValue();
+        final double compactScrollHeight = ((Number) compactLayout.get("scrollHeight")).doubleValue();
+
+        Assertions.assertTrue(compactTaHeight >= 40.0,
+            "Raw YAML textarea must keep usable height at compact 1280x720 viewport, layout=" + compactLayout);
+        Assertions.assertTrue(compactTaBottom <= compactCodeBottom + 2.0,
+            "Compact raw YAML textarea bottom (" + compactTaBottom + ") must not overflow .editor-code-panel (" + compactCodeBottom + ")");
+        Assertions.assertTrue(compactCodeBottom <= compactRawBottom + 2.0,
+            "Compact .editor-code-panel bottom (" + compactCodeBottom + ") must not overflow #rawEditorPanel (" + compactRawBottom + ")");
+        Assertions.assertTrue(compactRawBottom <= compactEditorBottom + 2.0,
+            "Compact #rawEditorPanel bottom (" + compactRawBottom + ") must not overflow #editorPanel (" + compactEditorBottom + ")");
+        Assertions.assertTrue(compactScrollTop > 0.0,
+            "Compact viewport raw YAML textarea must scroll downward, got: " + compactScrollTop);
+        Assertions.assertTrue(Math.abs((compactScrollTop + compactClientHeight) - compactScrollHeight) <= 2.0,
+            "Compact viewport raw YAML textarea must scroll all the way to the end (scrollTop=" + compactScrollTop + ", clientHeight=" + compactClientHeight + ", scrollHeight=" + compactScrollHeight + ")");
+
+        // Resize back to 1440x900 and verify normal Raw YAML mode (without error banner) fits and scrolls cleanly
+        WebDriverRunner.getWebDriver().manage().window().setSize(new Dimension(1440, 900));
+        final StringBuilder validYamlBuilder = new StringBuilder();
+        validYamlBuilder.append("steps:\n");
+        for (int i = 1; i <= 60; i++)
+        {
+            validYamlBuilder.append("  - Verify normal step ").append(i).append(" is visible\n");
+        }
+        validYamlBuilder.append("data:\n");
+        validYamlBuilder.append("  - testId: \"NormalIter\"\n");
+        validYamlBuilder.append("    lastKey: \"NORMAL_EOF_SENTINEL\"\n");
+        fileService.saveYamlFileContent("RawYamlNormalScrollTest.yaml", validYamlBuilder.toString());
+
+        open("http://localhost:" + port + "/playbooks?file=RawYamlNormalScrollTest.yaml");
+        $("#editorPanel").shouldBe(Condition.visible);
+        $("#btnModeRaw").shouldBe(Condition.visible).click();
+        $("#rawEditorPanel").shouldBe(Condition.visible);
+        $("#editorParseErrorBanner").shouldNot(Condition.exist);
+        final SelenideElement normalTextarea = $("#rawYamlTextarea").shouldBe(Condition.visible);
+        Assertions.assertTrue(normalTextarea.getValue().contains("NORMAL_EOF_SENTINEL"),
+            "Normal Raw YAML textarea must contain trailing data section");
+
+        final Map<String, Object> normalLayout = Selenide.executeJavaScript(
+            "const rawPanel = document.getElementById('rawEditorPanel').getBoundingClientRect();" +
+            "const taEl = document.getElementById('rawYamlTextarea');" +
+            "const ta = taEl.getBoundingClientRect();" +
+            "taEl.scrollTop = taEl.scrollHeight;" +
+            "return {" +
+            "  taHeight: ta.height," +
+            "  taBottom: ta.bottom," +
+            "  rawBottom: rawPanel.bottom," +
+            "  scrollTop: taEl.scrollTop," +
+            "  clientHeight: taEl.clientHeight," +
+            "  scrollHeight: taEl.scrollHeight" +
+            "};"
+        );
+
+        final double normalTaHeight = ((Number) normalLayout.get("taHeight")).doubleValue();
+        final double normalTaBottom = ((Number) normalLayout.get("taBottom")).doubleValue();
+        final double normalRawBottom = ((Number) normalLayout.get("rawBottom")).doubleValue();
+        final double normalScrollTop = ((Number) normalLayout.get("scrollTop")).doubleValue();
+        final double normalClientHeight = ((Number) normalLayout.get("clientHeight")).doubleValue();
+        final double normalScrollHeight = ((Number) normalLayout.get("scrollHeight")).doubleValue();
+
+        Assertions.assertTrue(normalTaHeight >= 150.0,
+            "Normal Raw YAML textarea must fill available height, got: " + normalTaHeight);
+        Assertions.assertTrue(normalTaBottom <= normalRawBottom + 2.0,
+            "Normal Raw YAML textarea bottom (" + normalTaBottom + ") must not overflow #rawEditorPanel (" + normalRawBottom + ")");
+        Assertions.assertTrue(normalScrollTop > 0.0,
+            "Scrolling normal Raw YAML textarea must advance scrollTop");
+        Assertions.assertTrue(Math.abs((normalScrollTop + normalClientHeight) - normalScrollHeight) <= 2.0,
+            "Normal Raw YAML textarea must scroll all the way to the end");
     }
 }
 

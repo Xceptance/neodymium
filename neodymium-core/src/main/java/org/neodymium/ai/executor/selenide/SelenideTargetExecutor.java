@@ -43,6 +43,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.Map;
@@ -333,7 +334,8 @@ public final class SelenideTargetExecutor implements TargetExecutor
         }
 
         final String type = action.getType();
-        final BrowserActionPlugin plugin = this.plugins.get(type.toUpperCase());
+        final String upperType = type.toUpperCase(Locale.ROOT);
+        final BrowserActionPlugin plugin = this.plugins.get(upperType);
         if (plugin == null)
         {
             throw new IOException("Unsupported browser action type: " + type);
@@ -350,12 +352,22 @@ public final class SelenideTargetExecutor implements TargetExecutor
                 plugin.execute(executableAction);
             }
 
+            if ("NAVIGATE".equals(upperType)
+                    || "BACK".equals(upperType)
+                    || "FORWARD".equals(upperType)
+                    || "REFRESH".equals(upperType)
+                    || "SWITCH_WINDOW".equals(upperType))
+            {
+                HoverStateManager.clear();
+            }
+
             if (WebDriverRunner.hasWebDriverStarted())
             {
                 final WebDriver driverAfter = WebDriverRunner.getWebDriver();
                 final String afterUrl = BrowserToolProvider.getSafeUrl(driverAfter);
                 if (beforeUrl == null || !beforeUrl.equals(afterUrl))
                 {
+                    HoverStateManager.clear();
                     try
                     {
                         // URL changed or browser just started, wait for document ready and a stabilization delay
@@ -682,6 +694,7 @@ public final class SelenideTargetExecutor implements TargetExecutor
     @Override
     public void close() throws Exception
     {
+        HoverStateManager.clear();
         if (!Neodymium.hasDriver() && WebDriverRunner.hasWebDriverStarted())
         {
             final boolean keepOpen = Neodymium.configuration().keepBrowserOpen();

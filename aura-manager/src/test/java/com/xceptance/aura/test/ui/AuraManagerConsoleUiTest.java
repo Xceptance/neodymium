@@ -30,19 +30,28 @@ import com.codeborne.selenide.Condition;
 import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.Selenide;
 import com.xceptance.aura.AuraManagerApplication;
+import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.test.controller.AuraTestQueueController;
 import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import java.io.File;
+import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * End-to-end browser UI tests verifying the terminal console lifecycle on the Manager Dashboard:
@@ -59,6 +68,13 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, classes = AuraManagerApplication.class)
 public final class AuraManagerConsoleUiTest
 {
+    @TempDir
+    private static Path isolatedRunsDir;
+
+    private static String previousAiTestProp;
+
+    private static String previousSimDelayProp;
+
     @LocalServerPort
     private int port;
 
@@ -68,11 +84,71 @@ public final class AuraManagerConsoleUiTest
     @Autowired
     private AuraTestQueueController queueController;
 
+    @Autowired
+    private TestRunRepository testRunRepository;
+
+    @DynamicPropertySource
+    public static void registerIsolatedProperties(final DynamicPropertyRegistry registry)
+    {
+        registry.add("aura.report.storage.runs.base-dir", () -> isolatedRunsDir.toAbsolutePath().toString());
+        registry.add("spring.datasource.url", () -> "jdbc:h2:mem:auradb_console_ui_test;DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DB_CLOSE_ON_EXIT=FALSE");
+    }
+
     @BeforeAll
     public static void beforeAll()
     {
+        previousAiTestProp = System.getProperty("neodymium.ai.test");
+        previousSimDelayProp = System.getProperty("neodymium.ai.test.simulation.delayMs");
         System.setProperty("neodymium.ai.test", "true");
         System.setProperty("neodymium.ai.test.simulation.delayMs", "3000");
+    }
+
+    @AfterAll
+    public static void afterAll()
+    {
+        restoreSystemProperty("neodymium.ai.test", previousAiTestProp);
+        restoreSystemProperty("neodymium.ai.test.simulation.delayMs", previousSimDelayProp);
+    }
+
+    private static void restoreSystemProperty(final String key, final String previousValue)
+    {
+        if (previousValue == null)
+        {
+            System.clearProperty(key);
+        }
+        else
+        {
+            System.setProperty(key, previousValue);
+        }
+    }
+
+    private void resetExecutionState()
+    {
+        if (this.testRunRepository != null)
+        {
+            this.testRunRepository.deleteAll();
+        }
+        if (this.queueService != null)
+        {
+            resetAtomicIntegerField(this.queueService, "globalTestsRun");
+            resetAtomicIntegerField(this.queueService, "globalPassed");
+            resetAtomicIntegerField(this.queueService, "globalFailed");
+            resetAtomicIntegerField(this.queueService, "globalSkipped");
+            final Object lastRunDuration = ReflectionTestUtils.getField(this.queueService, "lastRunDurationMs");
+            if (lastRunDuration instanceof AtomicLong atomicLong)
+            {
+                atomicLong.set(0L);
+            }
+        }
+    }
+
+    private static void resetAtomicIntegerField(final Object target, final String fieldName)
+    {
+        final Object fieldValue = ReflectionTestUtils.getField(target, fieldName);
+        if (fieldValue instanceof AtomicInteger atomicInteger)
+        {
+            atomicInteger.set(0);
+        }
     }
 
     private void stopAndAwaitQueue()
@@ -118,6 +194,7 @@ public final class AuraManagerConsoleUiTest
             this.queueController.getSelectedQueue().clear();
         }
         stopAndAwaitQueue();
+        resetExecutionState();
     }
 
     @AfterEach
@@ -129,12 +206,17 @@ public final class AuraManagerConsoleUiTest
             this.queueController.getSelectedQueue().clear();
         }
         stopAndAwaitQueue();
+        resetExecutionState();
     }
 
     private void openPlaybooksAndSuppressPrompt()
     {
         open("http://localhost:" + this.port + "/playbooks");
-        Selenide.executeJavaScript("const style = document.createElement('style'); style.id = 'test-suppress-modal'; style.innerHTML = '#runFinishedModal { display: none !important; }'; document.head.appendChild(style);");
+        Selenide.executeJavaScript(
+            "window.AURA_API_KEY_WARNING_IGNORED = true;"
+                + "const style = document.createElement('style'); style.id = 'test-suppress-modal';"
+                + "style.innerHTML = '#runFinishedModal { display: none !important; }'; document.head.appendChild(style);"
+        );
     }
 
     @Test

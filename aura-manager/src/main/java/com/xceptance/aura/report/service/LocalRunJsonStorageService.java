@@ -1243,10 +1243,25 @@ public class LocalRunJsonStorageService
                     if (objNode.has("startTime"))
                     {
                         metricObj.put("startTime", objNode.path("startTime").asText(""));
-                        final Long parsedStartMs = RunStorageSyncService.parseStartTimeMs(objNode);
-                        if (parsedStartMs != null)
+                    }
+                    final Long parsedStartMs = RunStorageSyncService.parseStartTimeMs(objNode);
+                    final long resolvedTimestampMs = (parsedStartMs != null && parsedStartMs > 0L)
+                        ? parsedStartMs
+                        : objNode.path("timestampMs").asLong(0L);
+                    if (resolvedTimestampMs > 0L)
+                    {
+                        metricObj.put("timestampMs", resolvedTimestampMs);
+                    }
+                    for (final String threadKey : List.of("threadName", "thread", "worker", "workerName"))
+                    {
+                        if (objNode.hasNonNull(threadKey))
                         {
-                            metricObj.put("timestampMs", parsedStartMs);
+                            final String threadVal = objNode.path(threadKey).asText("").trim();
+                            if (!threadVal.isEmpty())
+                            {
+                                metricObj.put("threadName", threadVal);
+                                break;
+                            }
                         }
                     }
                     final String execMode = objNode.hasNonNull("executionMode")

@@ -2427,4 +2427,68 @@ public class RunStorageSyncServiceTest
             runRepository.deleteById(activeCliRunId);
         }
     }
+
+    @Test
+    public void testBuildRunJsonContentPreservesThreadNameAndNumericStartTimestamp() throws IOException
+    {
+        final String runId = "run_timeline_meta_preserve_test";
+        final Path runDir = Paths.get("storage", "runs", runId);
+        final Path classDir = runDir.resolve("TimelineMetaTest");
+        Files.createDirectories(classDir);
+
+        try
+        {
+            final String exec1Json = """
+                {
+                  "id": "exec-meta-1",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.TimelineMetaTest",
+                  "testMethod": "testOne",
+                  "title": "DS1",
+                  "status": "passed",
+                  "startTimeMs": 1790000010000,
+                  "durationMs": 2500,
+                  "threadName": "Surefire-Worker-1"
+                }
+                """.formatted(runId);
+            final String exec2Json = """
+                {
+                  "id": "exec-meta-2",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.TimelineMetaTest",
+                  "testMethod": "testTwo",
+                  "title": "DS2",
+                  "status": "passed",
+                  "timestampMs": 1790000015000,
+                  "durationMs": 3000,
+                  "worker": "Surefire-Worker-2"
+                }
+                """.formatted(runId);
+
+            Files.writeString(classDir.resolve("console-execution-1.json"), exec1Json, StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("console-execution-2.json"), exec2Json, StandardCharsets.UTF_8);
+
+            final Optional<String> runJsonOpt = storageService.buildRunJsonContent(runDir.toFile(), runId, true);
+            Assertions.assertTrue(runJsonOpt.isPresent(), "run.json content must be generated");
+
+            final ObjectMapper mapper = new ObjectMapper();
+            final JsonNode execMetrics = mapper.readTree(runJsonOpt.get()).path("executionMetrics");
+            Assertions.assertEquals(2, execMetrics.size());
+
+            final List<JsonNode> metricNodes = new ArrayList<>();
+            execMetrics.elements().forEachRemaining(metricNodes::add);
+
+            final JsonNode m1 = metricNodes.stream().filter(n -> "exec-meta-1".equals(n.path("id").asText())).findFirst().orElseThrow();
+            Assertions.assertEquals(1790000010000L, m1.path("timestampMs").asLong());
+            Assertions.assertEquals("Surefire-Worker-1", m1.path("threadName").asText());
+
+            final JsonNode m2 = metricNodes.stream().filter(n -> "exec-meta-2".equals(n.path("id").asText())).findFirst().orElseThrow();
+            Assertions.assertEquals(1790000015000L, m2.path("timestampMs").asLong());
+            Assertions.assertEquals("Surefire-Worker-2", m2.path("threadName").asText());
+        }
+        finally
+        {
+            FileSystemUtils.deleteRecursively(runDir.toFile());
+        }
+    }
 }
