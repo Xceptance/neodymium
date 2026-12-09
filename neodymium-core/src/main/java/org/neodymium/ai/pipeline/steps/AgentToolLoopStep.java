@@ -142,6 +142,12 @@ public final class AgentToolLoopStep implements PipelineStep
     public static final String KEY_TOOL_LOOP_SUMMARY = "toolLoopSummary";
     public static final String KEY_EXECUTED_TOOL_CALLS = "executedToolCalls";
 
+    /**
+     * Minimum character length above which a stale {@code inspect} tool output is eligible
+     * for post-mutation pruning from conversation history.
+     */
+    static final int INSPECT_TOOL_PRUNE_THRESHOLD_CHARS = 512;
+
     private static final Pattern HINT_SELECTOR_PATTERN = Pattern.compile("(?i)\\(\\s*hint\\s*:\\s*([^)]+)\\)");
     private static final Pattern IF_IS_VISIBLE_PATTERN = Pattern.compile("(?i)\\bif\\s+is\\s+visible\\b");
     private static final int COMPOUND_TOKEN_BUDGET_INCREMENT_DIVISOR = 4;
@@ -2358,35 +2364,240 @@ public final class AgentToolLoopStep implements PipelineStep
         final String replacement = "### Current Page State & Interactive Elements:\n"
                 + "[Initial page state omitted after Turn 1 — use browser tools for current page state]\n\n";
 
+        final Map<String, ToolCall> toolCallsById = indexToolCallsById(conversation);
+        final int lastSuccessfulMutationIndex = findLastSuccessfulMutationIndex(conversation, toolCallsById);
+
         for (int i = 1; i < conversation.size(); i++)
         {
             final ChatMessage msg = conversation.get(i);
-            if (msg == null || msg.role() != Role.USER || msg.content() == null)
+            if (msg == null || msg.content() == null)
             {
                 continue;
             }
 
-            final String content = msg.content();
-            final int domIdx = content.indexOf(domSectionHeader);
-            final boolean isUnprunedDom = domIdx != -1 && !content.contains("[Initial page state omitted");
-
-            if (isUnprunedDom)
+            if (msg.role() == Role.USER)
             {
-                final int nextSectionIdx = content.indexOf("\n\n### ", domIdx + domSectionHeader.length());
-                final String prefix = content.substring(0, domIdx);
-                final String suffix = (nextSectionIdx != -1) ? content.substring(nextSectionIdx) : "";
-                final String prunedContent = prefix + replacement + suffix;
-                final int prunedChars = content.length() - prunedContent.length();
+                final String content = msg.content();
+                final int domIdx = content.indexOf(domSectionHeader);
+                final boolean isUnprunedDom = domIdx != -1 && !content.contains("[Initial page state omitted");
 
-                conversation.set(i, ChatMessage.user(prunedContent, Collections.emptyList()));
-                LOGGER.debug("✂️ Pruned expired DOM from message index {} (saved ~{} chars / ~{} tokens)",
-                        i, prunedChars, prunedChars / 4);
+                if (isUnprunedDom)
+                {
+                    final int nextSectionIdx = content.indexOf("\n\n### ", domIdx + domSectionHeader.length());
+                    final String prefix = content.substring(0, domIdx);
+                    final String suffix = (nextSectionIdx != -1) ? content.substring(nextSectionIdx) : "";
+                    final String prunedContent = prefix + replacement + suffix;
+                    final int prunedChars = content.length() - prunedContent.length();
+
+                    conversation.set(i, ChatMessage.user(prunedContent, Collections.emptyList()));
+                    LOGGER.debug("✂️ Pruned expired DOM from message index {} (saved ~{} chars / ~{} tokens)",
+                            i, prunedChars, prunedChars / 4);
+                }
+                else if (msg.attachments() != null && !msg.attachments().isEmpty())
+                {
+                    conversation.set(i, ChatMessage.user(content, Collections.emptyList()));
+                }
             }
-            else if (msg.attachments() != null && !msg.attachments().isEmpty())
+            else if (msg.role() == Role.TOOL
+                    && i < lastSuccessfulMutationIndex
+                    && msg.content().length() > INSPECT_TOOL_PRUNE_THRESHOLD_CHARS
+                    && isInspectToolMessage(msg, toolCallsById)
+                    && isSuccessfulToolMessageContent(msg.content()))
             {
-                conversation.set(i, ChatMessage.user(content, Collections.emptyList()));
+                final String prunedInspectContent = buildPrunedInspectMessageContent(msg, toolCallsById);
+                if (prunedInspectContent != null)
+                {
+                    final int prunedChars = msg.content().length() - prunedInspectContent.length();
+                    conversation.set(i, ChatMessage.tool(msg.toolCallId(), msg.toolName(), prunedInspectContent));
+                    LOGGER.debug("✂️ Pruned post-mutation inspect output from message index {} (saved ~{} chars / ~{} tokens)",
+                            i, prunedChars, prunedChars / 4);
+                }
             }
         }
+    }
+
+    private static Map<String, ToolCall> indexToolCallsById(final List<ChatMessage> conversation)
+    {
+        final Map<String, ToolCall> callsById = new LinkedHashMap<>();
+        for (final ChatMessage msg : conversation)
+        {
+            if (msg != null && msg.role() == Role.ASSISTANT && msg.hasToolCalls())
+            {
+                for (final ToolCall tc : msg.toolCalls())
+                {
+                    if (tc != null && tc.callId() != null && !tc.callId().isBlank())
+                    {
+                        callsById.put(tc.callId(), tc);
+                    }
+                }
+            }
+        }
+        return callsById;
+    }
+
+    private static int findLastSuccessfulMutationIndex(
+            final List<ChatMessage> conversation,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        int lastIdx = -1;
+        for (int i = 1; i < conversation.size(); i++)
+        {
+            final ChatMessage msg = conversation.get(i);
+            if (msg == null || msg.role() != Role.TOOL)
+            {
+                continue;
+            }
+            final String toolName = resolveToolNameForMessage(msg, toolCallsById);
+            if (isMutatingTool(toolName) && isSuccessfulToolMessageContent(msg.content()))
+            {
+                lastIdx = i;
+            }
+        }
+        return lastIdx;
+    }
+
+    private static String resolveToolNameForMessage(
+            final ChatMessage msg,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        if (msg.toolName() != null && !msg.toolName().isBlank())
+        {
+            return msg.toolName();
+        }
+        if (msg.toolCallId() != null)
+        {
+            final ToolCall tc = toolCallsById.get(msg.toolCallId());
+            if (tc != null)
+            {
+                return tc.toolName();
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeInspectActionName(final String name)
+    {
+        if (name == null)
+        {
+            return "";
+        }
+        if (name.startsWith("browser_"))
+        {
+            return name.substring("browser_".length());
+        }
+        if (name.startsWith("mock_"))
+        {
+            return name.substring("mock_".length());
+        }
+        return name;
+    }
+
+    private static JsonNode parseJsonPrefix(final String content)
+    {
+        if (content == null)
+        {
+            return null;
+        }
+        final String trimmed = content.trim();
+        if (!trimmed.startsWith("{"))
+        {
+            return null;
+        }
+        final int alertBoundary = trimmed.indexOf("\n\n");
+        final String jsonCandidate = alertBoundary != -1 ? trimmed.substring(0, alertBoundary) : trimmed;
+        try
+        {
+            return MAPPER.readTree(jsonCandidate);
+        }
+        catch (final Exception ignored)
+        {
+            return null;
+        }
+    }
+
+    private static boolean isInspectToolMessage(
+            final ChatMessage msg,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        final String cleanName = normalizeInspectActionName(resolveToolNameForMessage(msg, toolCallsById));
+        if ("inspect".equals(cleanName))
+        {
+            return true;
+        }
+        final JsonNode parsed = parseJsonPrefix(msg.content());
+        return parsed != null && "inspect".equals(parsed.path("action").asText(""));
+    }
+
+    private static boolean isSuccessfulToolMessageContent(final String content)
+    {
+        if (content == null || content.isBlank())
+        {
+            return false;
+        }
+        final String trimmed = content.trim();
+        if (trimmed.startsWith("Tool failed")
+                || trimmed.startsWith("Tool error:")
+                || trimmed.startsWith("Target element not found:")
+                || trimmed.startsWith("Policy violation:")
+                || trimmed.startsWith("Cannot complete step")
+                || trimmed.startsWith("AssertionError"))
+        {
+            return false;
+        }
+        final JsonNode parsed = parseJsonPrefix(trimmed);
+        if (parsed != null)
+        {
+            final String status = parsed.path("status").asText("");
+            if ("ERROR".equalsIgnoreCase(status)
+                    || "SKIPPED".equalsIgnoreCase(status)
+                    || "REJECTED".equalsIgnoreCase(status))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String buildPrunedInspectMessageContent(
+            final ChatMessage msg,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        String selector = "";
+        String tagName = "";
+        final JsonNode parsed = parseJsonPrefix(msg.content());
+        if (parsed != null)
+        {
+            if (parsed.path("pruned").asBoolean(false))
+            {
+                return null;
+            }
+            selector = parsed.path("selector").asText("");
+            tagName = parsed.path("tagName").asText("");
+        }
+        if (selector.isBlank() && msg.toolCallId() != null)
+        {
+            final ToolCall tc = toolCallsById.get(msg.toolCallId());
+            if (tc != null && tc.arguments() != null)
+            {
+                selector = tc.arguments().path("selector").asText("");
+            }
+        }
+        if (selector.isBlank())
+        {
+            selector = "element";
+        }
+
+        final ObjectNode prunedNode = MAPPER.createObjectNode();
+        prunedNode.put("status", "SUCCESS");
+        prunedNode.put("action", "inspect");
+        prunedNode.put("selector", selector);
+        if (!tagName.isBlank())
+        {
+            prunedNode.put("tagName", tagName);
+        }
+        prunedNode.put("pruned", true);
+        prunedNode.put("note", "[Previous inspect(\"" + selector + "\") output pruned after page mutation]");
+        return prunedNode.toString();
     }
 
     static void pruneExpiredDomFromConversation(final List<ChatMessage> conversation, final boolean hasFreshDomIncoming)
