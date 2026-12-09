@@ -372,7 +372,36 @@ public final class AgentToolLoopStep implements PipelineStep
                     {
                         userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(guardedData.get(key))).append("\"\n");
                     }
-                    userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n\n");
+                    userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n");
+                    final String templateInstruction = step != null
+                            ? (step.getRawInstruction() != null ? step.getRawInstruction() : step.getInstruction())
+                            : null;
+                    if (templateInstruction != null && !templateInstruction.isBlank())
+                    {
+                        final Set<String> templateRefs = activeSessionData.extractVariableNames(templateInstruction);
+                        final List<String> referencedVars = new ArrayList<>();
+                        for (final String key : eligibleKeys)
+                        {
+                            if (templateRefs.contains(key))
+                            {
+                                referencedVars.add(key);
+                            }
+                        }
+                        if (!referencedVars.isEmpty())
+                        {
+                            userPrompt.append("Current step references session variable(s): ");
+                            for (int i = 0; i < referencedVars.size(); i++)
+                            {
+                                if (i > 0)
+                                {
+                                    userPrompt.append(", ");
+                                }
+                                userPrompt.append("${").append(referencedVars.get(i)).append("}");
+                            }
+                            userPrompt.append(". For count assertions against a stored variable, pass compareToVariable: \"<variableName>\" in 'assert_count' instead of hardcoding its numeric value in 'count'.\n");
+                        }
+                    }
+                    userPrompt.append("\n");
                 }
             }
         }
@@ -554,8 +583,8 @@ public final class AgentToolLoopStep implements PipelineStep
         systemPrompt.append("### OPERATING RULES:\n");
         systemPrompt.append("1. SCOPE & FAIL-FAST DISCIPLINE: Execute only the explicit action or assertion described in the instruction or milestones. Do not anticipate subsequent steps, invent off-script 'navigate' URLs, or click unrelated menus/links when a target is missing. If the page displays an error (e.g. 404/500) or active CAPTCHA/bot challenge: execute normally if the instructed target or check is present on that page; otherwise, if the target is missing or blocked (ignoring passive footer badges), invoke 'fail_step' with a clear QA reason.\n");
         systemPrompt.append("2. GROUNDING & EXECUTION: Selectors are evaluated via Selenide (standard CSS, XPath, or text matching). Selenide auto-scrolls elements into view during actions; use 'scroll' only to trigger lazy-loaded content or to reposition elements for visual verification. To inspect DOM, use 'query_dom'. Prior DOM snapshots are pruned after Turn 1 to minimize token context; if you need DOM details or element selectors in subsequent turns, invoke 'query_dom' (for specific element subtrees) or 'request_context' (for a fresh DOM snapshot). When querying DOM with 'query_dom', specify distinctive multi-word phrases or specific selectors from the instruction (rather than generic single words) to locate the exact target element directly. When targeting an element specified by an ordinal or position (e.g. 'the first item', 'second row', '3rd element', 'nth element', 'the last row', or checking order after sorting), you MUST preserve that positional targeting using parent-scoped positional selectors (prefer 0-based Playwright indexing on the item or data-row selector, such as `ul >> li >> nth=2` or `#table .data-row >> nth=2 >> button`; avoid `.row-class:nth-of-type(N)` or `:nth-child(N)` in `<div>`-based tables/grids with header or mixed sibling elements, since CSS `:nth-of-type`/`:nth-child` count by HTML tag rather than class) rather than substituting an ID, text, or class of the element found at that position during recording. When targeting an element described by a dynamic name or parameter in a container (e.g. 'table row with item name X', 'the card for product Y'), you MUST scope the selector to the matching container (e.g. `tr[title=\"X\"] td.price` or `tr:has-text(\"X\") >> td.price`) rather than using an un-scoped selector (such as bare `tr td.price`) that matches multiple rows or relies on accidental row ordering. NEVER click interactive controls via generic wrapper tags with `:has-text(...)` (such as `div:has-text(\"...\")` or `div:has-text(\"...\") >> nth=0`), because `:has-text(...)` matches enclosing ancestor `<div>` wrappers; prefer specific classes, attributes, roles, or exact-text `:text-is(\"...\")` targeting the interactive leaf element. Remember that Playwright '>> nth=N' indexes across ALL matches in DOM order (including hidden elements such as closed header menus/drawers) and flattens descendants across all matched containers; when chaining '>> nth=N' after a generic container selector, scope to a unique visible ancestor or append ':visible' before '>> nth=N' (e.g. 'div:has(> span:text-is(\"...\")):visible >> span >> nth=1'). If target elements lack distinctive text, IDs, or stable classes (e.g. icon-only buttons, SVG/canvas controls, or CSS-in-JS obfuscated soup), invoke 'mark_elements' to overlay visual markers and target by marker index (e.g. click(target: \"marker:3\")). Never propose the exact same failing tool call without changing selector or state.\n");
-        systemPrompt.append("3. ACTION STEPS: For action instructions (such as clicking buttons or links, filling fields, selecting dropdowns, checking checkboxes/radios, or navigating), once all actions and field values explicitly requested by the instruction are executed, the step goal is completely satisfied. When interacting with form controls, use 'fill' for text inputs, 'select' for dropdown menus, and 'check' for checkboxes and radio buttons (which is idempotent and sets the target state) rather than 'click'. Propose [action, complete_step] in the same turn if only a single action was requested, or call 'complete_step' once all requested actions have succeeded. DO NOT execute uncommanded assertions, probe unrelated elements, or verify downstream side-effects that belong to subsequent steps. If the target element is missing (including when 'query_dom' returns 0 matches) or an action fails (e.g., target element is disabled, missing, or non-interactable), DO NOT substitute uncommanded assertions (such as 'assert_element_state') and DO NOT call 'complete_step' to skip the step; invoke 'fail_step' instead (even if the wording calls the target optional—only explicit conditional clauses under Rule 6 may complete without acting). Cohesive multi-field operations: When an instruction commands setting multiple form fields or values (e.g. entering card number, expiry date, and CVV), you may propose the sequential [fill/type, ..., complete_step] calls in the same turn to execute all requested fields cohesively. Do not batch actions across navigation or state-changing page transitions.\n");
-        systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively.\n");
+        systemPrompt.append("3. ACTION STEPS: For action instructions (such as clicking buttons or links, filling fields, selecting dropdowns, checking checkboxes/radios, or navigating), once all actions and field values explicitly requested by the instruction are executed, the step goal is completely satisfied. When interacting with form controls, use 'fill' for text inputs, 'select' for dropdown menus, and 'check' for checkboxes and radio buttons (which is idempotent and sets the target state) rather than 'click'. Propose [action, complete_step] in the same turn if only a single action was requested, or call 'complete_step' once all requested actions have succeeded. DO NOT execute uncommanded assertions, probe unrelated elements, or verify downstream side-effects that belong to subsequent steps. If the target element is missing (including when 'query_dom' returns 0 matches) or an action fails (e.g., target element is disabled, missing, or non-interactable), DO NOT substitute uncommanded assertions (such as 'assert_element_state') and DO NOT call 'complete_step' to skip the step; invoke 'fail_step' instead (even if the wording calls the target optional—only explicit conditional clauses under Rule 6 may complete without acting). Cohesive multi-field operations: When an instruction commands setting multiple form fields or values (e.g. entering card number, expiry date, and CVV), you may propose the sequential [fill/type, ..., complete_step] calls in the same turn to execute all requested fields cohesively. Do not batch actions across navigation or state-changing page transitions. You may also precede a single action with read-only 'store' call(s) in the same turn (e.g. [store, scroll, complete_step]) to capture pre-action state.\n");
+        systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively. For relative or dynamic element count checks, use 'store' with mode: 'count' before the action and 'assert_count' with 'GT'/'LT' and 'compareToVariable' referencing the stored variable name.\n");
         if (isVisual)
         {
             systemPrompt.append("5. VISUAL CHECKS: When verifying visual appearance or when a screenshot is provided, inspect the screenshot visually to verify whether the condition is met on screen, then invoke 'complete_step'. Do not query DOM or escalate context for visual checks.\n");
@@ -3241,6 +3270,16 @@ public final class AgentToolLoopStep implements PipelineStep
                 || "request_context".equals(clean);
     }
 
+    private static boolean isStoreTool(final String toolName)
+    {
+        if (toolName == null)
+        {
+            return false;
+        }
+        final String clean = toolName.startsWith("browser_") ? toolName.substring("browser_".length()) : toolName;
+        return "store".equalsIgnoreCase(clean.trim());
+    }
+
     private static boolean isBatchableTool(final String toolName)
     {
         return isFormInputAction(toolName) || isAssertionTool(toolName);
@@ -3259,7 +3298,40 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             return false;
         }
-        for (int i = 0; i < limit; i++)
+
+        int storePrefixCount = 0;
+        while (storePrefixCount < limit && isStoreTool(proposedCalls.get(storePrefixCount).toolName()))
+        {
+            storePrefixCount++;
+        }
+
+        if (storePrefixCount == 0)
+        {
+            for (int i = 0; i < limit; i++)
+            {
+                if (!isBatchableTool(proposedCalls.get(i).toolName()))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        final int remaining = limit - storePrefixCount;
+        if (remaining == 0)
+        {
+            return true;
+        }
+        if (remaining == 1)
+        {
+            final String tailName = proposedCalls.get(storePrefixCount).toolName();
+            return tailName != null
+                    && !"complete_step".equals(tailName)
+                    && !"fail_step".equals(tailName)
+                    && !"include".equals(tailName)
+                    && !isDiscoveryTool(tailName);
+        }
+        for (int i = storePrefixCount; i < limit; i++)
         {
             if (!isBatchableTool(proposedCalls.get(i).toolName()))
             {
@@ -3286,9 +3358,12 @@ public final class AgentToolLoopStep implements PipelineStep
             return call;
         }
 
+        final String trimmedToolName = call.toolName() != null ? call.toolName().trim() : "";
+        final boolean isAssertCountCall = "assert_count".equalsIgnoreCase(trimmedToolName)
+                || "browser_assert_count".equalsIgnoreCase(trimmedToolName);
         final Set<String> excludedVars;
         final String variableKeyField;
-        if (call.toolName() != null && "store".equalsIgnoreCase(call.toolName().trim()))
+        if (isStoreTool(call.toolName()))
         {
             if (args.hasNonNull("variableName") && !args.path("variableName").asText().isBlank())
             {
@@ -3327,7 +3402,8 @@ public final class AgentToolLoopStep implements PipelineStep
             if (field.getValue().isTextual())
             {
                 final String fieldName = field.getKey();
-                if (variableKeyField != null && variableKeyField.equals(fieldName))
+                if ((variableKeyField != null && variableKeyField.equals(fieldName))
+                        || (isAssertCountCall && "compareToVariable".equals(fieldName)))
                 {
                     sanitizedArgs.put(fieldName, field.getValue().asText());
                 }

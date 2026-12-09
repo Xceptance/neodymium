@@ -10,8 +10,8 @@ steps: |
   Press enter or click the search button to submit.
   Verify that the search results page is loaded showing products matching the query 'Minimalist'.
   
-  Scroll to the bottom of the page to trigger infinite scroll.
-  Verify that at least one product card was loaded and appended to the grid.
+  Capture the current number of visible product cards in 'storedPreviousCount', then scroll to the bottom of the page to trigger infinite scroll.
+  Verify that more than ${storedPreviousCount} visible product cards are displayed in the grid.
   
   Click on the 'Tops' category filter in the sidebar.
   Verify that the products displayed are refined to show only Tops.
