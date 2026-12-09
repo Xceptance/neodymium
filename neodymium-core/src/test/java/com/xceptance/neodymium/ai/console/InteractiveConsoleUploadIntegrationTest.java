@@ -128,7 +128,7 @@ public class InteractiveConsoleUploadIntegrationTest
             {
               "testName": "SampleUploadTest",
               "testClass": "SampleUploadTest",
-              "areaName": "Checkout",
+              "areaName": "Checkout/Cart",
               "batchName": "Smoke-Batch",
               "environment": "QA",
               "status": "passed",
@@ -152,7 +152,7 @@ public class InteractiveConsoleUploadIntegrationTest
         Assertions.assertTrue(startBodies.getFirst().contains("QA"));
         Assertions.assertEquals(2, executionPaths.size(), "Expected 1 initial terminal upload + 1 post-video update");
         Assertions.assertTrue(
-            attachmentBodies.stream().anyMatch(b -> b.contains("video-1.mp4") && b.contains("name=\"areaName\"\r\n\r\nCheckout"))
+            attachmentBodies.stream().anyMatch(b -> b.contains("video-1.mp4") && b.contains("name=\"areaName\"\r\n\r\nCheckout_Cart"))
         );
     }
 }

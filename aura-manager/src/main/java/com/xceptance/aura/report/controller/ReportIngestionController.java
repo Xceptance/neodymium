@@ -113,9 +113,14 @@ public class ReportIngestionController
             return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", "Attachment file must not be empty."));
         }
         final String effectiveFilename = (filename != null && !filename.isBlank()) ? filename.trim() : file.getOriginalFilename();
+        final String effectiveArea = (areaName != null && !areaName.isBlank()
+                && !areaName.contains("..") && !areaName.contains("\\")
+                && !areaName.contains(":") && areaName.indexOf('\0') < 0)
+            ? areaName.trim().replace('/', '_')
+            : areaName;
         try
         {
-            runJsonStorageService.writeRunAttachment(runId, areaName, testClass, effectiveFilename, file.getBytes());
+            runJsonStorageService.writeRunAttachment(runId, effectiveArea, testClass, effectiveFilename, file.getBytes());
             final String effectiveClass = (testClass != null && !testClass.isBlank()) ? testClass.trim() : "default";
             final String url = "/api/runs/" + runId + "/" + effectiveClass + "/" + effectiveFilename;
             return ResponseEntity.ok(Map.of("runId", runId, "filename", effectiveFilename, "url", url, "status", "ACCEPTED"));

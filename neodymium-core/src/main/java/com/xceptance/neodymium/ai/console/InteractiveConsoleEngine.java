@@ -1356,10 +1356,7 @@ public final class InteractiveConsoleEngine {
 
     private static String[] resolveUploadMetadata(final JsonObject parsedState)
     {
-        final String areaName = firstNonBlank(
-            jsonString(parsedState, "areaName"),
-            null
-        );
+        final String areaName = sanitizeMetadataSegment(jsonString(parsedState, "areaName"));
         final String batchName = firstNonBlank(
             jsonString(parsedState, "batchName"),
             System.getProperty("neodymium.batchName"),
@@ -1468,6 +1465,25 @@ public final class InteractiveConsoleEngine {
         {
             return content.length() + ":" + content.hashCode();
         }
+    }
+
+    private static String sanitizeMetadataSegment(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        String sanitized = raw.trim()
+            .replace("..", "_")
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace(':', '_')
+            .replace('\0', '_');
+        while (sanitized.startsWith("."))
+        {
+            sanitized = sanitized.substring(1);
+        }
+        return sanitized.isBlank() ? null : sanitized;
     }
 
     private static String jsonString(final JsonObject obj, final String key)

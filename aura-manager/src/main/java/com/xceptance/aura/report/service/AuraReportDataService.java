@@ -92,6 +92,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -5195,45 +5196,7 @@ public class AuraReportDataService
 
                     final String rawArea = objNode.path("areaName").asText("").trim();
                     final List<Path> pbCandidateDirs = new ArrayList<>();
-                    if (!rawArea.isBlank() && !rawArea.contains("..") && !rawArea.contains("/") && !rawArea.contains("\\"))
-                    {
-                        final Path areaDir = runDir.resolve(rawArea).normalize();
-                        if (areaDir.startsWith(runDir))
-                        {
-                            if (!cleanClass.isBlank())
-                            {
-                                final Path areaClassDir = areaDir.resolve(cleanClass).normalize();
-                                if (areaClassDir.startsWith(runDir))
-                                {
-                                    pbCandidateDirs.add(areaClassDir);
-                                }
-                            }
-                            if (!simpleClass.isBlank() && !simpleClass.equals(cleanClass))
-                            {
-                                final Path areaSimpleDir = areaDir.resolve(simpleClass).normalize();
-                                if (areaSimpleDir.startsWith(runDir))
-                                {
-                                    pbCandidateDirs.add(areaSimpleDir);
-                                }
-                            }
-                        }
-                    }
-                    if (!cleanClass.isBlank())
-                    {
-                        final Path classDir = runDir.resolve(cleanClass).normalize();
-                        if (classDir.startsWith(runDir))
-                        {
-                            pbCandidateDirs.add(classDir);
-                        }
-                    }
-                    if (!simpleClass.isBlank() && !simpleClass.equals(cleanClass))
-                    {
-                        final Path simpleDir = runDir.resolve(simpleClass).normalize();
-                        if (simpleDir.startsWith(runDir))
-                        {
-                            pbCandidateDirs.add(simpleDir);
-                        }
-                    }
+                    addAreaClassCandidates(pbCandidateDirs, runDir, rawArea, cleanClass, simpleClass);
                     pbCandidateDirs.add(runDir);
 
                     for (final Path cDir : pbCandidateDirs)
@@ -5274,37 +5237,7 @@ public class AuraReportDataService
             final String cleanClass = (testClass != null && !testClass.isBlank())
                 ? (testClass.contains("#") ? testClass.substring(0, testClass.indexOf('#')).trim() : testClass.trim())
                 : "";
-            if (areaName != null && !areaName.isBlank() && !areaName.contains("..") && !areaName.contains("/") && !areaName.contains("\\"))
-            {
-                final Path areaDir = runDir.resolve(areaName.trim()).normalize();
-                if (areaDir.startsWith(runDir))
-                {
-                    if (!cleanClass.isEmpty())
-                    {
-                        final Path areaClassDir = areaDir.resolve(cleanClass).normalize();
-                        if (areaClassDir.startsWith(runDir))
-                        {
-                            candidateDirs.add(areaClassDir);
-                        }
-                    }
-                    if (!simpleClass.isEmpty() && !simpleClass.equals(cleanClass))
-                    {
-                        final Path areaSimpleDir = areaDir.resolve(simpleClass).normalize();
-                        if (areaSimpleDir.startsWith(runDir))
-                        {
-                            candidateDirs.add(areaSimpleDir);
-                        }
-                    }
-                }
-            }
-            if (!cleanClass.isEmpty())
-            {
-                candidateDirs.add(runDir.resolve(cleanClass));
-            }
-            if (!simpleClass.isEmpty() && !simpleClass.equals(testClass))
-            {
-                candidateDirs.add(runDir.resolve(simpleClass));
-            }
+            addAreaClassCandidates(candidateDirs, runDir, areaName, cleanClass, simpleClass);
             candidateDirs.add(runDir);
         }
 
@@ -5881,7 +5814,7 @@ public class AuraReportDataService
         final Optional<TestRunEntity> existingOpt = runRepository.findById(effectiveRunId);
         if (existingOpt.isPresent())
         {
-            liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+            liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new CopyOnWriteArrayList<>());
             runReportCache.remove(effectiveRunId);
             LOG.debug("Run already initialized (idempotent start): runId={}", effectiveRunId);
             return effectiveRunId;
@@ -5902,7 +5835,7 @@ public class AuraReportDataService
         );
 
         runRepository.save(newRun);
-        liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
+        liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new CopyOnWriteArrayList<>());
         runReportCache.remove(effectiveRunId);
 
         LOG.info("Started new test run: runId={}, batch={}", effectiveRunId, batchName);
@@ -6240,6 +6173,81 @@ public class AuraReportDataService
         catch (final Exception e)
         {
             LOG.error("Failed to ingest test execution for runId {}: {}", runId, e.getMessage(), e);
+        }
+    }
+
+    private static void addAreaClassCandidates(
+        final List<Path> target,
+        final Path runDir,
+        final String rawArea,
+        final String cleanClass,
+        final String simpleClass)
+    {
+        final Set<String> areaNames = new LinkedHashSet<>();
+        if (rawArea != null && !rawArea.isBlank())
+        {
+            final String trimmed = rawArea.trim();
+            if (!trimmed.contains("..") && !trimmed.contains("/") && !trimmed.contains("\\"))
+            {
+                areaNames.add(trimmed);
+            }
+            final String safeArea = sanitizeDiskSegment(trimmed, null);
+            if (safeArea != null)
+            {
+                areaNames.add(safeArea);
+            }
+        }
+
+        final Set<String> classNames = new LinkedHashSet<>();
+        if (cleanClass != null && !cleanClass.isBlank())
+        {
+            final String trimmed = cleanClass.trim();
+            if (!trimmed.contains("..") && !trimmed.contains("/") && !trimmed.contains("\\"))
+            {
+                classNames.add(trimmed);
+            }
+            final String safeClass = sanitizeDiskSegment(trimmed, null);
+            if (safeClass != null)
+            {
+                classNames.add(safeClass);
+            }
+        }
+        if (simpleClass != null && !simpleClass.isBlank())
+        {
+            final String trimmed = simpleClass.trim();
+            if (!trimmed.contains("..") && !trimmed.contains("/") && !trimmed.contains("\\"))
+            {
+                classNames.add(trimmed);
+            }
+            final String safeSimple = sanitizeDiskSegment(trimmed, null);
+            if (safeSimple != null)
+            {
+                classNames.add(safeSimple);
+            }
+        }
+
+        for (final String area : areaNames)
+        {
+            final Path areaDir = runDir.resolve(area).normalize();
+            if (areaDir.startsWith(runDir))
+            {
+                for (final String cls : classNames)
+                {
+                    final Path resolved = areaDir.resolve(cls).normalize();
+                    if (resolved.startsWith(runDir) && !target.contains(resolved))
+                    {
+                        target.add(resolved);
+                    }
+                }
+            }
+        }
+        for (final String cls : classNames)
+        {
+            final Path resolved = runDir.resolve(cls).normalize();
+            if (resolved.startsWith(runDir) && !target.contains(resolved))
+            {
+                target.add(resolved);
+            }
         }
     }
 

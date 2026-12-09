@@ -342,6 +342,34 @@ public class ReportIngestionControllerIntegrationTest
         mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
             .andExpect(MockMvcResultMatchers.status().isOk());
 
+        final MockMultipartFile slashAreaLog = new MockMultipartFile(
+            "file",
+            "execution.log",
+            "text/plain",
+            "slash area log".getBytes(StandardCharsets.UTF_8)
+        );
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(slashAreaLog)
+                .param("areaName", "Checkout/Cart")
+                .param("testClass", "tests_checkout_guest.yaml")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final Path expectedLog = tempHome.resolve("storage/runs").resolve(runId)
+            .resolve("Checkout_Cart").resolve("tests_checkout_guest.yaml").resolve("execution.log");
+        Assertions.assertTrue(Files.exists(expectedLog), "Slash-containing areaName attachment must normalize to Checkout_Cart");
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "tests_checkout_guest.yaml"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("slash area log"));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(slashAreaLog)
+                .param("areaName", "../evil")
+                .param("testClass", "tests_checkout_guest.yaml")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
         final Path persistedExec = tempHome.resolve("storage/runs").resolve(runId)
             .resolve("Checkout_Cart").resolve("tests_checkout_guest.yaml").resolve("exec-slash-1.json");
         Assertions.assertTrue(Files.exists(persistedExec), "Slash-containing area/class must be sanitized and persisted");
