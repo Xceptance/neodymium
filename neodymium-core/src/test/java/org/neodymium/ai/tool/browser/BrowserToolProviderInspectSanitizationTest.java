@@ -321,4 +321,66 @@ public class BrowserToolProviderInspectSanitizationTest
         final Matcher m = Pattern.compile("\\[omitted 5000 chars\\]").matcher(outerHtml);
         Assertions.assertTrue(m.find(), outerHtml);
     }
+
+    @Test
+    public void testInspectBrowserSanitizesSpaAndNamespacedAttributesWithoutInvalidCharacterError() throws Exception
+    {
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Selenide.open("about:blank");
+
+        final String bigAttr = "handler_" + "x".repeat(1_200);
+        final String bigBase64 = "D".repeat(2_000);
+        // HTML parser accepts SPA template attributes (@click, [ngStyle], (click), *ngIf) which Element.setAttribute rejects
+        Selenide.executeJavaScript(
+                "document.body.innerHTML = '<div id=\"spa-root\">"
+                        + "<button id=\"spa-btn\" @click=\"\" [ngStyle]=\"\" (click)=\"\" *ngIf=\"true\">Go</button>"
+                        + "<svg viewBox=\"0 0 10 10\"><a id=\"svg-link\" xlink:href=\"data:image/png;base64," + bigBase64 + "\">Link</a></svg>"
+                        + "</div>';"
+                        + "var btn = document.getElementById('spa-btn');"
+                        + "for (var i = 0; i < btn.attributes.length; i++) {"
+                        + "  var n = btn.attributes[i].name;"
+                        + "  if (n === '@click' || n === '[ngstyle]' || n === '(click)') {"
+                        + "    btn.attributes[i].value = arguments[0];"
+                        + "  }"
+                        + "}",
+                bigAttr);
+
+        final AiTool inspectTool = this.registry.getTool("inspect").orElseThrow();
+        final ToolResult result = inspectTool.execute(
+                new ToolCall("call-inspect-spa", "inspect", MAPPER.createObjectNode().put("selector", "#spa-root")),
+                null);
+
+        Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status(), result.content());
+        final JsonNode json = MAPPER.readTree(result.content());
+        final String outerHtml = json.path("outerHTML").asText();
+        Assertions.assertTrue(outerHtml.contains("[omitted "), outerHtml);
+        Assertions.assertFalse(outerHtml.contains(bigAttr), outerHtml);
+        Assertions.assertTrue(outerHtml.contains("data:image/png;base64,[omitted 2000 chars]"), outerHtml);
+        Assertions.assertFalse(outerHtml.contains(bigBase64), outerHtml);
+    }
+
+    @Test
+    public void testHoverAndFillFormMissingArgsReturnStructuredErrorStatus() throws Exception
+    {
+        final AiTool fillFormTool = this.registry.getTool("fill_form").orElseThrow();
+        final ToolResult missingFieldsRes = fillFormTool.execute(
+                new ToolCall("call-ff-1", "fill_form", MAPPER.createObjectNode()),
+                null);
+        Assertions.assertEquals(ToolResult.Status.ERROR, missingFieldsRes.status());
+        Assertions.assertEquals("ERROR", MAPPER.readTree(missingFieldsRes.content()).path("status").asText());
+
+        final ToolResult emptyFieldsRes = fillFormTool.execute(
+                new ToolCall("call-ff-2", "fill_form", MAPPER.createObjectNode().set("fields", MAPPER.createArrayNode())),
+                null);
+        Assertions.assertEquals(ToolResult.Status.ERROR, emptyFieldsRes.status());
+        Assertions.assertEquals("ERROR", MAPPER.readTree(emptyFieldsRes.content()).path("status").asText());
+
+        final AiTool hoverTool = this.registry.getTool("hover").orElseThrow();
+        final ToolResult hoverRes = hoverTool.execute(
+                new ToolCall("call-hov-1", "hover", MAPPER.createObjectNode()),
+                null);
+        Assertions.assertEquals(ToolResult.Status.ERROR, hoverRes.status());
+        Assertions.assertEquals("ERROR", MAPPER.readTree(hoverRes.content()).path("status").asText());
+    }
 }

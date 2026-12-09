@@ -1327,7 +1327,7 @@ public final class BrowserToolProvider
                 final JsonNode args = call.arguments();
                 if (args == null || !args.hasNonNull("fields"))
                 {
-                    return ToolResult.error(call.callId(), "Argument 'fields' is required.");
+                    return ToolResult.error(call.callId(), errorNode("Argument 'fields' is required.").toString());
                 }
 
                 final List<FormFieldEntry> fieldEntries = new ArrayList<>();
@@ -1335,7 +1335,7 @@ public final class BrowserToolProvider
 
                 if (fieldEntries.isEmpty())
                 {
-                    return ToolResult.error(call.callId(), "Argument 'fields' must contain at least one field entry.");
+                    return ToolResult.error(call.callId(), errorNode("Argument 'fields' must contain at least one field entry.").toString());
                 }
 
                 final ArrayNode filledList = MAPPER.createArrayNode();
@@ -2103,7 +2103,7 @@ public final class BrowserToolProvider
 
                 if (selector.isBlank() && text.isBlank())
                 {
-                    return ToolResult.error(call.callId(), "Target selector or text must be specified for hover action");
+                    return ToolResult.error(call.callId(), errorNode("Target selector or text must be specified for hover action").toString());
                 }
 
                 final String targetDesc = !selector.isBlank() ? selector : text;
@@ -5875,7 +5875,7 @@ public final class BrowserToolProvider
                                     }
                                 }
                                 if (updated !== aVal) {
-                                    node.setAttribute(attr.name, updated);
+                                    attr.value = updated;
                                 }
                             }
                         }

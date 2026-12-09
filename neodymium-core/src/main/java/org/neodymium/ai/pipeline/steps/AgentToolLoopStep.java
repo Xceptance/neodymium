@@ -2535,12 +2535,15 @@ public final class AgentToolLoopStep implements PipelineStep
             return false;
         }
         final String trimmed = content.trim();
+        final String lowerTrimmed = trimmed.toLowerCase(Locale.ROOT);
         if (trimmed.startsWith("Tool failed")
                 || trimmed.startsWith("Tool error:")
                 || trimmed.startsWith("Target element not found:")
                 || trimmed.startsWith("Policy violation:")
                 || trimmed.startsWith("Cannot complete step")
-                || trimmed.startsWith("AssertionError"))
+                || trimmed.startsWith("AssertionError")
+                || lowerTrimmed.startsWith("error:")
+                || lowerTrimmed.startsWith("failed:"))
         {
             return false;
         }
