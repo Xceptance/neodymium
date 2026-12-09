@@ -458,4 +458,34 @@ public final class AuraGlobalModelAdviceTest
         Assertions.assertEquals(0, model.getAttribute("activeRunFailedCount"));
         Assertions.assertEquals("2 tests completed", model.getAttribute("activeRunProgress"));
     }
+
+    @Test
+    public final void testManuallyStoppedSuppressesRunningEvenDuringTeardownOrAfterCurrentRunIdClears()
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        Mockito.when(mockQueueService.isRunningQueue()).thenReturn(true);
+        Mockito.when(mockQueueService.isManuallyStopped()).thenReturn(true);
+        Mockito.when(mockQueueService.getCurrentRunId()).thenReturn("");
+        Mockito.when(mockQueueService.getLastStoppedRunId()).thenReturn("run_stopped_999");
+
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+        final TestRunEntity stoppedRun = new TestRunEntity();
+        stoppedRun.setId("run_stopped_999");
+        stoppedRun.setBatchName("Checkout");
+        stoppedRun.setStatus("IN_PROGRESS");
+        stoppedRun.setTotalTests(2);
+        stoppedRun.setRunningCount(1);
+        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(stoppedRun));
+
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+        Mockito.when(mockDataService.isRunCurrentlyActiveOnDisk("run_stopped_999")).thenReturn(true);
+
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+        final Model model = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(model);
+
+        Assertions.assertEquals(Boolean.FALSE, model.getAttribute("running"),
+            "Manually stopped run must not be shown as running even while executor winds down or after currentRunId clears");
+        Assertions.assertEquals("finished", model.getAttribute("activeRunStatus"));
+    }
 }

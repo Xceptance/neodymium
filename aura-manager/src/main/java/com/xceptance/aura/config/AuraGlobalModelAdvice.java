@@ -283,9 +283,13 @@ public class AuraGlobalModelAdvice
         }
         if (model != null)
         {
-            final boolean isQueueRunning = queueService != null && queueService.isRunningQueue();
-            final String stoppedRunId = queueService != null ? queueService.getCurrentRunId() : null;
-            String activeRunId = isQueueRunning ? queueService.getCurrentRunId() : null;
+            final boolean isQueueRunning = queueService != null
+                && queueService.isRunningQueue()
+                && !queueService.isManuallyStopped();
+            final String curQueueRunId = queueService != null ? queueService.getCurrentRunId() : null;
+            final String lastStoppedId = queueService != null ? queueService.getLastStoppedRunId() : null;
+            final String stoppedRunId = (curQueueRunId != null && !curQueueRunId.isBlank()) ? curQueueRunId : lastStoppedId;
+            String activeRunId = isQueueRunning ? curQueueRunId : null;
             boolean running = isQueueRunning;
             String currentBatch = isQueueRunning ? queueService.getCurrentBatchName() : null;
             Integer executedCount = isQueueRunning ? queueService.getGlobalTestsRun() : null;

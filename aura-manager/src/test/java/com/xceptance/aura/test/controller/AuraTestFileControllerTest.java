@@ -343,4 +343,53 @@ public class AuraTestFileControllerTest
         Assertions.assertTrue(html.contains("class=\"dataset-tags-row\""), "Must render dedicated second-line dataset tags row");
         Assertions.assertFalse(html.contains(">label</span>"), "Must not render repeated label icons on individual tag chips");
     }
+
+    @Test
+    public void testRenderTestSelectionHidesCheckboxesAndShowsBadgesForNonExecutableYaml()
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        engine.setTemplateResolver(resolver);
+
+        final StandardLinkBuilder linkBuilder = new StandardLinkBuilder()
+        {
+            @Override
+            protected String computeContextPath(final IExpressionContext context, final String base, final Map<String, Object> parameters)
+            {
+                return "";
+            }
+        };
+        engine.setLinkBuilder(linkBuilder);
+
+        final DatasetDto ds = new DatasetDto("alice", "alice", true);
+        final YamlFileDto dataFile = new YamlFileDto("tests/data/Users.yaml", List.of(ds), false, null, false,
+            Map.of(), Map.of(), false, 0, "Data-only YAML (contains data without executable steps)");
+        final YamlFileDto emptyFile = new YamlFileDto("tests/draft/Empty.yaml", List.of(), false, null, false,
+            Map.of(), Map.of(), false, 0, "No executable steps defined");
+
+        final Context context = new Context();
+        context.setVariable("files", List.of(dataFile, emptyFile));
+        context.setVariable("availableTags", Collections.emptyList());
+        context.setVariable("stepsFiles", Collections.emptyList());
+        context.setVariable("expandedFiles", Collections.singleton("tests/data/Users.yaml"));
+        context.setVariable("selectedKeys", Collections.emptySet());
+        context.setVariable("selectedFileKeys", Collections.emptySet());
+        context.setVariable("partiallySelectedFileKeys", Collections.emptySet());
+
+        final String html = engine.process("fragments/test-selection", Collections.singleton("testSelectionContent"), context);
+        Assertions.assertNotNull(html);
+        Assertions.assertTrue(html.contains("data-executable=\"false\""), "Non-executable files should expose data-executable=\"false\"");
+        Assertions.assertTrue(html.contains(">Data</span>"), "Data-only YAML should render Data badge");
+        Assertions.assertTrue(html.contains(">No steps</span>"), "Empty YAML should render No steps badge");
+        Assertions.assertTrue(html.contains("file-non-executable-box"), "Expanded non-executable file should show explanatory box");
+        Assertions.assertTrue(html.contains("dataset-item-readonly"), "Non-executable dataset rows should render read-only");
+        Assertions.assertFalse(html.contains("class=\"file-select-cb\""), "Non-executable files must not render selection checkboxes");
+        Assertions.assertFalse(html.contains("class=\"dataset-select-cb\""), "Non-executable datasets must not render selection checkboxes");
+        Assertions.assertTrue(html.contains("openYamlEditor"), "Edit action button must remain accessible");
+        Assertions.assertTrue(html.contains("openRenameModal"), "Rename action button must remain accessible");
+    }
 }

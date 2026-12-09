@@ -36,6 +36,7 @@ public class PlaybookSummaryDto
     private final int datasetCount;
     private final boolean hasError;
     private final String errorMessage;
+    private final boolean executable;
 
     public PlaybookSummaryDto(
         final String file,
@@ -44,11 +45,33 @@ public class PlaybookSummaryDto
         final boolean hasError,
         final String errorMessage)
     {
+        this(file, fileName, datasetCount, hasError, errorMessage, !hasError);
+    }
+
+    /**
+     * Constructs a {@link PlaybookSummaryDto} with explicit executability state.
+     *
+     * @param file relative file path under test resources
+     * @param fileName simple file name
+     * @param datasetCount count of parsed datasets
+     * @param hasError whether parsing failed with a YAML syntax error
+     * @param errorMessage parse error message when {@code hasError} is true
+     * @param executable whether the file contains executable steps
+     */
+    public PlaybookSummaryDto(
+        final String file,
+        final String fileName,
+        final int datasetCount,
+        final boolean hasError,
+        final String errorMessage,
+        final boolean executable)
+    {
         this.file = file;
         this.fileName = fileName;
         this.datasetCount = datasetCount;
         this.hasError = hasError;
         this.errorMessage = errorMessage;
+        this.executable = !hasError && executable;
     }
 
     public String getFile()
@@ -74,5 +97,15 @@ public class PlaybookSummaryDto
     public String getErrorMessage()
     {
         return errorMessage;
+    }
+
+    /**
+     * Returns whether this playbook declares executable steps and can be run standalone.
+     *
+     * @return {@code true} if executable and free of syntax errors
+     */
+    public boolean isExecutable()
+    {
+        return executable;
     }
 }

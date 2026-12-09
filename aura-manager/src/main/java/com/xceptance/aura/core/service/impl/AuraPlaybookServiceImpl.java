@@ -89,6 +89,10 @@ public class AuraPlaybookServiceImpl implements AuraPlaybookService
 
         for (final YamlFileDto f : files)
         {
+            if (f == null || (!f.isExecutable() && !f.isHasError()))
+            {
+                continue;
+            }
             final String filePath = (f.file != null) ? f.file : "";
             final String fileName = (f.getFileName() != null) ? f.getFileName() : "";
             if (!lowerFilter.isEmpty() && !filePath.toLowerCase().contains(lowerFilter) && !fileName.toLowerCase().contains(lowerFilter))
@@ -102,11 +106,24 @@ public class AuraPlaybookServiceImpl implements AuraPlaybookService
                 fileName,
                 datasetCount,
                 f.isHasError(),
-                f.getErrorMessage()
+                f.getErrorMessage(),
+                f.isExecutable()
             ));
         }
 
         return result;
+    }
+
+    @Override
+    public String getNonExecutableReason(final String testPath)
+    {
+        if (testPath == null || testPath.isBlank() || !allowlistValidator.isSafeTestPath(testPath.trim()))
+        {
+            return null;
+        }
+        final String cleanPath = testPath.trim().replace('\\', '/');
+        final String resolved = resolvePlaybookPath(cleanPath);
+        return fileService.getNonExecutableReason(resolved != null ? resolved : cleanPath);
     }
 
     @Override

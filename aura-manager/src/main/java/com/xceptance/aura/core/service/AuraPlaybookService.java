@@ -54,6 +54,19 @@ public interface AuraPlaybookService
     String resolvePlaybookPath(String testPath);
 
     /**
+     * Returns a human-readable reason if the resolved playbook path is non-executable
+     * (e.g. data-only YAML or empty playbook without steps), or {@code null} if executable
+     * or unknown.
+     *
+     * @param testPath resolved or relative path to validate
+     * @return non-executable reason, or {@code null} when executable
+     */
+    default String getNonExecutableReason(final String testPath)
+    {
+        return null;
+    }
+
+    /**
      * Reads the raw YAML content of a playbook.
      *
      * @param testPath relative path to the playbook file

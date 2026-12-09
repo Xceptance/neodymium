@@ -468,6 +468,15 @@ function organizeContainerView(container, itemSelector, mode) {
         } catch (e) {}
     }
 
+    function folderHasRunnableItems(folderPath) {
+        const node = nodes[folderPath];
+        if (!node) return false;
+        if (node.items.some(it => it.querySelector('.file-select-cb') !== null)) {
+            return true;
+        }
+        return node.subfolders.some(sub => folderHasRunnableItems(sub));
+    }
+
     function buildFolderElement(folderPath) {
         const node = nodes[folderPath];
         if (!node) return null;
@@ -488,7 +497,7 @@ function organizeContainerView(container, itemSelector, mode) {
 
         headerDiv.appendChild(arrowSpan);
 
-        if (hasCheckboxes) {
+        if (hasCheckboxes && folderHasRunnableItems(folderPath)) {
             const checkboxLabel = document.createElement('label');
             checkboxLabel.className = 'custom-checkbox';
             checkboxLabel.setAttribute('onclick', 'event.stopPropagation();');

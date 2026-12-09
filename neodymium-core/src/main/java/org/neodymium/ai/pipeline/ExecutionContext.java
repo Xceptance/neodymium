@@ -135,6 +135,8 @@ public final class ExecutionContext
     public static final String KEY_TOTAL_INTERACTIVE_PAUSE_MS = "totalInteractivePauseMs";
     public static final String KEY_STEP_INTERACTIVE_PAUSE_MS = "stepInteractivePauseMs";
     public static final String KEY_LAST_COMPLETED_STEP_INSTRUCTION = "lastCompletedStepInstruction";
+    public static final String KEY_TOTAL_JUDGE_DURATION_MS = "totalJudgeDurationMs";
+    public static final String KEY_STEP_JUDGE_DURATION_MS = "stepJudgeDurationMs";
 
     /**
      * The LIFO execution stack containing steps yet to be processed.
@@ -397,6 +399,59 @@ public final class ExecutionContext
     public long getTotalInteractivePauseMs()
     {
         return (Long) this.transientData.getOrDefault(KEY_TOTAL_INTERACTIVE_PAUSE_MS, 0L);
+    }
+
+    /**
+     * Records Quality Judge deliberation duration in milliseconds, updating the step and session
+     * Judge duration accumulators without shifting {@code step.startTimeMs} so report timings
+     * remain accurate.
+     *
+     * @param durationMs the Judge deliberation duration in milliseconds
+     */
+    public void recordJudgeDuration(final long durationMs)
+    {
+        if (durationMs <= 0L)
+        {
+            return;
+        }
+        this.transientData.merge(
+                KEY_STEP_JUDGE_DURATION_MS,
+                durationMs,
+                (existing, added) -> (existing instanceof final Number num ? num.longValue() : 0L) + ((Number) added).longValue());
+        this.transientData.merge(
+                KEY_TOTAL_JUDGE_DURATION_MS,
+                durationMs,
+                (existing, added) -> (existing instanceof final Number num ? num.longValue() : 0L) + ((Number) added).longValue());
+    }
+
+    /**
+     * Resets the step-level Quality Judge deliberation duration accumulator for the start of a new step.
+     */
+    public void resetStepJudgeDuration()
+    {
+        this.transientData.put(KEY_STEP_JUDGE_DURATION_MS, 0L);
+    }
+
+    /**
+     * Returns the cumulative Quality Judge deliberation duration for the active step in milliseconds.
+     *
+     * @return step Judge deliberation duration in milliseconds
+     */
+    public long getStepJudgeDurationMs()
+    {
+        final Object val = this.transientData.get(KEY_STEP_JUDGE_DURATION_MS);
+        return val instanceof final Number num ? num.longValue() : 0L;
+    }
+
+    /**
+     * Returns the cumulative Quality Judge deliberation duration for the entire session in milliseconds.
+     *
+     * @return total session Judge deliberation duration in milliseconds
+     */
+    public long getTotalJudgeDurationMs()
+    {
+        final Object val = this.transientData.get(KEY_TOTAL_JUDGE_DURATION_MS);
+        return val instanceof final Number num ? num.longValue() : 0L;
     }
 
     /**

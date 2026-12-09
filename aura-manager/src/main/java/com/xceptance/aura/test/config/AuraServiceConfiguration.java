@@ -81,12 +81,14 @@ public class AuraServiceConfiguration
         return reportingService;
     }
 
-    @Bean
+    @Bean(destroyMethod = "shutdown")
     public AuraQueueService auraQueueService(final AuraReportingService reportingService, final AuraInteractiveService interactiveService,
+                                              final AuraFileService fileService,
                                               final RunStorageSyncService runStorageSyncService, final AuraReportDataService reportDataService,
                                               final ConfigurableApplicationContext applicationContext)
     {
         final AuraQueueService queueService = new AuraQueueService(reportingService, interactiveService);
+        queueService.setFileService(fileService);
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {
             @Override
@@ -142,6 +144,22 @@ public class AuraServiceConfiguration
                     }
                 }
             }
+
+            @Override
+            public void onRunCancelled(final String runId)
+            {
+                if (applicationContext != null && applicationContext.isActive())
+                {
+                    try
+                    {
+                        reportDataService.cancelRun(runId);
+                    }
+                    catch (final Exception e)
+                    {
+                        LOGGER.warn("[Aura Server] Error in onRunCancelled for runId {}: {}", runId, e.getMessage());
+                    }
+                }
+            }
         });
         queueService.setOnRunCompletedListener(runId -> {
             if (applicationContext != null && applicationContext.isActive())
@@ -164,6 +182,12 @@ public class AuraServiceConfiguration
             }
             try
             {
+                if (reportDataService.isRunCancelled(runId))
+                {
+                    syncedActiveRuns.remove(runId);
+                    reportDataService.evictRunReportCache(runId);
+                    return;
+                }
                 reportDataService.evictRunReportCache(runId);
                 boolean shouldSync = syncedActiveRuns.add(runId);
                 final InteractiveConsoleEngine engine = interactiveService.getCurrentConsoleEngine();

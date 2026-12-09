@@ -224,4 +224,29 @@ public class AuraMcpToolServiceTest
         final Map<String, Object> res = toolService.getRunFailures("run_missing", null, "0", 5);
         Assertions.assertEquals("Run report not found for runId: run_missing", res.get("error"));
     }
+
+    @Test
+    public void testListTestsExcludesNonExecutableYamlFilesAndRunRejectsThem()
+    {
+        final YamlFileDto valid = new YamlFileDto("tests/Login.yaml", List.of());
+        final YamlFileDto dataOnly = new YamlFileDto("tests/UsersData.yaml", List.of(), false, null, false, Map.of(), Map.of(), false, 0, "Data-only YAML (contains data without executable steps)");
+        Mockito.when(fileService.getYamlFilesList()).thenReturn(List.of(valid, dataOnly));
+        Mockito.when(fileService.getNonExecutableReason("tests/UsersData.yaml"))
+            .thenReturn("Data-only YAML (contains data without executable steps)");
+
+        final Map<String, Object> listed = toolService.listTests(null);
+        Assertions.assertEquals(1, listed.get("total"));
+        @SuppressWarnings("unchecked")
+        final List<Map<String, Object>> tests = (List<Map<String, Object>>) listed.get("tests");
+        Assertions.assertEquals(1, tests.size());
+        Assertions.assertEquals("tests/Login.yaml", tests.get(0).get("file"));
+
+        final Map<String, Object> runRes = toolService.runTest("tests/UsersData.yaml", "Chrome", null);
+        Assertions.assertEquals("ERROR", runRes.get("status"));
+        Assertions.assertTrue(String.valueOf(runRes.get("message")).contains("non-executable"));
+
+        final Map<String, Object> suiteRes = toolService.runSuite(List.of("tests/Login.yaml", "tests/UsersData.yaml"), "Chrome");
+        Assertions.assertEquals("ERROR", suiteRes.get("status"));
+        Assertions.assertTrue(String.valueOf(suiteRes.get("message")).contains("non-executable"));
+    }
 }

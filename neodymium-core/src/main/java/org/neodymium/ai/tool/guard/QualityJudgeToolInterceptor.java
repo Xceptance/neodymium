@@ -30,9 +30,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
-import java.util.regex.Pattern;
+import java.util.Set;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.action.LocatorCandidate;
 import org.neodymium.ai.client.LlmCapability;
@@ -46,6 +49,7 @@ import org.neodymium.ai.event.llm.LlmResponseReceivedEvent;
 import org.neodymium.ai.executor.SutState;
 import org.neodymium.ai.executor.TargetExecutor;
 import org.neodymium.ai.executor.probe.LocatorProbeResult;
+import org.neodymium.ai.executor.probe.ProbeElementSummary;
 import org.neodymium.ai.executor.selenide.LocatorResolver;
 import org.neodymium.ai.executor.selenide.SelenideLocatorProber;
 import org.neodymium.ai.pipeline.ExecutionContext;
@@ -406,6 +410,7 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
 
         if (this.config.isJudgeEnabled() && session != null && session.getLlmRegistry() != null)
         {
+            final long deliberationStartMs = System.currentTimeMillis();
             try
             {
                 final Object stateObj = activeContext.getTransientData().get(ExecutionContext.KEY_LAST_STATE);
@@ -417,21 +422,33 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
 
                 final int probeDepth = this.config.getJudgeDiscussionProbeDepth();
                 List<String> currentCandidateStrings = new ArrayList<>();
+                final Map<String, Double> initialCandidateScores = new LinkedHashMap<>();
                 for (final LocatorCandidate c : candidates)
                 {
                     final String loc = c.getLocator();
-                    if (loc != null && !loc.isBlank() && !currentCandidateStrings.contains(loc))
+                    if (loc != null && !loc.isBlank())
                     {
-                        currentCandidateStrings.add(loc);
+                        initialCandidateScores.merge(loc, c.getScore(), Math::max);
+                        if (!currentCandidateStrings.contains(loc))
+                        {
+                            currentCandidateStrings.add(loc);
+                        }
                     }
                 }
                 if (currentCandidateStrings.isEmpty() && !selector.isBlank())
                 {
                     currentCandidateStrings.add(selector);
                 }
+                final Set<String> eligibleFallbackLocators = new LinkedHashSet<>(currentCandidateStrings);
+                if (selector != null && !selector.isBlank())
+                {
+                    eligibleFallbackLocators.add(selector);
+                }
 
-                // Initial probe
+                // Initial probe & persistent probe cache across all deliberation turns
+                final Map<String, LocatorProbeResult> probedCache = new LinkedHashMap<>();
                 List<LocatorProbeResult> probeResults = probeCandidateLocators(currentCandidateStrings, activeContext, probeDepth);
+                boolean probingSupported = cacheProbeResults(probeResults, probedCache);
 
                 // Fast-Path: if Candidate 1 has strong confidence (>= 0.85) and probe confirms unique visible match
                 if (this.config.isJudgeDiscussionFastPathEnabled() && !probeResults.isEmpty())
@@ -459,6 +476,7 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
                     if (turn > 1)
                     {
                         probeResults = probeCandidateLocators(currentCandidateStrings, activeContext, probeDepth);
+                        probingSupported |= cacheProbeResults(probeResults, probedCache);
                     }
 
                     LOGGER.info("⚖️ [Quality Judge Discussion] Turn {}/{} probing candidates: {}", turn, maxTurns, currentCandidateStrings);
@@ -503,12 +521,46 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
                         final String winningLocator = !judgeResult.getChosenLocator().isBlank()
                                 ? judgeResult.getChosenLocator()
                                 : (!currentCandidateStrings.isEmpty() ? currentCandidateStrings.get(0) : selector);
-                        LOGGER.info("⚖️ [Quality Judge Consensus] APPROVED in Turn {}/{}: '{}' ({})", turn, maxTurns, winningLocator, judgeResult.getReasoning());
                         final boolean locatorChanged = !winningLocator.equals(selector);
                         if (locatorChanged && isContainerHijack(selector, winningLocator, call.toolName()))
                         {
                             return InterceptionVerdict.allow("Container hijack rejected; retaining original locator: " + selector);
                         }
+                        if (locatorChanged && isPositionalHijack(selector, winningLocator, instruction))
+                        {
+                            return InterceptionVerdict.allow("Positional hijack rejected; retaining original locator: " + selector);
+                        }
+                        if (locatorChanged && probingSupported)
+                        {
+                            LocatorProbeResult winningProbe = probedCache.get(winningLocator);
+                            if (winningProbe == null)
+                            {
+                                final List<LocatorProbeResult> checked = probeCandidateLocators(List.of(winningLocator), activeContext, probeDepth);
+                                probingSupported |= cacheProbeResults(checked, probedCache);
+                                winningProbe = probedCache.get(winningLocator);
+                            }
+                            final int winningTier = classifyProbeTier(winningProbe);
+                            if (probingSupported && winningTier < 3)
+                            {
+                                final String reasonDesc = switch (winningTier)
+                                {
+                                    case 0 -> "matched 0 usable elements in live DOM";
+                                    case 1 -> "matched only hidden element(s) in live DOM";
+                                    default -> "is ambiguous (" + (winningProbe != null ? winningProbe.getMatchCount() : 0) + " matches) in live DOM";
+                                };
+                                LOGGER.warn("⚠️ [Quality Judge] Turn {}/{} APPROVED locator '{}' {}; rejecting non-unique/unusable approval.",
+                                        turn, maxTurns, winningLocator, reasonDesc);
+                                lastProposal = winningLocator;
+                                if (turn < maxTurns)
+                                {
+                                    history.add(String.format("Turn %d Approval Rejected: '%s' %s", turn, winningLocator, reasonDesc));
+                                    currentCandidateStrings = new ArrayList<>(List.of(winningLocator));
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        LOGGER.info("⚖️ [Quality Judge Consensus] APPROVED in Turn {}/{}: '{}' ({})", turn, maxTurns, winningLocator, judgeResult.getReasoning());
                         final ObjectNode newArgs = call.arguments().deepCopy();
                         if (locatorChanged)
                         {
@@ -535,11 +587,14 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
                                 return InterceptionVerdict.allow("Hijack rejected; retaining original locator: " + selector);
                             }
                             lastProposal = chosen;
-                            final Optional<LocatorProbeResult> matchedProbe = probeResults.stream()
-                                    .filter(pr -> pr.getCandidateLocator().equals(chosen))
-                                    .findFirst();
-                            final boolean probingSupported = probeResults.stream().anyMatch(LocatorProbeResult::isSupported);
-                            if (!probingSupported || (matchedProbe.isPresent() && matchedProbe.get().isUnique()))
+                            LocatorProbeResult cachedProbe = probedCache.get(chosen);
+                            if (probingSupported && cachedProbe == null && turn == maxTurns)
+                            {
+                                final List<LocatorProbeResult> checked = probeCandidateLocators(List.of(chosen), activeContext, probeDepth);
+                                probingSupported |= cacheProbeResults(checked, probedCache);
+                                cachedProbe = probedCache.get(chosen);
+                            }
+                            if (!probingSupported || (cachedProbe != null && classifyProbeTier(cachedProbe) == 3))
                             {
                                 LOGGER.info("⚖️ [Quality Judge Consensus] REFINED to verified candidate in Turn {}/{}: '{}'", turn, maxTurns, chosen);
                                 final ObjectNode newArgs = call.arguments().deepCopy();
@@ -593,28 +648,247 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
                     }
                 }
 
-                // Exhaustion Fallback: limit turns to X and proceed with last proposal
-                LOGGER.warn("⚠️ [Quality Judge] Reached max turns ({}) without explicit consensus. Proceeding with last proposal: '{}'", maxTurns, lastProposal);
-                if (lastProposal != null && !lastProposal.isBlank() && !lastProposal.equals(selector))
-                {
-                    if (isContainerHijack(selector, lastProposal, call.toolName()) || isPositionalHijack(selector, lastProposal, instruction))
-                    {
-                        return InterceptionVerdict.allow("Hijack rejected in exhaustion fallback; retaining original locator: " + selector);
-                    }
-                    final ObjectNode newArgs = call.arguments().deepCopy();
-                    applyLocator(newArgs, lastProposal);
-                    final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
-                    return InterceptionVerdict.deliberated(adjusted, "Max discussion turns (" + maxTurns + ") reached; proceeded with last proposal: " + lastProposal);
-                }
-                return InterceptionVerdict.allow("Max discussion turns (" + maxTurns + ") reached; proceeded with locator: " + selector);
+                // Exhaustion Fallback: verify last proposal against live DOM and prefer verified usable candidates
+                return buildExhaustionVerdict(
+                        call, selector, lastProposal, maxTurns, probingSupported,
+                        probedCache, eligibleFallbackLocators, initialCandidateScores, activeContext, probeDepth, instruction);
             }
             catch (final Exception e)
             {
                 LOGGER.warn("⚠️ Quality Judge LLM discussion deliberation encountered an error: {}. Falling back to candidate heuristic.", e.getMessage());
             }
+            finally
+            {
+                activeContext.recordJudgeDuration(System.currentTimeMillis() - deliberationStartMs);
+            }
         }
 
         return deliberateCandidatesHeuristically(call, candidates, deliberationReason, instruction);
+    }
+
+    private InterceptionVerdict buildExhaustionVerdict(
+            final ToolCall call,
+            final String selector,
+            final String lastProposal,
+            final int maxTurns,
+            final boolean probingSupported,
+            final Map<String, LocatorProbeResult> probedCache,
+            final Set<String> eligibleFallbackLocators,
+            final Map<String, Double> initialCandidateScores,
+            final ExecutionContext activeContext,
+            final int probeDepth,
+            final String instruction)
+    {
+        LOGGER.warn("⚠️ [Quality Judge] Reached max turns ({}) without explicit consensus. Evaluating last proposal: '{}'", maxTurns, lastProposal);
+
+        if (lastProposal != null && !lastProposal.isBlank() && !lastProposal.equals(selector))
+        {
+            if (isContainerHijack(selector, lastProposal, call.toolName()) || isPositionalHijack(selector, lastProposal, instruction))
+            {
+                return InterceptionVerdict.allow("Hijack rejected in exhaustion fallback; retaining original locator: " + selector);
+            }
+        }
+
+        if (!probingSupported)
+        {
+            if (lastProposal != null && !lastProposal.isBlank() && !lastProposal.equals(selector))
+            {
+                final ObjectNode newArgs = call.arguments().deepCopy();
+                applyLocator(newArgs, lastProposal);
+                final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
+                return InterceptionVerdict.deliberated(adjusted, "Max discussion turns (" + maxTurns + ") reached; proceeded with last proposal: " + lastProposal);
+            }
+            return InterceptionVerdict.allow("Max discussion turns (" + maxTurns + ") reached; proceeded with locator: " + selector);
+        }
+
+        if (lastProposal != null && !lastProposal.isBlank() && !probedCache.containsKey(lastProposal))
+        {
+            final List<LocatorProbeResult> finalProbe = probeCandidateLocators(List.of(lastProposal), activeContext, probeDepth);
+            cacheProbeResults(finalProbe, probedCache);
+        }
+        if (selector != null && !selector.isBlank() && !probedCache.containsKey(selector))
+        {
+            final List<LocatorProbeResult> origProbe = probeCandidateLocators(List.of(selector), activeContext, probeDepth);
+            cacheProbeResults(origProbe, probedCache);
+        }
+
+        final int lastTier = (lastProposal != null && !lastProposal.isBlank())
+                ? classifyProbeTier(probedCache.get(lastProposal))
+                : 0;
+
+        if (lastTier == 3)
+        {
+            if (!lastProposal.equals(selector))
+            {
+                final ObjectNode newArgs = call.arguments().deepCopy();
+                applyLocator(newArgs, lastProposal);
+                final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
+                return InterceptionVerdict.deliberated(adjusted, "Max discussion turns (" + maxTurns + ") reached; proceeded with last proposal: " + lastProposal);
+            }
+            return InterceptionVerdict.allow("Max discussion turns (" + maxTurns + ") reached; proceeded with locator: " + selector);
+        }
+
+        final String bestVerified = selectBestVerifiedFallback(
+                probedCache, eligibleFallbackLocators, initialCandidateScores, selector, lastProposal, call.toolName(), instruction);
+
+        if (bestVerified != null && bestVerified.equals(lastProposal))
+        {
+            if (!lastProposal.equals(selector))
+            {
+                final ObjectNode newArgs = call.arguments().deepCopy();
+                applyLocator(newArgs, lastProposal);
+                final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
+                return InterceptionVerdict.deliberated(adjusted, "Max discussion turns (" + maxTurns + ") reached; proceeded with last proposal: " + lastProposal);
+            }
+            return InterceptionVerdict.allow("Max discussion turns (" + maxTurns + ") reached; proceeded with locator: " + selector);
+        }
+
+        if (bestVerified != null && !bestVerified.equals(selector))
+        {
+            final ObjectNode newArgs = call.arguments().deepCopy();
+            applyLocator(newArgs, bestVerified);
+            final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
+            return InterceptionVerdict.deliberated(
+                    adjusted,
+                    "Max discussion turns (" + maxTurns + ") reached; last proposal '" + lastProposal + "' unusable; fell back to verified candidate: " + bestVerified);
+        }
+
+        return InterceptionVerdict.allow(
+                "Max discussion turns (" + maxTurns + ") reached; last proposal '" + lastProposal + "' unusable; retaining original locator: " + selector);
+    }
+
+    private static boolean cacheProbeResults(
+            final List<LocatorProbeResult> results,
+            final Map<String, LocatorProbeResult> cache)
+    {
+        if (results == null || results.isEmpty())
+        {
+            return false;
+        }
+        boolean anySupported = false;
+        for (final LocatorProbeResult pr : results)
+        {
+            if (pr == null)
+            {
+                continue;
+            }
+            if (pr.isSupported())
+            {
+                anySupported = true;
+            }
+            final String loc = pr.getCandidateLocator();
+            if (loc != null && !loc.isBlank())
+            {
+                cache.put(loc, pr);
+            }
+        }
+        return anySupported;
+    }
+
+    private static int classifyProbeTier(final LocatorProbeResult pr)
+    {
+        if (pr == null || !pr.isSupported() || pr.getErrorMessage() != null || pr.getMatchCount() < 1)
+        {
+            return 0;
+        }
+        final List<ProbeElementSummary> matches = pr.getMatches();
+        final boolean allHidden = !matches.isEmpty() && matches.stream().noneMatch(ProbeElementSummary::isVisible);
+        if (allHidden)
+        {
+            return 1;
+        }
+        return pr.getMatchCount() == 1 ? 3 : 2;
+    }
+
+    private String selectBestVerifiedFallback(
+            final Map<String, LocatorProbeResult> probedCache,
+            final Set<String> eligibleFallbackLocators,
+            final Map<String, Double> initialCandidateScores,
+            final String originalSelector,
+            final String lastProposal,
+            final String toolName,
+            final String instruction)
+    {
+        String bestLoc = null;
+        LocatorProbeResult bestProbe = null;
+        int bestTier = 0;
+
+        for (final Map.Entry<String, LocatorProbeResult> entry : probedCache.entrySet())
+        {
+            final String loc = entry.getKey();
+            final LocatorProbeResult pr = entry.getValue();
+            if (loc == null || loc.isBlank())
+            {
+                continue;
+            }
+            if (!eligibleFallbackLocators.contains(loc) && !loc.equals(lastProposal))
+            {
+                continue;
+            }
+            if (!loc.equals(originalSelector)
+                    && (isContainerHijack(originalSelector, loc, toolName) || isPositionalHijack(originalSelector, loc, instruction)))
+            {
+                continue;
+            }
+            final int tier = classifyProbeTier(pr);
+            if (tier == 0)
+            {
+                continue;
+            }
+            if (isBetterVerifiedCandidate(loc, pr, tier, bestLoc, bestProbe, bestTier, initialCandidateScores, originalSelector, lastProposal))
+            {
+                bestLoc = loc;
+                bestProbe = pr;
+                bestTier = tier;
+            }
+        }
+        return bestLoc;
+    }
+
+    private static boolean isBetterVerifiedCandidate(
+            final String candidateLoc,
+            final LocatorProbeResult candidateProbe,
+            final int candidateTier,
+            final String bestLoc,
+            final LocatorProbeResult bestProbe,
+            final int bestTier,
+            final Map<String, Double> initialCandidateScores,
+            final String originalSelector,
+            final String lastProposal)
+    {
+        if (bestLoc == null)
+        {
+            return true;
+        }
+        if (candidateTier != bestTier)
+        {
+            return candidateTier > bestTier;
+        }
+        if (candidateTier == 2 && candidateProbe.getMatchCount() != bestProbe.getMatchCount())
+        {
+            return candidateProbe.getMatchCount() < bestProbe.getMatchCount();
+        }
+        final int candidateQuality = LocatorImprover.scoreLocator(candidateLoc);
+        final int bestQuality = LocatorImprover.scoreLocator(bestLoc);
+        if (candidateQuality != bestQuality)
+        {
+            return candidateQuality > bestQuality;
+        }
+        final double candidateInitScore = initialCandidateScores.getOrDefault(candidateLoc, 0.0);
+        final double bestInitScore = initialCandidateScores.getOrDefault(bestLoc, 0.0);
+        if (Double.compare(candidateInitScore, bestInitScore) != 0)
+        {
+            return candidateInitScore > bestInitScore;
+        }
+        if (candidateLoc.equals(originalSelector) && !bestLoc.equals(originalSelector))
+        {
+            return true;
+        }
+        if (bestLoc.equals(originalSelector) && !candidateLoc.equals(originalSelector))
+        {
+            return false;
+        }
+        return candidateLoc.equals(lastProposal) && !bestLoc.equals(lastProposal);
     }
 
     private List<LocatorProbeResult> probeCandidateLocators(
@@ -686,6 +960,7 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
 
         if (this.config.isJudgeEnabled() && session != null && session.getLlmRegistry() != null)
         {
+            final long deliberationStartMs = System.currentTimeMillis();
             try
             {
                 final Object stateObj = activeContext.getTransientData().get(ExecutionContext.KEY_LAST_STATE);
@@ -754,7 +1029,6 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
                     if (locatorChanged || valueOrRegexChanged)
                     {
                         final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
-                        final String targetName = hasChosenLocator ? chosen : selector;
                         final String updateDesc = locatorChanged && valueOrRegexChanged
                                 ? "locator: " + chosen + " and value/regex: " + judgeResult.getChosenValue()
                                 : (locatorChanged ? "locator: " + chosen : "value/regex: " + judgeResult.getChosenValue());
@@ -780,6 +1054,10 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
             catch (final Exception e)
             {
                 LOGGER.warn("⚠️ Quality Judge LLM deliberation encountered an error: {}. Falling back to candidate heuristic.", e.getMessage());
+            }
+            finally
+            {
+                activeContext.recordJudgeDuration(System.currentTimeMillis() - deliberationStartMs);
             }
         }
 

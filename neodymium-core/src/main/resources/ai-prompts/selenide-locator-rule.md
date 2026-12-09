@@ -4,10 +4,11 @@
      - Standard: `#id`, `.class`, `tag[attr='value']`.
      - Transparent Shadow DOM: All CSS, text, role, and attribute locators automatically and transparently pierce open Shadow DOM boundaries in document order. You do NOT need special shadow piercing syntax like `::shadow` (legacy `::shadow` remains supported for compatibility).
   2. Playwright Text Matchers & Pseudo-Classes:
-     - Exact text match: `tag:text-is("exact text")`, `tag:exact-text("exact text")`, or `text="exact text"`.
-     - Substring text match: `tag:has-text("text")`, `tag:contains("text")`, or `text*="text"`.
+     - Exact text match (case-sensitive against raw DOM `textContent`): `tag:text-is("exact text")`, `tag:exact-text("exact text")`, or quoted `text="exact text"`.
+     - Substring text match (case-insensitive against raw DOM `textContent`): `tag:has-text("text")`, `tag:contains("text")`, `text*="text"`, or unquoted `text=text`.
+       * CSS `text-transform` Pitfall: CSS `text-transform` (`uppercase`, `lowercase`, `capitalize`) alters visually rendered text (`innerText`) without changing raw DOM `textContent`. If a case-sensitive `:text-is("...")`, quoted `text="..."`, or XPath `normalize-space()` selector returns `0` matches for text visible on screen, do NOT keep retrying case-sensitive exact-text variants with the rendered casing; switch to stable attributes (`[data-*="..."]`, `[aria-label="..."]`), accessible role selectors (`role=button[name="..."]`, which are case-insensitive by default), or case-insensitive text matchers on the interactive tag (e.g. `button:has-text("...")`, `text*="..."`, or unquoted `text=...`).
        * Warning: `:has-text("...")` matches EVERY ancestor whose subtree contains the text. NEVER click an interactive control via a generic wrapper tag like `div:has-text("...")` (standalone or with `>> nth=...`), because it matches enclosing inert wrapper `<div>` elements; instead prefer specific classes/attributes/roles (e.g. `.add-btn`, `role=button[name="..."]`), exact leaf text (`div:text-is("...")`), or direct-child scoping (`div:has(> span:text-is("..."))`). Do NOT use `>> nth=-1` as a generic leaf-picking workaround (on multi-card grids it targets the last card).
-     - Text engine prefix / shorthands: `text="exact text"`, `"exact text"`, `'exact text'`, or regex `/pattern/flags`.
+     - Text engine prefix / shorthands: `text="exact text"` (case-sensitive exact), `text=text` (case-insensitive substring), `"exact text"`, `'exact text'`, or regex `/pattern/flags`.
      - Element visibility: `tag:visible` or `visible=true` (matches elements that are displayed with non-zero dimensions).
      - Subtree matching: `tag:has(subSelector)` — supports relative combinators and nested text matchers inside `:has(...)` (e.g. `div:has(> span:text-is("..."))`, `div:has(+ p)`).
      - Positional matching: `:nth-match(subSelector, index)` (1-based index).

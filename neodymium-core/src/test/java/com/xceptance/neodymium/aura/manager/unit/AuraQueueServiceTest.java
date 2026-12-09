@@ -23,18 +23,29 @@
  */
 package com.xceptance.neodymium.aura.manager.unit;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
+import com.xceptance.neodymium.aura.AuraFileService;
 import com.xceptance.neodymium.aura.AuraInteractiveService;
 import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraReportingService;
+import com.xceptance.neodymium.aura.QueueRunProgressListener;
+import com.xceptance.neodymium.aura.dto.DatasetSelection;
+import com.xceptance.neodymium.aura.dto.RunRequest;
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -42,6 +53,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.neodymium.ai.config.AiConfiguration;
 
 /**
  * Unit tests for {@link AuraQueueService} process lifecycle, error log extraction, and stop handling.
@@ -73,6 +86,18 @@ public final class AuraQueueServiceTest
             queueService.stopProcess();
         });
         Assertions.assertTrue(queueService.isManuallyStopped());
+    }
+
+    @Test
+    public void testIsRunManuallyStoppedAfterIdleStopDoesNotRejectExternalRunId()
+    {
+        queueService.stopProcess();
+
+        Assertions.assertTrue(queueService.isManuallyStopped());
+        Assertions.assertTrue(queueService.isRunManuallyStopped(null),
+            "Blank or null runId should still report manually stopped when queue was stopped");
+        Assertions.assertFalse(queueService.isRunManuallyStopped("run_external_cli_999"),
+            "Idle stop with no active queue runId must not reject unrelated external runs with a concrete runId");
     }
 
     @Test
@@ -635,6 +660,429 @@ public final class AuraQueueServiceTest
         {
             AuraQueueService.deleteDirRecursively(tempDir1.toFile());
             AuraQueueService.deleteDirRecursively(tempDir2.toFile());
+        }
+    }
+
+    @Test
+    public void testStopProcessTerminatesFullSubprocessTreeAndDescendants() throws Exception
+    {
+        final boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
+        final ProcessBuilder pb = isWindows
+            ? new ProcessBuilder("cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul")
+            : new ProcessBuilder("sh", "-c", "sleep 60 & sleep 60");
+
+        final Process parent = pb.start();
+        final List<ProcessHandle> capturedDescendants = new ArrayList<>();
+        try
+        {
+            if (!isWindows)
+            {
+                final long deadline = System.currentTimeMillis() + 5000L;
+                while (System.currentTimeMillis() < deadline)
+                {
+                    capturedDescendants.clear();
+                    parent.toHandle().descendants().forEach(capturedDescendants::add);
+                    if (!capturedDescendants.isEmpty())
+                    {
+                        break;
+                    }
+                    Thread.sleep(25L);
+                }
+                Assertions.assertFalse(capturedDescendants.isEmpty(), "Expected child descendant processes to spawn");
+            }
+
+            queueService.getActiveProcessReference().set(parent);
+            queueService.stopProcess();
+
+            Assertions.assertNull(queueService.getActiveProcess(), "activeProcess must be cleared after stopProcess");
+            Assertions.assertFalse(parent.isAlive(), "Parent process must be terminated");
+            for (final ProcessHandle descendant : capturedDescendants)
+            {
+                Assertions.assertFalse(descendant.isAlive(), "Descendant process " + descendant.pid() + " must be terminated");
+            }
+        }
+        finally
+        {
+            for (final ProcessHandle descendant : capturedDescendants)
+            {
+                if (descendant.isAlive())
+                {
+                    descendant.destroyForcibly();
+                }
+            }
+            if (parent.isAlive())
+            {
+                parent.destroyForcibly();
+            }
+        }
+    }
+
+    @Test
+    public void testStopCurrentTestUpdatesRunningSnapshotInPlaceWithoutPhantomSecondFile(@TempDir final Path tempDir) throws Exception
+    {
+        final Path allureDir = tempDir.resolve("allure-results");
+        final Path logsDir = tempDir.resolve("console-logs");
+        final Path reportsDir = tempDir.resolve("ai-reports");
+        final Path storageDir = tempDir.resolve("storage-runs");
+
+        final String origAllure = System.getProperty("allure.results.directory");
+        final String origEnabled = System.getProperty("neodymium.ai.consoleExecutionLogs");
+        final String origLogsDir = System.getProperty("neodymium.ai.consoleExecutionLogs.directory");
+        final String origReportsDir = System.getProperty("neodymium.ai.report.disk.directory");
+        final String origStorageDir = System.getProperty("neodymium.ai.storageRuns.directory");
+        final String origManagerActive = System.getProperty("neodymium.managerActive");
+
+        System.setProperty("allure.results.directory", allureDir.toString());
+        System.setProperty("neodymium.ai.consoleExecutionLogs", "true");
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", logsDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
+        System.setProperty("neodymium.ai.storageRuns.directory", storageDir.toString());
+        System.clearProperty("neodymium.managerActive");
+        InteractiveConsoleEngine.resetExecutionIndexes();
+        AiConfiguration.resetInstance();
+
+        final String runId = "run_cancel_inplace_101";
+        try
+        {
+            final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+            InteractiveConsoleEngine.markRunActive(runId, engine);
+            interactiveService.setCurrentConsoleEngine(engine);
+
+            final String runningState = "{"
+                + "\"runId\":\"" + runId + "\","
+                + "\"testClass\":\"Aura_tests_checkout_yaml_Test\","
+                + "\"testFile\":\"tests/checkout.yaml\","
+                + "\"datasetId\":\"ds_1\","
+                + "\"browser\":\"Chrome_1500x1000\","
+                + "\"testName\":\"tests/checkout.yaml · ds_1\","
+                + "\"status\":\"running\""
+                + "}";
+            engine.pushState(runningState);
+
+            final Path classDir = storageDir.resolve(runId).resolve("Aura_tests_checkout_yaml_Test");
+            final Path exec1 = classDir.resolve("console-execution-1.json");
+            final Path exec2 = classDir.resolve("console-execution-2.json");
+            Assertions.assertTrue(Files.exists(exec1), "Initial running snapshot must exist at console-execution-1.json");
+            Assertions.assertTrue(new ObjectMapper().readTree(exec1.toFile()).path("runActive").asBoolean(false));
+
+            queueService.stopCurrentTest();
+
+            Assertions.assertFalse(Files.exists(exec2), "stopCurrentTest must NOT create a phantom console-execution-2.json");
+            final JsonNode updated = new ObjectMapper().readTree(exec1.toFile());
+            Assertions.assertEquals("skipped", updated.path("status").asText(), "Existing snapshot must become skipped");
+            Assertions.assertEquals("cancelled", updated.path("runnerStatus").asText(), "Existing snapshot runnerStatus must be cancelled");
+            Assertions.assertFalse(updated.path("runActive").asBoolean(true), "Existing snapshot must have runActive=false");
+        }
+        finally
+        {
+            InteractiveConsoleEngine.markRunFinished(runId);
+            InteractiveConsoleEngine.resetExecutionIndexes();
+            restoreOrClearProperty("allure.results.directory", origAllure);
+            restoreOrClearProperty("neodymium.ai.consoleExecutionLogs", origEnabled);
+            restoreOrClearProperty("neodymium.ai.consoleExecutionLogs.directory", origLogsDir);
+            restoreOrClearProperty("neodymium.ai.report.disk.directory", origReportsDir);
+            restoreOrClearProperty("neodymium.ai.storageRuns.directory", origStorageDir);
+            restoreOrClearProperty("neodymium.managerActive", origManagerActive);
+            AiConfiguration.resetInstance();
+        }
+    }
+
+    @Test
+    public void testMarkRunningOrMissingExecutionsAsSkippedClearsRunActiveOnFinalAndNonFinalFiles(@TempDir final Path tempDir) throws Exception
+    {
+        final String runId = "run_skip_clear_active";
+        final String className = "Aura_tests_sample_yaml_Test";
+        final File runDir = tempDir.resolve(runId).toFile();
+        final File classDir = new File(runDir, className);
+        Assertions.assertTrue(classDir.mkdirs());
+
+        final ObjectMapper mapper = new ObjectMapper();
+        final ObjectNode passedExec = mapper.createObjectNode();
+        passedExec.put("runId", runId);
+        passedExec.put("status", "passed");
+        passedExec.put("runActive", true);
+        final File exec1 = new File(classDir, "console-execution-1.json");
+        mapper.writeValue(exec1, passedExec);
+
+        final ObjectNode runningExec = mapper.createObjectNode();
+        runningExec.put("runId", runId);
+        runningExec.put("status", "running");
+        runningExec.put("runActive", true);
+        final File exec2 = new File(classDir, "console-execution-2.json");
+        mapper.writeValue(exec2, runningExec);
+
+        final Method markMethod = AuraQueueService.class.getDeclaredMethod(
+            "markRunningOrMissingExecutionsAsSkipped",
+            List.class,
+            String.class,
+            String.class,
+            String.class
+        );
+        markMethod.setAccessible(true);
+        markMethod.invoke(queueService, List.of(runDir), runId, className, "Chrome_1500x1000");
+
+        final JsonNode updated1 = mapper.readTree(exec1);
+        Assertions.assertEquals("passed", updated1.path("status").asText(), "Final passed status must be preserved");
+        Assertions.assertFalse(updated1.path("runActive").asBoolean(true), "runActive must be cleared to false on already-final snapshot");
+
+        final JsonNode updated2 = mapper.readTree(exec2);
+        Assertions.assertEquals("skipped", updated2.path("status").asText(), "Non-final running snapshot must become skipped");
+        Assertions.assertEquals("cancelled", updated2.path("runnerStatus").asText());
+        Assertions.assertFalse(updated2.path("runActive").asBoolean(true), "runActive must be false on cancelled snapshot");
+
+        final File missingClassRunDir = tempDir.resolve("run_missing_fallback").toFile();
+        final String missingClassName = "Aura_tests_missing_yaml_Test";
+        markMethod.invoke(queueService, List.of(missingClassRunDir), "run_missing_fallback", missingClassName, "Chrome_1500x1000");
+        final File fallbackExec1 = new File(new File(missingClassRunDir, missingClassName), "console-execution-1.json");
+        Assertions.assertTrue(fallbackExec1.exists(), "Fallback console-execution-1.json must be created when missing");
+        final JsonNode fallbackNode = mapper.readTree(fallbackExec1);
+        Assertions.assertEquals("skipped", fallbackNode.path("status").asText());
+        Assertions.assertFalse(fallbackNode.path("runActive").asBoolean(true), "Fallback cancelled snapshot must carry runActive=false");
+    }
+
+    @Test
+    public void testExecuteQueueEarlyCancelSetsRunIdSynchronouslyAndInvokesOnRunCancelled() throws Exception
+    {
+        final String origTestProp = System.getProperty("neodymium.ai.test");
+        final String origDelayProp = System.getProperty("neodymium.ai.test.simulation.delayMs");
+        System.setProperty("neodymium.ai.test", "true");
+        System.setProperty("neodymium.ai.test.simulation.delayMs", "0");
+        try
+        {
+            final CountDownLatch startedLatch = new CountDownLatch(1);
+            final CountDownLatch releaseLatch = new CountDownLatch(1);
+            final CountDownLatch cancelledLatch = new CountDownLatch(1);
+            final AtomicBoolean finishedCalled = new AtomicBoolean(false);
+            final AtomicBoolean cancelledCalled = new AtomicBoolean(false);
+
+            queueService.setQueueRunProgressListener(new QueueRunProgressListener()
+            {
+                @Override
+                public void onRunStarted(final String rId, final String bName, final String env)
+                {
+                    startedLatch.countDown();
+                    try
+                    {
+                        releaseLatch.await(3, TimeUnit.SECONDS);
+                    }
+                    catch (final InterruptedException e)
+                    {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+
+                @Override
+                public void onTestExecutionCompleted(final String rId, final Map<String, Object> executionData)
+                {
+                }
+
+                @Override
+                public void onRunFinished(final String rId)
+                {
+                    finishedCalled.set(true);
+                }
+
+                @Override
+                public void onRunCancelled(final String rId)
+                {
+                    cancelledCalled.set(true);
+                    cancelledLatch.countDown();
+                }
+            });
+
+            final RunRequest req = new RunRequest();
+            req.targetRunId = "run_early_cancel_sync";
+            final DatasetSelection sel = new DatasetSelection();
+            sel.file = "tests/sample.yaml";
+            sel.id = "1";
+            req.datasets = List.of(sel);
+
+            queueService.executeQueue(req, 8080);
+
+            Assertions.assertEquals("run_early_cancel_sync", queueService.getCurrentRunId(),
+                "currentRunId must be assigned synchronously before executeQueue returns");
+            Assertions.assertTrue(startedLatch.await(3, TimeUnit.SECONDS), "onRunStarted should be reached");
+
+            queueService.stopProcess();
+            Assertions.assertTrue(queueService.isManuallyStopped(), "manuallyStopped must remain true");
+            releaseLatch.countDown();
+
+            Assertions.assertTrue(cancelledLatch.await(3, TimeUnit.SECONDS), "onRunCancelled must be invoked on manual stop");
+            Assertions.assertTrue(cancelledCalled.get(), "onRunCancelled must be called");
+            Assertions.assertFalse(finishedCalled.get(), "onRunFinished must NOT be called when cancelled");
+
+            final long waitIdleDeadline = System.currentTimeMillis() + 3000L;
+            while (queueService.isRunningQueue() && System.currentTimeMillis() < waitIdleDeadline)
+            {
+                Thread.sleep(20L);
+            }
+            Assertions.assertFalse(queueService.isRunningQueue());
+            Assertions.assertEquals("run_early_cancel_sync", queueService.getLastStoppedRunId(),
+                "lastStoppedRunId must retain cancelled runId after currentRunId clears");
+            Assertions.assertTrue(queueService.isRunManuallyStopped("run_early_cancel_sync"));
+            Assertions.assertFalse(queueService.isRunManuallyStopped("run_unrelated_cli"));
+        }
+        finally
+        {
+            restoreOrClearProperty("neodymium.ai.test", origTestProp);
+            restoreOrClearProperty("neodymium.ai.test.simulation.delayMs", origDelayProp);
+        }
+    }
+
+    @Test
+    public void testShutdownIsNoOpWhenIdleAndTerminatesActiveProcessWhenRunning() throws Exception
+    {
+        Assertions.assertFalse(queueService.isRunningQueue());
+        Assertions.assertNull(queueService.getActiveProcess());
+        queueService.shutdown();
+        Assertions.assertFalse(queueService.isManuallyStopped(), "shutdown() must be a safe no-op when queue is idle");
+
+        final boolean isWindows = System.getProperty("os.name").toLowerCase().contains("win");
+        final ProcessBuilder pb = isWindows
+            ? new ProcessBuilder("cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul")
+            : new ProcessBuilder("sh", "-c", "sleep 60 & sleep 60");
+        final Process activeProc = pb.start();
+        try
+        {
+            queueService.getActiveProcessReference().set(activeProc);
+            queueService.shutdown();
+
+            Assertions.assertTrue(queueService.isManuallyStopped());
+            Assertions.assertNull(queueService.getActiveProcess());
+            Assertions.assertFalse(activeProc.isAlive(), "shutdown() must terminate active subprocess");
+        }
+        finally
+        {
+            if (activeProc.isAlive())
+            {
+                activeProc.destroyForcibly();
+            }
+        }
+    }
+
+    @Test
+    public void testExecuteQueueSkipsAllNonExecutableFilesCleanlyWithoutStartingRun() throws Exception
+    {
+        final AuraFileService fileService = new AuraFileService();
+        queueService.setFileService(fileService);
+        final File resourcesDir = fileService.getResourcesDirectory();
+        final String folder = "test_queue_skip_nonexec_" + UUID.randomUUID().toString().replace("-", "");
+        final File tempDir = new File(resourcesDir, folder);
+        Assertions.assertTrue(tempDir.mkdirs());
+        try
+        {
+            final String dataFileRel = folder + "/data_only.yaml";
+            Files.writeString(new File(tempDir, "data_only.yaml").toPath(),
+                "data:\n  - testId: ds1\n    user: alice\n", StandardCharsets.UTF_8);
+
+            final AtomicBoolean startedCalled = new AtomicBoolean(false);
+            final AtomicBoolean finishedCalled = new AtomicBoolean(false);
+
+            queueService.setQueueRunProgressListener(new QueueRunProgressListener()
+            {
+                @Override
+                public void onRunStarted(final String rId, final String bName, final String env)
+                {
+                    startedCalled.set(true);
+                }
+
+                @Override
+                public void onTestExecutionCompleted(final String rId, final Map<String, Object> executionData)
+                {
+                }
+
+                @Override
+                public void onRunFinished(final String rId)
+                {
+                    finishedCalled.set(true);
+                }
+            });
+
+            final CountDownLatch completedLatch = new CountDownLatch(1);
+            queueService.addRunCompletedListener(rId -> completedLatch.countDown());
+
+            final RunRequest req = new RunRequest();
+            final DatasetSelection ds = new DatasetSelection();
+            ds.file = dataFileRel;
+            ds.id = "ds1";
+            req.datasets = List.of(ds);
+
+            queueService.executeQueue(req, 8080);
+            Assertions.assertTrue(completedLatch.await(10, TimeUnit.SECONDS), "Run completion listener should fire when skipping all non-executable files");
+
+            Assertions.assertFalse(startedCalled.get(), "onRunStarted must not be invoked when no executable playbooks remain");
+            Assertions.assertFalse(finishedCalled.get(), "onRunFinished must not be invoked when run was skipped");
+            Assertions.assertEquals(0, queueService.getGlobalTestsRun());
+            final String logsJoined = String.join("\n", queueService.getCurrentRunLogs());
+            Assertions.assertTrue(logsJoined.contains("Skipping non-executable YAML file"), "Expected skip warning in run logs: " + logsJoined);
+            Assertions.assertTrue(logsJoined.contains("No executable YAML playbooks to run"), "Expected summary skip log in run logs: " + logsJoined);
+        }
+        finally
+        {
+            AuraQueueService.deleteDirRecursively(tempDir);
+            fileService.clearYamlFilesCache();
+        }
+    }
+
+    @Test
+    public void testExecuteQueueMixedFiltersDataOnlyAndExecutesValidPlaybook() throws Exception
+    {
+        final String prevTestProp = System.getProperty("neodymium.ai.test");
+        System.setProperty("neodymium.ai.test", "true");
+        final AuraFileService fileService = new AuraFileService();
+        queueService.setFileService(fileService);
+        final File resourcesDir = fileService.getResourcesDirectory();
+        final String folder = "test_queue_mixed_" + UUID.randomUUID().toString().replace("-", "");
+        final File tempDir = new File(resourcesDir, folder);
+        Assertions.assertTrue(tempDir.mkdirs());
+        try
+        {
+            final String dataFileRel = folder + "/data_only.yaml";
+            final String execFileRel = folder + "/valid_playbook.yaml";
+            Files.writeString(new File(tempDir, "data_only.yaml").toPath(),
+                "data:\n  - testId: ds1\n    user: alice\n", StandardCharsets.UTF_8);
+            Files.writeString(new File(tempDir, "valid_playbook.yaml").toPath(),
+                "steps:\n  - Open https://example.com\n", StandardCharsets.UTF_8);
+
+            final CountDownLatch completedLatch = new CountDownLatch(1);
+            queueService.addRunCompletedListener(rId -> completedLatch.countDown());
+
+            final RunRequest req = new RunRequest();
+            final DatasetSelection badDs = new DatasetSelection();
+            badDs.file = dataFileRel;
+            badDs.id = "ds1";
+            final DatasetSelection goodDs = new DatasetSelection();
+            goodDs.file = execFileRel;
+            goodDs.id = "1";
+            req.datasets = List.of(badDs, goodDs);
+
+            queueService.executeQueue(req, 8080);
+            Assertions.assertTrue(completedLatch.await(10, TimeUnit.SECONDS), "Mixed queue execution should complete");
+
+            Assertions.assertEquals(1, queueService.getGlobalTestsRun(), "Only the valid executable playbook should run");
+            Assertions.assertEquals(1, queueService.getGlobalPassed());
+            final String logsJoined = String.join("\n", queueService.getCurrentRunLogs());
+            Assertions.assertTrue(logsJoined.contains("Skipping non-executable YAML file: " + dataFileRel),
+                "Logs should report skipped non-executable file: " + logsJoined);
+            Assertions.assertTrue(logsJoined.contains(execFileRel), "Logs should reflect execution of valid playbook: " + logsJoined);
+        }
+        finally
+        {
+            restoreOrClearProperty("neodymium.ai.test", prevTestProp);
+            AuraQueueService.deleteDirRecursively(tempDir);
+            fileService.clearYamlFilesCache();
+        }
+    }
+
+    private static void restoreOrClearProperty(final String key, final String originalValue)
+    {
+        if (originalValue != null)
+        {
+            System.setProperty(key, originalValue);
+        }
+        else
+        {
+            System.clearProperty(key);
         }
     }
 }

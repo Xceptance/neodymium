@@ -193,12 +193,23 @@ function updateRunButtons() {
             runQueueBtn.classList.remove('d-none');
             runQueueBtn.classList.add('d-flex');
         }
-        if (activeEditingFile && runCurrentTestBtn) {
-            runCurrentTestBtn.classList.remove('d-none');
-            runCurrentTestBtn.classList.add('d-flex');
-        } else if (runCurrentTestBtn) {
-            runCurrentTestBtn.classList.add('d-none');
-            runCurrentTestBtn.classList.remove('d-flex');
+        if (runCurrentTestBtn) {
+            const executable = (typeof window.isActiveEditingFileExecutable === 'function')
+                ? window.isActiveEditingFileExecutable()
+                : true;
+            if (activeEditingFile) {
+                runCurrentTestBtn.classList.remove('d-none');
+                runCurrentTestBtn.classList.add('d-flex');
+                runCurrentTestBtn.disabled = !executable;
+                runCurrentTestBtn.title = executable
+                    ? 'Run currently open test playbook'
+                    : 'Cannot run: file is non-executable (no steps or has syntax error)';
+            } else {
+                runCurrentTestBtn.classList.add('d-none');
+                runCurrentTestBtn.classList.remove('d-flex');
+                runCurrentTestBtn.disabled = false;
+                runCurrentTestBtn.title = 'Run currently open test playbook';
+            }
         }
     }
 }
@@ -318,6 +329,12 @@ function triggerRunQueue() {
 window.triggerRunQueue = triggerRunQueue;
 
 function triggerRunCurrentTest() {
+    if (typeof window.isActiveEditingFileExecutable === 'function' && !window.isActiveEditingFileExecutable()) {
+        if (typeof showToast === 'function') {
+            showToast('Cannot run non-executable YAML file without steps.', 'error');
+        }
+        return;
+    }
     prepareClientForExecution();
     if (typeof htmx !== 'undefined') {
         const fileToRun = (typeof activeEditingFile !== 'undefined' && activeEditingFile) || window.activeEditingFile;

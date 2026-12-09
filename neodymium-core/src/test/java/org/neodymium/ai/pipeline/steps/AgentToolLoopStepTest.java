@@ -6963,6 +6963,180 @@ public class AgentToolLoopStepTest
             HoverStateManager.clear();
         }
     }
+
+    @Test
+    public void testCalculateExcludedJudgeDurationMsBoundsCorrectly()
+    {
+        Assertions.assertEquals(0L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(0L, 120L));
+        Assertions.assertEquals(0L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(-50L, 120L));
+        Assertions.assertEquals(0L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(5_000L, 0L));
+        Assertions.assertEquals(0L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(5_000L, -10L));
+
+        Assertions.assertEquals(45_000L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(45_000L, 120L));
+        Assertions.assertEquals(120_000L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(120_000L, 120L));
+        Assertions.assertEquals(120_000L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(250_000L, 120L));
+        Assertions.assertEquals(5_000L, AgentToolLoopStep.calculateExcludedJudgeDurationMs(15_000L, 5L));
+
+        final long overflowSafe = AgentToolLoopStep.calculateExcludedJudgeDurationMs(Long.MAX_VALUE, Long.MAX_VALUE);
+        Assertions.assertTrue(overflowSafe > 0L);
+    }
+
+    @Test
+    public void testStopCriterion5ExcludesBoundedJudgeDeliberationDuration() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("quick_action", "Fast tool", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final ToolInterceptor slowJudgeInterceptor = (call, ctx) ->
+        {
+            final long start = System.currentTimeMillis();
+            try
+            {
+                Thread.sleep(1600L);
+            }
+            catch (final InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+            }
+            final ExecutionContext active = ExecutionContext.getActiveContext();
+            if (active != null)
+            {
+                active.recordJudgeDuration(System.currentTimeMillis() - start);
+            }
+            return InterceptionVerdict.allow("Simulated slow Judge deliberation");
+        };
+
+        final AtomicInteger turnCounter = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turnCounter.incrementAndGet();
+            if (t == 1)
+            {
+                try
+                {
+                    Thread.sleep(700L);
+                }
+                catch (final InterruptedException e)
+                {
+                    Thread.currentThread().interrupt();
+                }
+                return new LlmResponse("{\"thought\":\"acting\",\"tool_call\":{\"name\":\"quick_action\",\"arguments\":{}}}",
+                        new TokenUsage(10, 10, 20), "mock");
+            }
+            return new LlmResponse("{\"thought\":\"done\",\"tool_call\":{\"name\":\"complete_step\",\"arguments\":{\"status\":\"SUCCESS\"}}}",
+                    new TokenUsage(10, 10, 20), "mock");
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, slowJudgeInterceptor, caller, 2);
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+        Assertions.assertEquals(2, turnCounter.get());
+        Assertions.assertTrue(this.context.getStepJudgeDurationMs() >= 1500L);
+    }
+
+    @Test
+    public void testStopCriterion5RunawayJudgeExceedingCapStillThrowsStepTimeoutExceeded()
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("quick_action", "Fast tool", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final ToolInterceptor runawayJudgeInterceptor = (call, ctx) ->
+        {
+            final long start = System.currentTimeMillis();
+            try
+            {
+                Thread.sleep(2400L);
+            }
+            catch (final InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+            }
+            final ExecutionContext active = ExecutionContext.getActiveContext();
+            if (active != null)
+            {
+                active.recordJudgeDuration(System.currentTimeMillis() - start);
+            }
+            return InterceptionVerdict.allow("Simulated runaway Judge stall");
+        };
+
+        final AtomicInteger counter = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) -> new LlmResponse(
+                String.format("{\"thought\":\"acting\",\"tool_call\":{\"name\":\"quick_action\",\"arguments\":{\"n\":%d}}}",
+                        counter.incrementAndGet()),
+                new TokenUsage(10, 10, 20), "mock");
+
+        // Timeout 1s caps excluded Judge duration at 1000ms; 2400ms Judge stall still leaves >= 1s compensated elapsed
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, runawayJudgeInterceptor, caller, 1);
+        final StepTimeoutExceededException thrown = Assertions.assertThrows(StepTimeoutExceededException.class, () -> step.execute(this.context));
+        Assertions.assertEquals(1, thrown.getTimeoutSeconds());
+        Assertions.assertTrue(thrown.getElapsedSeconds() >= 1);
+    }
+
+    @Test
+    public void testStopCriterion5JudgeDurationDoesNotLeakAcrossConsecutiveExecutions()
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("slow_action", "Takes long time", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx) throws Exception
+            {
+                Thread.sleep(1200L);
+                return ToolResult.success(call.callId(), "Slow action done");
+            }
+        });
+
+        // Pre-populate stale Judge duration from a prior step execution on the same ExecutionContext
+        this.context.recordJudgeDuration(5_000L);
+
+        final AgentLoopLlmCaller caller = (req, ctx) -> new LlmResponse(
+                "{\"thought\":\"calling slow action\",\"tool_call\":{\"name\":\"slow_action\",\"arguments\":{}}}",
+                new TokenUsage(10, 10, 20), "mock");
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 1);
+        final StepTimeoutExceededException thrown = Assertions.assertThrows(StepTimeoutExceededException.class, () -> step.execute(this.context));
+        Assertions.assertEquals(1, thrown.getTimeoutSeconds());
+    }
 }
 
 

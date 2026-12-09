@@ -66,6 +66,11 @@ public final class VisualRcaPrompt implements AiPrompt<VisualRcaResult>
     private final String recentToolInteractions;
 
     /**
+     * Formatted metadata for visible HTML5 {@code :invalid} form controls detected in the DOM, if available.
+     */
+    private final String activeFormValidationState;
+
+    /**
      * Constructs a VisualRcaPrompt with instruction and error details.
      *
      * @param failedInstruction the instruction that failed
@@ -73,7 +78,7 @@ public final class VisualRcaPrompt implements AiPrompt<VisualRcaResult>
      */
     public VisualRcaPrompt(final String failedInstruction, final String errorMessage)
     {
-        this(failedInstruction, errorMessage, null, null, null);
+        this(failedInstruction, errorMessage, null, null, null, null);
     }
 
     /**
@@ -86,7 +91,7 @@ public final class VisualRcaPrompt implements AiPrompt<VisualRcaResult>
      */
     public VisualRcaPrompt(final String failedInstruction, final String errorMessage, final String pageUrl, final String pageTitle)
     {
-        this(failedInstruction, errorMessage, pageUrl, pageTitle, null);
+        this(failedInstruction, errorMessage, pageUrl, pageTitle, null, null);
     }
 
     /**
@@ -106,11 +111,35 @@ public final class VisualRcaPrompt implements AiPrompt<VisualRcaResult>
         final String recentToolInteractions
     )
     {
+        this(failedInstruction, errorMessage, pageUrl, pageTitle, recentToolInteractions, null);
+    }
+
+    /**
+     * Constructs a VisualRcaPrompt with instruction, error details, SUT page context, recent tool interactions,
+     * and active DOM form validation metadata.
+     *
+     * @param failedInstruction the instruction that failed
+     * @param errorMessage the error message
+     * @param pageUrl the URL of the page where failure occurred
+     * @param pageTitle the title of the page where failure occurred
+     * @param recentToolInteractions recent tool calls or actions executed in the failed step
+     * @param activeFormValidationState formatted metadata for visible {@code :invalid} DOM form controls, or {@code null}
+     */
+    public VisualRcaPrompt(
+        final String failedInstruction,
+        final String errorMessage,
+        final String pageUrl,
+        final String pageTitle,
+        final String recentToolInteractions,
+        final String activeFormValidationState
+    )
+    {
         this.failedInstruction = failedInstruction;
         this.errorMessage = errorMessage;
         this.pageUrl = pageUrl;
         this.pageTitle = pageTitle;
         this.recentToolInteractions = recentToolInteractions;
+        this.activeFormValidationState = activeFormValidationState;
     }
 
     @Override
@@ -138,6 +167,13 @@ public final class VisualRcaPrompt implements AiPrompt<VisualRcaResult>
         if (this.pageTitle != null && !this.pageTitle.isBlank())
         {
             sb.append("Current Page Title: ").append(this.pageTitle).append("\n");
+        }
+        if (this.activeFormValidationState != null && !this.activeFormValidationState.isBlank())
+        {
+            sb.append("\n## Active Form Validation State\n")
+              .append("Visible HTML5 :invalid form controls detected in DOM (metadata only, input values excluded):\n")
+              .append(this.activeFormValidationState.trim())
+              .append("\n");
         }
 
         final String interactions = resolveToolInteractions(context);
@@ -286,5 +322,15 @@ public final class VisualRcaPrompt implements AiPrompt<VisualRcaResult>
     public String getRecentToolInteractions()
     {
         return this.recentToolInteractions;
+    }
+
+    /**
+     * Returns the formatted active DOM form validation metadata string, or null if not set.
+     *
+     * @return the active form validation metadata, or null
+     */
+    public String getActiveFormValidationState()
+    {
+        return this.activeFormValidationState;
     }
 }

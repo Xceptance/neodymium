@@ -155,7 +155,7 @@ public final class AuraManagerStopExecutionUiTest
         $("#stopQueueBtn").should(Condition.exist);
         $("#stopQueueBtn").shouldNotBe(Condition.visible);
         $("#stopQueueBtn").shouldHave(Condition.attribute("onclick", "stopQueue()"));
-        $("#stopQueueBtn").shouldHave(Condition.attribute("hx-post", "/api/stop"));
+        $("#stopQueueBtn").shouldNotHave(Condition.attribute("hx-post"));
         $("#runQueueBtn").should(Condition.exist);
     }
 

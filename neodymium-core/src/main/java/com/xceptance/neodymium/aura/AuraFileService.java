@@ -27,9 +27,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xceptance.neodymium.aura.dto.DatasetDto;
 import com.xceptance.neodymium.aura.dto.YamlFileDto;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -40,6 +38,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,7 +54,9 @@ import org.neodymium.util.TagUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.DumperOptions;
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 /**
  * Service handling test YAML file management, scanning, file CRUD operations,
@@ -78,6 +79,23 @@ public final class AuraFileService
     private static final Pattern STEP_LIST_ITEM_PATTERN = Pattern.compile("^(\\s*-\\s+)(.*)$");
 
     private static final Pattern CONDITIONAL_INCLUDE_PATTERN = Pattern.compile("(?i)^if\\s+.*(?:_include|include):.*");
+
+    private static final Pattern DATASET_KEY_PATTERN = Pattern.compile("^[\\p{L}\\p{N}_][\\p{L}\\p{N}_.-]*$");
+
+    private static final List<String> BEFORE_STEP_KEYS = List.of("before", "beforeEach", "_beforeEach", "_beforeAll");
+
+    private static final List<String> MAIN_STEP_KEYS = List.of("steps", "_steps");
+
+    private static final List<String> AFTER_STEP_KEYS = List.of("after", "afterEach", "_afterEach", "_afterAll");
+
+    private static final Set<String> METADATA_AND_CONFIG_KEYS = Set.of(
+        "steps", "_steps", "before", "beforeEach", "_beforeEach", "_beforeAll", "beforeAll",
+        "after", "afterEach", "_afterEach", "_afterAll", "afterAll",
+        "data", "_data", "_include", "include", "tags", "_tags",
+        "_properties", "properties", "description", "name", "variables", "_variables"
+    );
+
+    private static final int MAX_ROOT_INCLUDE_DEPTH = 10;
 
     /**
      * Normalizes folded block scalars ({@code >} and {@code >-}) to literal block scalars
@@ -543,6 +561,10 @@ public final class AuraFileService
             final List<DatasetDto> datasets = (List<DatasetDto>) details.get("datasets");
             final String error = (String) details.get("error");
             final boolean hasError = Boolean.TRUE.equals(details.get("hasError")) || (error != null && !error.isBlank());
+            final boolean executable = !hasError && Boolean.TRUE.equals(details.get("executable"));
+            final Object totalStepsObj = details.get("totalSteps");
+            final int totalSteps = totalStepsObj instanceof Number num ? num.intValue() : 0;
+            final String nonExecutableReason = (String) details.get("nonExecutableReason");
 
             final List<DatasetDto> enrichedDatasets = new ArrayList<>();
             boolean fileHasPlaybook = false;
@@ -550,16 +572,23 @@ public final class AuraFileService
             {
                 for (final DatasetDto ds : datasets)
                 {
-                    final File pbFile = findPlaybookFile(file, ds.id);
-                    final boolean dsHasPb = pbFile != null;
-                    if (dsHasPb)
+                    if (executable)
                     {
-                        fileHasPlaybook = true;
+                        final File pbFile = findPlaybookFile(file, ds.id);
+                        final boolean dsHasPb = pbFile != null;
+                        if (dsHasPb)
+                        {
+                            fileHasPlaybook = true;
+                        }
+                        enrichedDatasets.add(new DatasetDto(ds.id, ds.label, ds.hasTestId, dsHasPb, pbFile != null ? pbFile.getPath() : null, ds.tags));
                     }
-                    enrichedDatasets.add(new DatasetDto(ds.id, ds.label, ds.hasTestId, dsHasPb, pbFile != null ? pbFile.getPath() : null, ds.tags));
+                    else
+                    {
+                        enrichedDatasets.add(new DatasetDto(ds.id, ds.label, ds.hasTestId, false, null, ds.tags));
+                    }
                 }
             }
-            if (!fileHasPlaybook)
+            if (executable && !fileHasPlaybook)
             {
                 fileHasPlaybook = hasPlaybook(file, null);
             }
@@ -567,12 +596,106 @@ public final class AuraFileService
             final Map<String, List<String>> fileTags = (Map<String, List<String>>) details.getOrDefault("tags", Collections.emptyMap());
             @SuppressWarnings("unchecked")
             final Map<String, List<String>> rootTags = (Map<String, List<String>>) details.getOrDefault("rootTags", Collections.emptyMap());
-            final YamlFileDto dto = new YamlFileDto(file, enrichedDatasets, hasError, error, fileHasPlaybook, fileTags, rootTags);
+            final YamlFileDto dto = new YamlFileDto(file, enrichedDatasets, hasError, error, fileHasPlaybook, fileTags, rootTags,
+                executable, totalSteps, nonExecutableReason);
             yamlFilesCache.put(file, new CachedYamlEntry(lastModified, length, dto));
             responseList.add(dto);
         }
         yamlFilesCache.keySet().retainAll(yamlFiles);
         return responseList;
+    }
+
+    /**
+     * Returns only valid YAML files that declare at least one executable step or root include.
+     * Data-only YAML files, empty YAML files, and files with syntax errors are excluded.
+     *
+     * @return list of executable {@link YamlFileDto} entries
+     */
+    public List<YamlFileDto> getExecutableYamlFilesList()
+    {
+        return getYamlFilesList().stream()
+            .filter(dto -> dto != null && !dto.hasError && dto.executable)
+            .toList();
+    }
+
+    /**
+     * Checks whether the given resolved YAML file contains executable playbook steps.
+     *
+     * @param file resolved YAML file on disk
+     * @return {@code true} if the file exists, parses cleanly, and declares executable steps
+     */
+    public boolean isExecutablePlaybook(final File file)
+    {
+        return file != null && file.exists() && file.isFile() && getNonExecutableReason(file) == null;
+    }
+
+    /**
+     * Returns a human-readable reason if the resolved YAML file cannot be executed as a playbook,
+     * or {@code null} when it is an executable YAML playbook (or when {@code file} does not exist).
+     *
+     * @param file resolved YAML file on disk
+     * @return non-executable reason message, or {@code null} if executable
+     */
+    public String getNonExecutableReason(final File file)
+    {
+        if (file == null || !file.exists() || !file.isFile())
+        {
+            return null;
+        }
+        final String lowerName = file.getName().toLowerCase(Locale.ROOT);
+        if (lowerName.endsWith(".steps"))
+        {
+            return "Fragment file (.steps) cannot be executed standalone";
+        }
+        final Map<String, Object> details = getFileDetails(file);
+        if (Boolean.TRUE.equals(details.get("hasError")))
+        {
+            final String reason = (String) details.get("nonExecutableReason");
+            return reason != null && !reason.isBlank() ? reason : "YAML syntax error";
+        }
+        if (!Boolean.TRUE.equals(details.get("executable")))
+        {
+            final String reason = (String) details.get("nonExecutableReason");
+            return reason != null && !reason.isBlank() ? reason : "No executable steps defined";
+        }
+        return null;
+    }
+
+    /**
+     * Checks whether the YAML test identified by path/filename contains executable playbook steps.
+     *
+     * @param file relative path or file name
+     * @return {@code true} if the file resolves on disk and declares executable steps
+     */
+    public boolean isExecutablePlaybook(final String file)
+    {
+        if (file == null || file.isBlank())
+        {
+            return false;
+        }
+        final File resolved = findSourceTestFile(file);
+        return isExecutablePlaybook(resolved);
+    }
+
+    /**
+     * Returns a human-readable non-executable reason for the given test path if it is known on disk
+     * (or ends with {@code .steps}) and cannot be executed standalone, or {@code null} otherwise.
+     *
+     * @param file relative path or file name
+     * @return non-executable reason message, or {@code null} if executable or not found on disk
+     */
+    public String getNonExecutableReason(final String file)
+    {
+        if (file == null || file.isBlank())
+        {
+            return null;
+        }
+        if (file.trim().toLowerCase(Locale.ROOT).endsWith(".steps"))
+        {
+            return "Fragment file (.steps) cannot be executed standalone";
+        }
+        final File resolved = findSourceTestFile(file);
+        return resolved != null ? getNonExecutableReason(resolved) : null;
     }
 
     /**
@@ -1760,155 +1883,186 @@ public final class AuraFileService
         details.put("path", file.getName());
         try
         {
-            final Yaml yaml = new Yaml();
-            final Object data;
-            try (final InputStream is = new FileInputStream(file))
-            {
-                data = yaml.load(is);
-            }
-            if (data instanceof Map)
-            {
-                @SuppressWarnings("unchecked")
-                final Map<String, Object> root = (Map<String, Object>) data;
+            final String rawContent = Files.readString(file.toPath(), StandardCharsets.UTF_8);
+            final String normalizedContent = preprocessYamlSteps(rawContent);
+            final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+            final Object data = yaml.load(normalizedContent);
 
-                // Extract root tags and area tags
-                final Object tagsObj = root.containsKey("tags") ? root.get("tags") : root.get("_tags");
-                final Map<String, List<String>> parsedRootTags = tagsObj != null ? TagUtils.parseTags(tagsObj) : Collections.emptyMap();
-                final Map<String, List<String>> effectiveRootTags = new LinkedHashMap<>(parsedRootTags);
-                final String areaTag = extractAreaTagFromFile(file.getPath());
-                if (areaTag != null && !areaTag.isBlank())
+            final List<DatasetDto> datasetsList = new ArrayList<>();
+            final List<String> datasetKeys = new ArrayList<>();
+            final List<String> executableSteps = new ArrayList<>();
+            final Map<String, List<String>> effectiveRootTags = new LinkedHashMap<>();
+            int totalStepsCount = 0;
+            boolean hasDataSection = false;
+            final boolean isTopLevelList = data instanceof List<?>;
+
+            if (data instanceof Map<?, ?> rawMap)
+            {
+                final Object tagsObj = rawMap.containsKey("tags") ? rawMap.get("tags") : rawMap.get("_tags");
+                if (tagsObj != null)
                 {
-                    final boolean hasArea = effectiveRootTags.keySet().stream().anyMatch("area"::equalsIgnoreCase);
-                    if (!hasArea)
+                    effectiveRootTags.putAll(TagUtils.parseTags(tagsObj));
+                }
+                addAreaTagIfAbsent(effectiveRootTags, extractAreaTag(rawContent));
+
+                collectRootLifecycleSteps(rawMap, executableSteps);
+                totalStepsCount = executableSteps.size();
+
+                if (totalStepsCount == 0 && (rawMap.containsKey("_include") || rawMap.containsKey("include")))
+                {
+                    final Object incObj = rawMap.containsKey("_include") ? rawMap.get("_include") : rawMap.get("include");
+                    final int includedCount = resolveRootIncludeExecutableSteps(file, incObj, new HashSet<>(), 0);
+                    if (includedCount > 0)
                     {
-                        effectiveRootTags.put("area", List.of(areaTag));
+                        totalStepsCount = includedCount;
+                        executableSteps.add("_include: " + String.valueOf(incObj).trim());
                     }
                 }
 
-                // Extract steps info
-                if (root.containsKey("steps"))
+                final boolean hasDataKey = rawMap.containsKey("data") || rawMap.containsKey("_data");
+                final Object dataObj = rawMap.containsKey("data") ? rawMap.get("data") : rawMap.get("_data");
+                if (dataObj instanceof List<?> dataList)
                 {
-                    final String stepsStr = String.valueOf(root.get("steps"));
-                    final String[] steps = stepsStr.split("\n");
-                    final List<String> cleanSteps = new ArrayList<>();
-                    for (final String step : steps)
+                    hasDataSection = true;
+                    for (int i = 0; i < dataList.size(); i++)
                     {
-                        if (!step.trim().isEmpty())
+                        final Object item = dataList.get(i);
+                        if (item instanceof Map<?, ?> itemMap)
                         {
-                            cleanSteps.add(step.trim());
-                        }
-                    }
-                    details.put("totalSteps", cleanSteps.size());
-                    final List<String> summary = cleanSteps.subList(0, Math.min(cleanSteps.size(), 3));
-                    details.put("stepsSummary", summary);
-                }
-                else
-                {
-                    details.put("totalSteps", 0);
-                    details.put("stepsSummary", new ArrayList<>());
-                }
-
-                // Extract data / test IDs / dataset keys
-                final List<DatasetDto> datasetsList = new ArrayList<>();
-                final List<String> datasetKeys = new ArrayList<>();
-                if (root.containsKey("data"))
-                {
-                    final Object dataObj = root.get("data");
-                    if (dataObj instanceof List)
-                    {
-                        final List<?> dataList = (List<?>) dataObj;
-                        for (int i = 0; i < dataList.size(); i++)
-                        {
-                            final Object item = dataList.get(i);
-                            if (item instanceof Map)
-                            {
-                                final Map<?, ?> itemMap = (Map<?, ?>) item;
-                                final Object dsTagsObj = itemMap.containsKey("tags") ? itemMap.get("tags") : itemMap.get("_tags");
-                                final Map<String, List<String>> dsTags = dsTagsObj != null ? TagUtils.parseTags(dsTagsObj) : Collections.emptyMap();
-
-                                final Object tId = itemMap.get("testId") != null ? itemMap.get("testId")
-                                        : itemMap.get("TEST_ID") != null ? itemMap.get("TEST_ID")
-                                        : itemMap.get("id") != null ? itemMap.get("id")
-                                        : itemMap.get("testid") != null ? itemMap.get("testid")
-                                        : itemMap.get("testID");
-                                if (tId != null && !String.valueOf(tId).trim().isEmpty())
-                                {
-                                    datasetsList.add(new DatasetDto(String.valueOf(tId), String.valueOf(tId), true, false, null, dsTags));
-                                }
-                                else
-                                {
-                                    datasetsList.add(new DatasetDto(String.valueOf(i + 1), "Dataset " + (i + 1), false, false, null, dsTags));
-                                }
-                                for (final Object key : itemMap.keySet())
-                                {
-                                    final String keyStr = String.valueOf(key);
-                                    if (!datasetKeys.contains(keyStr) && !keyStr.startsWith("neodymium."))
-                                    {
-                                        datasetKeys.add(keyStr);
-                                    }
-                                }
-                            }
+                            extractDatasetRow(itemMap, i, datasetsList, datasetKeys);
                         }
                     }
                 }
-                else
+                else if (dataObj instanceof Map<?, ?> dataMap)
                 {
-                    final Object tId = root.get("testId") != null ? root.get("testId")
-                            : root.get("TEST_ID") != null ? root.get("TEST_ID")
-                            : root.get("id") != null ? root.get("id")
-                            : root.get("testid") != null ? root.get("testid")
-                            : root.get("testID");
-                    if (tId != null && !String.valueOf(tId).trim().isEmpty())
+                    hasDataSection = true;
+                    if (!dataMap.isEmpty())
                     {
-                        datasetsList.add(new DatasetDto(String.valueOf(tId), String.valueOf(tId), true, false, null, effectiveRootTags));
+                        extractDatasetRow(dataMap, 0, datasetsList, datasetKeys);
+                    }
+                }
+                else if (hasDataKey)
+                {
+                    hasDataSection = true;
+                }
+                else if (totalStepsCount > 0)
+                {
+                    // Single-iteration executable playbook without explicit data section
+                    final String testId = extractTestId(rawMap);
+                    if (testId != null)
+                    {
+                        datasetsList.add(new DatasetDto(testId, testId, true, false, null, effectiveRootTags));
                     }
                     else
                     {
                         datasetsList.add(new DatasetDto("1", "Dataset 1", false, false, null, effectiveRootTags));
                     }
-                    for (final Object key : root.keySet())
+                    collectRootDatasetKeys(rawMap, datasetKeys);
+                }
+            }
+            else if (data instanceof List<?> rootList)
+            {
+                addAreaTagIfAbsent(effectiveRootTags, extractAreaTag(rawContent));
+                if (isTopLevelDataList(rootList))
+                {
+                    hasDataSection = true;
+                    for (int i = 0; i < rootList.size(); i++)
                     {
-                        final String keyStr = String.valueOf(key);
-                        if (!"steps".equals(keyStr) && !"data".equals(keyStr) && !keyStr.startsWith("neodymium."))
+                        final Object item = rootList.get(i);
+                        if (item instanceof Map<?, ?> itemMap)
                         {
-                            datasetKeys.add(keyStr);
+                            extractDatasetRow(itemMap, i, datasetsList, datasetKeys);
                         }
                     }
                 }
-                details.put("datasets", datasetsList);
-                final List<String> testIds = new ArrayList<>();
-                for (final DatasetDto d : datasetsList)
+                else
                 {
-                    testIds.add(d.label);
-                }
-                details.put("testIds", testIds);
-                details.put("datasetKeys", datasetKeys);
-
-                final Map<String, List<String>> allTestTags = new LinkedHashMap<>();
-                for (final Map.Entry<String, List<String>> e : effectiveRootTags.entrySet())
-                {
-                    allTestTags.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).addAll(e.getValue());
-                }
-                for (final DatasetDto d : datasetsList)
-                {
-                    if (d.tags != null)
+                    executableSteps.addAll(extractExecutableSteps(rootList));
+                    totalStepsCount = executableSteps.size();
+                    if (totalStepsCount > 0)
                     {
-                        for (final Map.Entry<String, List<String>> e : d.tags.entrySet())
+                        datasetsList.add(new DatasetDto("1", "Dataset 1", false, false, null, effectiveRootTags));
+                    }
+                }
+            }
+            else if (data instanceof String rootText)
+            {
+                addAreaTagIfAbsent(effectiveRootTags, extractAreaTag(rawContent));
+                executableSteps.addAll(extractExecutableSteps(rootText));
+                totalStepsCount = executableSteps.size();
+                if (totalStepsCount > 0)
+                {
+                    datasetsList.add(new DatasetDto("1", "Dataset 1", false, false, null, effectiveRootTags));
+                }
+            }
+            else
+            {
+                addAreaTagIfAbsent(effectiveRootTags, extractAreaTag(rawContent));
+            }
+
+            final boolean executable = totalStepsCount > 0;
+            final String nonExecutableReason;
+            if (executable)
+            {
+                nonExecutableReason = null;
+            }
+            else if (isTopLevelList && hasDataSection)
+            {
+                nonExecutableReason = "Data-only YAML (dataset list without executable steps)";
+            }
+            else if (hasDataSection || !datasetsList.isEmpty())
+            {
+                nonExecutableReason = "Data-only YAML (contains data without executable steps)";
+            }
+            else
+            {
+                nonExecutableReason = "No executable steps defined";
+            }
+
+            final List<String> summary = executableSteps.isEmpty()
+                    ? List.of()
+                    : List.copyOf(executableSteps.subList(0, Math.min(executableSteps.size(), 3)));
+
+            details.put("hasError", false);
+            details.put("error", null);
+            details.put("executable", executable);
+            details.put("totalSteps", totalStepsCount);
+            details.put("stepsSummary", summary);
+            details.put("nonExecutableReason", nonExecutableReason);
+            details.put("datasets", datasetsList);
+
+            final List<String> testIds = new ArrayList<>();
+            for (final DatasetDto d : datasetsList)
+            {
+                testIds.add(d.label);
+            }
+            details.put("testIds", testIds);
+            details.put("datasetKeys", datasetKeys);
+
+            final Map<String, List<String>> allTestTags = new LinkedHashMap<>();
+            for (final Map.Entry<String, List<String>> e : effectiveRootTags.entrySet())
+            {
+                allTestTags.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).addAll(e.getValue());
+            }
+            for (final DatasetDto d : datasetsList)
+            {
+                if (d.tags != null)
+                {
+                    for (final Map.Entry<String, List<String>> e : d.tags.entrySet())
+                    {
+                        final List<String> list = allTestTags.computeIfAbsent(e.getKey(), k -> new ArrayList<>());
+                        for (final String v : e.getValue())
                         {
-                            final List<String> list = allTestTags.computeIfAbsent(e.getKey(), k -> new ArrayList<>());
-                            for (final String v : e.getValue())
+                            if (!list.contains(v))
                             {
-                                if (!list.contains(v))
-                                {
-                                    list.add(v);
-                                }
+                                list.add(v);
                             }
                         }
                     }
                 }
-                details.put("rootTags", Collections.unmodifiableMap(effectiveRootTags));
-                details.put("tags", Collections.unmodifiableMap(allTestTags));
             }
+            details.put("rootTags", Collections.unmodifiableMap(effectiveRootTags));
+            details.put("tags", Collections.unmodifiableMap(allTestTags));
         }
         catch (final Exception e)
         {
@@ -1917,11 +2071,450 @@ public final class AuraFileService
             LOGGER.debug("Stack trace for YAML parse failure:", e);
             details.put("hasError", true);
             details.put("error", e.getMessage());
+            details.put("executable", false);
+            details.put("totalSteps", 0);
+            details.put("stepsSummary", List.of());
+            details.put("nonExecutableReason", "YAML syntax error");
             details.put("datasets", new ArrayList<DatasetDto>());
             details.put("rootTags", Collections.emptyMap());
             details.put("tags", Collections.emptyMap());
         }
         return details;
+    }
+
+    private static void addAreaTagIfAbsent(final Map<String, List<String>> targetTags, final String areaTag)
+    {
+        if (areaTag != null && !areaTag.isBlank())
+        {
+            final boolean hasArea = targetTags.keySet().stream().anyMatch("area"::equalsIgnoreCase);
+            if (!hasArea)
+            {
+                targetTags.put("area", List.of(areaTag));
+            }
+        }
+    }
+
+    private static String extractTestId(final Map<?, ?> map)
+    {
+        if (map == null)
+        {
+            return null;
+        }
+        final Object rawId = map.get("testId") != null ? map.get("testId")
+                : map.get("TEST_ID") != null ? map.get("TEST_ID")
+                : map.get("id") != null ? map.get("id")
+                : map.get("testid") != null ? map.get("testid")
+                : map.get("testID");
+        if (rawId == null)
+        {
+            return null;
+        }
+        final String trimmed = String.valueOf(rawId).trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static void extractDatasetRow(final Map<?, ?> itemMap, final int index, final List<DatasetDto> datasetsList, final List<String> datasetKeys)
+    {
+        final Object dsTagsObj = itemMap.containsKey("tags") ? itemMap.get("tags") : itemMap.get("_tags");
+        final Map<String, List<String>> dsTags = dsTagsObj != null ? TagUtils.parseTags(dsTagsObj) : Collections.emptyMap();
+        final String tId = extractTestId(itemMap);
+        if (tId != null)
+        {
+            datasetsList.add(new DatasetDto(tId, tId, true, false, null, dsTags));
+        }
+        else
+        {
+            datasetsList.add(new DatasetDto(String.valueOf(index + 1), "Dataset " + (index + 1), false, false, null, dsTags));
+        }
+        for (final Object key : itemMap.keySet())
+        {
+            final String keyStr = String.valueOf(key);
+            if (!datasetKeys.contains(keyStr) && !keyStr.startsWith("neodymium."))
+            {
+                datasetKeys.add(keyStr);
+            }
+        }
+    }
+
+    private static void collectRootDatasetKeys(final Map<?, ?> root, final List<String> datasetKeys)
+    {
+        for (final Object key : root.keySet())
+        {
+            final String keyStr = String.valueOf(key);
+            if (!METADATA_AND_CONFIG_KEYS.contains(keyStr) && !keyStr.startsWith("neodymium.") && !datasetKeys.contains(keyStr))
+            {
+                datasetKeys.add(keyStr);
+            }
+        }
+    }
+
+    private void collectRootLifecycleSteps(final Map<?, ?> root, final List<String> target)
+    {
+        for (final String key : BEFORE_STEP_KEYS)
+        {
+            if (root.containsKey(key))
+            {
+                target.addAll(extractExecutableSteps(root.get(key)));
+            }
+        }
+        for (final String key : MAIN_STEP_KEYS)
+        {
+            if (root.containsKey(key))
+            {
+                target.addAll(extractExecutableSteps(root.get(key)));
+            }
+        }
+        for (final String key : AFTER_STEP_KEYS)
+        {
+            if (root.containsKey(key))
+            {
+                target.addAll(extractExecutableSteps(root.get(key)));
+            }
+        }
+    }
+
+    private List<String> extractExecutableSteps(final Object sectionObj)
+    {
+        final List<String> steps = new ArrayList<>();
+        if (sectionObj == null)
+        {
+            return steps;
+        }
+        if (sectionObj instanceof List<?> list)
+        {
+            for (final Object item : list)
+            {
+                if (item instanceof Map<?, ?> mapStep)
+                {
+                    if (mapStep.isEmpty())
+                    {
+                        continue;
+                    }
+                    if (mapStep.containsKey("_include") || mapStep.containsKey("include"))
+                    {
+                        final Object incVal = mapStep.containsKey("_include") ? mapStep.get("_include") : mapStep.get("include");
+                        if (incVal != null && !String.valueOf(incVal).trim().isEmpty())
+                        {
+                            steps.add("_include: " + String.valueOf(incVal).trim());
+                        }
+                    }
+                    else if (mapStep.containsKey("instruction"))
+                    {
+                        final Object instObj = mapStep.get("instruction");
+                        final String inst = instObj != null ? String.valueOf(instObj).trim() : "";
+                        if (!inst.isEmpty() && !inst.startsWith("#"))
+                        {
+                            steps.add(inst);
+                        }
+                    }
+                    else if (mapStep.size() == 1)
+                    {
+                        final Map.Entry<?, ?> entry = mapStep.entrySet().iterator().next();
+                        final String keyStr = entry.getKey() != null ? String.valueOf(entry.getKey()).trim() : "";
+                        final Object valObj = entry.getValue();
+                        if (!keyStr.isEmpty() && !keyStr.startsWith("#"))
+                        {
+                            if (valObj instanceof List<?> subList)
+                            {
+                                final List<String> subSteps = extractExecutableSteps(subList);
+                                if (!subSteps.isEmpty())
+                                {
+                                    steps.add(keyStr + ":");
+                                    steps.addAll(subSteps);
+                                }
+                            }
+                            else
+                            {
+                                final String valStr = valObj != null ? String.valueOf(valObj).trim() : "";
+                                steps.add(valStr.isEmpty() || "null".equals(valStr) ? keyStr : keyStr + ": " + valStr);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        final String sMap = String.valueOf(mapStep).trim();
+                        if (!sMap.isEmpty())
+                        {
+                            steps.add(sMap);
+                        }
+                    }
+                }
+                else if (item instanceof String stepStr)
+                {
+                    addCleanStepLines(stepStr, steps, true);
+                }
+                else if (item instanceof List<?> nestedList)
+                {
+                    steps.addAll(extractExecutableSteps(nestedList));
+                }
+                else if (item != null)
+                {
+                    final String val = String.valueOf(item).trim();
+                    if (!val.isEmpty() && !val.startsWith("#"))
+                    {
+                        steps.add(val);
+                    }
+                }
+            }
+        }
+        else if (sectionObj instanceof String str)
+        {
+            addCleanStepLines(str, steps, true);
+        }
+        else if (sectionObj instanceof Map<?, ?> mapVal)
+        {
+            if (!mapVal.isEmpty())
+            {
+                steps.add(String.valueOf(mapVal));
+            }
+        }
+        return steps;
+    }
+
+    private static void addCleanStepLines(final String text, final List<String> target, final boolean stripListBullets)
+    {
+        if (text == null || text.isBlank())
+        {
+            return;
+        }
+        for (final String line : text.split("\\r?\\n"))
+        {
+            final String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#"))
+            {
+                continue;
+            }
+            final String cleaned = (stripListBullets && (trimmed.startsWith("- ") || trimmed.startsWith("* ")))
+                    ? trimmed.substring(2).trim()
+                    : trimmed;
+            if (!cleaned.isEmpty() && !cleaned.startsWith("#"))
+            {
+                target.add(cleaned);
+            }
+        }
+    }
+
+    private static boolean isTopLevelDataList(final List<?> list)
+    {
+        if (list == null || list.isEmpty())
+        {
+            return false;
+        }
+        boolean sawMap = false;
+        for (final Object item : list)
+        {
+            if (item == null)
+            {
+                continue;
+            }
+            if (!(item instanceof Map<?, ?> map) || map.isEmpty())
+            {
+                // Contains strings, nested lists, or empty maps -> not a classic YAML dataset list
+                return false;
+            }
+            sawMap = true;
+            if (map.containsKey("_include") || map.containsKey("include")
+                    || map.containsKey("instruction") || map.containsKey("actions"))
+            {
+                return false;
+            }
+            if (map.size() == 1 && map.values().iterator().next() instanceof List<?>)
+            {
+                return false;
+            }
+            for (final Object key : map.keySet())
+            {
+                if (key == null || !DATASET_KEY_PATTERN.matcher(String.valueOf(key).trim()).matches())
+                {
+                    return false;
+                }
+            }
+        }
+        return sawMap;
+    }
+
+    private static boolean hasNonCommentStep(final List<String> steps)
+    {
+        if (steps == null || steps.isEmpty())
+        {
+            return false;
+        }
+        for (final String step : steps)
+        {
+            if (step != null)
+            {
+                final String trimmed = step.trim();
+                if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int resolveRootIncludeExecutableSteps(final File sourceFile, final Object includeObj, final Set<String> visitedPaths, final int depth)
+    {
+        if (depth >= MAX_ROOT_INCLUDE_DEPTH || includeObj == null)
+        {
+            return 0;
+        }
+        final String rawInclude = String.valueOf(includeObj).trim();
+        if (rawInclude.isEmpty())
+        {
+            return 0;
+        }
+        try
+        {
+            File target = null;
+            if (sourceFile != null && sourceFile.getParentFile() != null)
+            {
+                final File rel = new File(sourceFile.getParentFile(), rawInclude);
+                if (rel.exists() && rel.isFile())
+                {
+                    target = rel;
+                }
+            }
+            if (target == null)
+            {
+                target = findSourceTestFile(rawInclude);
+            }
+            if (target == null || !target.exists() || !target.isFile())
+            {
+                return 0;
+            }
+            final File canonical = target.getCanonicalFile();
+            if (!visitedPaths.add(canonical.getPath()))
+            {
+                return 0;
+            }
+
+            final String targetContent = Files.readString(canonical.toPath(), StandardCharsets.UTF_8);
+            final boolean isStepsFile = canonical.getName().toLowerCase(Locale.ROOT).endsWith(".steps");
+            try
+            {
+                final Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+                final Object parsed = yaml.load(preprocessYamlSteps(targetContent));
+                if (parsed instanceof Map<?, ?> parsedMap)
+                {
+                    final List<String> steps = new ArrayList<>();
+                    collectRootLifecycleSteps(parsedMap, steps);
+                    if (!steps.isEmpty())
+                    {
+                        return steps.size();
+                    }
+                    if (parsedMap.containsKey("_include") || parsedMap.containsKey("include"))
+                    {
+                        final Object nestedInc = parsedMap.containsKey("_include") ? parsedMap.get("_include") : parsedMap.get("include");
+                        return resolveRootIncludeExecutableSteps(canonical, nestedInc, visitedPaths, depth + 1);
+                    }
+                    return 0;
+                }
+                if (parsed instanceof List<?> parsedList)
+                {
+                    if (!isStepsFile && isTopLevelDataList(parsedList))
+                    {
+                        return 0;
+                    }
+                    return extractExecutableSteps(parsedList).size();
+                }
+                if (parsed instanceof String strVal)
+                {
+                    return extractExecutableSteps(strVal).size();
+                }
+                return 0;
+            }
+            catch (final Exception parseEx)
+            {
+                if (isStepsFile)
+                {
+                    return parseStepsFromRawLines(targetContent, new HashMap<>()).size();
+                }
+                return 0;
+            }
+        }
+        catch (final Exception e)
+        {
+            return 0;
+        }
+    }
+
+    private List<String> parseStepsFromRawLines(final String content, final Map<String, String> fragmentVarScopes)
+    {
+        final List<String> parsedSteps = new ArrayList<>();
+        if (content == null || content.isBlank())
+        {
+            return parsedSteps;
+        }
+        boolean inVarsSection = false;
+        for (final String line : content.split("\\r?\\n"))
+        {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("variables:"))
+            {
+                inVarsSection = true;
+                continue;
+            }
+            if (inVarsSection)
+            {
+                if (trimmed.startsWith("steps:") || trimmed.startsWith("before:") || trimmed.startsWith("after:"))
+                {
+                    inVarsSection = false;
+                }
+                else
+                {
+                    final String[] parts = trimmed.split(":", 2);
+                    if (parts.length == 2)
+                    {
+                        fragmentVarScopes.put(parts[0].trim(), parts[1].trim());
+                    }
+                    continue;
+                }
+            }
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
+            {
+                if (trimmed.startsWith("-"))
+                {
+                    trimmed = trimmed.substring(1).trim();
+                }
+                if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
+                {
+                    parsedSteps.add(trimmed);
+                }
+            }
+        }
+        return parsedSteps;
+    }
+
+    private static void extractDataMatrixFromList(final List<?> dataList, final List<Map<String, String>> dataMatrix,
+                                                  final List<String> varKeys, final List<Map<String, List<String>>> datasetTagsList)
+    {
+        for (final Object item : dataList)
+        {
+            if (item instanceof Map<?, ?> itemMap)
+            {
+                final Object dsTagsObj = itemMap.containsKey("tags") ? itemMap.get("tags") : itemMap.get("_tags");
+                final Map<String, List<String>> dsTags = dsTagsObj != null ? TagUtils.parseTags(dsTagsObj) : new LinkedHashMap<>();
+                datasetTagsList.add(dsTags);
+
+                final Map<String, String> row = new HashMap<>();
+                for (final Map.Entry<?, ?> entry : itemMap.entrySet())
+                {
+                    final String k = String.valueOf(entry.getKey());
+                    if ("tags".equals(k) || "_tags".equals(k))
+                    {
+                        continue;
+                    }
+                    final String v = entry.getValue() != null ? String.valueOf(entry.getValue()) : "";
+                    row.put(k, v);
+                    if (!varKeys.contains(k))
+                    {
+                        varKeys.add(k);
+                    }
+                }
+                dataMatrix.add(row);
+            }
+        }
     }
 
     public File resolveCanonicalFile(final String file) throws IOException
@@ -2221,8 +2814,27 @@ public final class AuraFileService
         return new UpdateFragmentRefsResult(updatedFiles.size(), List.copyOf(updatedFiles));
     }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * Parses YAML playbook content into editor sections without a source file context.
+     *
+     * @param content raw YAML or fragment content
+     * @return map of parsed sections, datasets, tags, and executability metadata
+     */
     public Map<String, Object> parsePlaybookSections(final String content)
+    {
+        return parsePlaybookSections(content, null);
+    }
+
+    /**
+     * Parses YAML playbook content into editor sections, using {@code sourceFile} when available
+     * to resolve relative root-level {@code _include}/{@code include} targets for executability checks.
+     *
+     * @param content raw YAML or fragment content
+     * @param sourceFile optional resolved file on disk for relative root include lookup
+     * @return map of parsed sections, datasets, tags, and executability metadata
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> parsePlaybookSections(final String content, final File sourceFile)
     {
         final Map<String, Object> result = new HashMap<>();
         final List<String> beforeSteps = new ArrayList<>();
@@ -2233,6 +2845,8 @@ public final class AuraFileService
         final Map<String, String> fragmentVarScopes = new HashMap<>();
         final Map<String, List<String>> rootTags = new LinkedHashMap<>();
         final List<Map<String, List<String>>> datasetTagsList = new ArrayList<>();
+        boolean rootIncludeOnly = false;
+        boolean rootIncludeResolvedExecutable = false;
 
         if (content != null && !content.trim().isEmpty())
         {
@@ -2274,10 +2888,11 @@ public final class AuraFileService
                     if (!root.containsKey("steps") && !root.containsKey("_steps") && beforeSteps.isEmpty() && afterSteps.isEmpty()
                             && (root.containsKey("_include") || root.containsKey("include")))
                     {
-                        final String incPath = root.containsKey("_include")
-                                ? String.valueOf(root.get("_include"))
-                                : String.valueOf(root.get("include"));
+                        final Object incObj = root.containsKey("_include") ? root.get("_include") : root.get("include");
+                        final String incPath = String.valueOf(incObj);
                         mainSteps.add("_include: " + incPath);
+                        rootIncludeOnly = true;
+                        rootIncludeResolvedExecutable = resolveRootIncludeExecutableSteps(sourceFile, incObj, new HashSet<>(), 0) > 0;
                     }
 
                     final String[] stepsAliases = {"steps", "_steps"};
@@ -2419,83 +3034,27 @@ public final class AuraFileService
                     }
 
                     final Object rawData = root.containsKey("data") ? root.get("data") : root.get("_data");
-                    if (rawData instanceof List)
+                    if (rawData instanceof List<?> dataList)
                     {
-                        final List<?> dataList = (List<?>) rawData;
-                        for (final Object item : dataList)
-                        {
-                            if (item instanceof Map)
-                            {
-                                final Map<?, ?> itemMap = (Map<?, ?>) item;
-                                final Object dsTagsObj = itemMap.containsKey("tags") ? itemMap.get("tags") : itemMap.get("_tags");
-                                final Map<String, List<String>> dsTags = dsTagsObj != null ? TagUtils.parseTags(dsTagsObj) : new LinkedHashMap<>();
-                                datasetTagsList.add(dsTags);
-
-                                final Map<String, String> row = new HashMap<>();
-                                for (final Map.Entry<?, ?> entry : itemMap.entrySet())
-                                {
-                                    final String k = String.valueOf(entry.getKey());
-                                    if ("tags".equals(k) || "_tags".equals(k))
-                                    {
-                                        continue;
-                                    }
-                                    final String v = entry.getValue() != null ? String.valueOf(entry.getValue()) : "";
-                                    row.put(k, v);
-                                    if (!varKeys.contains(k))
-                                    {
-                                        varKeys.add(k);
-                                    }
-                                }
-                                dataMatrix.add(row);
-                            }
-                        }
+                        extractDataMatrixFromList(dataList, dataMatrix, varKeys, datasetTagsList);
                     }
                 }
-                else if (loaded instanceof List)
+                else if (loaded instanceof List<?> loadedList)
                 {
-                    parseSectionSteps(loaded, mainSteps);
+                    if (isTopLevelDataList(loadedList))
+                    {
+                        extractDataMatrixFromList(loadedList, dataMatrix, varKeys, datasetTagsList);
+                    }
+                    else
+                    {
+                        parseSectionSteps(loadedList, mainSteps);
+                    }
                 }
 
-                // Fallback for raw text lines
-                if (mainSteps.isEmpty() && beforeSteps.isEmpty() && afterSteps.isEmpty())
+                // Fallback for raw text lines (e.g. plain-text .steps fragments), never structured Maps or Lists
+                if (!(loaded instanceof Map) && !(loaded instanceof List) && mainSteps.isEmpty() && beforeSteps.isEmpty() && afterSteps.isEmpty())
                 {
-                    boolean inVarsSection = false;
-                    for (final String line : content.split("\n"))
-                    {
-                        String trimmed = line.trim();
-                        if (trimmed.startsWith("variables:"))
-                        {
-                            inVarsSection = true;
-                            continue;
-                        }
-                        if (inVarsSection)
-                        {
-                            if (trimmed.startsWith("steps:") || trimmed.startsWith("before:") || trimmed.startsWith("after:"))
-                            {
-                                inVarsSection = false;
-                            }
-                            else
-                            {
-                                final String[] parts = trimmed.split(":", 2);
-                                if (parts.length == 2)
-                                {
-                                    fragmentVarScopes.put(parts[0].trim(), parts[1].trim());
-                                }
-                                continue;
-                            }
-                        }
-                        if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
-                        {
-                            if (trimmed.startsWith("-"))
-                            {
-                                trimmed = trimmed.substring(1).trim();
-                            }
-                            if (!trimmed.isEmpty())
-                            {
-                                mainSteps.add(trimmed);
-                            }
-                        }
-                    }
+                    mainSteps.addAll(parseStepsFromRawLines(content, fragmentVarScopes));
                 }
                 result.put("hasError", false);
                 result.put("error", null);
@@ -2506,43 +3065,7 @@ public final class AuraFileService
                 final String trimmedContent = content.trim();
                 if (!trimmedContent.startsWith("steps:") && !trimmedContent.contains("\nsteps:"))
                 {
-                    boolean inVarsSection = false;
-                    for (final String line : content.split("\n"))
-                    {
-                        String trimmed = line.trim();
-                        if (trimmed.startsWith("variables:"))
-                        {
-                            inVarsSection = true;
-                            continue;
-                        }
-                        if (inVarsSection)
-                        {
-                            if (trimmed.startsWith("steps:") || trimmed.startsWith("before:") || trimmed.startsWith("after:"))
-                            {
-                                inVarsSection = false;
-                            }
-                            else
-                            {
-                                final String[] parts = trimmed.split(":", 2);
-                                if (parts.length == 2)
-                                {
-                                    fragmentVarScopes.put(parts[0].trim(), parts[1].trim());
-                                }
-                                continue;
-                            }
-                        }
-                        if (!trimmed.isEmpty() && !trimmed.startsWith("#"))
-                        {
-                            if (trimmed.startsWith("-"))
-                            {
-                                trimmed = trimmed.substring(1).trim();
-                            }
-                            if (!trimmed.isEmpty())
-                            {
-                                mainSteps.add(trimmed);
-                            }
-                        }
-                    }
+                    mainSteps.addAll(parseStepsFromRawLines(content, fragmentVarScopes));
                     if (!mainSteps.isEmpty())
                     {
                         parsedAsLines = true;
@@ -2567,6 +3090,28 @@ public final class AuraFileService
             result.put("error", null);
         }
 
+        final boolean hasParseError = Boolean.TRUE.equals(result.get("hasError"));
+        final boolean hasDirectSteps = hasNonCommentStep(beforeSteps) || hasNonCommentStep(afterSteps)
+                || (!rootIncludeOnly && hasNonCommentStep(mainSteps));
+        final boolean executable = !hasParseError && (hasDirectSteps || rootIncludeResolvedExecutable);
+        final String nonExecutableReason;
+        if (executable)
+        {
+            nonExecutableReason = null;
+        }
+        else if (hasParseError)
+        {
+            nonExecutableReason = "YAML syntax error";
+        }
+        else if (!dataMatrix.isEmpty())
+        {
+            nonExecutableReason = "Data-only YAML (contains data without executable steps)";
+        }
+        else
+        {
+            nonExecutableReason = "No executable steps defined";
+        }
+
         result.putIfAbsent("propertiesList", List.of());
         result.putIfAbsent("propertiesYaml", "");
         result.put("beforeSteps", beforeSteps);
@@ -2578,6 +3123,8 @@ public final class AuraFileService
         result.put("rootTags", rootTags);
         result.put("datasetTagsList", datasetTagsList);
         result.put("areaTag", extractAreaTag(content));
+        result.put("executable", executable);
+        result.put("nonExecutableReason", nonExecutableReason);
         return result;
     }
 

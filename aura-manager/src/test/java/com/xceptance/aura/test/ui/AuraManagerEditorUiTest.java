@@ -2177,9 +2177,18 @@ public final class AuraManagerEditorUiTest
         $("#createTestModal").shouldNotBe(Condition.visible);
         $("#editorPanel").shouldBe(Condition.visible);
 
+        // Add and save an executable step so the new test becomes runnable in the sidebar
+        $("#editorPanel").shouldBe(Condition.visible);
+        final SelenideElement stepContent = $$("#stepsList .step-row .step-content").first();
+        stepContent.shouldBe(Condition.visible).click();
+        stepContent.sendKeys("Open https://xceptance.com");
+        $("#saveYamlBtn").shouldBe(Condition.visible).click();
+        $(".toast.success").shouldBe(Condition.visible);
+
         // Close editor to return to test selection view
         Selenide.executeJavaScript("closeEditor(true);");
         $(".file-container[data-file='New Interactive Aura Test.yaml']").shouldBe(Condition.visible);
+        $(".file-container[data-file='New Interactive Aura Test.yaml'] .file-select-cb").shouldBe(Condition.exist);
 
         // Check the test in file list to add it to the run queue
         Selenide.executeJavaScript("document.querySelector(\".file-container[data-file='New Interactive Aura Test.yaml'] .file-select-cb\").click();");

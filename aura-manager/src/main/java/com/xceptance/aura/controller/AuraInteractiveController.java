@@ -25,6 +25,7 @@ package com.xceptance.aura.controller;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine.ActionResult;
 import com.xceptance.neodymium.aura.AuraInteractiveService;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
@@ -67,13 +69,24 @@ public class AuraInteractiveController
 
     private final AuraInteractiveService interactiveService;
     private final AuraQueueService queueService;
+    private final AuraReportDataService reportDataService;
 
     public AuraInteractiveController(
         final AuraInteractiveService interactiveService,
         final AuraQueueService queueService)
     {
+        this(interactiveService, queueService, null);
+    }
+
+    @Autowired
+    public AuraInteractiveController(
+        final AuraInteractiveService interactiveService,
+        final AuraQueueService queueService,
+        @Autowired(required = false) final AuraReportDataService reportDataService)
+    {
         this.interactiveService = interactiveService;
         this.queueService = queueService;
+        this.reportDataService = reportDataService;
     }
 
     @GetMapping("/api/interactive/active")
@@ -104,7 +117,8 @@ public class AuraInteractiveController
     @PostMapping("/api/console/internal/pushState")
     public ResponseEntity<Map<String, Object>> handlePushState(@RequestBody final String body)
     {
-        final String status = interactiveService.pushState(body, queueService.isManuallyStopped());
+        final String runId = extractRunId(body);
+        final String status = interactiveService.pushState(body, isRunStoppedOrCancelled(runId));
         return ResponseEntity.ok(Map.of("status", status));
     }
 
@@ -113,7 +127,12 @@ public class AuraInteractiveController
     {
         try
         {
-            final String responseJson = interactiveService.waitForAction(pauseId, queueService.isManuallyStopped());
+            final InteractiveConsoleEngine engine = interactiveService.getCurrentConsoleEngine();
+            final String engineRunId = (engine != null && engine.getRunId() != null
+                    && !"initializing".equalsIgnoreCase(engine.getRunId()))
+                ? engine.getRunId()
+                : null;
+            final String responseJson = interactiveService.waitForAction(pauseId, isRunStoppedOrCancelled(engineRunId));
             return ResponseEntity.ok()
                     .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                     .body(responseJson);
@@ -320,6 +339,36 @@ public class AuraInteractiveController
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("application/javascript; charset=UTF-8"))
                 .body(resource);
+    }
+
+    private static String extractRunId(final String body)
+    {
+        if (body == null || body.isBlank())
+        {
+            return null;
+        }
+        try
+        {
+            final JsonObject json = JsonParser.parseString(body).getAsJsonObject();
+            if (json != null && json.has("runId") && !json.get("runId").isJsonNull() && json.get("runId").isJsonPrimitive())
+            {
+                final String runId = json.get("runId").getAsString();
+                return (runId != null && !runId.isBlank()) ? runId.trim() : null;
+            }
+        }
+        catch (final Exception ignored)
+        {
+        }
+        return null;
+    }
+
+    private boolean isRunStoppedOrCancelled(final String runId)
+    {
+        if (reportDataService != null && runId != null && !runId.isBlank() && reportDataService.isRunCancelled(runId))
+        {
+            return true;
+        }
+        return queueService != null && queueService.isRunManuallyStopped(runId);
     }
 
     @GetMapping(value = "/run_example.json", produces = MediaType.APPLICATION_JSON_VALUE)
