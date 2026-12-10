@@ -77,46 +77,7 @@ public interface TestRunRepository extends JpaRepository<TestRunEntity, String>
      * @param pageable pagination slice
      * @return bounded list of matching runs
      */
-    @Query("""
-        SELECT r FROM TestRunEntity r
-        WHERE r.isDeleted = false
-          AND (:statusPattern IS NULL OR LOWER(COALESCE(r.status, '')) LIKE :statusPattern ESCAPE '!')
-          AND (
-            :batchPattern IS NULL
-            OR LOWER(COALESCE(r.batchName, '')) LIKE :batchPattern ESCAPE '!'
-            OR (
-              LOWER(TRIM(COALESCE(r.batchName, ''))) IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-              AND EXISTS (
-                SELECT t.runId FROM TestRunTagEntity t
-                WHERE t.runId = r.id
-                  AND LOWER(TRIM(t.tagKey)) IN ('suite', 'batch')
-                  AND LOWER(TRIM(COALESCE(t.tagValue, ''))) NOT IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-                  AND LOWER(t.tagValue) LIKE :batchPattern ESCAPE '!'
-              )
-            )
-          )
-          AND (
-            :searchPattern IS NULL
-            OR LOWER(COALESCE(r.id, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.batchName, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.environment, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.browsersCsv, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.localesCsv, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.areasCsv, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.runComment, '')) LIKE :searchPattern ESCAPE '!'
-            OR (
-              LOWER(TRIM(COALESCE(r.batchName, ''))) IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-              AND EXISTS (
-                SELECT t.runId FROM TestRunTagEntity t
-                WHERE t.runId = r.id
-                  AND LOWER(TRIM(t.tagKey)) IN ('suite', 'batch')
-                  AND LOWER(TRIM(COALESCE(t.tagValue, ''))) NOT IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-                  AND LOWER(t.tagValue) LIKE :searchPattern ESCAPE '!'
-              )
-            )
-          )
-        ORDER BY r.startTimeMs DESC
-        """)
+    @Query("SELECT r FROM TestRunEntity r " + TestRunRepositoryQueries.FILTERED_ACTIVE_RUNS_WHERE + " ORDER BY r.startTimeMs DESC")
     List<TestRunEntity> findFilteredActiveRuns(
         @Param("statusPattern") String statusPattern,
         @Param("batchPattern") String batchPattern,
@@ -132,45 +93,7 @@ public interface TestRunRepository extends JpaRepository<TestRunEntity, String>
      * @param searchPattern escaped lowercase LIKE pattern for keyword search, or {@code null}
      * @return total count of matching runs
      */
-    @Query("""
-        SELECT COUNT(r) FROM TestRunEntity r
-        WHERE r.isDeleted = false
-          AND (:statusPattern IS NULL OR LOWER(COALESCE(r.status, '')) LIKE :statusPattern ESCAPE '!')
-          AND (
-            :batchPattern IS NULL
-            OR LOWER(COALESCE(r.batchName, '')) LIKE :batchPattern ESCAPE '!'
-            OR (
-              LOWER(TRIM(COALESCE(r.batchName, ''))) IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-              AND EXISTS (
-                SELECT t.runId FROM TestRunTagEntity t
-                WHERE t.runId = r.id
-                  AND LOWER(TRIM(t.tagKey)) IN ('suite', 'batch')
-                  AND LOWER(TRIM(COALESCE(t.tagValue, ''))) NOT IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-                  AND LOWER(t.tagValue) LIKE :batchPattern ESCAPE '!'
-              )
-            )
-          )
-          AND (
-            :searchPattern IS NULL
-            OR LOWER(COALESCE(r.id, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.batchName, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.environment, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.browsersCsv, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.localesCsv, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.areasCsv, '')) LIKE :searchPattern ESCAPE '!'
-            OR LOWER(COALESCE(r.runComment, '')) LIKE :searchPattern ESCAPE '!'
-            OR (
-              LOWER(TRIM(COALESCE(r.batchName, ''))) IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-              AND EXISTS (
-                SELECT t.runId FROM TestRunTagEntity t
-                WHERE t.runId = r.id
-                  AND LOWER(TRIM(t.tagKey)) IN ('suite', 'batch')
-                  AND LOWER(TRIM(COALESCE(t.tagValue, ''))) NOT IN ('', 'default', 'unknown', 'queue', 'suite', 'all', 'n/a')
-                  AND LOWER(t.tagValue) LIKE :searchPattern ESCAPE '!'
-              )
-            )
-          )
-        """)
+    @Query("SELECT COUNT(r) FROM TestRunEntity r " + TestRunRepositoryQueries.FILTERED_ACTIVE_RUNS_WHERE)
     long countFilteredActiveRuns(
         @Param("statusPattern") String statusPattern,
         @Param("batchPattern") String batchPattern,

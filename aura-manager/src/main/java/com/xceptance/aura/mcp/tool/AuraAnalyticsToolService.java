@@ -636,13 +636,10 @@ public class AuraAnalyticsToolService
 
     private List<TestRunEntity> loadAllRuns()
     {
-        if (runRepository != null)
-        {
-            return runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc();
-        }
         if (dataService != null)
         {
-            return dataService.getAllRuns();
+            final List<TestRunEntity> allRuns = dataService.getAllRuns();
+            return allRuns != null ? allRuns : Collections.emptyList();
         }
         return Collections.emptyList();
     }

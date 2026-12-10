@@ -538,12 +538,10 @@ public final class AuraGlobalModelAdviceTest
             () -> Assertions.assertEquals("run_0", model.getAttribute("activeRunId")),
             () -> Mockito.verify(mockRunRepo, Mockito.never()).findByIsDeletedFalseOrderByStartTimeMsDesc(),
             () -> {
-                Mockito.verify(mockDataService, Mockito.atLeast(0)).populateRunTags(captor.capture());
-                for (final List<TestRunEntity> hydrated : captor.getAllValues())
-                {
-                    Assertions.assertTrue(hydrated.size() <= 1,
-                        "Expected populateRunTags to hydrate at most 1 active/latest run, but hydrated " + hydrated.size());
-                }
+                Mockito.verify(mockDataService, Mockito.times(1)).populateRunTags(captor.capture());
+                Assertions.assertEquals(1, captor.getValue().size(),
+                    "Expected populateRunTags to hydrate exactly 1 winning run, but hydrated " + captor.getValue().size());
+                Assertions.assertEquals("run_0", captor.getValue().get(0).getId());
             });
     }
 
@@ -564,5 +562,6 @@ public final class AuraGlobalModelAdviceTest
         modelAdvice.addGlobalAttributes(new ConcurrentModel());
 
         Mockito.verify(mockDataService, Mockito.atMostOnce()).getCandidateCustomTags();
+        Mockito.verify(mockDataService, Mockito.atMostOnce()).getAllKnownTagMap();
     }
 }

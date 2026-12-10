@@ -539,36 +539,27 @@ public class AuraGlobalModelAdvice
             final Map<String, List<String>> allKnown = dataService.getAllKnownTagMap();
             if (allKnown != null)
             {
-                if (allKnown.containsKey("browser"))
+                bSet.addAll(safeList(allKnown.get("browser")));
+                for (final String loc : safeList(allKnown.get("location")))
                 {
-                    bSet.addAll(allKnown.get("browser"));
+                    if (AuraReportDataService.isRealLocale(loc))
+                    {
+                        lSet.add(loc.trim());
+                    }
                 }
-                if (allKnown.containsKey("location"))
+                for (final String env : safeList(allKnown.get("environment")))
                 {
-                    allKnown.get("location").forEach(loc -> {
-                        if (AuraReportDataService.isRealLocale(loc))
-                        {
-                            lSet.add(loc.trim());
-                        }
-                    });
+                    if (AuraReportDataService.isRealEnvironment(env))
+                    {
+                        eSet.add(env.trim());
+                    }
                 }
-                if (allKnown.containsKey("environment"))
+                for (final String area : safeList(allKnown.get("area")))
                 {
-                    allKnown.get("environment").forEach(env -> {
-                        if (AuraReportDataService.isRealEnvironment(env))
-                        {
-                            eSet.add(env.trim());
-                        }
-                    });
-                }
-                if (allKnown.containsKey("area"))
-                {
-                    allKnown.get("area").forEach(a -> {
-                        if (AuraReportDataService.isRealArea(a))
-                        {
-                            aSet.add(AuraReportDataService.normalizeArea(a));
-                        }
-                    });
+                    if (AuraReportDataService.isRealArea(area))
+                    {
+                        aSet.add(AuraReportDataService.normalizeArea(area));
+                    }
                 }
             }
         }

@@ -280,12 +280,9 @@ public final class AuraAnalyticsToolServiceTest
             () -> Assertions.assertEquals(15L, ((Number) result.get("totalMatching")).longValue()),
             () -> Mockito.verify(runRepository, Mockito.never()).findByIsDeletedFalseOrderByStartTimeMsDesc(),
             () -> {
-                Mockito.verify(dataService, Mockito.atLeast(0)).populateRunTags(captor.capture());
-                for (final List<TestRunEntity> hydrated : captor.getAllValues())
-                {
-                    Assertions.assertTrue(hydrated.size() <= 3,
-                        "Expected populateRunTags slice <= 3 for limit=3, but hydrated " + hydrated.size());
-                }
+                Mockito.verify(dataService, Mockito.times(1)).populateRunTags(captor.capture());
+                Assertions.assertEquals(3, captor.getValue().size(),
+                    "Expected populateRunTags slice == 3 for limit=3, but hydrated " + captor.getValue().size());
             });
     }
 
@@ -323,12 +320,9 @@ public final class AuraAnalyticsToolServiceTest
             () -> Assertions.assertEquals(10L, ((Number) result.get("totalMatching")).longValue()),
             () -> Mockito.verify(runRepository, Mockito.never()).findByIsDeletedFalseOrderByStartTimeMsDesc(),
             () -> {
-                Mockito.verify(dataService, Mockito.atLeast(0)).populateRunTags(captor.capture());
-                for (final List<TestRunEntity> hydrated : captor.getAllValues())
-                {
-                    Assertions.assertTrue(hydrated.size() <= 3,
-                        "Expected populateRunTags slice <= 3 for limit=3, but hydrated " + hydrated.size());
-                }
+                Mockito.verify(dataService, Mockito.times(1)).populateRunTags(captor.capture());
+                Assertions.assertEquals(3, captor.getValue().size(),
+                    "Expected populateRunTags slice == 3 for limit=3, but hydrated " + captor.getValue().size());
             });
     }
 
@@ -383,7 +377,8 @@ public final class AuraAnalyticsToolServiceTest
                     Assertions.assertEquals("TagDerivedSuite", searchRuns.get(0).get("batchName"));
                 }
             },
-            () -> Mockito.verify(runRepository, Mockito.never()).findByIsDeletedFalseOrderByStartTimeMsDesc());
+            () -> Mockito.verify(runRepository, Mockito.never()).findByIsDeletedFalseOrderByStartTimeMsDesc(),
+            () -> Mockito.verify(runRepository, Mockito.never()).countFilteredActiveRuns(Mockito.any(), Mockito.any(), Mockito.any()));
     }
 
     @Test

@@ -8222,9 +8222,10 @@ public class AuraReportDataService
     }
 
     /**
-     * Resolves all non-standard / custom tag dimensions and their distinct candidate values across
-     * {@link #tagRepository} and {@link #getAllKnownTagMap()}.
-     * Standard dimensions (browser, locale/location, environment/env, area/areatag) are excluded.
+     * Resolves all non-standard / custom tag dimensions and their distinct candidate values from
+     * {@link #tagRepository}.
+     * Standard dimensions (browser, locale/location, environment/env, instance, area/areatag, batch/batchname)
+     * are excluded.
      * Original casing from the database is preserved for display labels, and entries are sorted case-insensitively.
      *
      * @return map of custom tag keys to their distinct sorted candidate values
@@ -8236,43 +8237,33 @@ public class AuraReportDataService
         if (tagRepository != null)
         {
             final List<String> distinctKeys = tagRepository.findDistinctTagKeys();
-            for (final String key : distinctKeys)
+            if (distinctKeys != null)
             {
-                if (key == null || key.isBlank() || isStandardDimensionKey(key))
+                for (final String key : distinctKeys)
                 {
-                    continue;
-                }
-                final List<String> vals = tagRepository.findDistinctTagValuesByTagKey(key);
-                if (vals != null && !vals.isEmpty())
-                {
-                    final Set<String> targetSet = customTagMap.computeIfAbsent(key.trim(), k -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER));
-                    for (final String v : vals)
+                    if (key == null || key.isBlank() || isStandardDimensionKey(key))
                     {
-                        if (v != null && !v.isBlank() && !"unknown".equalsIgnoreCase(v) && !"default".equalsIgnoreCase(v) && !"queue".equalsIgnoreCase(v) && !"all".equalsIgnoreCase(v))
-                        {
-                            targetSet.add(v.trim());
-                        }
+                        continue;
                     }
-                }
-            }
-        }
-
-        final Map<String, List<String>> allKnown = getAllKnownTagMap();
-        for (final Map.Entry<String, List<String>> entry : allKnown.entrySet())
-        {
-            final String k = entry.getKey();
-            if (k == null || k.isBlank() || isStandardDimensionKey(k))
-            {
-                continue;
-            }
-            final Set<String> targetSet = customTagMap.computeIfAbsent(k.trim(), key -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER));
-            if (entry.getValue() != null)
-            {
-                for (final String v : entry.getValue())
-                {
-                    if (v != null && !v.isBlank() && !"unknown".equalsIgnoreCase(v) && !"default".equalsIgnoreCase(v) && !"queue".equalsIgnoreCase(v) && !"all".equalsIgnoreCase(v))
+                    final List<String> vals = tagRepository.findDistinctTagValuesByTagKey(key);
+                    if (vals != null && !vals.isEmpty())
                     {
-                        targetSet.add(v.trim());
+                        final Set<String> targetSet = customTagMap.computeIfAbsent(key.trim(), k -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER));
+                        for (final String v : vals)
+                        {
+                            if (v != null)
+                            {
+                                final String cleanVal = v.trim();
+                                if (!cleanVal.isEmpty()
+                                    && !"unknown".equalsIgnoreCase(cleanVal)
+                                    && !"default".equalsIgnoreCase(cleanVal)
+                                    && !"queue".equalsIgnoreCase(cleanVal)
+                                    && !"all".equalsIgnoreCase(cleanVal))
+                                {
+                                    targetSet.add(cleanVal);
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -30,6 +30,7 @@ import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.entity.TestRunTagEntity;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.repository.TestRunTagRepository;
+import com.xceptance.aura.report.service.AuraReportDataService;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -71,8 +72,11 @@ import org.springframework.web.context.WebApplicationContext;
     })
 public class BoundedRunQueriesIntegrationTest
 {
-    private static final Pattern FROM_TEST_RUN_PATTERN = Pattern.compile("\\bfrom\\s+test_run\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TOP_LEVEL_FROM_TABLE_PATTERN =
+        Pattern.compile("^\\s*select\\s+(?:(?!\\bfrom\\b).)*?\\bfrom\\s+([a-z_][a-z0-9_]*)\\b",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern BOUNDED_SQL_PATTERN = Pattern.compile("\\b(fetch\\s+first|limit)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SINGLE_RUN_ID_LOOKUP_PATTERN = Pattern.compile("\\bwhere\\s+\\w+\\.id\\s*=\\s*\\?", Pattern.CASE_INSENSITIVE);
     private static final Pattern FROM_TEST_RUN_TAG_PATTERN = Pattern.compile("\\bfrom\\s+test_run_tag\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern RUN_ID_IN_CLAUSE_PATTERN = Pattern.compile("\\brun_id\\s+in\\s*\\(([^)]*)\\)", Pattern.CASE_INSENSITIVE);
 
@@ -84,6 +88,9 @@ public class BoundedRunQueriesIntegrationTest
 
     @Autowired
     private TestRunTagRepository tagRepository;
+
+    @Autowired
+    private AuraReportDataService dataService;
 
     @Autowired
     private AuraGlobalModelAdvice auraGlobalModelAdvice;
@@ -209,6 +216,8 @@ public class BoundedRunQueriesIntegrationTest
         final int unboundedScans = countUnboundedTestRunScans(sqls);
         final int maxTagPlaceholders = maxTestRunTagInPlaceholders(sqls);
         Assertions.assertAll(
+            () -> Assertions.assertTrue(sqls.isEmpty(),
+                "Expected 0 SQL statements on REST status endpoint, got " + sqls.size() + ": " + sqls),
             () -> Assertions.assertEquals(0, unboundedScans,
                 "Expected 0 unbounded test_run scans on REST status endpoint, got " + unboundedScans),
             () -> Assertions.assertEquals(0, maxTagPlaceholders,
@@ -228,8 +237,8 @@ public class BoundedRunQueriesIntegrationTest
         Assertions.assertAll(
             () -> Assertions.assertEquals(0, unboundedScans,
                 "Expected 0 unbounded test_run scans on HTMX status poll, got " + unboundedScans),
-            () -> Assertions.assertTrue(maxTagPlaceholders <= 5,
-                "Expected test_run_tag IN placeholders <= 5 on HTMX status poll, got " + maxTagPlaceholders));
+            () -> Assertions.assertTrue(maxTagPlaceholders <= 1,
+                "Expected test_run_tag IN placeholders <= 1 on HTMX status poll, got " + maxTagPlaceholders));
     }
 
     @Test
@@ -242,13 +251,19 @@ public class BoundedRunQueriesIntegrationTest
         final List<String> sqls = sqlInspector.snapshot();
         final int unboundedScans = countUnboundedTestRunScans(sqls);
         final int maxTagPlaceholders = maxTestRunTagInPlaceholders(sqls);
+        final int testBatchQueries = countTableQueries(sqls, "test_batch");
+        final int testVariationQueries = countTableQueries(sqls, "test_base_variation");
         Assertions.assertAll(
             () -> Assertions.assertEquals(Boolean.TRUE, model.getAttribute("hasRunContext")),
             () -> Assertions.assertEquals("run_tag_derived", model.getAttribute("activeRunId")),
             () -> Assertions.assertEquals(0, unboundedScans,
                 "Expected 0 unbounded test_run scans in AuraGlobalModelAdvice, got " + unboundedScans),
-            () -> Assertions.assertTrue(maxTagPlaceholders <= 5,
-                "Expected test_run_tag IN placeholders <= 5 in AuraGlobalModelAdvice, got " + maxTagPlaceholders));
+            () -> Assertions.assertTrue(maxTagPlaceholders <= 1,
+                "Expected test_run_tag IN placeholders <= 1 in AuraGlobalModelAdvice, got " + maxTagPlaceholders),
+            () -> Assertions.assertTrue(testBatchQueries <= 1,
+                "Expected at most 1 test_batch scan in AuraGlobalModelAdvice, got " + testBatchQueries),
+            () -> Assertions.assertTrue(testVariationQueries <= 1,
+                "Expected at most 1 test_base_variation scan in AuraGlobalModelAdvice, got " + testVariationQueries));
     }
 
     @Test
@@ -322,21 +337,166 @@ public class BoundedRunQueriesIntegrationTest
                 "Expected test_run_tag IN placeholders <= 5 in search filter, got " + searchMaxTagPlaceholders));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testFilteredListRunsEscapesWildcardCharactersAgainstH2()
+    {
+        final TestRunEntity literalMatch = new TestRunEntity();
+        literalMatch.setId("run_wild_literal");
+        literalMatch.setBatchName("Release_100%_!alpha");
+        literalMatch.setStatus("COMPLETED");
+        literalMatch.setEnvironment("staging");
+        literalMatch.setBrowsersCsv("Chrome");
+        literalMatch.setLocalesCsv("en_US");
+        literalMatch.setAreasCsv("Storefront");
+        literalMatch.setTotalTests(1);
+        literalMatch.setPassedCount(1);
+        literalMatch.setIsDeleted(false);
+        literalMatch.setStartTimeMs(1_700_000_200_000L);
+
+        final TestRunEntity decoy = new TestRunEntity();
+        decoy.setId("run_wild_decoy");
+        decoy.setBatchName("ReleaseX100XY!alpha");
+        decoy.setStatus("COMPLETED");
+        decoy.setEnvironment("staging");
+        decoy.setBrowsersCsv("Chrome");
+        decoy.setLocalesCsv("en_US");
+        decoy.setAreasCsv("Storefront");
+        decoy.setRunComment("other");
+        decoy.setTotalTests(1);
+        decoy.setPassedCount(1);
+        decoy.setIsDeleted(false);
+        decoy.setStartTimeMs(1_700_000_190_000L);
+
+        runRepository.saveAll(List.of(literalMatch, decoy));
+
+        final Map<String, Object> percentBatchResult = analyticsToolService.listRuns(null, "100%", null, 10);
+        final Map<String, Object> underscoreBatchResult = analyticsToolService.listRuns(null, "Release_", null, 10);
+        final Map<String, Object> fullWildcardSearchResult = analyticsToolService.listRuns(null, null, "100%_!alpha", 10);
+
+        final List<Map<String, Object>> percentRuns = (List<Map<String, Object>>) percentBatchResult.get("runs");
+        final List<Map<String, Object>> underscoreRuns = (List<Map<String, Object>>) underscoreBatchResult.get("runs");
+        final List<Map<String, Object>> searchRuns = (List<Map<String, Object>>) fullWildcardSearchResult.get("runs");
+
+        Assertions.assertAll(
+            () -> Assertions.assertEquals(1L, ((Number) percentBatchResult.get("totalMatching")).longValue()),
+            () -> Assertions.assertEquals(1, percentRuns.size()),
+            () -> Assertions.assertEquals("run_wild_literal", percentRuns.get(0).get("runId")),
+            () -> Assertions.assertEquals(1L, ((Number) underscoreBatchResult.get("totalMatching")).longValue()),
+            () -> Assertions.assertEquals(1, underscoreRuns.size()),
+            () -> Assertions.assertEquals("run_wild_literal", underscoreRuns.get(0).get("runId")),
+            () -> Assertions.assertEquals(1L, ((Number) fullWildcardSearchResult.get("totalMatching")).longValue()),
+            () -> Assertions.assertEquals(1, searchRuns.size()),
+            () -> Assertions.assertEquals("run_wild_literal", searchRuns.get(0).get("runId")));
+    }
+
+    @Test
+    public void testFilteredListRunsRespectsSentinelPrecedenceAndIgnoresSentinelTagValues()
+    {
+        final TestRunEntity realBatchShadow = new TestRunEntity();
+        realBatchShadow.setId("run_real_batch_shadow");
+        realBatchShadow.setBatchName("RealBatch");
+        realBatchShadow.setStatus("COMPLETED");
+        realBatchShadow.setEnvironment("staging");
+        realBatchShadow.setBrowsersCsv("Chrome");
+        realBatchShadow.setLocalesCsv("en_US");
+        realBatchShadow.setAreasCsv("Storefront");
+        realBatchShadow.setTotalTests(1);
+        realBatchShadow.setPassedCount(1);
+        realBatchShadow.setIsDeleted(false);
+        realBatchShadow.setStartTimeMs(1_700_000_210_000L);
+
+        final TestRunEntity sentinelTagRun = new TestRunEntity();
+        sentinelTagRun.setId("run_sentinel_tag");
+        sentinelTagRun.setBatchName("Default");
+        sentinelTagRun.setStatus("COMPLETED");
+        sentinelTagRun.setEnvironment("staging");
+        sentinelTagRun.setBrowsersCsv("Chrome");
+        sentinelTagRun.setLocalesCsv("en_US");
+        sentinelTagRun.setAreasCsv("Storefront");
+        sentinelTagRun.setTotalTests(1);
+        sentinelTagRun.setPassedCount(1);
+        sentinelTagRun.setIsDeleted(false);
+        sentinelTagRun.setStartTimeMs(1_700_000_205_000L);
+
+        runRepository.saveAll(List.of(realBatchShadow, sentinelTagRun));
+        tagRepository.saveAll(List.of(
+            new TestRunTagEntity("run_real_batch_shadow", "Suite", "ShadowedSuite"),
+            new TestRunTagEntity("run_sentinel_tag", "Suite", "Queue")));
+
+        final Map<String, Object> shadowedByBatch = analyticsToolService.listRuns(null, "ShadowedSuite", null, 10);
+        final Map<String, Object> shadowedBySearch = analyticsToolService.listRuns(null, null, "ShadowedSuite", 10);
+        final Map<String, Object> sentinelByBatch = analyticsToolService.listRuns(null, "Queue", null, 10);
+        final Map<String, Object> sentinelBySearch = analyticsToolService.listRuns(null, null, "Queue", 10);
+
+        Assertions.assertAll(
+            () -> Assertions.assertEquals(0L, ((Number) shadowedByBatch.get("totalMatching")).longValue()),
+            () -> Assertions.assertEquals(0L, ((Number) shadowedBySearch.get("totalMatching")).longValue()),
+            () -> Assertions.assertEquals(0L, ((Number) sentinelByBatch.get("totalMatching")).longValue()),
+            () -> Assertions.assertEquals(0L, ((Number) sentinelBySearch.get("totalMatching")).longValue()));
+    }
+
+    @Test
+    public void testGetCandidateCustomTagsDoesNotScanRunsBatchesOrVariations()
+    {
+        sqlInspector.clear();
+        final Map<String, List<String>> customTags = dataService.getCandidateCustomTags();
+
+        final List<String> sqls = sqlInspector.snapshot();
+        final int testRunQueries = countTableQueries(sqls, "test_run");
+        final int testBatchQueries = countTableQueries(sqls, "test_batch");
+        final int testVariationQueries = countTableQueries(sqls, "test_base_variation");
+
+        Assertions.assertAll(
+            () -> Assertions.assertTrue(customTags.containsKey("Suite"), "Expected Suite custom tag"),
+            () -> Assertions.assertTrue(customTags.get("Suite").contains("TagDerivedSuite")),
+            () -> Assertions.assertEquals(0, testRunQueries,
+                "Expected 0 top-level test_run queries in getCandidateCustomTags, got " + testRunQueries),
+            () -> Assertions.assertEquals(0, testBatchQueries,
+                "Expected 0 test_batch queries in getCandidateCustomTags, got " + testBatchQueries),
+            () -> Assertions.assertEquals(0, testVariationQueries,
+                "Expected 0 test_base_variation queries in getCandidateCustomTags, got " + testVariationQueries));
+    }
+
     private static int countUnboundedTestRunScans(final List<String> sqls)
     {
         int count = 0;
         for (final String sql : sqls)
         {
-            final String lower = sql.toLowerCase(Locale.ROOT);
-            if (FROM_TEST_RUN_PATTERN.matcher(lower).find()
-                && lower.contains("order by")
-                && lower.contains("start_time_ms desc")
+            final String lower = sql.toLowerCase(Locale.ROOT).trim();
+            if ("test_run".equals(extractTopLevelFromTable(lower))
+                && !lower.startsWith("select distinct ")
+                && !lower.contains("count(")
+                && !SINGLE_RUN_ID_LOOKUP_PATTERN.matcher(lower).find()
                 && !BOUNDED_SQL_PATTERN.matcher(lower).find())
             {
                 count++;
             }
         }
         return count;
+    }
+
+    private static int countTableQueries(final List<String> sqls, final String tableName)
+    {
+        int count = 0;
+        for (final String sql : sqls)
+        {
+            if (tableName.equalsIgnoreCase(extractTopLevelFromTable(sql)))
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static String extractTopLevelFromTable(final String sql)
+    {
+        if (sql == null)
+        {
+            return null;
+        }
+        final Matcher matcher = TOP_LEVEL_FROM_TABLE_PATTERN.matcher(sql);
+        return matcher.find() ? matcher.group(1).toLowerCase(Locale.ROOT) : null;
     }
 
     private static int maxTestRunTagInPlaceholders(final List<String> sqls)
