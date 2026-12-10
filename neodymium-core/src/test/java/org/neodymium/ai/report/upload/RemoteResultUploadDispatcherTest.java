@@ -81,6 +81,10 @@ public class RemoteResultUploadDispatcherTest
 
         Assertions.assertTrue(dispatcher.hasConfiguredEndpoints());
         Assertions.assertFalse(dispatcher.getWorkers().getFirst().isStarted(), "Worker thread must not start until a task is queued");
+        final boolean hasWorkerThread = Thread.getAllStackTraces().keySet().stream()
+            .anyMatch(t -> t.getName().startsWith("AuraResultUploader-"));
+        Assertions.assertFalse(hasWorkerThread, "No AuraResultUploader worker thread should exist before enqueue");
+        dispatcher.flushAndShutdown();
     }
 
     @Test
@@ -1030,7 +1034,14 @@ public class RemoteResultUploadDispatcherTest
 
             // 4. Multiple trailing slashes on endpoint URLs are normalized cleanly
             final EndpointUploadWorker slashWorker = new EndpointUploadWorker("http://127.0.0.1:8080///", 1000, 2000, 5000, 10);
-            Assertions.assertEquals("http://127.0.0.1:8080", slashWorker.getEndpointUrl());
+            try
+            {
+                Assertions.assertEquals("http://127.0.0.1:8080", slashWorker.getEndpointUrl());
+            }
+            finally
+            {
+                slashWorker.flushAndShutdown(500, 1000);
+            }
             try
             {
                 System.setProperty("neodymium.ai.report.endpoints", " http://127.0.0.1:8080/// , http://127.0.0.1:9090// ");
@@ -1049,6 +1060,190 @@ public class RemoteResultUploadDispatcherTest
         finally
         {
             server.stop(0);
+        }
+    }
+
+    @Test
+    public void testTransientStartRunFailureRecoversAndFourOhOneTripsBreaker() throws Exception
+    {
+        final AtomicInteger startAttempts = new AtomicInteger(0);
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            receivedPaths.add(exchange.getRequestMethod() + " " + path);
+            exchange.getRequestBody().readAllBytes();
+            final int status;
+            if ("/api/v1/runs/start".equals(path) && startAttempts.incrementAndGet() == 1)
+            {
+                status = 500;
+            }
+            else
+            {
+                status = 200;
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+
+        final HttpServer authFailServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        authFailServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            exchange.getRequestBody().readAllBytes();
+            final int status = "/api/v1/health".equals(path) ? 200 : 401;
+            final byte[] resp = "{}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        authFailServer.start();
+
+        try
+        {
+            final String okUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            final String authFailUrl = "http://127.0.0.1:" + authFailServer.getAddress().getPort();
+            final Path execJson = tempDir.resolve("exec-start-retry.json");
+            Files.writeString(execJson, "{\"id\":\"retry-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            // 1. Transient 1st START_RUN 500 recovers on subsequent EXECUTION
+            final RemoteResultUploadDispatcher retryDispatcher = new RemoteResultUploadDispatcher(
+                List.of(okUrl, okUrl + "///"), 1000, 3000, 3000, 5000, 15000, 20, false
+            );
+            Assertions.assertEquals(1, retryDispatcher.getWorkers().size(), "Duplicate endpoint URLs must be deduplicated");
+            retryDispatcher.enqueueExecution("run-start-retry", "RetryTest", "RetryTest#1", execJson, List.of());
+            retryDispatcher.flushAndShutdown();
+
+            Assertions.assertEquals(2, startAttempts.get(), "Transient START_RUN failure must be retried before EXECUTION");
+            Assertions.assertEquals(1, retryDispatcher.getWorkers().getFirst().getSucceededExecutionCount());
+            Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/run-start-retry/executions"));
+            Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/run-start-retry/finish"));
+
+            // 2. 401/403/404/429 trip the circuit breaker rather than resetting consecutiveFailures
+            final RemoteResultUploadDispatcher authDispatcher = new RemoteResultUploadDispatcher(
+                List.of(authFailUrl), 1000, 3000, 3000, 5000, 15000, 20, false
+            );
+            authDispatcher.enqueueExecution("run-auth-fail", "AuthTest", "AuthTest#1", execJson, List.of());
+            authDispatcher.enqueueExecution("run-auth-fail", "AuthTest", "AuthTest#2", execJson, List.of());
+            authDispatcher.flushAndShutdown();
+
+            Assertions.assertEquals(EndpointUploadWorker.EndpointState.TRIPPED, authDispatcher.getWorkers().getFirst().getState());
+
+            // 3. describeUploadStatus redacts embedded userInfo and query tokens
+            final RemoteResultUploadDispatcher redactedDispatcher = new RemoteResultUploadDispatcher(
+                List.of("https://user:secret@example.org:8443/aura?token=xyz"), 1000, 2000, 2000, 5000, 10, false
+            );
+            final String statusLine = redactedDispatcher.describeUploadStatus();
+            redactedDispatcher.flushAndShutdown();
+            Assertions.assertTrue(statusLine.contains("https://example.org:8443/aura"));
+            Assertions.assertFalse(statusLine.contains("secret"));
+            Assertions.assertFalse(statusLine.contains("token=xyz"));
+        }
+        finally
+        {
+            server.stop(0);
+            authFailServer.stop(0);
+        }
+    }
+
+    @Test
+    public void testDrainTimeoutInterruptsCleanlyAndRunDirUploaderHandlesFlatNestedSubdirsAndCliValidation() throws Exception
+    {
+        // 1. Drain timeout interrupts worker cleanly without calling shut-down HttpClient on remaining queued items
+        final AtomicInteger execCallsAfterHealth = new AtomicInteger(0);
+        final CountDownLatch slowExecEntered = new CountDownLatch(1);
+        final HttpServer slowServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        slowServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            exchange.getRequestBody().readAllBytes();
+            if (path.endsWith("/executions"))
+            {
+                execCallsAfterHealth.incrementAndGet();
+                slowExecEntered.countDown();
+                try
+                {
+                    Thread.sleep(3000L);
+                }
+                catch (final InterruptedException e)
+                {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        slowServer.start();
+
+        // 2. RunDirectoryUploader uploads nested attachment subdirs for flat-root execution JSONs & skips symlinks
+        final List<String> uploadedFilenames = new CopyOnWriteArrayList<>();
+        final HttpServer flatUploadServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        flatUploadServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/attachments"))
+            {
+                uploadedFilenames.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        flatUploadServer.start();
+
+        try
+        {
+            final String slowUrl = "http://127.0.0.1:" + slowServer.getAddress().getPort();
+            final Path execJson = tempDir.resolve("exec-drain-interrupt.json");
+            Files.writeString(execJson, "{\"id\":\"drain-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher drainDispatcher = new RemoteResultUploadDispatcher(
+                List.of(slowUrl), 1000, 15000, 15000, 500, 1000, 20, false
+            );
+            drainDispatcher.enqueueExecution("run-drain-int", "SlowTest", "SlowTest#1", execJson, List.of());
+            Assertions.assertTrue(slowExecEntered.await(5, TimeUnit.SECONDS));
+            drainDispatcher.enqueueExecution("run-drain-int", "SlowTest", "SlowTest#2", execJson, List.of());
+            drainDispatcher.enqueueExecution("run-drain-int", "SlowTest", "SlowTest#3", execJson, List.of());
+            drainDispatcher.flushAndShutdown();
+
+            Assertions.assertEquals(1, execCallsAfterHealth.get(), "Interrupted worker must stop instead of hitting remaining queued tasks");
+            Assertions.assertNotEquals(EndpointUploadWorker.EndpointState.TRIPPED, drainDispatcher.getWorkers().getFirst().getState());
+
+            final Path flatRunDir = tempDir.resolve("run-flat-nested-atts");
+            Files.createDirectories(flatRunDir.resolve("screenshots"));
+            Files.writeString(
+                flatRunDir.resolve("console-execution-1.json"),
+                "{\"id\":\"flat-1\",\"testClass\":\"FlatNestedTest\",\"status\":\"passed\"}",
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(flatRunDir.resolve("screenshots/step1.png"), "png-bytes", StandardCharsets.UTF_8);
+            try
+            {
+                Files.createSymbolicLink(flatRunDir.resolve("loop-link"), flatRunDir);
+            }
+            catch (final IOException | UnsupportedOperationException ignored)
+            {
+            }
+
+            final String flatUrl = "http://127.0.0.1:" + flatUploadServer.getAddress().getPort();
+            final int cliOk = RunDirectoryUploader.runCli(new String[] { "--run-dir", flatRunDir.toString(), "--endpoints", flatUrl });
+            Assertions.assertEquals(0, cliOk);
+            Assertions.assertTrue(
+                uploadedFilenames.stream().anyMatch(b -> b.contains("name=\"filename\"\r\n\r\nscreenshots/step1.png")),
+                "Flat-root execution JSON must still upload nested screenshots/step1.png"
+            );
+
+            // Missing flag value must fail cleanly instead of swallowing next flag
+            Assertions.assertEquals(1, RunDirectoryUploader.runCli(new String[] { "--run-dir", "--endpoints", flatUrl }));
+        }
+        finally
+        {
+            slowServer.stop(0);
+            flatUploadServer.stop(0);
         }
     }
 

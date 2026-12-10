@@ -26,7 +26,10 @@ package com.xceptance.aura.report.service;
 import com.xceptance.aura.config.AuraManagerProperties;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -35,6 +38,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
+import org.springframework.web.util.UriUtils;
 
 /**
  * Pluggable implementation storing attachments in a configurable local disk folder.
@@ -74,7 +78,7 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
             Files.createDirectories(file.getParent());
             Files.write(file, content);
             LOG.info("Saved local attachment for run {}: {}", runId, file.toAbsolutePath());
-            return "/runs/" + runId.trim() + "/" + filename.trim();
+            return buildEncodedAttachmentUrl(runId.trim(), filename.trim());
         }
         catch (final IOException e)
         {
@@ -117,18 +121,60 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
         {
             return null;
         }
-        final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
-        final Path runDir = runsRoot.resolve(trimmedRunId).normalize();
-        if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
+        try
+        {
+            final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+            final Path runDir = runsRoot.resolve(trimmedRunId).normalize();
+            if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
+            {
+                return null;
+            }
+            final Path resolved = runDir.resolve(trimmedFilename).normalize();
+            if (!resolved.startsWith(runDir) || resolved.equals(runDir))
+            {
+                return null;
+            }
+            if (Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(resolved))
+            {
+                return null;
+            }
+            if (Files.exists(runsRoot))
+            {
+                final Path realRunsRoot = runsRoot.toRealPath();
+                Path check = Files.exists(resolved) ? resolved : resolved.getParent();
+                while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
+                {
+                    if (check.equals(runsRoot))
+                    {
+                        break;
+                    }
+                    check = check.getParent();
+                }
+                if (check != null && Files.exists(check) && !check.toRealPath().startsWith(realRunsRoot))
+                {
+                    return null;
+                }
+            }
+            return resolved;
+        }
+        catch (final IOException | InvalidPathException e)
         {
             return null;
         }
-        final Path resolved = runDir.resolve(trimmedFilename).normalize();
-        if (!resolved.startsWith(runDir) || resolved.equals(runDir))
+    }
+
+    private static String buildEncodedAttachmentUrl(final String runId, final String relativeFilename)
+    {
+        final StringBuilder sb = new StringBuilder("/runs/");
+        sb.append(UriUtils.encodePathSegment(runId, StandardCharsets.UTF_8));
+        for (final String seg : relativeFilename.replace('\\', '/').split("/", -1))
         {
-            return null;
+            if (!seg.isEmpty())
+            {
+                sb.append('/').append(UriUtils.encodePathSegment(seg, StandardCharsets.UTF_8));
+            }
         }
-        return resolved;
+        return sb.toString();
     }
 
     @Override

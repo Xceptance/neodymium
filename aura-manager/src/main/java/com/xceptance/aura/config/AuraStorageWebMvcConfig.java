@@ -23,8 +23,13 @@
  */
 package com.xceptance.aura.config;
 
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.nio.file.Path;
+import java.util.Locale;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
@@ -56,5 +61,27 @@ public class AuraStorageWebMvcConfig implements WebMvcConfigurer
         }
         registry.addResourceHandler("/runs/**")
             .addResourceLocations(resourceLocation);
+    }
+
+    @Override
+    public void addInterceptors(final InterceptorRegistry registry)
+    {
+        registry.addInterceptor(new HandlerInterceptor()
+        {
+            @Override
+            public boolean preHandle(
+                final HttpServletRequest request,
+                final HttpServletResponse response,
+                final Object handler)
+            {
+                response.setHeader("X-Content-Type-Options", "nosniff");
+                final String uri = request.getRequestURI();
+                if (uri == null || !uri.toLowerCase(Locale.ROOT).endsWith(".pdf"))
+                {
+                    response.setHeader("Content-Security-Policy", "sandbox");
+                }
+                return true;
+            }
+        }).addPathPatterns("/runs/**");
     }
 }

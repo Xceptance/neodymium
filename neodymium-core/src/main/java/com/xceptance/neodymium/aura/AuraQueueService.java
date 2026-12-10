@@ -140,7 +140,7 @@ public final class AuraQueueService
 
     /**
      * Sets the runs storage base directory forwarded to spawned test processes via
-     * {@code -Daura.report.storage.runs.base-dir}.
+     * {@code -Dneodymium.ai.storageRuns.directory} and {@code -Daura.report.storage.runs.base-dir}.
      *
      * @param runsBaseDir path to the Aura runs storage directory, or {@code null} for default
      */
@@ -391,10 +391,7 @@ public final class AuraQueueService
      */
     public void shutdown()
     {
-        if (this.runsBaseDir != null)
-        {
-            InteractiveConsoleEngine.clearConfiguredRunsDirectory(this.runsBaseDir);
-        }
+        InteractiveConsoleEngine.unregisterManagerHost(this.runsBaseDir);
         if (!runningQueue.get() && activeProcess.get() == null)
         {
             return;

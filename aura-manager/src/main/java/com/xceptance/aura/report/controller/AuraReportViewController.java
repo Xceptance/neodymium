@@ -75,6 +75,7 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDate;
@@ -5349,14 +5350,35 @@ public class AuraReportViewController
         final Set<String> classCandidates = new LinkedHashSet<>();
         addClassCandidate(classCandidates, testClass);
         addClassCandidate(classCandidates, normalizeClassName(testClass));
+        final boolean allowPackageSuffixScan = !isQualifiedJavaClassName(testClass);
 
         if (!isSafeSingleSegment(runId))
         {
             return null;
         }
 
-        final Path runDir = baseStoragePath.resolve(runId.trim()).normalize();
-        if (!runDir.startsWith(baseStoragePath) || !Files.isDirectory(runDir))
+        final Path realBasePath;
+        final Path runDir;
+        final Path realRunDir;
+        try
+        {
+            if (!Files.isDirectory(baseStoragePath))
+            {
+                return null;
+            }
+            realBasePath = baseStoragePath.toRealPath();
+            runDir = baseStoragePath.resolve(runId.trim()).normalize();
+            if (!runDir.startsWith(baseStoragePath) || !Files.isDirectory(runDir))
+            {
+                return null;
+            }
+            realRunDir = runDir.toRealPath();
+            if (!realRunDir.startsWith(realBasePath))
+            {
+                return null;
+            }
+        }
+        catch (final IOException | InvalidPathException e)
         {
             return null;
         }
@@ -5383,15 +5405,27 @@ public class AuraReportViewController
             boolean matchedExistingAreaDir = false;
             for (final String areaSeg : areaCandidates)
             {
-                final Path areaDir = runDir.resolve(areaSeg).normalize();
-                if (areaDir.startsWith(runDir) && !areaDir.equals(runDir) && Files.isDirectory(areaDir))
+                try
                 {
-                    matchedExistingAreaDir = true;
-                    final Path matched = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename);
-                    if (matched != null)
+                    final Path areaDir = runDir.resolve(areaSeg).normalize();
+                    if (areaDir.startsWith(runDir) && !areaDir.equals(runDir) && Files.isDirectory(areaDir))
                     {
-                        return matched;
+                        final Path realAreaDir = areaDir.toRealPath();
+                        if (!realAreaDir.startsWith(realRunDir) || realAreaDir.equals(realRunDir))
+                        {
+                            continue;
+                        }
+                        matchedExistingAreaDir = true;
+                        final Path matched = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename, allowPackageSuffixScan);
+                        if (matched != null)
+                        {
+                            return matched;
+                        }
                     }
+                }
+                catch (final IOException | InvalidPathException e)
+                {
+                    LOG.debug("Skipping invalid area directory {}: {}", areaSeg, e.getMessage());
                 }
             }
             if (matchedExistingAreaDir)
@@ -5401,7 +5435,7 @@ public class AuraReportViewController
         }
 
         // 2. Flat class folder under runDir (<runId>/<cls>/<filename> or <runId>/pkg.<cls>/<filename>)
-        final Path flatCandidate = resolveFileInParentByClassCandidates(runDir, classCandidates, filename);
+        final Path flatCandidate = resolveFileInParentByClassCandidates(runDir, classCandidates, filename, allowPackageSuffixScan);
         if (flatCandidate != null)
         {
             return flatCandidate;
@@ -5414,7 +5448,19 @@ public class AuraReportViewController
             {
                 for (final Path areaDir : areaDirs.filter(Files::isDirectory).sorted().toList())
                 {
-                    final Path areaCandidate = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename);
+                    try
+                    {
+                        final Path realAreaDir = areaDir.toRealPath();
+                        if (!realAreaDir.startsWith(realRunDir))
+                        {
+                            continue;
+                        }
+                    }
+                    catch (final IOException e)
+                    {
+                        continue;
+                    }
+                    final Path areaCandidate = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename, allowPackageSuffixScan);
                     if (areaCandidate != null)
                     {
                         return areaCandidate;
@@ -5434,7 +5480,8 @@ public class AuraReportViewController
     private static Path resolveFileInParentByClassCandidates(
         final Path parentDir,
         final Set<String> classCandidates,
-        final String filename)
+        final String filename,
+        final boolean allowPackageSuffixScan)
     {
         for (final String cls : classCandidates)
         {
@@ -5443,6 +5490,11 @@ public class AuraReportViewController
             {
                 return exactCandidate;
             }
+        }
+
+        if (!allowPackageSuffixScan)
+        {
+            return null;
         }
 
         try (final Stream<Path> subDirs = Files.list(parentDir))
@@ -5468,6 +5520,25 @@ public class AuraReportViewController
             LOG.debug("Failed listing subdirectories under {}: {}", parentDir, e.getMessage());
         }
         return null;
+    }
+
+    private static boolean isQualifiedJavaClassName(final String rawClass)
+    {
+        if (rawClass == null || rawClass.isBlank())
+        {
+            return false;
+        }
+        String trimmed = rawClass.trim();
+        if (trimmed.contains("#"))
+        {
+            trimmed = trimmed.substring(0, trimmed.indexOf('#')).trim();
+        }
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            return false;
+        }
+        return trimmed.contains(".") && !trimmed.endsWith(".");
     }
 
     private static void addClassCandidate(final Set<String> target, final String rawClass)
@@ -5544,22 +5615,35 @@ public class AuraReportViewController
         {
             return null;
         }
-        final String[] parts = relativeFilename.split("/", -1);
-        Path current = rootDir;
-        for (final String part : parts)
+        try
         {
-            if (part.isEmpty() || ".".equals(part) || "..".equals(part) || part.contains(".."))
+            final Path realRoot = rootDir.toRealPath();
+            final String[] parts = relativeFilename.split("/", -1);
+            Path current = rootDir;
+            for (final String part : parts)
+            {
+                if (part.isEmpty() || ".".equals(part) || "..".equals(part) || part.contains(".."))
+                {
+                    return null;
+                }
+                current = current.resolve(part);
+            }
+            final Path resolved = current.normalize();
+            if (!resolved.startsWith(rootDir) || !Files.isRegularFile(resolved) || !Files.isReadable(resolved))
             {
                 return null;
             }
-            current = current.resolve(part);
+            final Path realResolved = resolved.toRealPath();
+            if (!realResolved.startsWith(realRoot))
+            {
+                return null;
+            }
+            return resolved;
         }
-        final Path resolved = current.normalize();
-        if (!resolved.startsWith(rootDir))
+        catch (final IOException | InvalidPathException e)
         {
             return null;
         }
-        return (Files.isRegularFile(resolved) && Files.isReadable(resolved)) ? resolved : null;
     }
 
     private static boolean isSafeSingleSegment(final String segment)
@@ -5593,6 +5677,10 @@ public class AuraReportViewController
 
             response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition.toString());
             response.setHeader("X-Content-Type-Options", "nosniff");
+            if (!"application/pdf".equals(contentType))
+            {
+                response.setHeader("Content-Security-Policy", "sandbox");
+            }
             response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
 
             if (rangeHeader != null && !rangeHeader.isBlank())
@@ -5680,7 +5768,15 @@ public class AuraReportViewController
         {
             return "image/jpeg";
         }
-        if (lowerName.endsWith(".html"))
+        if (lowerName.endsWith(".webp"))
+        {
+            return "image/webp";
+        }
+        if (lowerName.endsWith(".svg"))
+        {
+            return "image/svg+xml";
+        }
+        if (lowerName.endsWith(".html") || lowerName.endsWith(".htm") || lowerName.endsWith(".xhtml"))
         {
             return "text/html";
         }

@@ -36,6 +36,8 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
@@ -474,6 +476,10 @@ public class LocalRunJsonStorageService
             (executionId != null && !executionId.isBlank()) ? executionId : "execution",
             "executionId"
         );
+        if (isReservedRunMetadataBaseName(safeExecId))
+        {
+            throw new IllegalArgumentException("Reserved execution filename not allowed: " + executionId);
+        }
         final Path base = getBaseDirPath().toAbsolutePath().normalize();
         Path targetDir = base.resolve(safeRunId);
         if (areaName != null && !areaName.isBlank())
@@ -511,8 +517,11 @@ public class LocalRunJsonStorageService
         final String executionId,
         final String jsonContent) throws IOException
     {
+        final Path base = getBaseDirPath().toAbsolutePath().normalize();
         final Path targetFile = resolveExecutionJsonPath(runId, areaName, testClass, executionId);
+        verifyNoSymlinkEscape(base, targetFile);
         Files.createDirectories(targetFile.getParent());
+        verifyPostCreateContainment(base, targetFile);
         AtomicFileUtils.writeStringAtomic(targetFile, jsonContent != null ? jsonContent : "{}");
         return targetFile;
     }
@@ -618,7 +627,9 @@ public class LocalRunJsonStorageService
         {
             throw new IllegalArgumentException("Attachment path escapes run directory for runId: " + runId);
         }
+        verifyNoSymlinkEscape(base, targetFile);
         Files.createDirectories(targetFile.getParent());
+        verifyPostCreateContainment(base, targetFile);
         final Path tempFile = Files.createTempFile(targetFile.getParent(), ".aura-att-", ".part");
         try
         {
@@ -647,6 +658,67 @@ public class LocalRunJsonStorageService
             }
         }
         return targetFile;
+    }
+
+    /**
+     * Checks whether a segment matches a reserved run metadata file base name
+     * ({@code run}, {@code batch}, or {@code index-data}, with or without {@code .json}).
+     *
+     * @param segment candidate filename or execution identifier
+     * @return {@code true} if the name collides with reserved run metadata files
+     */
+    public static boolean isReservedRunMetadataBaseName(final String segment)
+    {
+        if (segment == null || segment.isBlank())
+        {
+            return false;
+        }
+        String normalized = segment.trim().toLowerCase(Locale.ROOT);
+        if (normalized.endsWith(".json"))
+        {
+            normalized = normalized.substring(0, normalized.length() - 5);
+        }
+        return "run".equals(normalized) || "batch".equals(normalized) || "index-data".equals(normalized);
+    }
+
+    private static void verifyNoSymlinkEscape(final Path rootDir, final Path targetFile) throws IOException
+    {
+        if (Files.exists(targetFile, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(targetFile))
+        {
+            throw new IllegalArgumentException("Target path must not be a symbolic link: " + targetFile);
+        }
+        if (!Files.exists(rootDir))
+        {
+            return;
+        }
+        final Path realRoot = rootDir.toRealPath();
+        Path check = targetFile.getParent();
+        while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
+        {
+            if (check.equals(rootDir))
+            {
+                break;
+            }
+            check = check.getParent();
+        }
+        if (check != null && Files.exists(check))
+        {
+            final Path realAncestor = check.toRealPath();
+            if (!realAncestor.startsWith(realRoot))
+            {
+                throw new IllegalArgumentException("Target path escapes storage root via symbolic link: " + targetFile);
+            }
+        }
+    }
+
+    private static void verifyPostCreateContainment(final Path rootDir, final Path targetFile) throws IOException
+    {
+        final Path realRoot = rootDir.toRealPath();
+        final Path realParent = targetFile.getParent().toRealPath();
+        if (!realParent.startsWith(realRoot))
+        {
+            throw new IllegalArgumentException("Target directory escapes storage root via symbolic link: " + targetFile);
+        }
     }
 
     /**
@@ -780,14 +852,12 @@ public class LocalRunJsonStorageService
         try
         {
             final List<File> testExecJsonFiles = new ArrayList<>();
-            scanForTestExecJsonFiles(runDir, testExecJsonFiles);
+            final Set<Path> declaredAttachmentPaths = scanForTestExecJsonFilesAndAttachments(runDir, testExecJsonFiles);
 
             if (testExecJsonFiles.isEmpty())
             {
                 return Optional.empty();
             }
-
-            final Set<Path> declaredAttachmentPaths = collectDeclaredAttachmentPaths(testExecJsonFiles);
 
             final ArrayNode mergedExecutions = objectMapper.createArrayNode();
             final Map<String, Map<String, List<String>>> areasMap = new LinkedHashMap<>();
@@ -2163,16 +2233,21 @@ public class LocalRunJsonStorageService
 
     public void scanForTestExecJsonFiles(final File dir, final List<File> results)
     {
+        scanForTestExecJsonFilesAndAttachments(dir, results);
+    }
+
+    private Set<Path> scanForTestExecJsonFilesAndAttachments(final File dir, final List<File> results)
+    {
         if (dir == null || !dir.isDirectory())
         {
-            return;
+            return Set.of();
         }
         final List<File> rawCandidates = new ArrayList<>();
         final Path rootPath = dir.toPath().toAbsolutePath().normalize();
         collectCandidateExecJsonFiles(rootPath, dir, rawCandidates);
         if (rawCandidates.isEmpty())
         {
-            return;
+            return Set.of();
         }
         final Set<Path> declaredAttachmentPaths = collectDeclaredAttachmentPaths(rawCandidates);
         for (final File candidate : rawCandidates)
@@ -2183,6 +2258,7 @@ public class LocalRunJsonStorageService
                 results.add(candidate);
             }
         }
+        return declaredAttachmentPaths;
     }
 
     private void collectCandidateExecJsonFiles(final Path rootPath, final File dir, final List<File> results)
@@ -2194,9 +2270,18 @@ public class LocalRunJsonStorageService
         }
         for (final File f : files)
         {
+            final Path filePath = f.toPath();
+            if (Files.isSymbolicLink(filePath))
+            {
+                continue;
+            }
+            final Path rel = rootPath.relativize(filePath.toAbsolutePath().normalize());
             if (f.isDirectory())
             {
-                collectCandidateExecJsonFiles(rootPath, f, results);
+                if (rel.getNameCount() < 3)
+                {
+                    collectCandidateExecJsonFiles(rootPath, f, results);
+                }
             }
             else
             {
@@ -2206,7 +2291,6 @@ public class LocalRunJsonStorageService
                     && !"batch.json".equalsIgnoreCase(name)
                     && !"index-data.json".equalsIgnoreCase(name))
                 {
-                    final Path rel = rootPath.relativize(f.toPath().toAbsolutePath().normalize());
                     if (rel.getNameCount() <= 3)
                     {
                         results.add(f);
@@ -2241,19 +2325,33 @@ public class LocalRunJsonStorageService
                 final Path normParent = parentDir.toPath().toAbsolutePath().normalize();
                 for (final JsonNode attNode : node.path("attachments"))
                 {
-                    if (!attNode.isObject() || !attNode.has("path") || attNode.get("path").isNull())
+                    if (!attNode.isObject())
                     {
                         continue;
                     }
-                    final String relAttPath = attNode.get("path").asText("").trim();
-                    if (relAttPath.isEmpty())
+                    for (final String field : new String[] { "path", "relativePath" })
                     {
-                        continue;
-                    }
-                    final Path resolved = normParent.resolve(relAttPath.replace('\\', '/')).normalize();
-                    if (resolved.startsWith(normParent))
-                    {
-                        declared.add(resolved);
+                        if (!attNode.has(field) || attNode.get(field).isNull())
+                        {
+                            continue;
+                        }
+                        final String relAttPath = attNode.get(field).asText("").trim();
+                        if (relAttPath.isEmpty())
+                        {
+                            continue;
+                        }
+                        try
+                        {
+                            final Path resolved = normParent.resolve(relAttPath.replace('\\', '/')).normalize();
+                            if (resolved.startsWith(normParent))
+                            {
+                                declared.add(resolved);
+                            }
+                        }
+                        catch (final InvalidPathException e)
+                        {
+                            LOG.debug("Skipping non-filesystem attachment {} '{}' in {}: {}", field, relAttPath, f, e.getMessage());
+                        }
                     }
                 }
             }
@@ -3535,17 +3633,25 @@ public class LocalRunJsonStorageService
         {
             return null;
         }
-        final int sepIdx = testName.indexOf(" \u00b7 ");
-        final String prefix;
+        String prefix = testName.trim();
+        if (prefix.contains("#"))
+        {
+            prefix = prefix.substring(0, prefix.indexOf('#'));
+        }
+        final int sepIdx = prefix.indexOf(" \u00b7 ");
         if (sepIdx >= 0)
         {
-            prefix = testName.substring(0, sepIdx).trim();
+            prefix = prefix.substring(0, sepIdx);
         }
         else
         {
-            final int spaceIdx = testName.indexOf(' ');
-            prefix = (spaceIdx >= 0 ? testName.substring(0, spaceIdx) : testName).trim();
+            final int spaceIdx = prefix.indexOf(' ');
+            if (spaceIdx >= 0)
+            {
+                prefix = prefix.substring(0, spaceIdx);
+            }
         }
+        prefix = prefix.trim();
         final String lower = prefix.toLowerCase(Locale.ROOT);
         return (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps")) ? prefix : null;
     }

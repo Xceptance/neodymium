@@ -29,6 +29,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -132,19 +134,50 @@ public class NeodymiumAuraFileService
 
     private File resolvePath(final String relativePath)
     {
-        if (relativePath == null || relativePath.isEmpty())
+        if (relativePath == null || relativePath.isBlank())
         {
             return null;
         }
         final String cleanPath = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
         final Path basePath = getDataRootDir().toPath().toAbsolutePath().normalize();
-        final Path resolved = basePath.resolve(cleanPath).normalize();
-        if (!resolved.startsWith(basePath))
+        try
         {
-            LOG.warn("Rejected path traversal attempt outside data directory: {}", relativePath);
+            final Path resolved = basePath.resolve(cleanPath).normalize();
+            if (!resolved.startsWith(basePath) || resolved.equals(basePath))
+            {
+                LOG.warn("Rejected path traversal attempt outside data directory: {}", relativePath);
+                return null;
+            }
+            if (Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(resolved))
+            {
+                LOG.warn("Rejected symbolic link outside data directory policy: {}", relativePath);
+                return null;
+            }
+            if (Files.exists(basePath))
+            {
+                final Path realBase = basePath.toRealPath();
+                Path check = Files.exists(resolved) ? resolved : resolved.getParent();
+                while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
+                {
+                    if (check.equals(basePath))
+                    {
+                        break;
+                    }
+                    check = check.getParent();
+                }
+                if (check != null && Files.exists(check) && !check.toRealPath().startsWith(realBase))
+                {
+                    LOG.warn("Rejected symlink escape outside data directory: {}", relativePath);
+                    return null;
+                }
+            }
+            return resolved.toFile();
+        }
+        catch (final IOException | InvalidPathException e)
+        {
+            LOG.warn("Rejected invalid data file path '{}': {}", relativePath, e.getMessage());
             return null;
         }
-        return resolved.toFile();
     }
 
     private void scanDirectory(final File rootDir, final File dir, final List<String> results)

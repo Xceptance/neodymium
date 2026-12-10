@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1626,15 +1627,24 @@ public final class AiConfiguration
      */
     public String getAuraStorageRunsDirectory()
     {
+        final String explicitLegacySysProp = System.getProperty("neodymium.ai.storageRuns.directory");
         final String explicitCanonicalSysProp = System.getProperty("aura.storage.runs-dir");
         if (explicitCanonicalSysProp != null && !explicitCanonicalSysProp.isBlank()
-            && System.getProperty("neodymium.ai.storageRuns.directory") == null)
+            && (explicitLegacySysProp == null || explicitLegacySysProp.isBlank()))
         {
-            return explicitCanonicalSysProp.trim();
+            return resolvePlaceholders(explicitCanonicalSysProp.trim());
         }
-        return getProperty("neodymium.ai.storageRuns.directory",
-            getProperty("aura.storage.runs-dir",
-                getProperty("aura.report.storage.runs.base-dir", "storage/runs")));
+        final String fromLegacy = getProperty("neodymium.ai.storageRuns.directory", null);
+        if (fromLegacy != null)
+        {
+            return fromLegacy.trim();
+        }
+        final String fromCanonical = getProperty("aura.storage.runs-dir", null);
+        if (fromCanonical != null && !fromCanonical.isBlank())
+        {
+            return fromCanonical.trim();
+        }
+        return getProperty("aura.report.storage.runs.base-dir", "storage/runs");
     }
 
     /**
@@ -1642,7 +1652,7 @@ public final class AiConfiguration
      * Configured via comma-separated property {@code neodymium.ai.report.endpoints}.
      * Empty by default (remote uploading disabled).
      *
-     * @return immutable list of trimmed non-empty endpoint base URLs
+     * @return immutable list of trimmed non-empty deduplicated endpoint base URLs
      */
     public List<String> getReportUploadEndpoints()
     {
@@ -1651,7 +1661,7 @@ public final class AiConfiguration
         {
             return List.of();
         }
-        final List<String> endpoints = new ArrayList<>();
+        final LinkedHashSet<String> endpoints = new LinkedHashSet<>();
         for (final String part : raw.split(","))
         {
             final String trimmed = part.trim().replaceAll("/+$", "");
@@ -1700,7 +1710,7 @@ public final class AiConfiguration
      */
     public long getReportUploadIdleDrainTimeoutMs()
     {
-        return getInt("neodymium.ai.report.upload.idleDrainTimeoutMs", 30000);
+        return getLong("neodymium.ai.report.upload.idleDrainTimeoutMs", 30000L);
     }
 
     /**
@@ -1710,7 +1720,7 @@ public final class AiConfiguration
      */
     public long getReportUploadMaxDrainTimeoutMs()
     {
-        return getInt("neodymium.ai.report.upload.maxDrainTimeoutMs", 180000);
+        return getLong("neodymium.ai.report.upload.maxDrainTimeoutMs", 180000L);
     }
 
     /**

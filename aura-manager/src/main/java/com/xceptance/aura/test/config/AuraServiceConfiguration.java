@@ -97,13 +97,16 @@ public class AuraServiceConfiguration
     {
         final AuraQueueService queueService = new AuraQueueService(reportingService, interactiveService);
         queueService.setFileService(fileService);
-        InteractiveConsoleEngine.setManagerHostMode(true);
         if (properties != null)
         {
             final Path resolvedRunsDir = properties.resolveRunsDir().toAbsolutePath().normalize();
             queueService.setWorkspaceRoot(properties.resolveWorkspaceRoot().toAbsolutePath().normalize());
             queueService.setRunsBaseDir(resolvedRunsDir);
-            InteractiveConsoleEngine.setConfiguredRunsDirectory(resolvedRunsDir);
+            InteractiveConsoleEngine.registerManagerHost(resolvedRunsDir);
+        }
+        else
+        {
+            InteractiveConsoleEngine.registerManagerHost(null);
         }
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {

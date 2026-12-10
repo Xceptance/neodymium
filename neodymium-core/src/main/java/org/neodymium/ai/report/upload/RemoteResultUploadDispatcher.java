@@ -23,8 +23,10 @@
  */
 package org.neodymium.ai.report.upload;
 
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -141,12 +143,21 @@ public final class RemoteResultUploadDispatcher
         final List<EndpointUploadWorker> created = new ArrayList<>();
         if (endpoints != null)
         {
+            final Set<String> uniqueNormalized = new LinkedHashSet<>();
             for (final String ep : endpoints)
             {
                 if (ep != null && !ep.isBlank())
                 {
-                    created.add(new EndpointUploadWorker(ep.trim(), connectTimeoutMs, requestTimeoutMs, attachmentTimeoutMs, queueCapacity));
+                    final String normalized = ep.trim().replaceAll("/+$", "");
+                    if (!normalized.isEmpty())
+                    {
+                        uniqueNormalized.add(normalized);
+                    }
                 }
+            }
+            for (final String normalizedEp : uniqueNormalized)
+            {
+                created.add(new EndpointUploadWorker(normalizedEp, connectTimeoutMs, requestTimeoutMs, attachmentTimeoutMs, queueCapacity));
             }
         }
         this.workers = List.copyOf(created);
@@ -184,13 +195,14 @@ public final class RemoteResultUploadDispatcher
         final List<String> unreachable = new ArrayList<>();
         for (final EndpointUploadWorker w : workers)
         {
+            final String redacted = redactEndpointUrl(w.getEndpointUrl());
             if (w.getState() == EndpointUploadWorker.EndpointState.TRIPPED)
             {
-                unreachable.add(w.getEndpointUrl());
+                unreachable.add(redacted);
             }
             else
             {
-                active.add(w.getEndpointUrl());
+                active.add(redacted);
             }
         }
         final StringBuilder sb = new StringBuilder();
@@ -218,8 +230,9 @@ public final class RemoteResultUploadDispatcher
      * @param testLabel human-readable test label for console logs
      * @param executionJsonPath path to the persisted execution JSON file on disk
      * @param attachmentPaths list of attachment file paths on disk
+     * @return {@code true} if at least one worker accepted the execution task
      */
-    public void enqueueExecution(
+    public boolean enqueueExecution(
         final String runId,
         final String testClass,
         final String testLabel,
@@ -227,7 +240,7 @@ public final class RemoteResultUploadDispatcher
         final List<Path> attachmentPaths)
     {
         final Path defaultRoot = executionJsonPath != null ? executionJsonPath.getParent() : null;
-        enqueueExecution(
+        return enqueueExecution(
             runId,
             null,
             testClass,
@@ -256,8 +269,9 @@ public final class RemoteResultUploadDispatcher
      * @param executionJsonPath path to the persisted execution JSON file on disk
      * @param attachmentRootDir root directory used to compute relative attachment paths
      * @param attachmentPaths list of attachment file paths on disk
+     * @return {@code true} if at least one worker accepted the execution task
      */
-    public void enqueueExecution(
+    public boolean enqueueExecution(
         final String runId,
         final String areaName,
         final String testClass,
@@ -271,7 +285,7 @@ public final class RemoteResultUploadDispatcher
     {
         if (workers.isEmpty() || runId == null || runId.isBlank() || executionJsonPath == null)
         {
-            return;
+            return false;
         }
 
         final String effectiveBatch = (batchName != null && !batchName.isBlank()) ? batchName.trim() : "Default";
@@ -282,7 +296,7 @@ public final class RemoteResultUploadDispatcher
         {
             if (shutdownExecuted.get())
             {
-                return;
+                return false;
             }
             if (startedRuns.add(runId))
             {
@@ -301,10 +315,15 @@ public final class RemoteResultUploadDispatcher
                 attachmentRootDir != null ? attachmentRootDir : executionJsonPath.getParent(),
                 attachmentPaths
             );
+            boolean accepted = false;
             for (final EndpointUploadWorker worker : workers)
             {
-                worker.enqueue(execTask);
+                if (worker.enqueue(execTask))
+                {
+                    accepted = true;
+                }
             }
+            return accepted;
         }
     }
 
@@ -375,8 +394,46 @@ public final class RemoteResultUploadDispatcher
         if (shutdownHookRegistered.compareAndSet(false, true))
         {
             final Thread hook = new Thread(this::flushAndShutdown, "AuraResultUploader-ShutdownHook");
-            this.shutdownHookThread = hook;
-            Runtime.getRuntime().addShutdownHook(hook);
+            try
+            {
+                Runtime.getRuntime().addShutdownHook(hook);
+                this.shutdownHookThread = hook;
+            }
+            catch (final IllegalStateException | SecurityException ignored)
+            {
+                this.shutdownHookThread = null;
+            }
+        }
+    }
+
+    private static String redactEndpointUrl(final String rawUrl)
+    {
+        if (rawUrl == null || rawUrl.isBlank())
+        {
+            return "";
+        }
+        try
+        {
+            final URI uri = URI.create(rawUrl.trim());
+            if (uri.getScheme() == null || uri.getHost() == null)
+            {
+                return rawUrl.trim();
+            }
+            final StringBuilder sb = new StringBuilder();
+            sb.append(uri.getScheme()).append("://").append(uri.getHost());
+            if (uri.getPort() > 0)
+            {
+                sb.append(':').append(uri.getPort());
+            }
+            if (uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+            {
+                sb.append(uri.getRawPath());
+            }
+            return sb.toString();
+        }
+        catch (final IllegalArgumentException e)
+        {
+            return rawUrl.trim();
         }
     }
 }

@@ -102,14 +102,29 @@ public class ReportIngestionController
         final String batchName = payload != null ? payload.getOrDefault("batchName", "Default") : "Default";
         final String env = payload != null ? payload.getOrDefault("environment", "Default") : "Default";
         final String trigger = payload != null ? payload.getOrDefault("triggerSource", "Unknown") : "Unknown";
-        final String runId;
-        synchronized (lockForRun(requestedRunId))
+        try
         {
-            runId = (requestedRunId != null && !requestedRunId.isBlank())
-                ? reportDataService.startRun(requestedRunId.trim(), batchName, env, trigger)
-                : reportDataService.startRun(batchName, env, trigger);
+            final String runId;
+            final String status;
+            synchronized (lockForRun(requestedRunId))
+            {
+                runId = (requestedRunId != null && !requestedRunId.isBlank())
+                    ? reportDataService.startRun(requestedRunId.trim(), batchName, env, trigger)
+                    : reportDataService.startRun(batchName, env, trigger);
+                final String actualStatus = reportDataService.getRunStatus(runId);
+                status = (actualStatus != null && !actualStatus.isBlank()) ? actualStatus : "IN_PROGRESS";
+            }
+            return ResponseEntity.ok(Map.of("runId", runId, "status", status, "message", "Run initialized successfully."));
         }
-        return ResponseEntity.ok(Map.of("runId", runId, "status", "IN_PROGRESS", "message", "Run initialized successfully."));
+        catch (final IllegalArgumentException e)
+        {
+            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", e.getMessage() != null ? e.getMessage() : "Invalid startRun payload."));
+        }
+        catch (final Exception e)
+        {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(Map.of("status", "ERROR", "message", e.getMessage() != null ? e.getMessage() : "Failed to start run."));
+        }
     }
 
     @PostMapping("/runs/{runId}/executions")
@@ -167,7 +182,8 @@ public class ReportIngestionController
             return errorResponse(HttpStatus.BAD_REQUEST, "Unsafe areaName or testClass.", "Unsafe attachment metadata.");
         }
         final String safeRunId = runId.trim();
-        final String effectiveFilename = (filename != null && !filename.isBlank()) ? filename.trim() : file.getOriginalFilename();
+        final String rawFilename = (filename != null && !filename.isBlank()) ? filename : file.getOriginalFilename();
+        final String effectiveFilename = rawFilename != null ? rawFilename.trim() : null;
         final String effectiveArea = AuraReportDataService.resolveDiskAreaSegment(areaName);
         String sanitizedClass = AuraReportDataService.sanitizeDiskSegment(testClass, null);
         if (effectiveArea != null && sanitizedClass == null)
@@ -176,7 +192,10 @@ public class ReportIngestionController
         }
         try (final InputStream in = file.getInputStream())
         {
-            runJsonStorageService.writeRunAttachment(safeRunId, effectiveArea, sanitizedClass, effectiveFilename, in);
+            synchronized (lockForRun(safeRunId))
+            {
+                runJsonStorageService.writeRunAttachment(safeRunId, effectiveArea, sanitizedClass, effectiveFilename, in);
+            }
             final String responseClass = sanitizedClass != null ? sanitizedClass : "default";
             final String url = buildAttachmentServeUrl(safeRunId, effectiveArea, responseClass, effectiveFilename);
             return ResponseEntity.ok(Map.of(
@@ -281,8 +300,16 @@ public class ReportIngestionController
     @DeleteMapping("/runs/{runId}")
     public ResponseEntity<Map<String, String>> deleteRun(@PathVariable final String runId)
     {
-        reportDataService.removeRunFromHistory(runId);
-        return ResponseEntity.ok(Map.of("runId", runId, "status", "DELETED", "message", "Run removed from history."));
+        if (!LocalRunJsonStorageService.isSafePathSegment(runId))
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, "Invalid runId.", "Invalid runId.");
+        }
+        final String safeRunId = runId.trim();
+        synchronized (lockForRun(safeRunId))
+        {
+            reportDataService.removeRunFromHistory(safeRunId);
+        }
+        return ResponseEntity.ok(Map.of("runId", safeRunId, "status", "DELETED", "message", "Run removed from history."));
     }
 
     @PostMapping("/storage/resync")

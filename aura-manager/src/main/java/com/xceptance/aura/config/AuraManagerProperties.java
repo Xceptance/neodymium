@@ -107,7 +107,7 @@ public class AuraManagerProperties
      */
     public Path resolveHomeDir()
     {
-        final String effective = (home != null && !home.isBlank()) ? home.trim() : ".";
+        final String effective = (home != null && !home.isBlank()) ? expandLeadingTilde(home.trim()) : ".";
         return Paths.get(effective).normalize();
     }
 
@@ -186,7 +186,7 @@ public class AuraManagerProperties
     public Path resolveWorkspaceRoot()
     {
         final String effective = (workspace != null && workspace.getRoot() != null && !workspace.getRoot().isBlank())
-            ? workspace.getRoot().trim()
+            ? expandLeadingTilde(workspace.getRoot().trim())
             : ".";
         return Paths.get(effective).normalize();
     }
@@ -272,9 +272,31 @@ public class AuraManagerProperties
     {
         if (explicitPath != null && !explicitPath.isBlank())
         {
-            return Paths.get(explicitPath.trim()).normalize();
+            return Paths.get(expandLeadingTilde(explicitPath.trim())).normalize();
         }
         return base.resolve(defaultRelative).normalize();
+    }
+
+    private static String expandLeadingTilde(final String rawPath)
+    {
+        if (rawPath == null || !rawPath.startsWith("~"))
+        {
+            return rawPath;
+        }
+        final String userHome = System.getProperty("user.home");
+        if (userHome == null || userHome.isBlank())
+        {
+            return rawPath;
+        }
+        if ("~".equals(rawPath))
+        {
+            return userHome;
+        }
+        if (rawPath.startsWith("~/") || rawPath.startsWith("~\\"))
+        {
+            return Paths.get(userHome, rawPath.substring(2)).toString();
+        }
+        return rawPath;
     }
 
     private static String firstNonBlank(final String... values)

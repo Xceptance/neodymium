@@ -30,12 +30,14 @@ import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -89,23 +91,38 @@ public final class RunDirectoryUploader
             for (int i = 0; i < args.length; i++)
             {
                 final String arg = args[i];
-                if ("--run-dir".equals(arg) && i + 1 < args.length)
+                if ("--run-dir".equals(arg))
                 {
+                    if (i + 1 >= args.length || args[i + 1] == null || args[i + 1].startsWith("--"))
+                    {
+                        LOG.error("Missing value for --run-dir. Usage: RunDirectoryUploader --run-dir <path> [--endpoints <url1,url2>]");
+                        return 1;
+                    }
                     runDirArg = args[++i];
                 }
                 else if (arg != null && arg.startsWith("--run-dir="))
                 {
                     runDirArg = arg.substring("--run-dir=".length());
                 }
-                else if ("--endpoints".equals(arg) && i + 1 < args.length)
+                else if ("--endpoints".equals(arg))
                 {
+                    if (i + 1 >= args.length || args[i + 1] == null || args[i + 1].startsWith("--"))
+                    {
+                        LOG.error("Missing value for --endpoints. Usage: RunDirectoryUploader --run-dir <path> [--endpoints <url1,url2>]");
+                        return 1;
+                    }
                     endpointsArg = args[++i];
                 }
                 else if (arg != null && arg.startsWith("--endpoints="))
                 {
                     endpointsArg = arg.substring("--endpoints=".length());
                 }
-                else if (arg != null && !arg.startsWith("--"))
+                else if (arg != null && arg.startsWith("--"))
+                {
+                    LOG.error("Unknown option '{}'. Usage: RunDirectoryUploader --run-dir <path> [--endpoints <url1,url2>]", arg);
+                    return 1;
+                }
+                else if (arg != null)
                 {
                     if (runDirArg == null)
                     {
@@ -179,7 +196,7 @@ public final class RunDirectoryUploader
         {
             return AiConfiguration.getInstance().getReportUploadEndpoints();
         }
-        final List<String> endpoints = new ArrayList<>();
+        final LinkedHashSet<String> endpoints = new LinkedHashSet<>();
         for (final String part : endpointsArg.split(","))
         {
             final String trimmed = part.trim().replaceAll("/+$", "");
@@ -213,16 +230,22 @@ public final class RunDirectoryUploader
             return new UploadSummary(0, 0, 0, List.of());
         }
         final Path normRunDir = runDir.toAbsolutePath().normalize();
-        final String runId = normRunDir.getFileName().toString();
+        final Path fileNamePath = normRunDir.getFileName();
+        if (fileNamePath == null)
+        {
+            throw new IllegalArgumentException("Run directory must not be a filesystem root: " + normRunDir);
+        }
+        final String runId = fileNamePath.toString();
         final String[] batchMeta = readBatchMetadata(normRunDir);
         final String batchName = batchMeta[0];
         final String environment = batchMeta[1];
 
         final Map<Path, JsonObject> parsedCandidates = new HashMap<>();
         final List<Path> candidateFiles = new ArrayList<>();
-        try (final Stream<Path> walk = Files.walk(normRunDir))
+        try (final Stream<Path> walk = Files.walk(normRunDir, 3))
         {
             final List<Path> shallowJsonFiles = walk
+                .filter(p -> !Files.isSymbolicLink(p))
                 .filter(Files::isRegularFile)
                 .filter(p -> {
                     final String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
@@ -327,7 +350,6 @@ public final class RunDirectoryUploader
                 final Path attachmentRootDir = parentDir != null ? parentDir : normRunDir;
                 final List<Path> attachments = collectSiblingAttachments(
                     attachmentRootDir,
-                    normRunDir,
                     executionParentDirs,
                     execJsonSet,
                     seenScopedAttachments,
@@ -442,10 +464,20 @@ public final class RunDirectoryUploader
             {
                 if (attEl != null && attEl.isJsonObject())
                 {
-                    final String relPath = readOptionalJsonString(attEl.getAsJsonObject(), "path");
-                    if (relPath != null)
+                    for (final String field : new String[] { "path", "relativePath" })
                     {
-                        declared.add(parentDir.resolve(relPath).toAbsolutePath().normalize());
+                        final String relPath = readOptionalJsonString(attEl.getAsJsonObject(), field);
+                        if (relPath != null)
+                        {
+                            try
+                            {
+                                declared.add(parentDir.resolve(relPath.replace('\\', '/')).toAbsolutePath().normalize());
+                            }
+                            catch (final InvalidPathException e)
+                            {
+                                LOG.debug("Skipping non-filesystem attachment {} '{}' in {}: {}", field, relPath, execPath, e.getMessage());
+                            }
+                        }
                     }
                 }
             }
@@ -498,16 +530,24 @@ public final class RunDirectoryUploader
                         {
                             if (el != null && el.isJsonPrimitive() && !el.getAsString().isBlank())
                             {
-                                candidate = el.getAsString().trim();
-                                break;
+                                final String val = el.getAsString().trim();
+                                if (isRealAreaValue(val))
+                                {
+                                    candidate = val;
+                                    break;
+                                }
                             }
                         }
                     }
                     else if (entry.getValue().isJsonPrimitive() && !entry.getValue().getAsString().isBlank())
                     {
-                        candidate = entry.getValue().getAsString().trim();
+                        final String val = entry.getValue().getAsString().trim();
+                        if (isRealAreaValue(val))
+                        {
+                            candidate = val;
+                        }
                     }
-                    if (candidate != null)
+                    if (isRealAreaValue(candidate))
                     {
                         break;
                     }
@@ -679,7 +719,6 @@ public final class RunDirectoryUploader
 
     private static List<Path> collectSiblingAttachments(
         final Path dir,
-        final Path normRunDir,
         final Set<Path> executionParentDirs,
         final Set<Path> execJsonSet,
         final Set<String> seenScopedAttachments,
@@ -692,25 +731,6 @@ public final class RunDirectoryUploader
         }
         final Path normDir = dir.toAbsolutePath().normalize();
         final List<Path> attachments = new ArrayList<>();
-        if (normDir.equals(normRunDir))
-        {
-            try (final Stream<Path> files = Files.list(normDir))
-            {
-                for (final Path p : files.toList())
-                {
-                    final Path normalized = p.toAbsolutePath().normalize();
-                    final String fileName = p.getFileName().toString();
-                    if (Files.isRegularFile(p)
-                        && !isSkippedJsonAttachment(normalized, execJsonSet)
-                        && isAttachmentForExecutionIndex(fileName, executionIndex)
-                        && seenScopedAttachments.add(scopeKeyPrefix + normalized))
-                    {
-                        attachments.add(p);
-                    }
-                }
-            }
-            return attachments;
-        }
         collectAttachmentsRecursive(normDir, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionIndex, attachments);
         return attachments;
     }
@@ -728,6 +748,10 @@ public final class RunDirectoryUploader
         {
             for (final Path p : entries.toList())
             {
+                if (Files.isSymbolicLink(p))
+                {
+                    continue;
+                }
                 final Path normalized = p.toAbsolutePath().normalize();
                 if (Files.isRegularFile(p))
                 {
@@ -739,7 +763,9 @@ public final class RunDirectoryUploader
                         results.add(p);
                     }
                 }
-                else if (Files.isDirectory(p) && !containsExecutionDirBelow(normalized, executionParentDirs))
+                else if (Files.isDirectory(p)
+                    && !executionParentDirs.contains(normalized)
+                    && !containsExecutionDirBelow(normalized, executionParentDirs))
                 {
                     collectAttachmentsRecursive(normalized, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionIndex, results);
                 }

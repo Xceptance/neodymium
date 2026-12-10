@@ -168,5 +168,10 @@ public class AuraManagerPropertiesTest
                 Assertions.assertFalse(conn.isClosed());
             }
         }
+        // Tilde (~) home expands under user.home consistently with H2's ~ expansion
+        props.setHome("~/aura-home");
+        final Path expectedTildeHome = Path.of(System.getProperty("user.home"), "aura-home").normalize();
+        Assertions.assertEquals(expectedTildeHome, props.resolveHomeDir());
+        Assertions.assertEquals(expectedTildeHome.resolve("storage/runs").normalize(), props.resolveRunsDir());
     }
 }

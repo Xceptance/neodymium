@@ -6579,9 +6579,11 @@ function renderStepsForExecution(activeRow) {
                 if (rawSrc.startsWith('data:') || rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) {
                     return rawSrc;
                 }
-                if (rawSrc.includes('/') && (rawSrc.endsWith('.png') || rawSrc.endsWith('.jpg') || rawSrc.endsWith('.jpeg') || rawSrc.endsWith('.webp'))) {
-                    if (rawSrc.startsWith('/')) {
-                        return rawSrc;
+                const normalizedSrc = rawSrc.replace(/\\/g, '/');
+                const lowerSrc = normalizedSrc.toLowerCase();
+                if (normalizedSrc.includes('/') && (lowerSrc.endsWith('.png') || lowerSrc.endsWith('.jpg') || lowerSrc.endsWith('.jpeg') || lowerSrc.endsWith('.webp'))) {
+                    if (normalizedSrc.startsWith('/')) {
+                        return normalizedSrc;
                     }
                     const stepRunId = (typeof resolveActiveRunId === 'function' ? resolveActiveRunId(null, activeRow) : '')
                         || (activeRow && activeRow.getAttribute('data-run-id'))
@@ -6590,10 +6592,10 @@ function renderStepsForExecution(activeRow) {
                         const stepClass = resolveSimpleTestClassName(activeRow) || 'DefaultClass';
                         const stepArea = resolveExecutionAreaName(activeRow);
                         const stepAreaQuery = stepArea ? `?area=${encodeURIComponent(stepArea)}` : '';
-                        const encodedStepPath = rawSrc.split('/').map(encodeURIComponent).join('/');
+                        const encodedStepPath = normalizedSrc.split('/').filter(Boolean).map(encodeURIComponent).join('/');
                         return `/api/runs/${encodeURIComponent(stepRunId)}/${encodeURIComponent(stepClass)}/${encodedStepPath}${stepAreaQuery}`;
                     }
-                    return `/storage/${rawSrc}`;
+                    return `/storage/${normalizedSrc}`;
                 }
                 const mime = mediaType || 'image/jpeg';
                 return `data:${mime};base64,${rawSrc}`;
@@ -7244,9 +7246,10 @@ function renderStepsForExecution(activeRow) {
 
             const areaAttr = resolveExecutionAreaName(activeRow);
             const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
-            const encodedVideoPath = videoUrlAttr.split('/').map(encodeURIComponent).join('/');
-            const src = (videoUrlAttr.startsWith('http') || videoUrlAttr.startsWith('/'))
-                ? videoUrlAttr
+            const normalizedVideoUrl = videoUrlAttr.replace(/\\/g, '/');
+            const encodedVideoPath = normalizedVideoUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const src = (normalizedVideoUrl.startsWith('http') || normalizedVideoUrl.startsWith('/'))
+                ? normalizedVideoUrl
                 : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedVideoPath}${areaQuery}`;
 
             videoPlayer.onerror = function() {
@@ -7279,9 +7282,10 @@ function renderStepsForExecution(activeRow) {
 
             const areaAttr = resolveExecutionAreaName(activeRow);
             const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
-            const encodedGifPath = gifUrlAttr.split('/').map(encodeURIComponent).join('/');
-            const gifSrc = (gifUrlAttr.startsWith('http') || gifUrlAttr.startsWith('/'))
-                ? gifUrlAttr
+            const normalizedGifUrl = gifUrlAttr.replace(/\\/g, '/');
+            const encodedGifPath = normalizedGifUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const gifSrc = (normalizedGifUrl.startsWith('http') || normalizedGifUrl.startsWith('/'))
+                ? normalizedGifUrl
                 : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedGifPath}${areaQuery}`;
 
             if (gifPlayer.getAttribute('src') !== gifSrc) {
@@ -7479,7 +7483,7 @@ function openAttachmentWindow(type, url) {
         const effectiveTestClass = resolveSimpleTestClassName(activeRow) || 'DefaultClass';
         const areaAttr = resolveExecutionAreaName(activeRow);
         const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
-        const encodedFilename = filename.split('/').map(encodeURIComponent).join('/');
+        const encodedFilename = filename.replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent).join('/');
         targetUrl = `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedFilename}${areaQuery}`;
     }
     const win = window.open(targetUrl, '_blank', 'width=1000,height=700,resizable=yes,scrollbars=yes');

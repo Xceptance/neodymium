@@ -72,8 +72,8 @@ public class InteractiveConsoleUploadIntegrationTest
         System.clearProperty("aura.storage.runs-dir");
         System.clearProperty("neodymium.ai.storageRuns.directory");
         System.clearProperty("aura.report.storage.runs.base-dir");
-        System.clearProperty("neodymium.ai.consoleLogs.dir");
-        System.clearProperty("neodymium.ai.diskReport.dir");
+        System.clearProperty("neodymium.ai.consoleExecutionLogs.directory");
+        System.clearProperty("neodymium.ai.report.disk.directory");
         System.clearProperty("allure.results.directory");
         System.clearProperty("neodymium.managerActive");
         AiConfiguration.resetInstance();
@@ -121,8 +121,8 @@ public class InteractiveConsoleUploadIntegrationTest
 
         System.setProperty("neodymium.ai.report.endpoints", endpoint);
         System.setProperty("aura.report.storage.runs.base-dir", runsDir.toString());
-        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
-        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", consoleDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
         System.setProperty("allure.results.directory", allureDir.toString());
         AiConfiguration.resetInstance();
         RemoteResultUploadDispatcher.resetInstanceForTests();
@@ -192,8 +192,8 @@ public class InteractiveConsoleUploadIntegrationTest
 
         System.setProperty("neodymium.ai.report.endpoints", endpoint);
         System.setProperty("aura.report.storage.runs.base-dir", "");
-        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
-        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", consoleDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
         System.setProperty("allure.results.directory", allureDir.toString());
         AiConfiguration.resetInstance();
         RemoteResultUploadDispatcher.resetInstanceForTests();
@@ -257,8 +257,8 @@ public class InteractiveConsoleUploadIntegrationTest
 
         System.setProperty("neodymium.ai.report.endpoints", endpoint);
         System.setProperty("aura.report.storage.runs.base-dir", unwritableRunsMarker.toString());
-        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
-        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", consoleDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
         System.setProperty("allure.results.directory", allureDir.toString());
         AiConfiguration.resetInstance();
         RemoteResultUploadDispatcher.resetInstanceForTests();
@@ -326,8 +326,8 @@ public class InteractiveConsoleUploadIntegrationTest
 
         System.setProperty("neodymium.ai.report.endpoints", endpoint);
         System.setProperty("aura.report.storage.runs.base-dir", runsDir.toString());
-        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
-        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", consoleDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
         System.setProperty("allure.results.directory", allureDir.toString());
         AiConfiguration.resetInstance();
         RemoteResultUploadDispatcher.resetInstanceForTests();
@@ -430,8 +430,8 @@ public class InteractiveConsoleUploadIntegrationTest
         System.setProperty("neodymium.ai.report.endpoints", endpoint);
         System.setProperty("neodymium.managerActive", "true");
         System.setProperty("aura.report.storage.runs.base-dir", runsDir.toString());
-        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
-        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", consoleDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
         System.setProperty("allure.results.directory", allureDir.toString());
         AiConfiguration.resetInstance();
         RemoteResultUploadDispatcher.resetInstanceForTests();
@@ -516,6 +516,113 @@ public class InteractiveConsoleUploadIntegrationTest
                 b.contains("name=\"areaName\"\r\n\r\nBilling")
                 && (b.contains("filename=\"execution.log\"") || b.contains("filename=\"playbook.yaml\""))),
             "Execution 2 in Billing must never inherit Execution 1's unindexed execution.log or playbook.yaml"
+        );
+    }
+
+    @Test
+    public void testAttachmentTraversalGuardHostRefCountingTagsAreaFallbackAndBlankRunsDir() throws Exception
+    {
+        // 1. collectAllAttachments rejects ../ traversal paths escaping auraStructuredDir
+        final Path outsideSecret = tempDir.resolve("outside-secret.txt");
+        Files.writeString(outsideSecret, "secret-data", StandardCharsets.UTF_8);
+        final Path structuredDir = tempDir.resolve("structured-class");
+        Files.createDirectories(structuredDir);
+        final Path validLog = structuredDir.resolve("execution-1.log");
+        Files.writeString(validLog, "ok", StandardCharsets.UTF_8);
+
+        final JsonArray traversalAtts = new JsonArray();
+        final JsonObject traversalObj = new JsonObject();
+        traversalObj.addProperty("name", "escape");
+        traversalObj.addProperty("path", "../outside-secret.txt");
+        traversalAtts.add(traversalObj);
+
+        final List<Path> collected = InteractiveConsoleEngine.collectAllAttachments(structuredDir.toFile(), traversalAtts, 1);
+        Assertions.assertFalse(
+            collected.stream().anyMatch(p -> p.toAbsolutePath().normalize().equals(outsideSecret.toAbsolutePath().normalize())),
+            "collectAllAttachments must reject traversal paths escaping auraStructuredDir"
+        );
+        Assertions.assertTrue(
+            collected.stream().anyMatch(p -> p.toAbsolutePath().normalize().equals(validLog.toAbsolutePath().normalize()))
+        );
+
+        // 2. registerManagerHost / unregisterManagerHost keeps host mode active until all contexts shut down
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        mockServer.createContext("/", exchange -> {
+            receivedPaths.add(exchange.getRequestURI().getPath());
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockServer.start();
+        final String endpoint = "http://127.0.0.1:" + mockServer.getAddress().getPort();
+
+        final Path hostRunsA = tempDir.resolve("host-runs-a");
+        final Path hostRunsB = tempDir.resolve("host-runs-b");
+        final Path consoleDir = tempDir.resolve("console-host-ref");
+        final Path reportsDir = tempDir.resolve("reports-host-ref");
+        final Path allureDir = tempDir.resolve("allure-host-ref");
+        System.setProperty("neodymium.ai.report.endpoints", endpoint);
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", consoleDir.toString());
+        System.setProperty("neodymium.ai.report.disk.directory", reportsDir.toString());
+        System.setProperty("allure.results.directory", allureDir.toString());
+        AiConfiguration.resetInstance();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        InteractiveConsoleEngine.registerManagerHost(hostRunsA);
+        InteractiveConsoleEngine.registerManagerHost(hostRunsB);
+        InteractiveConsoleEngine.unregisterManagerHost(hostRunsA);
+
+        final InteractiveConsoleEngine hostEngine = new InteractiveConsoleEngine("run_host_refcount");
+        hostEngine.pushState("""
+            {
+              "testClass": "HostRefCountTest",
+              "tags": { "area": ["Default", "Checkout"] },
+              "status": "passed",
+              "runFolder": "run_host_refcount"
+            }
+            """);
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+        Assertions.assertTrue(receivedPaths.isEmpty(), "Host mode must remain active while second host context is still registered");
+
+        // 3. Unregistering final host re-enables uploads, and tags.area: ["Default", "Checkout"] resolves "Checkout"
+        InteractiveConsoleEngine.unregisterManagerHost(hostRunsB);
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+        mockServer.removeContext("/");
+        mockServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            receivedPaths.add(path);
+            if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+
+        // 4. Blank -Daura.storage.runs-dir= falls back cleanly instead of returning empty string
+        System.setProperty("aura.storage.runs-dir", "");
+        System.setProperty("aura.report.storage.runs.base-dir", hostRunsB.toString());
+        AiConfiguration.resetInstance();
+        Assertions.assertEquals(hostRunsB.toString(), AiConfiguration.getInstance().getAuraStorageRunsDirectory());
+
+        final InteractiveConsoleEngine clientEngine = new InteractiveConsoleEngine("run_tags_area_real");
+        clientEngine.pushState("""
+            {
+              "testClass": "TagsFallbackTest",
+              "tags": { "area": ["Default", "Checkout"] },
+              "status": "passed",
+              "runFolder": "run_tags_area_real"
+            }
+            """);
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        Assertions.assertTrue(
+            attachmentBodies.stream().anyMatch(b -> b.contains("name=\"areaName\"\r\n\r\nCheckout")),
+            "tags.area=['Default','Checkout'] must skip synthetic 'Default' and resolve 'Checkout'"
         );
     }
 }

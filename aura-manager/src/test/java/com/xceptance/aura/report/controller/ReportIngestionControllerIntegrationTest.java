@@ -1145,4 +1145,181 @@ public class ReportIngestionControllerIntegrationTest
         Assertions.assertEquals("COMPLETED", stillCompleted.getStatus());
         Assertions.assertEquals(2, stillCompleted.getTotalTests());
     }
+
+    @Test
+    public void testHardeningCspSandboxWebpCrossPackageDedupReservedIdsAndCancelledPreservation() throws Exception
+    {
+        // 1. Uploaded .html and .xml carry Content-Security-Policy: sandbox + nosniff; .webp returns image/webp;
+        //    /runs/** static handler also carries sandbox + nosniff; cross-package suffix lookup returns 404
+        final String secRunId = "remote-security-and-isolation-41";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\"" + secRunId + "\",\"batchName\":\"SecBatch\",\"environment\":\"QA\"}"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", secRunId)
+                .file(new MockMultipartFile("file", "page.html", "text/html", "<html><script>alert(1)</script></html>".getBytes(StandardCharsets.UTF_8)))
+                .param("testClass", "com.foo.CheckoutTest")
+                .param("filename", "page.html"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", secRunId)
+                .file(new MockMultipartFile("file", "payload.xml", "application/xml", "<root/>".getBytes(StandardCharsets.UTF_8)))
+                .param("testClass", "com.foo.CheckoutTest")
+                .param("filename", "payload.xml"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", secRunId)
+                .file(new MockMultipartFile("file", "shot.webp", "image/webp", new byte[] { 1, 2, 3 }))
+                .param("testClass", "com.foo.CheckoutTest")
+                .param("filename", "shot.webp"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/com.foo.CheckoutTest/page.html", secRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.header().string("Content-Security-Policy", "sandbox"))
+            .andExpect(MockMvcResultMatchers.header().string("X-Content-Type-Options", "nosniff"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/com.foo.CheckoutTest/payload.xml", secRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.header().string("Content-Security-Policy", "sandbox"))
+            .andExpect(MockMvcResultMatchers.header().string("X-Content-Type-Options", "nosniff"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/com.foo.CheckoutTest/shot.webp", secRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().contentType("image/webp"));
+
+        // Cross-package isolation: com.bar.CheckoutTest must NOT fall back to com.foo.CheckoutTest
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/com.bar.CheckoutTest/shot.webp", secRunId))
+            .andExpect(MockMvcResultMatchers.status().isNotFound());
+
+        // Static /runs/** resource handler enforces CSP sandbox and nosniff
+        final Path staticHtml = tempHome.resolve("storage/attachments/runs").resolve(secRunId).resolve("static.html");
+        Files.createDirectories(staticHtml.getParent());
+        Files.writeString(staticHtml, "<html><script>alert(1)</script></html>", StandardCharsets.UTF_8);
+        mockMvc.perform(MockMvcRequestBuilders.get("/runs/{runId}/static.html", secRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.header().string("Content-Security-Policy", "sandbox"))
+            .andExpect(MockMvcResultMatchers.header().string("X-Content-Type-Options", "nosniff"));
+
+        // 2. Variation identity update (running title="default" -> passed title="DataSet #1") must NOT leave phantom skipped execution
+        final String dedupRunId = "remote-variation-update-dedup-42";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", dedupRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "testClass": "VariationUpdateTest",
+                      "testMethod": "runFlow",
+                      "title": "default",
+                      "browser": "Chrome",
+                      "location": "US",
+                      "status": "running",
+                      "runActive": true
+                    }
+                    """))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", dedupRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "testClass": "VariationUpdateTest",
+                      "testMethod": "runFlow",
+                      "title": "DataSet #1",
+                      "browser": "Chrome",
+                      "location": "US",
+                      "status": "passed",
+                      "runActive": false
+                    }
+                    """))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", dedupRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final TestRunEntity dedupFinished = runRepository.findById(dedupRunId).orElseThrow();
+        Assertions.assertEquals(1, dedupFinished.getTotalTests(), "Variation update must replace prior disk file instead of creating phantom skipped test");
+        Assertions.assertEquals(1, dedupFinished.getPassedCount());
+        Assertions.assertEquals(0, dedupFinished.getIgnoredCount());
+
+        // 3. Reserved execution ID ("run"), URL attachments[].path, and relativePath JSON attachment do not drop or crash run
+        final String reservedRunId = "remote-reserved-and-url-att-43";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", reservedRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "id": "run",
+                      "testClass": "ReservedIdTest",
+                      "testMethod": "execute",
+                      "title": "Case1",
+                      "browser": "Chrome",
+                      "location": "US",
+                      "status": "passed",
+                      "attachments": [
+                        { "name": "external", "path": "https://example.com/a?b=1", "type": "link" },
+                        { "name": "rel.json", "path": "/api/runs/x/ReservedIdTest/rel.json", "relativePath": "rel.json", "type": "json" }
+                      ]
+                    }
+                    """))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", reservedRunId)
+                .file(new MockMultipartFile("file", "rel.json", "application/json", "{\"id\":\"att-rel\",\"status\":\"200\"}".getBytes(StandardCharsets.UTF_8)))
+                .param("testClass", "ReservedIdTest")
+                .param("filename", "rel.json"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", reservedRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final RunReportDto reservedReport = reportDataService.getRunReport(reservedRunId);
+        Assertions.assertEquals(1, reservedReport.getTotalCount(), "Reserved exec ID must be preserved and relativePath JSON attachment excluded");
+
+        // 4. Late execution on CANCELLED run preserves CANCELLED status in DB and on disk
+        final String cancelledRunId = "remote-cancelled-late-44";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", cancelledRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "testClass": "CancelledRunTest",
+                      "testMethod": "first",
+                      "title": "First",
+                      "browser": "Chrome",
+                      "location": "US",
+                      "status": "passed"
+                    }
+                    """))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        reportDataService.cancelRun(cancelledRunId);
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", cancelledRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {
+                      "testClass": "CancelledRunTest",
+                      "testMethod": "second",
+                      "title": "Second",
+                      "browser": "Chrome",
+                      "location": "US",
+                      "status": "passed"
+                    }
+                    """))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        Assertions.assertEquals("CANCELLED", runRepository.findById(cancelledRunId).orElseThrow().getStatus());
+        final String cancelledRunJson = runJsonStorageService.readRunJson(cancelledRunId).orElseThrow();
+        Assertions.assertTrue(cancelledRunJson.contains("\"CANCELLED\""), "Disk run.json must remain CANCELLED after late execution");
+
+        // 5. Auto-generated runIds in same second are unique, and DELETE validates unsafe runId
+        final String startRes1 = mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{}"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andReturn().getResponse().getContentAsString();
+        final String startRes2 = mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{}"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andReturn().getResponse().getContentAsString();
+        final ObjectMapper mapper = new ObjectMapper();
+        final String autoId1 = mapper.readTree(startRes1).get("runId").asText();
+        final String autoId2 = mapper.readTree(startRes2).get("runId").asText();
+        Assertions.assertNotEquals(autoId1, autoId2, "Auto-generated runIds within the same second must not collide");
+
+        mockMvc.perform(MockMvcRequestBuilders.delete("/api/v1/runs/{runId}", ".."))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+    }
 }
