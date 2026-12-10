@@ -23,10 +23,10 @@
  */
 package com.xceptance.aura.report.service;
 
+import com.xceptance.aura.config.AuraManagerProperties;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -39,6 +39,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -54,7 +55,18 @@ public class NeodymiumAuraQueueService
     private static final Pattern STATS_PATTERN = Pattern
         .compile("Tests run:\\s*(\\d+),\\s*Failures:\\s*(\\d+),\\s*Errors:\\s*(\\d+)(?:,\\s*Skipped:\\s*(\\d+))?");
 
-    private static final String NEODYMIUM_WORK_DIR = Paths.get("").toAbsolutePath().toString();
+    private final AuraManagerProperties properties;
+
+    public NeodymiumAuraQueueService()
+    {
+        this(new AuraManagerProperties());
+    }
+
+    @Autowired
+    public NeodymiumAuraQueueService(final AuraManagerProperties properties)
+    {
+        this.properties = properties != null ? properties : new AuraManagerProperties();
+    }
 
     private final List<String> liveLogBuffer = Collections.synchronizedList(new ArrayList<>());
     private final AtomicReference<Process> activeProcess = new AtomicReference<>(null);
@@ -127,17 +139,14 @@ public class NeodymiumAuraQueueService
                     testClassPattern = "**/*" + effectiveSuite;
                 }
 
-                final List<String> cmd = new ArrayList<>();
-                cmd.add("mvn");
-                cmd.add("test");
-                cmd.add("-Dtest=" + testClassPattern);
-                cmd.add("-Dneodymium.browser=" + (browser != null ? browser : "Chrome"));
+                final List<String> cmd = buildMavenCommand(testClassPattern, browser);
 
+                final File workDir = properties.resolveWorkspaceRoot().toAbsolutePath().normalize().toFile();
                 final ProcessBuilder pb = new ProcessBuilder(cmd);
-                pb.directory(new File(NEODYMIUM_WORK_DIR));
+                pb.directory(workDir);
                 pb.redirectErrorStream(true);
 
-                LOG.info("Launching Neodymium test process in {}: {}", NEODYMIUM_WORK_DIR, String.join(" ", cmd));
+                LOG.info("Launching Neodymium test process in {}: {}", workDir.getAbsolutePath(), String.join(" ", cmd));
                 final Process p = pb.start();
                 activeProcess.set(p);
 
@@ -168,6 +177,28 @@ public class NeodymiumAuraQueueService
         }, "AuraTestRunner-Thread").start();
 
         return true;
+    }
+
+    /**
+     * Builds the Maven command arguments for executing the requested test pattern inside the configured
+     * workspace while writing run artifacts to the configured Aura Manager runs directory.
+     *
+     * @param testClassPattern Maven Surefire {@code -Dtest} pattern
+     * @param browser target browser name
+     * @return immutable command token list
+     */
+    public List<String> buildMavenCommand(final String testClassPattern, final String browser)
+    {
+        final List<String> cmd = new ArrayList<>();
+        cmd.add("mvn");
+        cmd.add("test");
+        final String resolvedRunsDir = properties.resolveRunsDir().toAbsolutePath().normalize().toString();
+        cmd.add("-Dtest=" + testClassPattern);
+        cmd.add("-Dneodymium.browser=" + (browser != null ? browser : "Chrome"));
+        cmd.add("-Dneodymium.ai.storageRuns.directory=" + resolvedRunsDir);
+        cmd.add("-Daura.report.storage.runs.base-dir=" + resolvedRunsDir);
+        cmd.add("-Dneodymium.ai.report.endpoints=");
+        return List.copyOf(cmd);
     }
 
     public synchronized void stopRun()

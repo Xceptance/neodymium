@@ -27,13 +27,19 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.xceptance.aura.config.AuraManagerProperties;
+import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.RunReportDto;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -41,17 +47,20 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import org.neodymium.ai.util.AtomicFileUtils;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -67,13 +76,32 @@ public class LocalRunJsonStorageService
     private static final Logger LOG = LoggerFactory.getLogger(LocalRunJsonStorageService.class);
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final AuraManagerProperties properties;
 
-    @Value("${aura.report.storage.runs.base-dir:storage/runs/}")
-    private String baseDir;
+    public LocalRunJsonStorageService()
+    {
+        this(new AuraManagerProperties());
+    }
+
+    @Autowired
+    public LocalRunJsonStorageService(final AuraManagerProperties properties)
+    {
+        this.properties = properties != null ? properties : new AuraManagerProperties();
+    }
+
+    /**
+     * Returns the configured base directory for run storage.
+     *
+     * @return normalized path to the runs base directory
+     */
+    public Path getBaseDirPath()
+    {
+        return properties.resolveRunsDir();
+    }
 
     public Path getRunDir(final String runId)
     {
-        return Paths.get(baseDir, runId);
+        return getBaseDirPath().resolve(runId);
     }
 
     /**
@@ -85,7 +113,8 @@ public class LocalRunJsonStorageService
      */
     public boolean hasRunJsonFile(final String runId)
     {
-        return Files.exists(Paths.get(baseDir, runId, "run.json")) || Files.exists(Paths.get(baseDir, "run-" + runId + ".json"));
+        final Path base = getBaseDirPath();
+        return Files.exists(base.resolve(runId).resolve("run.json")) || Files.exists(base.resolve("run-" + runId + ".json"));
     }
 
     /**
@@ -111,8 +140,8 @@ public class LocalRunJsonStorageService
             return false;
         }
 
-        final Path nestedRunJson = Paths.get(baseDir, runId, "run.json");
-        final Path flatRunJson = Paths.get(baseDir, "run-" + runId + ".json");
+        final Path nestedRunJson = runDir.resolve("run.json");
+        final Path flatRunJson = getBaseDirPath().resolve("run-" + runId + ".json");
         final Path runJsonPath = Files.exists(nestedRunJson) ? nestedRunJson : (Files.exists(flatRunJson) ? flatRunJson : null);
 
         final List<File> candidateFiles = new ArrayList<>();
@@ -233,6 +262,10 @@ public class LocalRunJsonStorageService
                 try
                 {
                     final JsonNode node = objectMapper.readTree(f);
+                    if (!isTestExecutionJson(node))
+                    {
+                        continue;
+                    }
                     final String status = node.path("status").asText("");
                     if ("running".equalsIgnoreCase(status)
                             || "in_progress".equalsIgnoreCase(status)
@@ -285,8 +318,22 @@ public class LocalRunJsonStorageService
             return false;
         }
         final List<File> candidateFiles = new ArrayList<>();
-        scanForTestExecJsonFiles(runDir.toFile(), candidateFiles);
-        return !candidateFiles.isEmpty();
+        scanForTestExecJsonFilesAndAttachments(runDir.toFile(), candidateFiles);
+        for (final File f : candidateFiles)
+        {
+            try
+            {
+                final JsonNode node = objectMapper.readTree(f);
+                if (isTestExecutionJson(node))
+                {
+                    return true;
+                }
+            }
+            catch (final IOException ignored)
+            {
+            }
+        }
+        return false;
     }
 
     /**
@@ -326,13 +373,17 @@ public class LocalRunJsonStorageService
         }
 
         final List<File> candidateFiles = new ArrayList<>();
-        scanForTestExecJsonFiles(runDir.toFile(), candidateFiles);
+        scanForTestExecJsonFilesAndAttachments(runDir.toFile(), candidateFiles);
 
         for (final File f : candidateFiles)
         {
             try
             {
                 final JsonNode node = objectMapper.readTree(f);
+                if (!isTestExecutionJson(node))
+                {
+                    continue;
+                }
                 if (node instanceof ObjectNode objNode)
                 {
                     final String status = objNode.path("status").asText("").trim();
@@ -351,8 +402,10 @@ public class LocalRunJsonStorageService
                         if (isNonFinal)
                         {
                             objNode.put("status", "skipped");
-                            objNode.put("runnerStatus", "cancelled");
-                            objNode.put("message", "Test execution cancelled by user.");
+                            objNode.put("runnerStatus", markRunCancelled ? "cancelled" : "finished");
+                            objNode.put("message", markRunCancelled
+                                ? "Test execution cancelled by user."
+                                : "Test execution interrupted before completion.");
                         }
                         AtomicFileUtils.writeStringAtomic(
                             f.toPath(),
@@ -402,12 +455,13 @@ public class LocalRunJsonStorageService
 
     public Path getRunJsonPath(final String runId)
     {
-        final Path dirPath = Paths.get(baseDir, runId, "run.json");
+        final Path base = getBaseDirPath();
+        final Path dirPath = base.resolve(runId).resolve("run.json");
         if (Files.exists(dirPath))
         {
             return dirPath;
         }
-        return Paths.get(baseDir, "run-" + runId + ".json");
+        return base.resolve("run-" + runId + ".json");
     }
 
     public void writeRunJson(final String runId, final String jsonContent) throws IOException
@@ -422,15 +476,324 @@ public class LocalRunJsonStorageService
         LOG.info("Saved run JSON to disk: {}", path.toAbsolutePath());
     }
 
+    /**
+     * Resolves the target disk path for an execution JSON file without writing it.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category folder name
+     * @param testClass optional test class folder name
+     * @param executionId unique execution identifier within the run
+     * @return normalized path inside the run directory
+     * @throws IOException if an I/O error occurs
+     * @throws IllegalArgumentException if any path segment is missing, unsafe, or escapes the run directory
+     */
+    public Path resolveExecutionJsonPath(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String executionId) throws IOException
+    {
+        final String safeRunId = sanitizePathSegment(runId, "runId");
+        final String safeExecId = sanitizePathSegment(
+            (executionId != null && !executionId.isBlank()) ? executionId : "execution",
+            "executionId"
+        );
+        if (isReservedRunMetadataBaseName(safeExecId))
+        {
+            throw new IllegalArgumentException("Reserved execution filename not allowed: " + executionId);
+        }
+        final Path base = getBaseDirPath().toAbsolutePath().normalize();
+        Path targetDir = base.resolve(safeRunId);
+        if (areaName != null && !areaName.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(areaName, "areaName"));
+        }
+        if (testClass != null && !testClass.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(testClass, "testClass"));
+        }
+        final String fileName = safeExecId.endsWith(".json") ? safeExecId : safeExecId + ".json";
+        final Path targetFile = targetDir.resolve(fileName).normalize();
+        if (!targetFile.startsWith(base.resolve(safeRunId)))
+        {
+            throw new IllegalArgumentException("Execution JSON path escapes run directory for runId: " + runId);
+        }
+        return targetFile;
+    }
+
+    /**
+     * Persists a single test execution JSON payload into the run directory using idempotent atomic replacement.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category folder name
+     * @param testClass optional test class folder name
+     * @param executionId unique execution identifier within the run
+     * @param jsonContent serialized JSON content of the execution
+     * @return the path of the written execution JSON file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeExecutionJson(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String executionId,
+        final String jsonContent) throws IOException
+    {
+        final Path base = getBaseDirPath().toAbsolutePath().normalize();
+        final Path targetFile = resolveExecutionJsonPath(runId, areaName, testClass, executionId);
+        SafePathResolver.verifySafeWriteTarget(base, targetFile);
+        Files.createDirectories(targetFile.getParent());
+        SafePathResolver.verifyPostCreateContainment(base, targetFile);
+        AtomicFileUtils.writeStringAtomic(targetFile, jsonContent != null ? jsonContent : "{}");
+        return targetFile;
+    }
+
+    /**
+     * Persists a binary or text attachment (screenshot, video, execution.log) inside the run directory
+     * so it can be served directly by report views.
+     *
+     * @param runId the unique run identifier
+     * @param testClass optional test class subfolder name
+     * @param filename attachment file name
+     * @param content attachment bytes
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String testClass,
+        final String filename,
+        final byte[] content) throws IOException
+    {
+        return writeRunAttachment(runId, null, testClass, filename, content);
+    }
+
+    /**
+     * Persists a binary or text attachment (screenshot, video, execution.log) inside the run directory
+     * (optionally nested under {@code areaName/testClass} and relative subfolders such as {@code screenshots/step1.png})
+     * so it can be served directly by report views.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category subfolder name
+     * @param testClass optional test class subfolder name
+     * @param filename attachment relative path or file name
+     * @param content attachment bytes
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String filename,
+        final byte[] content) throws IOException
+    {
+        try (final InputStream in = new ByteArrayInputStream(content != null ? content : new byte[0]))
+        {
+            return writeRunAttachment(runId, areaName, testClass, filename, in);
+        }
+    }
+
+    /**
+     * Streams a binary or text attachment directly to disk inside the run directory
+     * (optionally nested under {@code areaName/testClass} and relative subfolders such as {@code screenshots/step1.png})
+     * without buffering the entire file in memory.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category subfolder name
+     * @param testClass optional test class subfolder name
+     * @param filename attachment relative path or file name
+     * @param contentStream attachment input stream
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String filename,
+        final InputStream contentStream) throws IOException
+    {
+        return writeRunAttachment(runId, areaName, testClass, filename, contentStream, null);
+    }
+
+    /**
+     * Streams a binary or text attachment directly to disk inside the run directory without holding
+     * {@code commitLock} during stream copying. Acquires {@code commitLock} (if non-null) only for
+     * final symlink/containment verification and atomic placement.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category subfolder name
+     * @param testClass optional test class subfolder name
+     * @param filename attachment relative path or file name
+     * @param contentStream attachment input stream
+     * @param commitLock optional monitor lock acquired only for final verification and move
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String filename,
+        final InputStream contentStream,
+        final Object commitLock) throws IOException
+    {
+        final String safeRunId = sanitizePathSegment(runId, "runId");
+        final String[] relativeSegments = sanitizeRelativePath(filename, "filename");
+        if ((areaName == null || areaName.isBlank())
+            && (testClass == null || testClass.isBlank())
+            && relativeSegments.length == 1)
+        {
+            final String rootTargetName = relativeSegments[0];
+            if ("run.json".equalsIgnoreCase(rootTargetName)
+                || "batch.json".equalsIgnoreCase(rootTargetName)
+                || "index-data.json".equalsIgnoreCase(rootTargetName))
+            {
+                throw new IllegalArgumentException("Cannot overwrite reserved run metadata file: " + rootTargetName);
+            }
+        }
+        final Path base = getBaseDirPath().toAbsolutePath().normalize();
+        final Path runRoot = base.resolve(safeRunId);
+        Path targetDir = runRoot;
+        if (areaName != null && !areaName.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(areaName, "areaName"));
+        }
+        if (testClass != null && !testClass.isBlank())
+        {
+            targetDir = targetDir.resolve(sanitizePathSegment(testClass, "testClass"));
+        }
+        Path targetFile = targetDir;
+        for (final String seg : relativeSegments)
+        {
+            targetFile = targetFile.resolve(seg);
+        }
+        targetFile = targetFile.normalize();
+        if (!targetFile.startsWith(runRoot) || targetFile.equals(runRoot))
+        {
+            throw new IllegalArgumentException("Attachment path escapes run directory for runId: " + runId);
+        }
+        SafePathResolver.verifySafeWriteTarget(base, targetFile);
+        Files.createDirectories(base);
+        final Path tempFile = Files.createTempFile(base, ".aura-att-", ".part");
+        try
+        {
+            try (final InputStream in = contentStream != null ? contentStream : InputStream.nullInputStream())
+            {
+                Files.copy(in, tempFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (commitLock != null)
+            {
+                synchronized (commitLock)
+                {
+                    commitAttachmentFile(base, tempFile, targetFile);
+                }
+            }
+            else
+            {
+                commitAttachmentFile(base, tempFile, targetFile);
+            }
+        }
+        finally
+        {
+            try
+            {
+                Files.deleteIfExists(tempFile);
+            }
+            catch (final IOException cleanupEx)
+            {
+                LOG.debug("Could not delete temporary attachment file {}: {}", tempFile, cleanupEx.getMessage());
+            }
+        }
+        return targetFile;
+    }
+
+    private static void commitAttachmentFile(final Path base, final Path tempFile, final Path targetFile) throws IOException
+    {
+        SafePathResolver.verifySafeWriteTarget(base, targetFile);
+        Files.createDirectories(targetFile.getParent());
+        SafePathResolver.verifyPostCreateContainment(base, targetFile);
+        try
+        {
+            Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        }
+        catch (final AtomicMoveNotSupportedException e)
+        {
+            Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /**
+     * Checks whether a segment matches a reserved run metadata file base name
+     * ({@code run}, {@code batch}, or {@code index-data}, with or without {@code .json}).
+     *
+     * @param segment candidate filename or execution identifier
+     * @return {@code true} if the name collides with reserved run metadata files
+     */
+    public static boolean isReservedRunMetadataBaseName(final String segment)
+    {
+        if (segment == null || segment.isBlank())
+        {
+            return false;
+        }
+        String normalized = segment.trim().toLowerCase(Locale.ROOT);
+        if (normalized.endsWith(".json"))
+        {
+            normalized = normalized.substring(0, normalized.length() - 5);
+        }
+        return "run".equals(normalized) || "batch".equals(normalized) || "index-data".equals(normalized);
+    }
+
+    /**
+     * Validates that a single path segment (such as {@code runId}, {@code areaName}, or {@code testClass})
+     * is non-blank and free of traversal, separator, drive-letter, or null-byte characters.
+     *
+     * @param raw raw path segment candidate
+     * @return {@code true} if safe to resolve as a single directory or file name segment
+     */
+    public static boolean isSafePathSegment(final String raw)
+    {
+        return SafePathResolver.isSafeSegment(raw);
+    }
+
+    private static String[] sanitizeRelativePath(final String raw, final String fieldName)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            throw new IllegalArgumentException("Missing required path: " + fieldName);
+        }
+        final String[] parts = SafePathResolver.splitSafeRelativePath(raw);
+        if (parts == null)
+        {
+            throw new IllegalArgumentException("Unsafe relative path for " + fieldName + ": " + raw);
+        }
+        return parts;
+    }
+
+    private static String sanitizePathSegment(final String raw, final String fieldName)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            throw new IllegalArgumentException("Missing required path segment: " + fieldName);
+        }
+        if (!isSafePathSegment(raw))
+        {
+            throw new IllegalArgumentException("Unsafe path segment for " + fieldName + ": " + raw);
+        }
+        return raw.trim();
+    }
+
     public Optional<String> readRunJson(final String runId)
     {
-        final Path runDir = Paths.get(baseDir, runId);
+        final Path base = getBaseDirPath();
+        final Path runDir = base.resolve(runId);
         if (runDir != null && Files.exists(runDir) && Files.isDirectory(runDir) && isRunJsonStale(runId))
         {
             buildRunJsonContent(runDir.toFile(), runId, true);
         }
 
-        final Path nestedRunJson = Paths.get(baseDir, runId, "run.json");
+        final Path nestedRunJson = runDir.resolve("run.json");
 
         if (Files.exists(nestedRunJson))
         {
@@ -444,7 +807,7 @@ public class LocalRunJsonStorageService
             }
         }
 
-        final Path flatRunJson = Paths.get(baseDir, "run-" + runId + ".json");
+        final Path flatRunJson = base.resolve("run-" + runId + ".json");
         if (Files.exists(flatRunJson))
         {
             try
@@ -495,7 +858,7 @@ public class LocalRunJsonStorageService
         try
         {
             final List<File> testExecJsonFiles = new ArrayList<>();
-            scanForTestExecJsonFiles(runDir, testExecJsonFiles);
+            final Set<Path> declaredAttachmentPaths = scanForTestExecJsonFilesAndAttachments(runDir, testExecJsonFiles);
 
             if (testExecJsonFiles.isEmpty())
             {
@@ -726,7 +1089,9 @@ public class LocalRunJsonStorageService
                                 // without a category that logically belongs to the default category while
                                 // staying at its current location on disk.
                                 final String firstSegment = relPath.getName(0).toString();
-                                if (categoryFolderCache.computeIfAbsent(firstSegment, segment -> hasSubdirectories(runDir.toPath().resolve(segment))))
+                                if (categoryFolderCache.computeIfAbsent(
+                                    firstSegment,
+                                    segment -> hasExecutionSubdirectories(runDir.toPath().resolve(segment), declaredAttachmentPaths)))
                                 {
                                     folderArea = firstSegment;
                                 }
@@ -741,24 +1106,25 @@ public class LocalRunJsonStorageService
                             {
                                 rawClass = "";
                             }
-                            if (rawClass.isEmpty() || "GeneralClass".equalsIgnoreCase(rawClass) || "DefaultClass".equalsIgnoreCase(rawClass))
+                            if ("yaml".equalsIgnoreCase(rawClass.trim()))
                             {
+                                rawClass = resolveYamlExecutionClass(objNode, folderClass);
+                            }
+                            else if (rawClass.isEmpty() || "GeneralClass".equalsIgnoreCase(rawClass) || "DefaultClass".equalsIgnoreCase(rawClass))
+                            {
+                                final String pbFile = objNode.path("playbookFile").asText("").trim();
+                                final String resolvedTf = extractResolvedTestFileClass(objNode.path("testFile").asText(""));
                                 if (!folderClass.isEmpty())
                                 {
                                     rawClass = folderClass;
                                 }
-                                else if (objNode.has("testFile") && !objNode.path("testFile").asText().isEmpty())
+                                else if (!pbFile.isEmpty())
                                 {
-                                    String tf = objNode.path("testFile").asText();
-                                    if (tf.contains("#"))
-                                    {
-                                        tf = tf.substring(0, tf.indexOf('#'));
-                                    }
-                                    if (tf.contains("."))
-                                    {
-                                        tf = tf.substring(tf.lastIndexOf('.') + 1);
-                                    }
-                                    rawClass = tf;
+                                    rawClass = pbFile;
+                                }
+                                else if (!resolvedTf.isEmpty())
+                                {
+                                    rawClass = resolvedTf;
                                 }
                                 else if (objNode.has("testId") && !objNode.path("testId").asText().isEmpty())
                                 {
@@ -795,7 +1161,7 @@ public class LocalRunJsonStorageService
                                     rawArea = "Default";
                                 }
                             }
-                            final String areaName = rawArea.trim();
+                            final String areaName = normalizeAreaForJson(rawArea);
 
                             objNode.put("areaName", areaName);
                             String rawSubArea = objNode.has("subArea") ? objNode.path("subArea").asText("") : "";
@@ -809,12 +1175,7 @@ public class LocalRunJsonStorageService
                             }
                             if (!rawSubArea.isEmpty())
                             {
-                                String cleanSub = rawSubArea.trim();
-                                while (cleanSub.startsWith("@"))
-                                {
-                                    cleanSub = cleanSub.substring(1).trim();
-                                }
-                                objNode.put("subArea", cleanSub);
+                                objNode.put("subArea", stripLeadingAt(rawSubArea));
                             }
                             objNode.put("testClass", testClass);
 
@@ -1206,6 +1567,11 @@ public class LocalRunJsonStorageService
                     final ObjectNode metricObj = objectMapper.createObjectNode();
                     metricObj.put("id", objNode.path("id").asText(""));
                     metricObj.put("testClass", tClass);
+                    final String playbookFile = objNode.path("playbookFile").asText("").trim();
+                    if (!playbookFile.isEmpty())
+                    {
+                        metricObj.put("playbookFile", playbookFile);
+                    }
                     metricObj.put("testMethod", tMethod);
                     metricObj.put("title", tTitle);
                     metricObj.put("location", loc);
@@ -1873,20 +2239,139 @@ public class LocalRunJsonStorageService
 
     public void scanForTestExecJsonFiles(final File dir, final List<File> results)
     {
-        final File[] files = dir.listFiles();
-        if (files == null) return;
-
-        for (final File f : files)
+        if (dir == null || !dir.isDirectory())
         {
-            if (f.isDirectory())
+            return;
+        }
+        final Path rootPath = dir.toPath().toAbsolutePath().normalize();
+        collectCandidateExecJsonFiles(rootPath, dir, results);
+    }
+
+    private Set<Path> scanForTestExecJsonFilesAndAttachments(final File dir, final List<File> results)
+    {
+        if (dir == null || !dir.isDirectory())
+        {
+            return Set.of();
+        }
+        final List<File> rawCandidates = new ArrayList<>();
+        final Path rootPath = dir.toPath().toAbsolutePath().normalize();
+        collectCandidateExecJsonFiles(rootPath, dir, rawCandidates);
+        if (rawCandidates.isEmpty())
+        {
+            return Set.of();
+        }
+        final Set<Path> declaredAttachmentPaths = collectDeclaredAttachmentPaths(rawCandidates);
+        for (final File candidate : rawCandidates)
+        {
+            final Path normCandidate = candidate.toPath().toAbsolutePath().normalize();
+            if (!declaredAttachmentPaths.contains(normCandidate))
             {
-                scanForTestExecJsonFiles(f, results);
-            }
-            else if (f.getName().endsWith(".json") && !"run.json".equalsIgnoreCase(f.getName()) && !"batch.json".equalsIgnoreCase(f.getName()))
-            {
-                results.add(f);
+                results.add(candidate);
             }
         }
+        return declaredAttachmentPaths;
+    }
+
+    private void collectCandidateExecJsonFiles(final Path rootPath, final File dir, final List<File> results)
+    {
+        final File[] files = dir.listFiles();
+        if (files == null)
+        {
+            return;
+        }
+        for (final File f : files)
+        {
+            final Path filePath = f.toPath();
+            if (Files.isSymbolicLink(filePath))
+            {
+                continue;
+            }
+            final Path rel = rootPath.relativize(filePath.toAbsolutePath().normalize());
+            if (f.isDirectory())
+            {
+                if (rel.getNameCount() < 3)
+                {
+                    collectCandidateExecJsonFiles(rootPath, f, results);
+                }
+            }
+            else
+            {
+                final String name = f.getName();
+                if (name.endsWith(".json")
+                    && !"run.json".equalsIgnoreCase(name)
+                    && !"batch.json".equalsIgnoreCase(name)
+                    && !"index-data.json".equalsIgnoreCase(name))
+                {
+                    if (rel.getNameCount() <= 3)
+                    {
+                        results.add(f);
+                    }
+                }
+            }
+        }
+    }
+
+    private Set<Path> collectDeclaredAttachmentPaths(final List<File> jsonFiles)
+    {
+        final Set<Path> declared = new HashSet<>();
+        final long maxProbeBytes = 10L * 1024L * 1024L;
+        for (final File f : jsonFiles)
+        {
+            try
+            {
+                if (!f.isFile() || Files.size(f.toPath()) > maxProbeBytes)
+                {
+                    continue;
+                }
+                final JsonNode node = objectMapper.readTree(f);
+                if (!isTestExecutionJson(node) || !node.has("attachments") || !node.path("attachments").isArray())
+                {
+                    continue;
+                }
+                final File parentDir = f.getParentFile();
+                if (parentDir == null)
+                {
+                    continue;
+                }
+                final Path normParent = parentDir.toPath().toAbsolutePath().normalize();
+                for (final JsonNode attNode : node.path("attachments"))
+                {
+                    if (!attNode.isObject())
+                    {
+                        continue;
+                    }
+                    for (final String field : new String[] { "path", "relativePath" })
+                    {
+                        if (!attNode.has(field) || attNode.get(field).isNull())
+                        {
+                            continue;
+                        }
+                        final String relAttPath = attNode.get(field).asText("").trim();
+                        if (relAttPath.isEmpty())
+                        {
+                            continue;
+                        }
+                        try
+                        {
+                            final Path resolved = normParent.resolve(relAttPath.replace('\\', '/')).normalize();
+                            if (resolved.startsWith(normParent))
+                            {
+                                declared.add(resolved);
+                            }
+                        }
+                        catch (final InvalidPathException e)
+                        {
+                            LOG.debug("Skipping non-filesystem attachment {} '{}' in {}: {}", field, relAttPath, f, e.getMessage());
+                        }
+                    }
+                }
+            }
+            catch (final IOException e)
+            {
+                LOG.debug("Skipping attachment extraction on unreadable JSON {}: {}", f, e.getMessage());
+            }
+        }
+        return declared;
     }
 
     private boolean isTestExecutionJson(final JsonNode node)
@@ -1895,26 +2380,80 @@ public class LocalRunJsonStorageService
     }
 
     /**
-     * Checks whether the given directory contains at least one subdirectory. Used to distinguish
-     * category folders (holding class subfolders) from plain class folders without a category,
-     * which directly contain their execution JSON files.
+     * Checks whether the given directory contains at least one subdirectory holding execution JSON files.
+     * Used to distinguish category folders (holding class subfolders with execution JSONs) from plain
+     * class folders without a category that may contain nested attachment subfolders (e.g. {@code screenshots/}
+     * or captured API JSON responses).
      *
      * @param dir the directory to inspect, may be {@code null}
-     * @return {@code true} if the directory exists and contains at least one subdirectory, otherwise {@code false}
+     * @param declaredAttachmentPaths normalized paths of JSON files declared as attachments by sibling executions
+     * @return {@code true} if the directory contains a subfolder with execution JSON files, otherwise {@code false}
      */
-    private boolean hasSubdirectories(final Path dir)
+    private boolean hasExecutionSubdirectories(final Path dir, final Set<Path> declaredAttachmentPaths)
     {
         if (dir == null || !Files.isDirectory(dir))
         {
             return false;
         }
-        try (final var entries = Files.list(dir))
+        final long maxProbeBytes = 10L * 1024L * 1024L;
+        try (final Stream<Path> entries = Files.list(dir))
         {
-            return entries.anyMatch(Files::isDirectory);
+            for (final Path subDir : entries.filter(Files::isDirectory).toList())
+            {
+                try (final Stream<Path> subEntries = Files.list(subDir))
+                {
+                    final boolean hasExecJson = subEntries.anyMatch(
+                        p -> Files.isRegularFile(p) && isCandidateExecutionJsonFile(p, declaredAttachmentPaths, maxProbeBytes)
+                    );
+                    if (hasExecJson)
+                    {
+                        return true;
+                    }
+                }
+                catch (final IOException e)
+                {
+                    LOG.debug("Could not inspect subdirectory {} for execution JSONs: {}", subDir, e.getMessage());
+                }
+            }
+            return false;
         }
         catch (final IOException e)
         {
             LOG.warn("Could not list directory {} to detect subfolders: {}", dir, e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean isCandidateExecutionJsonFile(
+        final Path p,
+        final Set<Path> declaredAttachmentPaths,
+        final long maxProbeBytes)
+    {
+        final String name = p.getFileName().toString();
+        if (!name.endsWith(".json")
+            || "run.json".equalsIgnoreCase(name)
+            || "batch.json".equalsIgnoreCase(name)
+            || "index-data.json".equalsIgnoreCase(name))
+        {
+            return false;
+        }
+        final Path normPath = p.toAbsolutePath().normalize();
+        if (declaredAttachmentPaths != null && declaredAttachmentPaths.contains(normPath))
+        {
+            return false;
+        }
+        try
+        {
+            if (Files.size(p) > maxProbeBytes)
+            {
+                return false;
+            }
+            final JsonNode node = objectMapper.readTree(p.toFile());
+            return isTestExecutionJson(node);
+        }
+        catch (final IOException e)
+        {
+            LOG.debug("Skipping unreadable JSON file {} during subdirectory scan: {}", p, e.getMessage());
             return false;
         }
     }
@@ -2186,10 +2725,7 @@ public class LocalRunJsonStorageService
                                                 areaToUse = extractedFromNode;
                                             }
                                         }
-                                        if (areaToUse.isEmpty() || !AuraReportDataService.isRealArea(areaToUse))
-                                        {
-                                            areaToUse = "Default";
-                                        }
+                                        areaToUse = normalizeAreaForJson(areaToUse);
                                         execObj.put("areaName", areaToUse);
 
                                         String classToUse = classFolder;
@@ -2250,62 +2786,102 @@ public class LocalRunJsonStorageService
 
     private Path resolveExecutionFilePath(final Path runDir, final String areaFolder, final String classFolder, final String execFileName)
     {
-        Path path = runDir.resolve(areaFolder).resolve(classFolder).resolve(execFileName);
-        if (Files.exists(path))
+        if (runDir == null || execFileName == null || execFileName.isBlank())
         {
-            return path;
+            return null;
         }
-        path = runDir.resolve(classFolder).resolve(execFileName);
-        if (Files.exists(path))
+        final Path normRunDir = runDir.toAbsolutePath().normalize();
+        final String rawArea = areaFolder != null ? areaFolder.trim() : "";
+        final String rawClass = classFolder != null ? classFolder.trim() : "";
+        final String sanitizedArea = AuraReportDataService.sanitizeDiskSegment(rawArea, "");
+        final String sanitizedClass = AuraReportDataService.sanitizeDiskSegment(rawClass, "");
+
+        final List<Path> candidates = new ArrayList<>();
+        addSafeExecutionCandidate(candidates, normRunDir, rawArea, rawClass, execFileName);
+        addSafeExecutionCandidate(candidates, normRunDir, sanitizedArea, sanitizedClass, execFileName);
+        addSafeExecutionCandidate(candidates, normRunDir, sanitizedArea, rawClass, execFileName);
+        addSafeExecutionCandidate(candidates, normRunDir, rawArea, sanitizedClass, execFileName);
+        addSafeExecutionCandidate(candidates, normRunDir, rawClass, execFileName);
+        addSafeExecutionCandidate(candidates, normRunDir, sanitizedClass, execFileName);
+        addSafeExecutionCandidate(candidates, normRunDir, execFileName);
+
+        for (final Path candidate : candidates)
         {
-            return path;
+            if (Files.isRegularFile(candidate))
+            {
+                return candidate;
+            }
         }
-        path = runDir.resolve(execFileName);
-        if (Files.exists(path))
+        if (isSafePathSegment(execFileName))
         {
-            return path;
-        }
-        try (var stream = Files.walk(runDir))
-        {
-            return stream.filter(Files::isRegularFile)
-                         .filter(p -> p.getFileName().toString().equals(execFileName))
-                         .findFirst()
-                         .orElse(null);
-        }
-        catch (final Exception ignored)
-        {
+            try (final Stream<Path> stream = Files.walk(normRunDir))
+            {
+                return stream.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().equals(execFileName))
+                    .findFirst()
+                    .orElse(null);
+            }
+            catch (final Exception e)
+            {
+                LOG.debug("Could not walk run directory {} looking for execution file {}: {}", normRunDir, execFileName, e.getMessage());
+            }
         }
         return null;
     }
 
+    private static void addSafeExecutionCandidate(
+        final List<Path> candidates,
+        final Path normRunDir,
+        final String... segments)
+    {
+        Path current = normRunDir;
+        for (final String seg : segments)
+        {
+            if (seg == null || seg.isBlank())
+            {
+                continue;
+            }
+            if (!isSafePathSegment(seg))
+            {
+                return;
+            }
+            current = current.resolve(seg.trim());
+        }
+        final Path normalized = current.normalize();
+        if (normalized.startsWith(normRunDir) && !normalized.equals(normRunDir) && !candidates.contains(normalized))
+        {
+            candidates.add(normalized);
+        }
+    }
+
     private String extractClassNameFromExecObj(final ObjectNode execObj)
     {
-        if (execObj.has("testClass") && !execObj.path("testClass").asText().isEmpty())
+        final String rawTestClass = execObj.path("testClass").asText("").trim();
+        if (!rawTestClass.isEmpty() && !"yaml".equalsIgnoreCase(rawTestClass))
         {
-            return execObj.path("testClass").asText();
+            return rawTestClass;
         }
-        if (execObj.has("testFile") && !execObj.path("testFile").asText().isEmpty())
+        final String pbFile = execObj.path("playbookFile").asText("").trim();
+        if (!pbFile.isEmpty())
         {
-            String tf = execObj.path("testFile").asText();
-            if (tf.contains("#"))
-            {
-                tf = tf.substring(0, tf.indexOf('#'));
-            }
-            if (tf.contains("."))
-            {
-                tf = tf.substring(tf.lastIndexOf('.') + 1);
-            }
-            if (!tf.trim().isEmpty())
-            {
-                return tf.trim();
-            }
+            return pbFile;
+        }
+        final String resolvedTf = extractResolvedTestFileClass(execObj.path("testFile").asText(""));
+        if (!resolvedTf.isEmpty())
+        {
+            return resolvedTf;
+        }
+        final String yamlFromTestName = extractYamlFilePrefix(execObj.path("testName").asText(""));
+        if (yamlFromTestName != null)
+        {
+            return yamlFromTestName;
         }
         if (execObj.has("junitTags") && execObj.path("junitTags").isArray() && execObj.path("junitTags").size() > 0)
         {
-            final String firstTag = execObj.path("junitTags").get(0).asText();
-            if (!firstTag.trim().isEmpty())
+            final String firstTag = execObj.path("junitTags").get(0).asText().trim();
+            if (!firstTag.isEmpty() && !"yaml".equalsIgnoreCase(firstTag))
             {
-                return firstTag.trim();
+                return firstTag;
             }
         }
         return "DefaultClass";
@@ -2322,7 +2898,7 @@ public class LocalRunJsonStorageService
                 LOG.info("Deleted nested run directory from disk: {}", dirPath.toAbsolutePath());
             }
 
-            final Path flatPath = Paths.get(baseDir, "run-" + runId + ".json");
+            final Path flatPath = getBaseDirPath().resolve("run-" + runId + ".json");
             if (Files.exists(flatPath))
             {
                 Files.delete(flatPath);
@@ -2424,7 +3000,7 @@ public class LocalRunJsonStorageService
             }
         }
 
-        final Path flatRunJson = Paths.get(baseDir, "run-" + runId + ".json");
+        final Path flatRunJson = getBaseDirPath().resolve("run-" + runId + ".json");
         final boolean flatUpdated = updateRunJsonFile(flatRunJson, rowId, updater);
         if (flatUpdated)
         {
@@ -2997,6 +3573,89 @@ public class LocalRunJsonStorageService
             }
         }
         return "";
+    }
+
+    private static String resolveYamlExecutionClass(final ObjectNode objNode, final String folderClass)
+    {
+        final String pbFile = objNode.path("playbookFile").asText("").trim();
+        if (!pbFile.isEmpty())
+        {
+            return pbFile;
+        }
+        final String testFile = objNode.path("testFile").asText("");
+        if (!testFile.isBlank())
+        {
+            final int hashIdx = testFile.indexOf('#');
+            final String trimmedTf = (hashIdx >= 0 ? testFile.substring(0, hashIdx) : testFile).trim();
+            final String lowerTf = trimmedTf.toLowerCase(Locale.ROOT);
+            if (lowerTf.endsWith(".yaml") || lowerTf.endsWith(".yml") || lowerTf.endsWith(".steps"))
+            {
+                return trimmedTf;
+            }
+        }
+        final String yamlFromTestName = extractYamlFilePrefix(objNode.path("testName").asText(""));
+        if (yamlFromTestName != null)
+        {
+            return yamlFromTestName;
+        }
+        if (folderClass != null && !folderClass.isEmpty())
+        {
+            return folderClass;
+        }
+        return "DefaultClass";
+    }
+
+    private static String extractResolvedTestFileClass(final String rawTestFile)
+    {
+        if (rawTestFile == null || rawTestFile.isBlank())
+        {
+            return "";
+        }
+        final int hashIdx = rawTestFile.indexOf('#');
+        final String base = (hashIdx >= 0 ? rawTestFile.substring(0, hashIdx) : rawTestFile).trim();
+        final String lower = base.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            return base;
+        }
+        final int dotIdx = base.lastIndexOf('.');
+        final String simple = dotIdx >= 0 ? base.substring(dotIdx + 1).trim() : base;
+        return simple;
+    }
+
+    private static String extractYamlFilePrefix(final String testName)
+    {
+        if (testName == null || testName.isBlank())
+        {
+            return null;
+        }
+        String prefix = testName.trim();
+        if (prefix.contains("#"))
+        {
+            prefix = prefix.substring(0, prefix.indexOf('#'));
+        }
+        final int sepIdx = prefix.indexOf(" \u00b7 ");
+        if (sepIdx >= 0)
+        {
+            prefix = prefix.substring(0, sepIdx);
+        }
+        else
+        {
+            final int spaceIdx = prefix.indexOf(' ');
+            if (spaceIdx >= 0)
+            {
+                prefix = prefix.substring(0, spaceIdx);
+            }
+        }
+        prefix = prefix.trim();
+        final String lower = prefix.toLowerCase(Locale.ROOT);
+        return (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps")) ? prefix : null;
+    }
+
+    private static String normalizeAreaForJson(final String rawArea)
+    {
+        final String cleaned = stripLeadingAt(rawArea);
+        return (!cleaned.isEmpty() && AuraReportDataService.isRealArea(cleaned)) ? cleaned : "Default";
     }
 
     private static String stripLeadingAt(final String raw)

@@ -23,8 +23,10 @@
  */
 package com.xceptance.aura.report.service;
 
+import java.util.Optional;
+
 /**
- * Interface defining pluggable binary attachment storage operations (Local mock folder vs S3/Azure Cloud Storage).
+ * Interface defining pluggable binary attachment storage operations (Local folder vs S3/Azure Cloud Storage).
  *
  * @author Xceptance GmbH 2026
  */
@@ -40,6 +42,18 @@ public interface AttachmentStorageService
      * @return accessible HTTP URL
      */
     String storeAttachment(String runId, String filename, byte[] content, String contentType);
+
+    /**
+     * Reads a previously stored binary attachment if available.
+     *
+     * @param runId the run ID
+     * @param filename the attachment filename
+     * @return attachment bytes if present, otherwise empty
+     */
+    default Optional<byte[]> readAttachment(final String runId, final String filename)
+    {
+        return Optional.empty();
+    }
 
     /**
      * Deletes all attachments stored for a given run ID.

@@ -80,6 +80,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -91,7 +92,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -127,6 +130,7 @@ public class AuraReportDataService
     private final ObjectMapper objectMapper;
 
     private final Map<String, List<TestExecutionDto>> liveRunBuffer = new ConcurrentHashMap<>();
+    private final Map<String, Map<TestExecutionDto, Path>> liveRunDiskPaths = new ConcurrentHashMap<>();
     private final Map<String, RunReportDto> runReportCache = new ConcurrentHashMap<>();
 
     public AuraReportDataService(
@@ -257,6 +261,7 @@ public class AuraReportDataService
         {
             runReportCache.remove(runId);
             liveRunBuffer.remove(runId);
+            liveRunDiskPaths.remove(runId);
         }
     }
 
@@ -264,6 +269,7 @@ public class AuraReportDataService
     {
         runReportCache.clear();
         liveRunBuffer.clear();
+        liveRunDiskPaths.clear();
     }
 
     @Transactional
@@ -278,6 +284,8 @@ public class AuraReportDataService
         batchRepository.deleteAllInBatch();
         runRepository.deleteAllInBatch();
         runReportCache.clear();
+        liveRunBuffer.clear();
+        liveRunDiskPaths.clear();
         LOG.info("Removed all entries from all database tables (TestRunTag, TestBaseBug, TestBaseVariation, TestBatch, TestRun).");
     }
 
@@ -4314,15 +4322,19 @@ public class AuraReportDataService
                         for (int idx = 0; idx < rawExecutions.size(); idx++)
                         {
                             final TestExecutionDto rawExec = rawExecutions.get(idx);
+                            final boolean sameClass = isSameTestClass(liveExec.getTestClass(), rawExec.getTestClass());
+                            final boolean sameBrowser = liveBrowser.equalsIgnoreCase(normalizeBrowser(rawExec.getBrowser()));
+                            final String liveMethod = liveExec.getTestMethod() != null ? liveExec.getTestMethod().trim() : "";
+                            final String rawMethod = rawExec.getTestMethod() != null ? rawExec.getTestMethod().trim() : "";
+                            final boolean compatibleMethod = liveMethod.isEmpty() || rawMethod.isEmpty() || liveMethod.equalsIgnoreCase(rawMethod);
                             final boolean idMatch = (liveId != null && !liveId.isBlank() && !liveId.equalsIgnoreCase("default")
-                                    && liveId.equalsIgnoreCase(rawExec.getId()));
+                                    && liveId.equalsIgnoreCase(rawExec.getId())
+                                    && sameClass && sameBrowser && compatibleMethod);
                             final String rawVarId = generateVariationId(rawExec.getTestClass(), rawExec.getTestMethod(), rawExec.getTitle(), rawExec.getLocation(), rawExec.getBrowser());
                             final String rawVarIdNoMethod = generateVariationId(rawExec.getTestClass(), null, rawExec.getTitle(), rawExec.getLocation(), rawExec.getBrowser());
                             final boolean varIdMatch = (liveVarId != null && (liveVarId.equalsIgnoreCase(rawVarId) || liveVarId.equalsIgnoreCase(rawVarIdNoMethod)))
                                     || (liveVarIdNoMethod != null && (liveVarIdNoMethod.equalsIgnoreCase(rawVarId) || liveVarIdNoMethod.equalsIgnoreCase(rawVarIdNoMethod)));
 
-                            final boolean sameClass = isSameTestClass(liveExec.getTestClass(), rawExec.getTestClass());
-                            final boolean sameBrowser = liveBrowser.equalsIgnoreCase(normalizeBrowser(rawExec.getBrowser()));
                             final String rawTitle = rawExec.getTitle() != null ? rawExec.getTitle().trim() : "";
                             final String rawLoc = normalizeLocation(rawExec.getLocation());
 
@@ -5193,23 +5205,9 @@ public class AuraReportDataService
                         }
                     }
 
+                    final String rawArea = objNode.path("areaName").asText("").trim();
                     final List<Path> pbCandidateDirs = new ArrayList<>();
-                    if (!cleanClass.isBlank())
-                    {
-                        final Path classDir = runDir.resolve(cleanClass).normalize();
-                        if (classDir.startsWith(runDir))
-                        {
-                            pbCandidateDirs.add(classDir);
-                        }
-                    }
-                    if (!simpleClass.isBlank() && !simpleClass.equals(cleanClass))
-                    {
-                        final Path simpleDir = runDir.resolve(simpleClass).normalize();
-                        if (simpleDir.startsWith(runDir))
-                        {
-                            pbCandidateDirs.add(simpleDir);
-                        }
-                    }
+                    addAreaClassCandidates(pbCandidateDirs, runDir, rawArea, cleanClass, simpleClass);
                     pbCandidateDirs.add(runDir);
 
                     for (final Path cDir : pbCandidateDirs)
@@ -5246,15 +5244,11 @@ public class AuraReportDataService
         final List<Path> candidateDirs = new ArrayList<>();
         if (Files.exists(runDir))
         {
-            if (testClass != null && !testClass.isBlank())
-            {
-                final String cleanClass = testClass.contains("#") ? testClass.substring(0, testClass.indexOf('#')).trim() : testClass.trim();
-                candidateDirs.add(runDir.resolve(cleanClass));
-            }
-            if (!simpleClass.isEmpty() && !simpleClass.equals(testClass))
-            {
-                candidateDirs.add(runDir.resolve(simpleClass));
-            }
+            final String areaName = dto.getAreaName();
+            final String cleanClass = (testClass != null && !testClass.isBlank())
+                ? (testClass.contains("#") ? testClass.substring(0, testClass.indexOf('#')).trim() : testClass.trim())
+                : "";
+            addAreaClassCandidates(candidateDirs, runDir, areaName, cleanClass, simpleClass);
             candidateDirs.add(runDir);
         }
 
@@ -5824,10 +5818,54 @@ public class AuraReportDataService
         );
     }
 
+    /**
+     * Returns the persisted status for a run ID if present, or {@code null} when unknown.
+     *
+     * @param runId unique run identifier
+     * @return run status string or {@code null}
+     */
+    public String getRunStatus(final String runId)
+    {
+        if (runId == null || runId.isBlank())
+        {
+            return null;
+        }
+        return runRepository.findById(runId.trim()).map(TestRunEntity::getStatus).orElse(null);
+    }
+
     @Transactional
     public String startRun(final String runId, final String batchName, final String environment, final String triggerSource)
     {
-        final String effectiveRunId = (runId != null && !runId.isBlank()) ? runId : String.valueOf(System.currentTimeMillis() / 1000);
+        final boolean hasExplicitRunId = runId != null && !runId.isBlank();
+        final String effectiveRunId;
+        if (hasExplicitRunId)
+        {
+            effectiveRunId = runId.trim();
+        }
+        else
+        {
+            String generated = String.valueOf(System.currentTimeMillis() / 1000);
+            while (runRepository.existsById(generated))
+            {
+                generated = System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 8);
+            }
+            effectiveRunId = generated;
+        }
+        final Optional<TestRunEntity> existingOpt = runRepository.findById(effectiveRunId);
+        if (existingOpt.isPresent())
+        {
+            final TestRunEntity existingRun = existingOpt.get();
+            final boolean isLiveEmpty = "IN_PROGRESS".equalsIgnoreCase(existingRun.getStatus())
+                && (existingRun.getTotalTests() == null || existingRun.getTotalTests() == 0);
+            if (isLiveEmpty)
+            {
+                liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new CopyOnWriteArrayList<>());
+            }
+            runReportCache.remove(effectiveRunId);
+            LOG.debug("Run already initialized (idempotent start): runId={}", effectiveRunId);
+            return effectiveRunId;
+        }
+
         final String timestampLabel = "Just Now";
 
         final TestRunEntity newRun = new TestRunEntity(
@@ -5843,7 +5881,7 @@ public class AuraReportDataService
         );
 
         runRepository.save(newRun);
-        liveRunBuffer.put(effectiveRunId, new java.util.concurrent.CopyOnWriteArrayList<>());
+        liveRunBuffer.computeIfAbsent(effectiveRunId, k -> new CopyOnWriteArrayList<>());
         runReportCache.remove(effectiveRunId);
 
         LOG.info("Started new test run: runId={}, batch={}", effectiveRunId, batchName);
@@ -5892,15 +5930,113 @@ public class AuraReportDataService
     @Transactional
     public void ingestExecution(final String runId, final Map<String, Object> payload)
     {
+        ingestExecution(runId, payload, false);
+    }
+
+    @Transactional
+    public void ingestExecution(final String runId, final Map<String, Object> payload, final boolean persistToDisk)
+    {
+        if (persistToDisk && !LocalRunJsonStorageService.isSafePathSegment(runId))
+        {
+            throw new IllegalArgumentException("Unsafe runId: " + runId);
+        }
+        boolean createdLiveList = false;
+        List<TestExecutionDto> mutatedList = null;
+        TestExecutionDto addedDto = null;
+        int replacedIndex = -1;
+        TestExecutionDto previousDto = null;
         try
         {
             final TestExecutionDto dto = objectMapper.convertValue(payload, TestExecutionDto.class);
-            final List<TestExecutionDto> list = liveRunBuffer.computeIfAbsent(runId, k -> new java.util.concurrent.CopyOnWriteArrayList<>());
-
-            boolean replaced = false;
             final String execId = dto.getId();
             final String varId = generateVariationId(dto.getTestClass(), dto.getTestMethod(), dto.getTitle(), dto.getLocation(), dto.getBrowser());
             final String varIdNoMethod = generateVariationId(dto.getTestClass(), null, dto.getTitle(), dto.getLocation(), dto.getBrowser());
+            final Object rawPayloadId = payload != null ? payload.get("id") : null;
+            final boolean hasExplicitPayloadId = rawPayloadId != null
+                && !String.valueOf(rawPayloadId).isBlank()
+                && !"default".equalsIgnoreCase(String.valueOf(rawPayloadId).trim());
+
+            final Optional<TestRunEntity> preRunOpt = runRepository.findById(runId);
+            final boolean hasExistingTotal = preRunOpt.isPresent()
+                && preRunOpt.get().getTotalTests() != null
+                && preRunOpt.get().getTotalTests() > 0;
+            final boolean isRescuableOrphanCancelled = preRunOpt.isPresent()
+                && "CANCELLED".equalsIgnoreCase(preRunOpt.get().getStatus())
+                && !hasExistingTotal;
+            final boolean postFinishOrDetachedRun = persistToDisk
+                && localRunJsonStorageService != null
+                && !liveRunBuffer.containsKey(runId)
+                && preRunOpt.isPresent()
+                && !isRescuableOrphanCancelled
+                && (!"IN_PROGRESS".equalsIgnoreCase(preRunOpt.get().getStatus()) || hasExistingTotal);
+
+            if (isRescuableOrphanCancelled)
+            {
+                final TestRunEntity rescuedRun = preRunOpt.get();
+                rescuedRun.setStatus("IN_PROGRESS");
+                runRepository.save(rescuedRun);
+            }
+
+            if (postFinishOrDetachedRun)
+            {
+                final String safeRunId = runId.trim();
+                final boolean isSummaryOnlyRun = !localRunJsonStorageService.hasExecutionJsonFilesOnDisk(safeRunId)
+                    && localRunJsonStorageService.hasRunJsonFile(safeRunId);
+                if (isSummaryOnlyRun)
+                {
+                    throw new IllegalArgumentException("Cannot append individual execution to summary-only archived run: " + safeRunId);
+                }
+                final String execArea = resolveDiskAreaSegment(dto.getAreaName());
+                final String execClass = sanitizeDiskSegment(dto.getTestClass(), "DefaultClass");
+                final String effectiveExecId = resolveDiskExecutionId(
+                    safeRunId, execArea, execClass, execId, varId, hasExplicitPayloadId, "exec-late", null
+                );
+                final Path targetPath = localRunJsonStorageService.resolveExecutionJsonPath(safeRunId, execArea, execClass, effectiveExecId);
+                final boolean alreadyOnDisk = targetPath != null && Files.exists(targetPath);
+                final TestRunEntity existingRun = preRunOpt.get();
+                final boolean preserveInProgress = "IN_PROGRESS".equalsIgnoreCase(existingRun.getStatus());
+                final boolean isCompletedRun = "COMPLETED".equalsIgnoreCase(existingRun.getStatus());
+                final boolean isCancelledRun = "CANCELLED".equalsIgnoreCase(existingRun.getStatus());
+                final Map<String, Object> effectivePayload;
+                if (!preserveInProgress && payload != null && Boolean.TRUE.equals(payload.get("runActive")))
+                {
+                    final Map<String, Object> payloadCopy = new LinkedHashMap<>(payload);
+                    payloadCopy.put("runActive", false);
+                    effectivePayload = payloadCopy;
+                }
+                else
+                {
+                    effectivePayload = payload;
+                }
+                final String rawJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(effectivePayload);
+                localRunJsonStorageService.writeExecutionJson(safeRunId, execArea, execClass, effectiveExecId, rawJson);
+                final Path runDir = localRunJsonStorageService.getRunDir(safeRunId);
+                if (runDir != null)
+                {
+                    Files.deleteIfExists(runDir.resolve("run.json"));
+                }
+                upsertVariationForIngestion(dto, varId, !alreadyOnDisk);
+                applyBugsAndComputeEffectiveStatus(dto, varId, varIdNoMethod, safeRunId, existingRun);
+                runReportCache.remove(runId);
+                runReportCache.remove(safeRunId);
+                if (isCompletedRun)
+                {
+                    localRunJsonStorageService.clearActiveDiskLease(safeRunId);
+                }
+                else if (isCancelledRun && runDir != null && Files.isDirectory(runDir))
+                {
+                    localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), safeRunId, true, false, true);
+                }
+                refreshRunEntitySummaryFromDisk(existingRun, safeRunId, preserveInProgress);
+                LOG.info("Persisted late/detached execution for runId={}: title={}, status={}", safeRunId, dto.getTitle(), dto.getStatus());
+                return;
+            }
+
+            createdLiveList = !liveRunBuffer.containsKey(runId);
+            final List<TestExecutionDto> list = liveRunBuffer.computeIfAbsent(runId, k -> new CopyOnWriteArrayList<>());
+            mutatedList = list;
+
+            boolean replaced = false;
             final String dtoBrowser = normalizeBrowser(dto.getBrowser());
             final String dtoTitle = dto.getTitle() != null ? dto.getTitle().trim() : "";
             final String dtoLoc = normalizeLocation(dto.getLocation());
@@ -5908,15 +6044,19 @@ public class AuraReportDataService
             for (int i = 0; i < list.size(); i++)
             {
                 final TestExecutionDto existing = list.get(i);
+                final boolean sameClass = isSameTestClass(dto.getTestClass(), existing.getTestClass());
+                final boolean sameBrowser = dtoBrowser.equalsIgnoreCase(normalizeBrowser(existing.getBrowser()));
+                final String dtoMethod = dto.getTestMethod() != null ? dto.getTestMethod().trim() : "";
+                final String existingMethod = existing.getTestMethod() != null ? existing.getTestMethod().trim() : "";
+                final boolean compatibleMethod = dtoMethod.isEmpty() || existingMethod.isEmpty() || dtoMethod.equalsIgnoreCase(existingMethod);
                 final boolean idMatch = (execId != null && !execId.isBlank() && !execId.equalsIgnoreCase("default")
-                        && execId.equalsIgnoreCase(existing.getId()));
+                        && execId.equalsIgnoreCase(existing.getId())
+                        && sameClass && sameBrowser && compatibleMethod);
                 final String existingVarId = generateVariationId(existing.getTestClass(), existing.getTestMethod(), existing.getTitle(), existing.getLocation(), existing.getBrowser());
                 final String existingVarIdNoMethod = generateVariationId(existing.getTestClass(), null, existing.getTitle(), existing.getLocation(), existing.getBrowser());
                 final boolean varIdMatch = (varId != null && (varId.equalsIgnoreCase(existingVarId) || varId.equalsIgnoreCase(existingVarIdNoMethod)))
                         || (varIdNoMethod != null && (varIdNoMethod.equalsIgnoreCase(existingVarId) || varIdNoMethod.equalsIgnoreCase(existingVarIdNoMethod)));
 
-                final boolean sameClass = isSameTestClass(dto.getTestClass(), existing.getTestClass());
-                final boolean sameBrowser = dtoBrowser.equalsIgnoreCase(normalizeBrowser(existing.getBrowser()));
                 final String existingTitle = existing.getTitle() != null ? existing.getTitle().trim() : "";
                 final String existingLoc = normalizeLocation(existing.getLocation());
                 final boolean sameTitleOrLocation = (dtoTitle.equalsIgnoreCase(existingTitle) || dtoTitle.isEmpty() || existingTitle.isEmpty() || "default".equalsIgnoreCase(dtoTitle) || "default".equalsIgnoreCase(existingTitle))
@@ -5926,6 +6066,8 @@ public class AuraReportDataService
 
                 if (idMatch || varIdMatch || componentMatch)
                 {
+                    previousDto = existing;
+                    replacedIndex = i;
                     list.set(i, dto);
                     replaced = true;
                     break;
@@ -5933,89 +6075,24 @@ public class AuraReportDataService
             }
             if (!replaced)
             {
+                addedDto = dto;
                 list.add(dto);
             }
 
-            if (dto.getTestClass() != null && !dto.getTestClass().isEmpty())
+            upsertVariationForIngestion(dto, varId, !replaced);
+
+            Optional<TestRunEntity> runOpt = runRepository.findById(runId);
+            if (runOpt.isEmpty() && persistToDisk && runId != null && !runId.isBlank())
             {
-                final String area = (dto.getAreaName() != null && !dto.getAreaName().isBlank())
-                    ? normalizeArea(dto.getAreaName())
-                    : "Default";
-                final TestBaseVariationEntity var = variationRepository.findById(varId)
-                    .orElseGet(() -> new TestBaseVariationEntity(varId, dto.getTestClass(), dto.getTestMethod(), dto.getTitle(), area, dto.getLocation(), dto.getBrowser()));
-                if (dto.getSubArea() != null && !dto.getSubArea().isBlank())
-                {
-                    String sArea = dto.getSubArea().trim();
-                    while (sArea.startsWith("@"))
-                    {
-                        sArea = sArea.substring(1).trim();
-                    }
-                    var.setSubAreaTag(sArea.isEmpty() ? null : sArea);
-                }
-
-                if (dto.getTestMethod() != null && !dto.getTestMethod().isBlank())
-                {
-                    var.setTestMethodName(dto.getTestMethod());
-                }
-                if (dto.getTitle() != null && !dto.getTitle().isBlank())
-                {
-                    var.setDataSetLabel(dto.getTitle());
-                }
-                var.setTotalExecutionsCount(var.getTotalExecutionsCount() + 1);
-                var.setLastStatus(dto.getStatus());
-                var.setLastExecutedAt(System.currentTimeMillis());
-                variationRepository.save(var);
+                final String autoBatch = extractPayloadString(payload, "batchName", "Default");
+                final String autoEnv = extractPayloadString(payload, "environment", "Default");
+                startRun(runId, autoBatch, autoEnv, "remote");
+                runOpt = runRepository.findById(runId);
             }
-
-            final Optional<TestRunEntity> runOpt = runRepository.findById(runId);
             if (runOpt.isPresent())
             {
                 final TestRunEntity run = runOpt.get();
-                final String runBatch = run.getBatchName() != null ? run.getBatchName() : "ALL";
-                final String runEnv = run.getEnvironment() != null ? run.getEnvironment() : "ALL";
-
-                if (dto.getTestClass() != null && !dto.getTestClass().isEmpty())
-                {
-                    final Map<String, Long> runStartTimes = runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc().stream()
-                        .collect(Collectors.toMap(
-                            TestRunEntity::getId,
-                            r -> r.getStartTimeMs() != null ? r.getStartTimeMs() : 0L,
-                            (a, b) -> a
-                        ));
-
-                    final List<TestBaseBugEntity> candidateActiveBugs = bugRepository.findByVariationIdIn(List.of(varId, varIdNoMethod)).stream()
-                        .filter(b -> (b.getBatchName().equalsIgnoreCase("ALL") || b.getBatchName().equalsIgnoreCase(runBatch))
-                                  && (b.getEnvironment().equalsIgnoreCase("ALL") || b.getEnvironment().equalsIgnoreCase(runEnv)))
-                        .filter(b -> (b.getLinkedRunId() == null || isRunAtOrAfter(runId, b.getLinkedRunId(), runStartTimes))
-                                  && (b.getRemovedRunId() == null || !isRunAtOrAfter(runId, b.getRemovedRunId(), runStartTimes)))
-                        .collect(Collectors.toList());
-
-                    final Set<String> removedTickets = bugRepository.findByVariationIdIn(List.of(varId, varIdNoMethod)).stream()
-                        .filter(b -> (b.getBatchName().equalsIgnoreCase("ALL") || b.getBatchName().equalsIgnoreCase(runBatch))
-                                  && (b.getEnvironment().equalsIgnoreCase("ALL") || b.getEnvironment().equalsIgnoreCase(runEnv)))
-                        .filter(b -> b.getRemovedRunId() != null && isRunAtOrAfter(runId, b.getRemovedRunId(), runStartTimes))
-                        .map(b -> normalizeTicket(b.getBugTicket()))
-                        .collect(Collectors.toSet());
-
-                    applyBugsToExecution(dto, candidateActiveBugs, removedTickets, runEnv, runBatch, getRunTagsMap(runId));
-                }
-
-                final boolean hasBugs = dto.getBugs() != null && !dto.getBugs().isEmpty();
-                final String failureText = extractFailureText(dto);
-                final boolean isRunActive = "IN_PROGRESS".equalsIgnoreCase(run.getStatus());
-                final String effectiveStatus = computeEffectiveStatus(dto.getStatus(), dto.getTotalStepsCount(), dto.getFailedStepsCount(), hasBugs, failureText, isRunActive);
-                dto.setStatus(effectiveStatus);
-
-                if (dto.getTestClass() != null && !dto.getTestClass().isEmpty())
-                {
-                    final Optional<TestBaseVariationEntity> varOpt = variationRepository.findById(varId);
-                    if (varOpt.isPresent())
-                    {
-                        final TestBaseVariationEntity varEntity = varOpt.get();
-                        varEntity.setLastStatus(effectiveStatus);
-                        variationRepository.save(varEntity);
-                    }
-                }
+                applyBugsAndComputeEffectiveStatus(dto, varId, varIdNoMethod, runId, run);
 
                 final int totalCount = list.size();
                 int passCount = 0;
@@ -6144,12 +6221,375 @@ public class AuraReportDataService
             }
 
             LOG.info("Ingested test execution for runId={}: title={}, status={}", runId, dto.getTitle(), dto.getStatus());
+            if (persistToDisk && localRunJsonStorageService != null && runId != null && !runId.isBlank())
+            {
+                try
+                {
+                    final Map<TestExecutionDto, Path> diskPathsForRun = liveRunDiskPaths.computeIfAbsent(
+                        runId, k -> Collections.synchronizedMap(new IdentityHashMap<>())
+                    );
+                    final Path previousDiskPath = (replaced && previousDto != null) ? diskPathsForRun.get(previousDto) : null;
+                    final String execArea = resolveDiskAreaSegment(dto.getAreaName());
+                    final String execClass = sanitizeDiskSegment(dto.getTestClass(), "DefaultClass");
+                    final String effectiveExecId = resolveDiskExecutionId(
+                        runId.trim(), execArea, execClass, execId, varId, hasExplicitPayloadId, "exec-" + list.size(), previousDiskPath
+                    );
+                    final String rawJson = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload);
+                    final Path writtenPath = localRunJsonStorageService.writeExecutionJson(runId.trim(), execArea, execClass, effectiveExecId, rawJson);
+                    final Path normalizedWritten = writtenPath.toAbsolutePath().normalize();
+                    if (previousDiskPath != null && !previousDiskPath.toAbsolutePath().normalize().equals(normalizedWritten))
+                    {
+                        Files.deleteIfExists(previousDiskPath);
+                    }
+                    if (replaced && previousDto != null)
+                    {
+                        diskPathsForRun.remove(previousDto);
+                    }
+                    diskPathsForRun.put(dto, normalizedWritten);
+                }
+                catch (final Exception ioEx)
+                {
+                    LOG.warn("Could not persist ingested execution JSON for runId {}: {}", runId, ioEx.getMessage());
+                    if (ioEx instanceof RuntimeException runtimeEx)
+                    {
+                        throw runtimeEx;
+                    }
+                    throw new IllegalStateException("Could not persist ingested execution JSON for runId " + runId, ioEx);
+                }
+            }
             runReportCache.remove(runId);
         }
         catch (final Exception e)
         {
+            if (persistToDisk && mutatedList != null)
+            {
+                if (replacedIndex >= 0 && previousDto != null)
+                {
+                    mutatedList.set(replacedIndex, previousDto);
+                }
+                else if (addedDto != null)
+                {
+                    mutatedList.remove(addedDto);
+                    if (createdLiveList && mutatedList.isEmpty())
+                    {
+                        liveRunBuffer.remove(runId, mutatedList);
+                        liveRunDiskPaths.remove(runId);
+                    }
+                }
+            }
             LOG.error("Failed to ingest test execution for runId {}: {}", runId, e.getMessage(), e);
+            if (persistToDisk)
+            {
+                if (e instanceof RuntimeException runtimeEx)
+                {
+                    throw runtimeEx;
+                }
+                throw new IllegalStateException("Failed to ingest test execution for runId " + runId, e);
+            }
         }
+    }
+
+    private static void addAreaClassCandidates(
+        final List<Path> target,
+        final Path runDir,
+        final String rawArea,
+        final String cleanClass,
+        final String simpleClass)
+    {
+        final Set<String> areaNames = new LinkedHashSet<>();
+        if (rawArea != null && !rawArea.isBlank() && isRealArea(rawArea))
+        {
+            final String resolvedArea = resolveDiskAreaSegment(rawArea);
+            if (resolvedArea != null)
+            {
+                areaNames.add(resolvedArea);
+            }
+            final String trimmed = rawArea.trim();
+            if (!trimmed.contains("..") && !trimmed.contains("/") && !trimmed.contains("\\"))
+            {
+                areaNames.add(trimmed);
+            }
+            final String safeArea = sanitizeDiskSegment(trimmed, null);
+            if (safeArea != null)
+            {
+                areaNames.add(safeArea);
+            }
+        }
+
+        final Set<String> classNames = new LinkedHashSet<>();
+        addClassDiskCandidates(classNames, cleanClass);
+        addClassDiskCandidates(classNames, simpleClass);
+
+        for (final String area : areaNames)
+        {
+            final Path areaDir = runDir.resolve(area).normalize();
+            if (areaDir.startsWith(runDir))
+            {
+                for (final String cls : classNames)
+                {
+                    final Path resolved = areaDir.resolve(cls).normalize();
+                    if (resolved.startsWith(runDir) && !target.contains(resolved))
+                    {
+                        target.add(resolved);
+                    }
+                }
+            }
+        }
+        for (final String cls : classNames)
+        {
+            final Path resolved = runDir.resolve(cls).normalize();
+            if (resolved.startsWith(runDir) && !target.contains(resolved))
+            {
+                target.add(resolved);
+            }
+        }
+    }
+
+    private static void addClassDiskCandidates(final Set<String> classNames, final String rawClass)
+    {
+        if (rawClass == null || rawClass.isBlank())
+        {
+            return;
+        }
+        final String trimmed = rawClass.trim();
+        if (!trimmed.contains("..") && !trimmed.contains("/") && !trimmed.contains("\\"))
+        {
+            classNames.add(trimmed);
+        }
+        final String safeClass = sanitizeDiskSegment(trimmed, null);
+        if (safeClass != null)
+        {
+            classNames.add(safeClass);
+        }
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            classNames.add("Aura_" + trimmed.replaceAll("[^a-zA-Z0-9]", "_") + "_Test");
+        }
+    }
+
+    private void upsertVariationForIngestion(final TestExecutionDto dto, final String varId, final boolean incrementCount)
+    {
+        if (dto.getTestClass() == null || dto.getTestClass().isEmpty())
+        {
+            return;
+        }
+        final String area = (dto.getAreaName() != null && !dto.getAreaName().isBlank())
+            ? normalizeArea(dto.getAreaName())
+            : "Default";
+        final TestBaseVariationEntity var = variationRepository.findById(varId)
+            .orElseGet(() -> new TestBaseVariationEntity(varId, dto.getTestClass(), dto.getTestMethod(), dto.getTitle(), area, dto.getLocation(), dto.getBrowser()));
+        if (dto.getSubArea() != null && !dto.getSubArea().isBlank())
+        {
+            String sArea = dto.getSubArea().trim();
+            while (sArea.startsWith("@"))
+            {
+                sArea = sArea.substring(1).trim();
+            }
+            var.setSubAreaTag(sArea.isEmpty() ? null : sArea);
+        }
+
+        if (dto.getTestMethod() != null && !dto.getTestMethod().isBlank())
+        {
+            var.setTestMethodName(dto.getTestMethod());
+        }
+        if (dto.getTitle() != null && !dto.getTitle().isBlank())
+        {
+            var.setDataSetLabel(dto.getTitle());
+        }
+        if (incrementCount)
+        {
+            var.setTotalExecutionsCount(var.getTotalExecutionsCount() + 1);
+        }
+        var.setLastStatus(dto.getStatus());
+        var.setLastExecutedAt(System.currentTimeMillis());
+        variationRepository.save(var);
+    }
+
+    /**
+     * Resolves a raw {@code areaName} value to a safe disk area folder segment, stripping leading {@code @}
+     * prefixes and returning {@code null} for synthetic default categories ({@code Default}, {@code General},
+     * {@code Browsing (default)}) so uncategorized executions and attachments stay flat under {@code <runId>/<testClass>}.
+     *
+     * @param rawArea raw area string or {@code null}
+     * @return sanitized disk area folder name, or {@code null} if synthetic/blank
+     */
+    public static String resolveDiskAreaSegment(final String rawArea)
+    {
+        if (rawArea == null || rawArea.isBlank())
+        {
+            return null;
+        }
+        String cleaned = rawArea.trim();
+        while (cleaned.startsWith("@"))
+        {
+            cleaned = cleaned.substring(1).trim();
+        }
+        if (cleaned.isEmpty() || !isRealArea(cleaned))
+        {
+            return null;
+        }
+        return sanitizeDiskSegment(cleaned, null);
+    }
+
+    private static String extractPayloadString(final Map<String, Object> payload, final String key, final String fallback)
+    {
+        if (payload == null)
+        {
+            return fallback;
+        }
+        final Object value = payload.get(key);
+        if (value == null)
+        {
+            return fallback;
+        }
+        final String str = String.valueOf(value).trim();
+        return str.isEmpty() ? fallback : str;
+    }
+
+    private void applyBugsAndComputeEffectiveStatus(
+        final TestExecutionDto dto,
+        final String varId,
+        final String varIdNoMethod,
+        final String runId,
+        final TestRunEntity run)
+    {
+        final String runBatch = run.getBatchName() != null ? run.getBatchName() : "ALL";
+        final String runEnv = run.getEnvironment() != null ? run.getEnvironment() : "ALL";
+
+        if (dto.getTestClass() != null && !dto.getTestClass().isEmpty())
+        {
+            final Map<String, Long> runStartTimes = runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc().stream()
+                .collect(Collectors.toMap(
+                    TestRunEntity::getId,
+                    r -> r.getStartTimeMs() != null ? r.getStartTimeMs() : 0L,
+                    (a, b) -> a
+                ));
+
+            final List<TestBaseBugEntity> candidateActiveBugs = bugRepository.findByVariationIdIn(List.of(varId, varIdNoMethod)).stream()
+                .filter(b -> (b.getBatchName().equalsIgnoreCase("ALL") || b.getBatchName().equalsIgnoreCase(runBatch))
+                          && (b.getEnvironment().equalsIgnoreCase("ALL") || b.getEnvironment().equalsIgnoreCase(runEnv)))
+                .filter(b -> (b.getLinkedRunId() == null || isRunAtOrAfter(runId, b.getLinkedRunId(), runStartTimes))
+                          && (b.getRemovedRunId() == null || !isRunAtOrAfter(runId, b.getRemovedRunId(), runStartTimes)))
+                .collect(Collectors.toList());
+
+            final Set<String> removedTickets = bugRepository.findByVariationIdIn(List.of(varId, varIdNoMethod)).stream()
+                .filter(b -> (b.getBatchName().equalsIgnoreCase("ALL") || b.getBatchName().equalsIgnoreCase(runBatch))
+                          && (b.getEnvironment().equalsIgnoreCase("ALL") || b.getEnvironment().equalsIgnoreCase(runEnv)))
+                .filter(b -> b.getRemovedRunId() != null && isRunAtOrAfter(runId, b.getRemovedRunId(), runStartTimes))
+                .map(b -> normalizeTicket(b.getBugTicket()))
+                .collect(Collectors.toSet());
+
+            applyBugsToExecution(dto, candidateActiveBugs, removedTickets, runEnv, runBatch, getRunTagsMap(runId));
+        }
+
+        final boolean hasBugs = dto.getBugs() != null && !dto.getBugs().isEmpty();
+        final String failureText = extractFailureText(dto);
+        final boolean isRunActive = "IN_PROGRESS".equalsIgnoreCase(run.getStatus());
+        final String effectiveStatus = computeEffectiveStatus(dto.getStatus(), dto.getTotalStepsCount(), dto.getFailedStepsCount(), hasBugs, failureText, isRunActive);
+        dto.setStatus(effectiveStatus);
+
+        if (dto.getTestClass() != null && !dto.getTestClass().isEmpty())
+        {
+            final Optional<TestBaseVariationEntity> varOpt = variationRepository.findById(varId);
+            if (varOpt.isPresent())
+            {
+                final TestBaseVariationEntity varEntity = varOpt.get();
+                varEntity.setLastStatus(effectiveStatus);
+                variationRepository.save(varEntity);
+            }
+        }
+    }
+
+    private String resolveDiskExecutionId(
+        final String runId,
+        final String execArea,
+        final String execClass,
+        final String execId,
+        final String varId,
+        final boolean hasExplicitPayloadId,
+        final String fallbackSuffix,
+        final Path previousDiskPath)
+    {
+        String resolved;
+        if (!hasExplicitPayloadId)
+        {
+            final String preferred = (varId != null && !varId.isBlank())
+                ? varId
+                : ((execId != null && !execId.isBlank()) ? execId : fallbackSuffix);
+            resolved = sanitizeDiskSegment(preferred, fallbackSuffix);
+        }
+        else
+        {
+            String candidate = sanitizeDiskSegment(execId, fallbackSuffix);
+            if (LocalRunJsonStorageService.isReservedRunMetadataBaseName(candidate))
+            {
+                candidate = "exec-" + candidate;
+            }
+            resolved = candidate;
+            if (varId != null && !varId.isBlank() && localRunJsonStorageService != null)
+            {
+                try
+                {
+                    final Path existingPath = localRunJsonStorageService.resolveExecutionJsonPath(runId, execArea, execClass, candidate);
+                    final boolean isSameTrackedFile = previousDiskPath != null
+                        && existingPath != null
+                        && previousDiskPath.toAbsolutePath().normalize().equals(existingPath.toAbsolutePath().normalize());
+                    if (!isSameTrackedFile && existingPath != null && Files.isRegularFile(existingPath))
+                    {
+                        final JsonNode existingNode = objectMapper.readTree(existingPath.toFile());
+                        final TestExecutionDto existingDto = objectMapper.treeToValue(existingNode, TestExecutionDto.class);
+                        final String existingVarId = generateVariationId(
+                            existingDto.getTestClass(),
+                            existingDto.getTestMethod(),
+                            existingDto.getTitle(),
+                            existingDto.getLocation(),
+                            existingDto.getBrowser()
+                        );
+                        if (existingVarId != null && !varId.equalsIgnoreCase(existingVarId))
+                        {
+                            resolved = sanitizeDiskSegment(candidate + "__" + varId, fallbackSuffix);
+                        }
+                    }
+                }
+                catch (final Exception e)
+                {
+                    LOG.debug("Could not inspect existing execution JSON for collision check on {}: {}", candidate, e.getMessage());
+                }
+            }
+        }
+        if (LocalRunJsonStorageService.isReservedRunMetadataBaseName(resolved))
+        {
+            resolved = "exec-" + resolved;
+        }
+        return resolved;
+    }
+
+    /**
+     * Sanitizes a dynamic metadata segment (such as {@code areaName}, {@code testClass}, or execution ID)
+     * into a safe single directory or file name segment matching ingestion storage conventions.
+     *
+     * @param raw raw segment value
+     * @param fallback fallback value when {@code raw} is blank or sanitizes to empty
+     * @return sanitized safe segment or {@code fallback}
+     */
+    public static String sanitizeDiskSegment(final String raw, final String fallback)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return fallback;
+        }
+        String sanitized = raw.trim()
+            .replace("..", "_")
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace(':', '_')
+            .replace('\0', '_');
+        while (sanitized.startsWith("."))
+        {
+            sanitized = sanitized.substring(1);
+        }
+        return sanitized.isBlank() ? fallback : sanitized;
     }
 
     @Transactional
@@ -6207,33 +6647,124 @@ public class AuraReportDataService
                 }
             }
 
+            if (!LocalRunJsonStorageService.isSafePathSegment(runId))
+            {
+                throw new IllegalArgumentException("Unsafe runId for finishRun: " + runId);
+            }
+            final String safeRunId = runId.trim();
+            final boolean hadLiveBuffer = liveRunBuffer.containsKey(runId) || liveRunBuffer.containsKey(safeRunId);
+            final Path rawBaseDir = localRunJsonStorageService != null ? localRunJsonStorageService.getBaseDirPath() : null;
+            final Path rawRunDir = localRunJsonStorageService != null ? localRunJsonStorageService.getRunDir(safeRunId) : null;
+            final Path runDir;
+            if (rawBaseDir != null && rawRunDir != null)
+            {
+                final Path baseDir = rawBaseDir.toAbsolutePath().normalize();
+                runDir = rawRunDir.toAbsolutePath().normalize();
+                if (!runDir.startsWith(baseDir) || runDir.equals(baseDir))
+                {
+                    throw new IllegalArgumentException("Run directory escapes storage root for runId: " + runId);
+                }
+            }
+            else
+            {
+                runDir = null;
+            }
+
             try
             {
                 run.setRunningCount(0);
-                run.setRunJsonPath("storage/runs/" + runId);
+                run.setRunJsonPath(safeRunId);
                 runRepository.save(run);
 
-                final Path runDir = localRunJsonStorageService.getRunDir(runId);
-                final Path batchJsonPath = runDir.resolve("batch.json");
-                if (!Files.exists(batchJsonPath))
+                if (runDir != null)
                 {
-                    final ObjectNode batchNode = objectMapper.createObjectNode();
-                    batchNode.put("name", run.getBatchName() != null ? run.getBatchName() : "Default");
-                    batchNode.put("description", "");
-                    batchNode.put("environment", run.getEnvironment() != null ? run.getEnvironment() : "Default");
-                    Files.createDirectories(batchJsonPath.getParent());
-                    objectMapper.writerWithDefaultPrettyPrinter().writeValue(batchJsonPath.toFile(), batchNode);
+                    final Path batchJsonPath = runDir.resolve("batch.json");
+                    if (!Files.exists(batchJsonPath))
+                    {
+                        final ObjectNode batchNode = objectMapper.createObjectNode();
+                        batchNode.put("name", run.getBatchName() != null ? run.getBatchName() : "Default");
+                        batchNode.put("description", "");
+                        batchNode.put("environment", run.getEnvironment() != null ? run.getEnvironment() : "Default");
+                        Files.createDirectories(batchJsonPath.getParent());
+                        objectMapper.writerWithDefaultPrettyPrinter().writeValue(batchJsonPath.toFile(), batchNode);
+                    }
+                    if (Files.isDirectory(runDir))
+                    {
+                        if ("CANCELLED".equalsIgnoreCase(run.getStatus()))
+                        {
+                            localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), safeRunId, true, false, true);
+                        }
+                        else
+                        {
+                            localRunJsonStorageService.clearActiveDiskLease(safeRunId);
+                            if (localRunJsonStorageService.readRunJson(safeRunId).isEmpty())
+                            {
+                                localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), safeRunId, true, false);
+                            }
+                        }
+                    }
                 }
             }
             catch (final Exception e)
             {
                 LOG.error("Failed to serialize run.json for runId {}: {}", runId, e.getMessage(), e);
+                if (e instanceof RuntimeException runtimeEx)
+                {
+                    throw runtimeEx;
+                }
+                throw new IllegalStateException("Failed to finalize run " + safeRunId, e);
             }
 
             liveRunBuffer.remove(runId);
+            liveRunBuffer.remove(safeRunId);
+            liveRunDiskPaths.remove(runId);
+            liveRunDiskPaths.remove(safeRunId);
             runReportCache.remove(runId);
+            runReportCache.remove(safeRunId);
+            if (runDir != null && Files.isDirectory(runDir)
+                && (!hadLiveBuffer || localRunJsonStorageService.readRunJson(safeRunId).isPresent()))
+            {
+                refreshRunEntitySummaryFromDisk(run, safeRunId, false);
+            }
             LOG.info("Finished run runId={} and persisted to disk.", runId);
         }
+    }
+
+    private void refreshRunEntitySummaryFromDisk(
+        final TestRunEntity run,
+        final String safeRunId,
+        final boolean preserveInProgress)
+    {
+        final RunReportDto report = getRunReport(safeRunId);
+        if (report == null)
+        {
+            return;
+        }
+        if (preserveInProgress)
+        {
+            run.setStatus("IN_PROGRESS");
+        }
+        run.setTotalTests(report.getTotalCount());
+        run.setPassedCount(report.getPassCount());
+        run.setSucceededFixedCount(report.getFixedCount());
+        run.setFailedKnownCount(report.getKnownCount());
+        run.setFailedUnknownCount(report.getUnknownCount());
+        run.setIgnoredCount(report.getIgnoredCount());
+        run.setRunningCount(preserveInProgress ? report.getRunningCount() : 0);
+        run.setPassedHealedCount(report.getPassHealedCount());
+        run.setSucceededFixedHealedCount(report.getFixedHealedCount());
+        run.setFailedKnownHealedCount(report.getKnownHealedCount());
+        run.setFailedUnknownHealedCount(report.getUnknownHealedCount());
+        if (report.getFilterBrowsers() != null && !report.getFilterBrowsers().isEmpty())
+        {
+            run.setBrowsersCsv(String.join(", ", report.getFilterBrowsers()));
+        }
+        if (report.getFilterLocales() != null && !report.getFilterLocales().isEmpty())
+        {
+            run.setLocalesCsv(String.join(", ", report.getFilterLocales()));
+        }
+        run.recalculatePassRate();
+        runRepository.save(run);
     }
 
     @Transactional
@@ -6265,8 +6796,16 @@ public class AuraReportDataService
         {
             localRunJsonStorageService.cancelRunOnDisk(runId);
         }
-        finishRun(runId);
+        try
+        {
+            finishRun(runId);
+        }
+        catch (final Exception e)
+        {
+            LOG.warn("Could not finalize run JSON during cancelRun for {}: {}", runId, e.getMessage());
+        }
         liveRunBuffer.remove(runId);
+        liveRunDiskPaths.remove(runId);
         runReportCache.remove(runId);
     }
 
@@ -6287,6 +6826,7 @@ public class AuraReportDataService
             localRunJsonStorageService.clearActiveDiskLease(runId);
         }
         liveRunBuffer.remove(runId);
+        liveRunDiskPaths.remove(runId);
         runReportCache.remove(runId);
     }
 
@@ -7015,6 +7555,8 @@ public class AuraReportDataService
         }
 
         // 4. Evict only this deleted run from cache (keeping remaining runs warm in memory)
+        liveRunBuffer.remove(cleanRunId);
+        liveRunDiskPaths.remove(cleanRunId);
         runReportCache.remove(cleanRunId);
 
         // 5. Update parent batch's latestRunId
