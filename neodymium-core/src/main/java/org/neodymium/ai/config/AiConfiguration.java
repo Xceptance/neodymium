@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -828,6 +829,23 @@ public final class AiConfiguration
     }
 
     /**
+     * Checks if Visual Root Cause Analysis (RCA) is enabled on step execution failures for the
+     * given {@link ExecutionMode}.
+     * <p>
+     * In {@link ExecutionMode#REPLAY_STRICT}, defaults to {@code false} to uphold the offline,
+     * zero-LLM contract unless explicitly opted into via {@code neodymium.ai.visualRca.enabled=true}.
+     * In all other modes (or when {@code mode} is {@code null}), defaults to {@code true}.
+     *
+     * @param mode the active execution mode, or {@code null} if unknown
+     * @return true if Visual RCA is enabled for the given mode, false otherwise
+     */
+    public boolean isVisualRcaEnabled(final ExecutionMode mode)
+    {
+        final boolean defaultEnabled = mode != ExecutionMode.REPLAY_STRICT;
+        return getBoolean("neodymium.ai.visualRca.enabled", defaultEnabled);
+    }
+
+    /**
      * Checks if the LLM Quality Judge ("second opinion") evaluation step is enabled.
      *
      * @return true if Quality Judge is enabled (default: false), false otherwise
@@ -1617,15 +1635,119 @@ public final class AiConfiguration
 
     /**
      * Gets the base storage directory for Aura persistent test runs.
-     * Defaults to the property {@code neodymium.ai.storageRuns.directory}, falling back to
-     * {@code aura.report.storage.runs.base-dir}, and defaulting to {@code storage/runs}.
+     * Honors an explicit JVM system property {@code aura.storage.runs-dir} when
+     * {@code neodymium.ai.storageRuns.directory} is not passed as a JVM system property,
+     * otherwise checks {@code neodymium.ai.storageRuns.directory}, {@code aura.storage.runs-dir},
+     * {@code aura.report.storage.runs.base-dir}, and finally defaults to {@code storage/runs}.
      *
      * @return aura storage runs directory path
      */
     public String getAuraStorageRunsDirectory()
     {
-        return getProperty("neodymium.ai.storageRuns.directory",
-            getProperty("aura.report.storage.runs.base-dir", "storage/runs"));
+        final String explicitLegacySysProp = System.getProperty("neodymium.ai.storageRuns.directory");
+        final String explicitCanonicalSysProp = System.getProperty("aura.storage.runs-dir");
+        if (explicitCanonicalSysProp != null && !explicitCanonicalSysProp.isBlank()
+            && explicitLegacySysProp == null)
+        {
+            return resolvePlaceholders(explicitCanonicalSysProp.trim());
+        }
+        final String fromLegacy = getProperty("neodymium.ai.storageRuns.directory", null);
+        if (fromLegacy != null)
+        {
+            return fromLegacy.trim();
+        }
+        final String fromCanonical = getProperty("aura.storage.runs-dir", null);
+        if (fromCanonical != null && !fromCanonical.isBlank())
+        {
+            return fromCanonical.trim();
+        }
+        return getProperty("aura.report.storage.runs.base-dir", "storage/runs");
+    }
+
+    /**
+     * Gets the list of remote Aura Manager base URLs to stream test results to asynchronously.
+     * Configured via comma-separated property {@code neodymium.ai.report.endpoints}.
+     * Empty by default (remote uploading disabled).
+     *
+     * @return immutable list of trimmed non-empty deduplicated endpoint base URLs
+     */
+    public List<String> getReportUploadEndpoints()
+    {
+        final String raw = getProperty("neodymium.ai.report.endpoints", "");
+        if (raw == null || raw.isBlank())
+        {
+            return List.of();
+        }
+        final LinkedHashSet<String> endpoints = new LinkedHashSet<>();
+        for (final String part : raw.split(","))
+        {
+            final String trimmed = part.trim().replaceAll("/+$", "");
+            if (!trimmed.isEmpty())
+            {
+                endpoints.add(trimmed);
+            }
+        }
+        return List.copyOf(endpoints);
+    }
+
+    /**
+     * Gets the TCP connection timeout in milliseconds used when uploading results to remote Aura Manager endpoints.
+     *
+     * @return connection timeout in milliseconds (default {@code 3000})
+     */
+    public int getReportUploadConnectTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.connectTimeoutMs", 3000);
+    }
+
+    /**
+     * Gets the HTTP request timeout in milliseconds used for JSON control/execution calls to remote Aura Manager endpoints.
+     *
+     * @return request timeout in milliseconds (default {@code 15000})
+     */
+    public int getReportUploadRequestTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.requestTimeoutMs", 15000);
+    }
+
+    /**
+     * Gets the HTTP request timeout in milliseconds used for multipart attachment uploads to remote Aura Manager endpoints.
+     *
+     * @return attachment upload timeout in milliseconds (default {@code 60000})
+     */
+    public int getReportUploadAttachmentTimeoutMs()
+    {
+        return getInt("neodymium.ai.report.upload.attachmentTimeoutMs", 60000);
+    }
+
+    /**
+     * Gets the inactivity timeout in milliseconds after which shutdown draining stops waiting for stagnant remote endpoints.
+     *
+     * @return idle drain timeout in milliseconds (default {@code 30000})
+     */
+    public long getReportUploadIdleDrainTimeoutMs()
+    {
+        return getLong("neodymium.ai.report.upload.idleDrainTimeoutMs", 30000L);
+    }
+
+    /**
+     * Gets the maximum overall timeout in milliseconds for draining pending remote result uploads during shutdown.
+     *
+     * @return maximum drain timeout in milliseconds (default {@code 180000})
+     */
+    public long getReportUploadMaxDrainTimeoutMs()
+    {
+        return getLong("neodymium.ai.report.upload.maxDrainTimeoutMs", 180000L);
+    }
+
+    /**
+     * Gets the bounded in-memory queue capacity per remote Aura Manager upload worker before newly queued tasks are dropped.
+     *
+     * @return upload queue capacity per endpoint (default {@code 500})
+     */
+    public int getReportUploadQueueCapacity()
+    {
+        return getInt("neodymium.ai.report.upload.queueCapacity", 500);
     }
 
     /**

@@ -463,30 +463,52 @@ public final class TestExecutionDto
         @JsonProperty("attachments") final List<ExecutionAttachmentDto> attachments)
     {
         final String effectiveTestClass;
-        if (testClass != null && !testClass.trim().isEmpty())
+        final String trimmedTestClass = testClass != null ? testClass.trim() : "";
+        if (!trimmedTestClass.isEmpty() && !"yaml".equalsIgnoreCase(trimmedTestClass))
         {
-            effectiveTestClass = testClass.trim();
+            effectiveTestClass = trimmedTestClass;
+        }
+        else if (playbookFile != null && !playbookFile.trim().isEmpty())
+        {
+            effectiveTestClass = playbookFile.trim();
         }
         else if (testFile != null && !testFile.trim().isEmpty())
         {
             String tf = testFile.trim();
             if (tf.contains("#"))
             {
-                tf = tf.substring(0, tf.indexOf('#'));
+                tf = tf.substring(0, tf.indexOf('#')).trim();
             }
-            if (tf.contains("."))
+            final String lowerTf = tf.toLowerCase(Locale.ROOT);
+            if (lowerTf.endsWith(".yaml") || lowerTf.endsWith(".yml") || lowerTf.endsWith(".steps"))
             {
-                tf = tf.substring(tf.lastIndexOf('.') + 1);
+                effectiveTestClass = tf;
             }
-            effectiveTestClass = !tf.trim().isEmpty() ? tf.trim() : "DefaultClass";
-        }
-        else if (junitTags != null && !junitTags.isEmpty() && !junitTags.get(0).trim().isEmpty())
-        {
-            effectiveTestClass = junitTags.get(0).trim();
+            else
+            {
+                if (tf.contains("."))
+                {
+                    tf = tf.substring(tf.lastIndexOf('.') + 1);
+                }
+                effectiveTestClass = !tf.trim().isEmpty() ? tf.trim() : "DefaultClass";
+            }
         }
         else
         {
-            effectiveTestClass = "DefaultClass";
+            final String yamlFromTestName = extractYamlFilePrefix(testName);
+            if (yamlFromTestName != null)
+            {
+                effectiveTestClass = yamlFromTestName;
+            }
+            else if (junitTags != null && !junitTags.isEmpty() && !junitTags.get(0).trim().isEmpty()
+                && !"yaml".equalsIgnoreCase(junitTags.get(0).trim()))
+            {
+                effectiveTestClass = junitTags.get(0).trim();
+            }
+            else
+            {
+                effectiveTestClass = !trimmedTestClass.isEmpty() ? trimmedTestClass : "DefaultClass";
+            }
         }
         this.testClass = effectiveTestClass;
 
@@ -1013,7 +1035,8 @@ public final class TestExecutionDto
     }
 
     /**
-     * Returns the simple class name derived from the fully qualified {@link #testClass}.
+     * Returns the simple class name derived from the fully qualified {@link #testClass},
+     * while preserving YAML/playbook file extensions (e.g. {@code .yaml}, {@code .yml}, {@code .steps}).
      *
      * @return the simple class name without package prefix, or "DefaultClass" if empty
      */
@@ -1024,8 +1047,37 @@ public final class TestExecutionDto
             return "DefaultClass";
         }
         final String trimmed = testClass.trim();
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            return trimmed;
+        }
         final int lastDot = trimmed.lastIndexOf('.');
         return (lastDot >= 0 && lastDot < trimmed.length() - 1) ? trimmed.substring(lastDot + 1) : trimmed;
+    }
+
+    private static String extractYamlFilePrefix(final String rawTestName)
+    {
+        if (rawTestName == null || rawTestName.isBlank())
+        {
+            return null;
+        }
+        String prefix = rawTestName.trim();
+        if (prefix.contains("#"))
+        {
+            prefix = prefix.substring(0, prefix.indexOf('#'));
+        }
+        if (prefix.contains(" · "))
+        {
+            prefix = prefix.substring(0, prefix.indexOf(" · "));
+        }
+        else if (prefix.contains(" "))
+        {
+            prefix = prefix.substring(0, prefix.indexOf(' '));
+        }
+        prefix = prefix.trim();
+        final String lower = prefix.toLowerCase(Locale.ROOT);
+        return (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps")) ? prefix : null;
     }
 
     public String getTestMethod()

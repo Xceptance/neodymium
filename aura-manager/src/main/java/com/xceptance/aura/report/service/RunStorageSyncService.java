@@ -39,7 +39,6 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -60,7 +59,6 @@ import org.neodymium.util.TagUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
@@ -88,9 +86,6 @@ public class RunStorageSyncService
     private final LocalRunJsonStorageService localRunJsonStorageService;
     private final ObjectMapper objectMapper;
 
-    @Value("${aura.report.storage.runs.base-dir:storage/runs/}")
-    private String baseDir;
-
     @Autowired
     public RunStorageSyncService(
         final TestRunRepository runRepository,
@@ -112,7 +107,8 @@ public class RunStorageSyncService
     @EventListener(ApplicationReadyEvent.class)
     public void onStartup()
     {
-        LOG.info("Aura Report Manager startup: Analyzing storage directory '{}' for test executions...", baseDir);
+        final Path dir = localRunJsonStorageService.getBaseDirPath();
+        LOG.info("Aura Report Manager startup: Analyzing storage directory '{}' for test executions...", dir);
         final int reconciledCount = reconcileOrphanedInProgressRunsOnStartup();
         final int importedCount = syncLocalRunStorage();
         LOG.info("Startup report analysis complete. Reconciled {} orphaned in-progress runs and synced {} run reports in database.",
@@ -174,10 +170,10 @@ public class RunStorageSyncService
     @Transactional
     public int syncLocalRunStorage()
     {
-        final Path dir = Paths.get(baseDir);
+        final Path dir = localRunJsonStorageService.getBaseDirPath();
         if (!Files.exists(dir) || !Files.isDirectory(dir))
         {
-            LOG.info("Storage directory '{}' does not exist on disk. Skipping report storage sync.", baseDir);
+            LOG.info("Storage directory '{}' does not exist on disk. Skipping report storage sync.", dir);
             return 0;
         }
 
@@ -216,7 +212,7 @@ public class RunStorageSyncService
         }
         catch (final IOException e)
         {
-            LOG.error("Error scanning storage directory {}: {}", baseDir, e.getMessage());
+            LOG.error("Error scanning storage directory {}: {}", dir, e.getMessage());
         }
         return importedCount;
     }
@@ -251,7 +247,7 @@ public class RunStorageSyncService
 
             final JsonNode root = objectMapper.readTree(fullJsonOpt.get());
 
-            final File runDir = new File(baseDir, runId);
+            final File runDir = localRunJsonStorageService.getRunDir(runId).toFile();
             final LocalRunJsonStorageService.BatchInfo batchInfo = localRunJsonStorageService.resolveOrCreateBatchJson(runDir, null);
 
             final String batchName = root.path("batchName").asText(batchInfo.name);
