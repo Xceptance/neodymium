@@ -23,6 +23,7 @@
  */
 package com.xceptance.neodymium.ai.console;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -73,16 +74,16 @@ public class StructuredFolderExecutionTest
         json.addProperty("testName", "tests/posters_negative_login.yaml");
 
         final String folder = InteractiveConsoleEngine.extractTestClassFolder(json);
-        assertTrue("Aura_tests_posters_negative_login_yaml_Test".equals(folder),
-                "Extracted test class folder should be canonical runner class, got: " + folder);
+        assertTrue("tests_posters_negative_login_yaml_Test".equals(folder),
+                "Extracted test class folder should be canonical prefix-free runner class, got: " + folder);
     }
 
     @Test
     public void testExtractTestClassFolderFromRawYamlString()
     {
         final String folder = InteractiveConsoleEngine.extractTestClassFolder("tests/posters_homepage.yaml");
-        assertTrue("Aura_tests_posters_homepage_yaml_Test".equals(folder),
-                "Extracted test class folder should be canonical runner class, got: " + folder);
+        assertTrue("tests_posters_homepage_yaml_Test".equals(folder),
+                "Extracted test class folder should be canonical prefix-free runner class, got: " + folder);
     }
 
     @Test
@@ -95,5 +96,51 @@ public class StructuredFolderExecutionTest
         final String folder = InteractiveConsoleEngine.extractTestClassFolder(json);
         assertTrue("Aura_tests_posters_search_yaml_Test".equals(folder),
                 "Extracted test class folder should prefer explicit testClass, got: " + folder);
+    }
+
+    @Test
+    public void testToYamlRunnerClassNameHandlesPrefixesDigitsAndBlanks()
+    {
+        assertEquals("tests_foo_yml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("/tests/foo.yml"));
+        assertEquals("tests_foo_yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("./tests/foo.yaml"));
+        assertEquals("tests_foo_yml_Test", InteractiveConsoleEngine.toYamlRunnerClassName(".\\tests\\foo.yml"));
+        assertEquals("tests_sub_flow_steps_Test", InteractiveConsoleEngine.toYamlRunnerClassName("tests\\sub\\flow.steps"));
+        assertEquals("tests_Checkout_YAML_Test", InteractiveConsoleEngine.toYamlRunnerClassName("tests/Checkout.YAML"));
+        assertEquals("_123_login_yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("123_login.yaml"));
+        assertEquals("_smoke_yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("_smoke.yaml"));
+        assertEquals("smoke_yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("smoke.yaml"));
+        assertEquals("Yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("./"));
+        assertEquals("Yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("/"));
+        assertEquals("Yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName(""));
+        assertEquals("Yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName("___"));
+        assertEquals("Yaml_Test", InteractiveConsoleEngine.toYamlRunnerClassName(null));
+    }
+
+    @Test
+    public void testExtractTestClassFolderPreservesSpacesInYamlPathsAndStripsSeparators()
+    {
+        assertEquals("tests_my_test_yaml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests/my test.yaml"));
+        assertEquals("tests_my_test_yaml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests/my test.yaml · dataset 1"));
+        assertEquals("tests_my_test_yaml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests/my test.yaml :: executeYamlTest"));
+
+        final JsonObject json = new JsonObject();
+        json.addProperty("testFile", "./tests/sub/my flow.yml");
+        assertEquals("tests_sub_my_flow_yml_Test", InteractiveConsoleEngine.extractTestClassFolder(json));
+
+        assertEquals("tests_my_test_yaml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests_my_test_yaml_Test :: executeYamlTest"));
+        assertEquals("MyJavaTest",
+                InteractiveConsoleEngine.extractTestClassFolder("MyJavaTest extra"));
+        assertEquals("tests_foo_yaml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests/foo.yaml [Chrome_1920x1080]"));
+        assertEquals("tests_my_test_yaml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests/my test.yaml [Chrome_1920x1080]"));
+        assertEquals("tests_foo_yml_Test",
+                InteractiveConsoleEngine.extractTestClassFolder("tests/foo.yml (dataset1)"));
+        assertEquals("MyTest",
+                InteractiveConsoleEngine.extractTestClassFolder("MyTest\t#method"));
     }
 }

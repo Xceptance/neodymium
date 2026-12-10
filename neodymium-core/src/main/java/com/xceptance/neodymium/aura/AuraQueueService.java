@@ -76,6 +76,13 @@ import org.neodymium.ai.config.AiConfiguration;
 public final class AuraQueueService
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(AuraQueueService.class);
+
+    /** Package name used for dynamically generated YAML JUnit runner classes. */
+    public static final String YAML_RUNNER_PACKAGE = "org.neodymium.ai.sandbox";
+
+    /** Relative source directory for dynamically generated YAML JUnit runner classes. */
+    private static final String YAML_RUNNER_RELATIVE_DIR = "src/test/java/org/neodymium/ai/sandbox";
+
     private static final Pattern STATS_PATTERN = Pattern
             .compile("Tests run:\\s*(\\d+),\\s*Failures:\\s*(\\d+),\\s*Errors:\\s*(\\d+)(?:,\\s*Skipped:\\s*(\\d+))?");
 
@@ -664,7 +671,7 @@ public final class AuraQueueService
         lastRunRequest.set(req);
 
         final Thread thread = new Thread(() -> {
-            final File tempRunnerDir = new File("src/test/java/com/xceptance/neodymium/aura/sandbox").getAbsoluteFile();
+            final File tempRunnerDir = new File(YAML_RUNNER_RELATIVE_DIR).getAbsoluteFile();
 
             try
             {
@@ -902,8 +909,7 @@ public final class AuraQueueService
                         }
 
                     // Generate temporary runner
-                    final String safeName = file.replaceAll("[^a-zA-Z0-9]", "_");
-                    final String className = "Aura_" + safeName + "_Test";
+                    final String className = InteractiveConsoleEngine.toYamlRunnerClassName(file);
                     final File tempRunnerFile = new File(tempRunnerDir, className + ".java");
 
                     final StringBuilder browserAnnotations = new StringBuilder();
@@ -913,7 +919,7 @@ public final class AuraQueueService
                     }
 
                     tempRunnerDir.mkdirs();
-                    final String runnerSource = "package com.xceptance.neodymium.aura.sandbox;\n\n" +
+                    final String runnerSource = "package " + YAML_RUNNER_PACKAGE + ";\n\n" +
                             "import org.neodymium.common.browser.Browser;\n" +
                             "import org.neodymium.common.testdata.DataFolder;\n" +
                             "import org.neodymium.junit5.NeodymiumTest;\n" +
@@ -1031,7 +1037,7 @@ public final class AuraQueueService
                         command.add("mvn");
                     }
                     command.add("test");
-                    command.add("-Dtest=com.xceptance.neodymium.aura.sandbox." + className);
+                    command.add("-Dtest=" + YAML_RUNNER_PACKAGE + "." + className);
                     command.add("-Dneodymium.testFileFilter=" + file.replace(".", "\\."));
                     command.add("-Dneodymium.ai.console.screenshotsDir=" + new File("target/aura-sandbox/ai-console-screenshots").getAbsolutePath());
                     if (hasIds)
@@ -1454,7 +1460,7 @@ public final class AuraQueueService
             {
                 cleanupCreatedTempFiles();
                 File parent = tempRunnerDir;
-                while (parent != null && parent.getPath().contains("src/test/java/com/xceptance/neodymium/aura/sandbox"))
+                while (parent != null && parent.getPath().replace('\\', '/').contains(YAML_RUNNER_RELATIVE_DIR))
                 {
                     final File[] children = parent.listFiles();
                     if (children == null || children.length == 0)
@@ -1660,8 +1666,7 @@ public final class AuraQueueService
         {
             final ExecutionBatch stopBatch = batches.get(k);
             final String stopFile = stopBatch.file;
-            final String stopSafeName = stopFile.replaceAll("[^a-zA-Z0-9]", "_");
-            final String stopClassName = "Aura_" + stopSafeName + "_Test";
+            final String stopClassName = InteractiveConsoleEngine.toYamlRunnerClassName(stopFile);
             final String stopBrowser = (!stopBatch.targetProfiles.isEmpty()) ? stopBatch.targetProfiles.get(0) : "Default";
 
             markRunningOrMissingExecutionsAsSkipped(runStorageDirs, runId, stopClassName, stopBrowser);

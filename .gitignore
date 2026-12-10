@@ -71,7 +71,8 @@ run-release-tests.sh
 __pycache__/
 *.pyc
 
-# Neodymium Aura Manager sandbox folders
+# Neodymium AI Manager sandbox folders
+**/src/test/java/org/neodymium/ai/sandbox/
 **/src/test/java/com/xceptance/neodymium/aura/sandbox/
 target/aura-sandbox/
 # Neodymium Aura storage and runtime database

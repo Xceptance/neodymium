@@ -50,6 +50,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -113,6 +115,7 @@ public final class InteractiveConsoleEngine {
 
     private static final long DEFAULT_TIMEOUT_MS = TimeUnit.HOURS.toMillis(1);
     private static final Gson GSON = new Gson();
+    private static final Pattern YAML_PATH_PREFIX_PATTERN = Pattern.compile("(?i)^(.+\\.(?:yaml|yml|steps))(?:\\s+.*)?$");
     private static final Map<String, InteractiveConsoleEngine> ACTIVE_JUNIT_RUNS = new ConcurrentHashMap<>();
     private static volatile String activeRunFolder = initializeRunFolder();
 
@@ -352,16 +355,21 @@ public final class InteractiveConsoleEngine {
         {
             tn = tn.substring(0, tn.indexOf(" · "));
         }
-        else if (tn.contains(" "))
+        if (tn.contains(" :: "))
         {
-            tn = tn.substring(0, tn.indexOf(' '));
+            tn = tn.substring(0, tn.indexOf(" :: "));
+        }
+        tn = tn.trim();
+
+        final Matcher yamlMatcher = YAML_PATH_PREFIX_PATTERN.matcher(tn);
+        if (yamlMatcher.matches())
+        {
+            return toYamlRunnerClassName(yamlMatcher.group(1));
         }
 
-        final String lower = tn.toLowerCase();
-        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        if (tn.contains(" "))
         {
-            final String safeName = tn.replaceAll("[^a-zA-Z0-9]", "_");
-            return "Aura_" + safeName + "_Test";
+            tn = tn.substring(0, tn.indexOf(' '));
         }
 
         if (tn.contains("."))
@@ -374,6 +382,40 @@ public final class InteractiveConsoleEngine {
             return safeFolder;
         }
         return "DefaultTestClass";
+    }
+
+    /**
+     * Converts a YAML playbook path into a valid, prefix-free Java JUnit runner class name
+     * (e.g. {@code tests/examples/HomepageTest.yaml} becomes {@code tests_examples_HomepageTest_yaml_Test}).
+     * Leading path prefixes ({@code ./}, {@code .\}, {@code /}, {@code \}) are stripped while preserving
+     * literal leading underscores to avoid filename collisions, and a leading underscore is prepended
+     * only when the sanitized identifier would otherwise start with an invalid Java identifier start
+     * character such as a digit.
+     *
+     * @param yamlPath relative or raw YAML file path
+     * @return valid Java simple class name for the generated YAML runner
+     */
+    public static String toYamlRunnerClassName(final String yamlPath)
+    {
+        if (yamlPath == null || yamlPath.isBlank())
+        {
+            return "Yaml_Test";
+        }
+        final String trimmed = yamlPath.trim().replaceFirst("^(?:\\.[/\\\\]|[/\\\\])+", "");
+        if (trimmed.isEmpty())
+        {
+            return "Yaml_Test";
+        }
+        final String rawSafe = trimmed.replaceAll("[^a-zA-Z0-9]", "_");
+        if (rawSafe.replace("_", "").isEmpty())
+        {
+            return "Yaml_Test";
+        }
+        if (!Character.isJavaIdentifierStart(rawSafe.charAt(0)))
+        {
+            return "_" + rawSafe + "_Test";
+        }
+        return rawSafe + "_Test";
     }
 
     /** A unique identifier for the currently active test run. */

@@ -9,3 +9,4 @@ selenide-results/
 storage/
 data/
 config/credentials.properties
+**/src/test/java/org/neodymium/ai/sandbox/

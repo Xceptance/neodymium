@@ -1074,6 +1074,16 @@ public final class AuraQueueServiceTest
         }
     }
 
+    @Test
+    public void testYamlRunnerUsesNeodymiumAiSandboxPackageAndPrefixFreeClassName()
+    {
+        Assertions.assertEquals("org.neodymium.ai.sandbox", AuraQueueService.YAML_RUNNER_PACKAGE);
+        Assertions.assertEquals("tests_examples_HomepageTest_yaml_Test",
+            InteractiveConsoleEngine.toYamlRunnerClassName("tests/examples/HomepageTest.yaml"));
+        Assertions.assertEquals("_10_smoke_yaml_Test",
+            InteractiveConsoleEngine.toYamlRunnerClassName("10_smoke.yaml"));
+    }
+
     private static void restoreOrClearProperty(final String key, final String originalValue)
     {
         if (originalValue != null)
