@@ -4322,15 +4322,19 @@ public class AuraReportDataService
                         for (int idx = 0; idx < rawExecutions.size(); idx++)
                         {
                             final TestExecutionDto rawExec = rawExecutions.get(idx);
+                            final boolean sameClass = isSameTestClass(liveExec.getTestClass(), rawExec.getTestClass());
+                            final boolean sameBrowser = liveBrowser.equalsIgnoreCase(normalizeBrowser(rawExec.getBrowser()));
+                            final String liveMethod = liveExec.getTestMethod() != null ? liveExec.getTestMethod().trim() : "";
+                            final String rawMethod = rawExec.getTestMethod() != null ? rawExec.getTestMethod().trim() : "";
+                            final boolean compatibleMethod = liveMethod.isEmpty() || rawMethod.isEmpty() || liveMethod.equalsIgnoreCase(rawMethod);
                             final boolean idMatch = (liveId != null && !liveId.isBlank() && !liveId.equalsIgnoreCase("default")
-                                    && liveId.equalsIgnoreCase(rawExec.getId()));
+                                    && liveId.equalsIgnoreCase(rawExec.getId())
+                                    && sameClass && sameBrowser && compatibleMethod);
                             final String rawVarId = generateVariationId(rawExec.getTestClass(), rawExec.getTestMethod(), rawExec.getTitle(), rawExec.getLocation(), rawExec.getBrowser());
                             final String rawVarIdNoMethod = generateVariationId(rawExec.getTestClass(), null, rawExec.getTitle(), rawExec.getLocation(), rawExec.getBrowser());
                             final boolean varIdMatch = (liveVarId != null && (liveVarId.equalsIgnoreCase(rawVarId) || liveVarId.equalsIgnoreCase(rawVarIdNoMethod)))
                                     || (liveVarIdNoMethod != null && (liveVarIdNoMethod.equalsIgnoreCase(rawVarId) || liveVarIdNoMethod.equalsIgnoreCase(rawVarIdNoMethod)));
 
-                            final boolean sameClass = isSameTestClass(liveExec.getTestClass(), rawExec.getTestClass());
-                            final boolean sameBrowser = liveBrowser.equalsIgnoreCase(normalizeBrowser(rawExec.getBrowser()));
                             final String rawTitle = rawExec.getTitle() != null ? rawExec.getTitle().trim() : "";
                             final String rawLoc = normalizeLocation(rawExec.getLocation());
 
@@ -5976,6 +5980,12 @@ public class AuraReportDataService
             if (postFinishOrDetachedRun)
             {
                 final String safeRunId = runId.trim();
+                final boolean isSummaryOnlyRun = !localRunJsonStorageService.hasExecutionJsonFilesOnDisk(safeRunId)
+                    && localRunJsonStorageService.hasRunJsonFile(safeRunId);
+                if (isSummaryOnlyRun)
+                {
+                    throw new IllegalArgumentException("Cannot append individual execution to summary-only archived run: " + safeRunId);
+                }
                 final String execArea = resolveDiskAreaSegment(dto.getAreaName());
                 final String execClass = sanitizeDiskSegment(dto.getTestClass(), "DefaultClass");
                 final String effectiveExecId = resolveDiskExecutionId(

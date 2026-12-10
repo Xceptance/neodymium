@@ -28,8 +28,11 @@ import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -54,6 +57,7 @@ import org.springframework.web.util.UriUtils;
 @RequestMapping("/api/v1")
 public class ReportIngestionController
 {
+    private static final Logger LOG = LoggerFactory.getLogger(ReportIngestionController.class);
     private static final int LOCK_STRIPES = 64;
     private static final Object[] RUN_LOCKS = new Object[LOCK_STRIPES];
 
@@ -122,8 +126,9 @@ public class ReportIngestionController
         }
         catch (final Exception e)
         {
+            LOG.error("Failed to start run '{}': {}", requestedRunId, e.getMessage(), e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Map.of("status", "ERROR", "message", e.getMessage() != null ? e.getMessage() : "Failed to start run."));
+                .body(Map.of("status", "ERROR", "message", "Failed to start run."));
         }
     }
 
@@ -153,7 +158,8 @@ public class ReportIngestionController
         }
         catch (final Exception e)
         {
-            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), "Failed to ingest execution.");
+            LOG.error("Failed to ingest execution for run '{}': {}", safeRunId, e.getMessage(), e);
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, null, "Failed to ingest execution.");
         }
     }
 
@@ -192,10 +198,7 @@ public class ReportIngestionController
         }
         try (final InputStream in = file.getInputStream())
         {
-            synchronized (lockForRun(safeRunId))
-            {
-                runJsonStorageService.writeRunAttachment(safeRunId, effectiveArea, sanitizedClass, effectiveFilename, in);
-            }
+            runJsonStorageService.writeRunAttachment(safeRunId, effectiveArea, sanitizedClass, effectiveFilename, in, lockForRun(safeRunId));
             final String responseClass = sanitizedClass != null ? sanitizedClass : "default";
             final String url = buildAttachmentServeUrl(safeRunId, effectiveArea, responseClass, effectiveFilename);
             return ResponseEntity.ok(Map.of(
@@ -211,7 +214,8 @@ public class ReportIngestionController
         }
         catch (final IOException e)
         {
-            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), "Failed to persist attachment.");
+            LOG.error("Failed to persist attachment '{}' for run '{}': {}", effectiveFilename, safeRunId, e.getMessage(), e);
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, null, "Failed to persist attachment.");
         }
     }
 
@@ -225,11 +229,14 @@ public class ReportIngestionController
         final String safeRunId = runId.trim();
         try
         {
+            final String status;
             synchronized (lockForRun(safeRunId))
             {
                 reportDataService.finishRun(safeRunId);
+                final String actualStatus = reportDataService.getRunStatus(safeRunId);
+                status = (actualStatus != null && !actualStatus.isBlank()) ? actualStatus : "COMPLETED";
             }
-            return ResponseEntity.ok(Map.of("runId", safeRunId, "status", "COMPLETED", "message", "Run finished and saved to disk."));
+            return ResponseEntity.ok(Map.of("runId", safeRunId, "status", status, "message", "Run finished and saved to disk."));
         }
         catch (final IllegalArgumentException e)
         {
@@ -237,7 +244,8 @@ public class ReportIngestionController
         }
         catch (final Exception e)
         {
-            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), "Failed to finalize run.");
+            LOG.error("Failed to finalize run '{}': {}", safeRunId, e.getMessage(), e);
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, null, "Failed to finalize run.");
         }
     }
 
@@ -269,7 +277,7 @@ public class ReportIngestionController
         }
         if (areaName != null && !areaName.isBlank())
         {
-            sb.append("?area=").append(UriUtils.encodeQueryParam(areaName, StandardCharsets.UTF_8));
+            sb.append("?area=").append(URLEncoder.encode(areaName, StandardCharsets.UTF_8).replace("+", "%20"));
         }
         return sb.toString();
     }
@@ -281,11 +289,21 @@ public class ReportIngestionController
             return false;
         }
         final String trimmed = raw.trim();
-        return ".".equals(trimmed)
-            || trimmed.contains("..")
+        if (".".equals(trimmed)
             || trimmed.contains("\\")
             || trimmed.contains(":")
-            || trimmed.indexOf('\0') >= 0;
+            || trimmed.indexOf('\0') >= 0)
+        {
+            return true;
+        }
+        for (final String seg : trimmed.split("/", -1))
+        {
+            if ("..".equals(seg) || ".".equals(seg))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static ResponseEntity<Map<String, String>> errorResponse(

@@ -220,7 +220,12 @@ public class AuraManagerProperties
             return true;
         }
         final String root = workspace.getRoot();
-        return root != null && !root.isBlank() && !".".equals(root.trim());
+        if (root == null || root.isBlank())
+        {
+            return false;
+        }
+        final String normalizedRoot = Paths.get(root.trim()).normalize().toString();
+        return !normalizedRoot.isEmpty() && !".".equals(normalizedRoot);
     }
 
     /**
@@ -260,10 +265,11 @@ public class AuraManagerProperties
     }
 
     /**
-     * Resolves an explicit override path (normalized relative to the process CWD when relative,
-     * preserving legacy CLI flag semantics) or falls back to {@code base.resolve(defaultRelative)}.
+     * Resolves an explicit override path (resolving relative paths against {@code base} so custom
+     * {@code aura.home} or {@code aura.workspace.root} scopes apply consistently) or falls back to
+     * {@code base.resolve(defaultRelative)}.
      *
-     * @param base base directory used when no explicit override is configured
+     * @param base base directory used when no explicit override is configured or when {@code explicitPath} is relative
      * @param explicitPath optional explicit path override
      * @param defaultRelative relative subpath under {@code base} when {@code explicitPath} is blank
      * @return normalized resolved path
@@ -272,7 +278,8 @@ public class AuraManagerProperties
     {
         if (explicitPath != null && !explicitPath.isBlank())
         {
-            return Paths.get(expandLeadingTilde(explicitPath.trim())).normalize();
+            final Path explicit = Paths.get(expandLeadingTilde(explicitPath.trim()));
+            return (explicit.isAbsolute() ? explicit : base.resolve(explicit)).normalize();
         }
         return base.resolve(defaultRelative).normalize();
     }

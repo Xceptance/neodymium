@@ -202,9 +202,9 @@ public final class InteractiveConsoleEngine {
             {
                 MANAGER_HOST_STACK.remove(idxToRemove);
             }
-            else if (!MANAGER_HOST_STACK.isEmpty())
+            else
             {
-                MANAGER_HOST_STACK.remove(MANAGER_HOST_STACK.size() - 1);
+                return;
             }
 
             Path restored = null;
@@ -959,7 +959,9 @@ public final class InteractiveConsoleEngine {
                     && !"running".equalsIgnoreCase(execStatus)
                     && !"in_progress".equalsIgnoreCase(execStatus)
                     && !"executing".equalsIgnoreCase(execStatus)
-                    && !"pending".equalsIgnoreCase(execStatus);
+                    && !"pending".equalsIgnoreCase(execStatus)
+                    && !"paused".equalsIgnoreCase(execStatus)
+                    && !"waiting".equalsIgnoreCase(execStatus);
                 final boolean remoteUploadEnabled = !isManagerHostModeActive() && !AiConfiguration.getInstance().isManagerActive();
                 RemoteResultUploadDispatcher uploadDispatcher = null;
                 if (remoteUploadEnabled && isTerminalStatus)

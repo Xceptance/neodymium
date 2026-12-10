@@ -28,6 +28,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xceptance.aura.config.AuraManagerProperties;
+import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.RunReportDto;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -37,7 +38,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
@@ -262,6 +262,10 @@ public class LocalRunJsonStorageService
                 try
                 {
                     final JsonNode node = objectMapper.readTree(f);
+                    if (!isTestExecutionJson(node))
+                    {
+                        continue;
+                    }
                     final String status = node.path("status").asText("");
                     if ("running".equalsIgnoreCase(status)
                             || "in_progress".equalsIgnoreCase(status)
@@ -314,8 +318,22 @@ public class LocalRunJsonStorageService
             return false;
         }
         final List<File> candidateFiles = new ArrayList<>();
-        scanForTestExecJsonFiles(runDir.toFile(), candidateFiles);
-        return !candidateFiles.isEmpty();
+        scanForTestExecJsonFilesAndAttachments(runDir.toFile(), candidateFiles);
+        for (final File f : candidateFiles)
+        {
+            try
+            {
+                final JsonNode node = objectMapper.readTree(f);
+                if (isTestExecutionJson(node))
+                {
+                    return true;
+                }
+            }
+            catch (final IOException ignored)
+            {
+            }
+        }
+        return false;
     }
 
     /**
@@ -355,13 +373,17 @@ public class LocalRunJsonStorageService
         }
 
         final List<File> candidateFiles = new ArrayList<>();
-        scanForTestExecJsonFiles(runDir.toFile(), candidateFiles);
+        scanForTestExecJsonFilesAndAttachments(runDir.toFile(), candidateFiles);
 
         for (final File f : candidateFiles)
         {
             try
             {
                 final JsonNode node = objectMapper.readTree(f);
+                if (!isTestExecutionJson(node))
+                {
+                    continue;
+                }
                 if (node instanceof ObjectNode objNode)
                 {
                     final String status = objNode.path("status").asText("").trim();
@@ -518,13 +540,10 @@ public class LocalRunJsonStorageService
         final String jsonContent) throws IOException
     {
         final Path base = getBaseDirPath().toAbsolutePath().normalize();
-        final String safeRunId = sanitizePathSegment(runId, "runId");
-        final Path runRoot = base.resolve(safeRunId);
         final Path targetFile = resolveExecutionJsonPath(runId, areaName, testClass, executionId);
-        verifyNoSymlinkEscape(base, targetFile);
-        verifyNoSymlinkEscape(runRoot, targetFile);
+        SafePathResolver.verifySafeWriteTarget(base, targetFile);
         Files.createDirectories(targetFile.getParent());
-        verifyPostCreateContainment(runRoot, targetFile);
+        SafePathResolver.verifyPostCreateContainment(base, targetFile);
         AtomicFileUtils.writeStringAtomic(targetFile, jsonContent != null ? jsonContent : "{}");
         return targetFile;
     }
@@ -595,6 +614,31 @@ public class LocalRunJsonStorageService
         final String filename,
         final InputStream contentStream) throws IOException
     {
+        return writeRunAttachment(runId, areaName, testClass, filename, contentStream, null);
+    }
+
+    /**
+     * Streams a binary or text attachment directly to disk inside the run directory without holding
+     * {@code commitLock} during stream copying. Acquires {@code commitLock} (if non-null) only for
+     * final symlink/containment verification and atomic placement.
+     *
+     * @param runId the unique run identifier
+     * @param areaName optional area/category subfolder name
+     * @param testClass optional test class subfolder name
+     * @param filename attachment relative path or file name
+     * @param contentStream attachment input stream
+     * @param commitLock optional monitor lock acquired only for final verification and move
+     * @return the path of the written attachment file
+     * @throws IOException if the file cannot be written or any path segment is unsafe
+     */
+    public Path writeRunAttachment(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String filename,
+        final InputStream contentStream,
+        final Object commitLock) throws IOException
+    {
         final String safeRunId = sanitizePathSegment(runId, "runId");
         final String[] relativeSegments = sanitizeRelativePath(filename, "filename");
         if ((areaName == null || areaName.isBlank())
@@ -630,24 +674,25 @@ public class LocalRunJsonStorageService
         {
             throw new IllegalArgumentException("Attachment path escapes run directory for runId: " + runId);
         }
-        verifyNoSymlinkEscape(base, targetFile);
-        verifyNoSymlinkEscape(runRoot, targetFile);
-        Files.createDirectories(targetFile.getParent());
-        verifyPostCreateContainment(runRoot, targetFile);
-        final Path tempFile = Files.createTempFile(targetFile.getParent(), ".aura-att-", ".part");
+        SafePathResolver.verifySafeWriteTarget(base, targetFile);
+        Files.createDirectories(base);
+        final Path tempFile = Files.createTempFile(base, ".aura-att-", ".part");
         try
         {
             try (final InputStream in = contentStream != null ? contentStream : InputStream.nullInputStream())
             {
                 Files.copy(in, tempFile, StandardCopyOption.REPLACE_EXISTING);
             }
-            try
+            if (commitLock != null)
             {
-                Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                synchronized (commitLock)
+                {
+                    commitAttachmentFile(base, tempFile, targetFile);
+                }
             }
-            catch (final AtomicMoveNotSupportedException e)
+            else
             {
-                Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+                commitAttachmentFile(base, tempFile, targetFile);
             }
         }
         finally
@@ -662,6 +707,21 @@ public class LocalRunJsonStorageService
             }
         }
         return targetFile;
+    }
+
+    private static void commitAttachmentFile(final Path base, final Path tempFile, final Path targetFile) throws IOException
+    {
+        SafePathResolver.verifySafeWriteTarget(base, targetFile);
+        Files.createDirectories(targetFile.getParent());
+        SafePathResolver.verifyPostCreateContainment(base, targetFile);
+        try
+        {
+            Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        }
+        catch (final AtomicMoveNotSupportedException e)
+        {
+            Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     /**
@@ -685,53 +745,6 @@ public class LocalRunJsonStorageService
         return "run".equals(normalized) || "batch".equals(normalized) || "index-data".equals(normalized);
     }
 
-    private static void verifyNoSymlinkEscape(final Path rootDir, final Path targetFile) throws IOException
-    {
-        if (Files.exists(targetFile, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(targetFile))
-        {
-            throw new IllegalArgumentException("Target path must not be a symbolic link: " + targetFile);
-        }
-        if (!Files.exists(rootDir))
-        {
-            return;
-        }
-        final Path realRoot = rootDir.toRealPath();
-        Path check = targetFile.getParent();
-        while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
-        {
-            if (check.equals(rootDir))
-            {
-                break;
-            }
-            check = check.getParent();
-        }
-        if (check != null)
-        {
-            if (Files.isSymbolicLink(check))
-            {
-                throw new IllegalArgumentException("Target path contains symbolic link ancestor: " + targetFile);
-            }
-            if (Files.exists(check))
-            {
-                final Path realAncestor = check.toRealPath();
-                if (!realAncestor.startsWith(realRoot))
-                {
-                    throw new IllegalArgumentException("Target path escapes storage root via symbolic link: " + targetFile);
-                }
-            }
-        }
-    }
-
-    private static void verifyPostCreateContainment(final Path rootDir, final Path targetFile) throws IOException
-    {
-        final Path realRoot = rootDir.toRealPath();
-        final Path realParent = targetFile.getParent().toRealPath();
-        if (!realParent.startsWith(realRoot))
-        {
-            throw new IllegalArgumentException("Target directory escapes storage root via symbolic link: " + targetFile);
-        }
-    }
-
     /**
      * Validates that a single path segment (such as {@code runId}, {@code areaName}, or {@code testClass})
      * is non-blank and free of traversal, separator, drive-letter, or null-byte characters.
@@ -741,17 +754,7 @@ public class LocalRunJsonStorageService
      */
     public static boolean isSafePathSegment(final String raw)
     {
-        if (raw == null || raw.isBlank())
-        {
-            return false;
-        }
-        final String trimmed = raw.trim();
-        return !".".equals(trimmed)
-            && !trimmed.contains("..")
-            && !trimmed.contains("/")
-            && !trimmed.contains("\\")
-            && !trimmed.contains(":")
-            && trimmed.indexOf('\0') < 0;
+        return SafePathResolver.isSafeSegment(raw);
     }
 
     private static String[] sanitizeRelativePath(final String raw, final String fieldName)
@@ -760,18 +763,10 @@ public class LocalRunJsonStorageService
         {
             throw new IllegalArgumentException("Missing required path: " + fieldName);
         }
-        final String trimmed = raw.trim();
-        if (trimmed.startsWith("/") || trimmed.contains("\\") || trimmed.contains(":") || trimmed.indexOf('\0') >= 0)
+        final String[] parts = SafePathResolver.splitSafeRelativePath(raw);
+        if (parts == null)
         {
             throw new IllegalArgumentException("Unsafe relative path for " + fieldName + ": " + raw);
-        }
-        final String[] parts = trimmed.split("/", -1);
-        for (final String part : parts)
-        {
-            if (part.isEmpty() || ".".equals(part) || "..".equals(part) || part.contains(".."))
-            {
-                throw new IllegalArgumentException("Unsafe relative path segment for " + fieldName + ": " + raw);
-            }
         }
         return parts;
     }
@@ -2244,7 +2239,12 @@ public class LocalRunJsonStorageService
 
     public void scanForTestExecJsonFiles(final File dir, final List<File> results)
     {
-        scanForTestExecJsonFilesAndAttachments(dir, results);
+        if (dir == null || !dir.isDirectory())
+        {
+            return;
+        }
+        final Path rootPath = dir.toPath().toAbsolutePath().normalize();
+        collectCandidateExecJsonFiles(rootPath, dir, results);
     }
 
     private Set<Path> scanForTestExecJsonFilesAndAttachments(final File dir, final List<File> results)
@@ -2380,8 +2380,7 @@ public class LocalRunJsonStorageService
     }
 
     /**
-     * Checks whether the given directory contains at least one subdirectory holding execution JSON files
-     * (and is not itself already a class folder holding direct execution JSON files).
+     * Checks whether the given directory contains at least one subdirectory holding execution JSON files.
      * Used to distinguish category folders (holding class subfolders with execution JSONs) from plain
      * class folders without a category that may contain nested attachment subfolders (e.g. {@code screenshots/}
      * or captured API JSON responses).
@@ -2397,20 +2396,6 @@ public class LocalRunJsonStorageService
             return false;
         }
         final long maxProbeBytes = 10L * 1024L * 1024L;
-        try (final Stream<Path> directEntries = Files.list(dir))
-        {
-            final boolean hasDirectExecutionJson = directEntries
-                .filter(Files::isRegularFile)
-                .anyMatch(p -> isCandidateExecutionJsonFile(p, declaredAttachmentPaths, maxProbeBytes));
-            if (hasDirectExecutionJson)
-            {
-                return false;
-            }
-        }
-        catch (final IOException e)
-        {
-            LOG.debug("Could not inspect direct files in {}: {}", dir, e.getMessage());
-        }
         try (final Stream<Path> entries = Files.list(dir))
         {
             for (final Path subDir : entries.filter(Files::isDirectory).toList())

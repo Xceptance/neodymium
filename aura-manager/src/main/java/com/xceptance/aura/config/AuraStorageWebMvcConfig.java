@@ -32,6 +32,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import org.springframework.web.servlet.resource.ResourceHttpRequestHandler;
 
 /**
  * Registers dynamic static resource mappings for locally stored attachments based on {@link AuraManagerProperties}.
@@ -47,7 +48,7 @@ public class AuraStorageWebMvcConfig implements WebMvcConfigurer
 
     public AuraStorageWebMvcConfig(final AuraManagerProperties properties)
     {
-        this.properties = properties;
+        this.properties = properties != null ? properties : new AuraManagerProperties();
     }
 
     @Override
@@ -74,6 +75,10 @@ public class AuraStorageWebMvcConfig implements WebMvcConfigurer
                 final HttpServletResponse response,
                 final Object handler)
             {
+                if (!(handler instanceof ResourceHttpRequestHandler))
+                {
+                    return true;
+                }
                 response.setHeader("X-Content-Type-Options", "nosniff");
                 final String uri = request.getRequestURI();
                 final boolean isPlainPdf = uri != null

@@ -918,25 +918,55 @@ public class RemoteResultUploadDispatcherTest
         try
         {
             final String url = "http://127.0.0.1:" + server.getAddress().getPort();
-            // 1. >1MB attachment deleted right after enqueueing must not trip breaker
-            final Path execJson = tempDir.resolve("exec-large-vanish.json");
-            Files.writeString(execJson, "{\"id\":\"large-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
-            final Path bigFile = tempDir.resolve("vanishing-video.mp4");
+            // 1. >1MB attachment upload succeeds, and >1MB attachment deleted right before worker reads it does not trip breaker
+            final Path execJson1 = tempDir.resolve("exec-large-ok.json");
+            Files.writeString(execJson1, "{\"id\":\"large-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            final Path bigFile = tempDir.resolve("streaming-video.mp4");
             Files.write(bigFile, new byte[1200 * 1024]);
 
-            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
-                List.of(url), 2000, 3000, 5000, 3000, 10000, 10, false
-            );
-            // Delete the file before worker streams it? Race-free: enqueue valid run after a non-existent >1MB?
-            // Note Files.size happens inside uploadSingleAttachment; deleting immediately before/during is tested via
-            // passing non-existent file alongside valid JSON + also verifying normal >1MB streaming succeeds:
-            dispatcher.enqueueExecution("run-large", "VideoTest", "VideoTest#1", execJson, List.of(bigFile));
-            dispatcher.flushAndShutdown();
+            final Path execJson2 = tempDir.resolve("exec-large-vanish.json");
+            Files.writeString(execJson2, "{\"id\":\"large-2\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            final Path vanishingBigFile = tempDir.resolve("vanishing-video.mp4");
+            Files.write(vanishingBigFile, new byte[1200 * 1024]);
 
-            final EndpointUploadWorker worker = dispatcher.getWorkers().getFirst();
-            Assertions.assertEquals(EndpointUploadWorker.EndpointState.HEALTHY, worker.getState());
-            Assertions.assertEquals(1, worker.getSucceededExecutionCount());
-            Assertions.assertEquals(1, attachmentBodies.size());
+            final HttpServer vanishServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            vanishServer.createContext("/", exchange -> {
+                final String path = exchange.getRequestURI().getPath();
+                final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                if (path.endsWith("/executions") && body.contains("\"large-2\""))
+                {
+                    Files.deleteIfExists(vanishingBigFile);
+                }
+                if (path.endsWith("/attachments"))
+                {
+                    attachmentBodies.add(body);
+                }
+                final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+                exchange.close();
+            });
+            vanishServer.start();
+            try
+            {
+                final String vanishUrl = "http://127.0.0.1:" + vanishServer.getAddress().getPort();
+                final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                    List.of(vanishUrl), 2000, 3000, 5000, 3000, 10000, 10, false
+                );
+                dispatcher.enqueueExecution("run-large", "VideoTest", "VideoTest#1", execJson1, List.of(bigFile));
+                dispatcher.enqueueExecution("run-large", "VideoTest", "VideoTest#2", execJson2, List.of(vanishingBigFile));
+                dispatcher.flushAndShutdown();
+
+                final EndpointUploadWorker worker = dispatcher.getWorkers().getFirst();
+                Assertions.assertEquals(EndpointUploadWorker.EndpointState.HEALTHY, worker.getState());
+                Assertions.assertEquals(2, worker.getSucceededExecutionCount());
+                Assertions.assertEquals(0, worker.getFailedTaskCount());
+                Assertions.assertEquals(1, attachmentBodies.size());
+            }
+            finally
+            {
+                vanishServer.stop(0);
+            }
 
             // 2. RunDirectoryUploader extracts tags.area (with @ stripped) and resolves testClass="yaml" via playbookFile
             attachmentBodies.clear();
@@ -1302,6 +1332,23 @@ public class RemoteResultUploadDispatcherTest
             slowServer.stop(0);
             flatUploadServer.stop(0);
         }
+    }
+
+    @Test
+    public void testRedactEndpointUrlHandlesUnderscoreHostCredentialsAndMalformedUri()
+    {
+        Assertions.assertEquals(
+            "http://aura_manager:8080/base",
+            EndpointUploadWorker.redactEndpointUrl("http://user:secret@aura_manager:8080/base?token=xyz#frag")
+        );
+        Assertions.assertEquals(
+            "http://host:8080/x",
+            EndpointUploadWorker.redactEndpointUrl("http://user:p@ss word@host:8080/x?k=v")
+        );
+        Assertions.assertEquals(
+            "https://example.com:8443/sub",
+            EndpointUploadWorker.redactEndpointUrl("https://user:pass@example.com:8443/sub?a=1#frag")
+        );
     }
 
     private static HttpServer startMockServer(final List<String> receivedPaths, final long delayMs, final int statusCode) throws IOException

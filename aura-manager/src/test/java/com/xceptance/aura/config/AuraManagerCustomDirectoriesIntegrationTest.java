@@ -49,6 +49,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.report.upload.RemoteResultUploadDispatcher;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -241,6 +242,10 @@ public class AuraManagerCustomDirectoriesIntegrationTest
                 Files.exists(expectedRunsDir.resolve(proxiedRunId).resolve("ProxiedCustomHomeTest/console-execution-1.json")),
                 "Proxied pushState must persist execution JSON under custom aura.home/storage/runs"
             );
+            if (RemoteResultUploadDispatcher.getInstance().hasConfiguredEndpoints())
+            {
+                RemoteResultUploadDispatcher.getInstance().flushAndShutdown();
+            }
             Assertions.assertEquals(0, loopRequests.get(), "Manager host JVM must never self-upload proxied results");
         }
         finally
@@ -248,6 +253,7 @@ public class AuraManagerCustomDirectoriesIntegrationTest
             feedbackTrap.stop(0);
             System.clearProperty("neodymium.ai.report.endpoints");
             AiConfiguration.resetInstance();
+            RemoteResultUploadDispatcher.resetInstanceForTests();
             InteractiveConsoleEngine.resetRunFolder();
         }
 

@@ -25,6 +25,7 @@ package com.xceptance.aura.report.controller;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.dto.RunReportDto;
 import com.xceptance.aura.report.dto.TestExecutionDto;
 import com.xceptance.aura.report.entity.TestBaseVariationEntity;
@@ -32,10 +33,12 @@ import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.repository.TestBaseVariationRepository;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.service.AuraReportDataService;
+import com.xceptance.aura.report.service.LocalFolderAttachmentStorageService;
 import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,6 +56,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -270,7 +274,10 @@ public class ReportIngestionControllerIntegrationTest
     public void testAreaNameAndNestedAttachmentUploadAndServing() throws Exception
     {
         final Properties mainProps = new Properties();
-        try (final InputStream in = Files.newInputStream(Path.of("src/main/resources/application.properties")))
+        final Path mainPropsPath = Files.exists(Path.of("src/main/resources/application.properties"))
+            ? Path.of("src/main/resources/application.properties")
+            : Path.of("aura-manager/src/main/resources/application.properties");
+        try (final InputStream in = Files.newInputStream(mainPropsPath))
         {
             mainProps.load(in);
         }
@@ -861,7 +868,8 @@ public class ReportIngestionControllerIntegrationTest
                 Mockito.nullable(String.class),
                 Mockito.nullable(String.class),
                 Mockito.anyString(),
-                Mockito.any(InputStream.class)))
+                Mockito.any(InputStream.class),
+                Mockito.any()))
             .thenThrow(new IOException("Simulated disk full"));
 
         final ReportIngestionController controller = new ReportIngestionController(
@@ -1331,14 +1339,22 @@ public class ReportIngestionControllerIntegrationTest
             final Path runStorageDir = tempHome.resolve("storage/runs").resolve(secRunId);
             Files.createDirectories(runStorageDir);
             final Path symlinkClassDir = runStorageDir.resolve("SymlinkClass");
+            boolean symlinkCreated = false;
             try
             {
                 Files.createSymbolicLink(symlinkClassDir, outsideSecretDir);
-                mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/SymlinkClass/secret.txt", secRunId))
-                    .andExpect(MockMvcResultMatchers.status().isNotFound());
+                symlinkCreated = true;
             }
             catch (final IOException | UnsupportedOperationException ignored)
             {
+            }
+            try
+            {
+                if (symlinkCreated)
+                {
+                    mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/SymlinkClass/secret.txt", secRunId))
+                        .andExpect(MockMvcResultMatchers.status().isNotFound());
+                }
             }
             finally
             {
@@ -1353,5 +1369,303 @@ public class ReportIngestionControllerIntegrationTest
 
         mockMvc.perform(MockMvcRequestBuilders.get("/runs/{runId}/static.html;.pdf", secRunId))
             .andExpect(MockMvcResultMatchers.header().string("Content-Security-Policy", "sandbox"));
+    }
+
+    @Test
+    public void testCspSandboxScopedToStaticRunResourcesOnly() throws Exception
+    {
+        final String runId = "csp-scope-run-1";
+        final Path staticDir = tempHome.resolve("storage/attachments/runs").resolve(runId);
+        Files.createDirectories(staticDir);
+        Files.writeString(staticDir.resolve("static.html"), "<html><body>hi</body></html>", StandardCharsets.UTF_8);
+        Files.writeString(staticDir.resolve("doc.pdf"), "%PDF-1.4", StandardCharsets.UTF_8);
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/runs/refresh"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.header().doesNotExist("Content-Security-Policy"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/runs/{runId}/static.html", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.header().string("X-Content-Type-Options", "nosniff"))
+            .andExpect(MockMvcResultMatchers.header().string("Content-Security-Policy", "sandbox"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/runs/{runId}/doc.pdf", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.header().string("X-Content-Type-Options", "nosniff"))
+            .andExpect(MockMvcResultMatchers.header().doesNotExist("Content-Security-Policy"));
+    }
+
+    @Test
+    public void testAreaNameWithPlusEncodesPercent2BAndServesHttp200() throws Exception
+    {
+        final String runId = "plus-area-run-1";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\"" + runId + "\"}"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final MockMultipartFile shot = new MockMultipartFile("file", "shot.png", "image/png", "png".getBytes(StandardCharsets.UTF_8));
+        final String resp = mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(shot)
+                .param("areaName", "Search+Filter")
+                .param("testClass", "PlusAreaTest")
+                .param("filename", "shot.png"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/PlusAreaTest/shot.png?area=Search%2BFilter"))
+            .andReturn().getResponse().getContentAsString();
+
+        final String returnedUrl = new ObjectMapper().readTree(resp).get("url").asText();
+        mockMvc.perform(MockMvcRequestBuilders.get(URI.create(returnedUrl)))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("png"));
+    }
+
+    @Test
+    public void testLiveInProgressMultiBrowserExecutionsWithSharedIdNotOverwritten() throws Exception
+    {
+        final String runId = "live-multibrowser-shared-id-1";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\"" + runId + "\"}"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final String chromeExec = """
+            {
+              "id": "shared-live-1",
+              "testClass": "MultiBrowserLiveTest",
+              "testMethod": "verifyFlow",
+              "title": "DE",
+              "browser": "Chrome",
+              "status": "running"
+            }
+            """;
+        final String firefoxExec = """
+            {
+              "id": "shared-live-1",
+              "testClass": "MultiBrowserLiveTest",
+              "testMethod": "verifyFlow",
+              "title": "DE",
+              "browser": "Firefox",
+              "status": "running"
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(chromeExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(firefoxExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final RunReportDto report = reportDataService.getRunReport(runId);
+        Assertions.assertNotNull(report);
+        Assertions.assertEquals(2, report.getTotalCount(), "Live multi-browser executions with shared id must not overwrite each other");
+        Assertions.assertTrue(report.getExecutions().stream().anyMatch(e -> "Chrome".equalsIgnoreCase(e.getBrowser())));
+        Assertions.assertTrue(report.getExecutions().stream().anyMatch(e -> "Firefox".equalsIgnoreCase(e.getBrowser())));
+    }
+
+    @Test
+    public void testSummaryOnlyArchivedRunRejectsLateExecutionAndPreservesRunJson() throws Exception
+    {
+        final String runId = "summary-only-archive-1";
+        final Path runDir = tempHome.resolve("storage/runs").resolve(runId);
+        Files.createDirectories(runDir);
+        final String originalRunJson = """
+            {
+              "runId": "summary-only-archive-1",
+              "status": "COMPLETED",
+              "summary": { "total": 2, "passed": 2, "failed": 0, "skipped": 0, "running": 0 },
+              "executions": [
+                { "id": "arch-1", "testClass": "ArchivedTest", "status": "passed" },
+                { "id": "arch-2", "testClass": "ArchivedTest", "status": "passed" }
+              ]
+            }
+            """;
+        final Path runJsonPath = runDir.resolve("run.json");
+        Files.writeString(runJsonPath, originalRunJson, StandardCharsets.UTF_8);
+
+        final TestRunEntity archived = new TestRunEntity(
+            runId, "ArchivedBatch", "COMPLETED", "local", "PROD", "US", "Chrome", "Just Now", System.currentTimeMillis()
+        );
+        archived.setTotalTests(2);
+        archived.setPassedCount(2);
+        runRepository.save(archived);
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"id\":\"late-1\",\"testClass\":\"LateTest\",\"status\":\"passed\"}"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        Assertions.assertTrue(Files.exists(runJsonPath), "Archived summary-only run.json must not be deleted");
+        final JsonNode preserved = new ObjectMapper().readTree(runJsonPath.toFile());
+        Assertions.assertEquals(2, preserved.path("executions").size(), "Archived executions must remain intact");
+    }
+
+    @Test
+    public void testNestedRunFileFallbackCannotBypassTestClassAndAreaScoping() throws Exception
+    {
+        final String runId = "nested-scope-isolation-1";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\"" + runId + "\"}"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(new MockMultipartFile("file", "secret.log", "text/plain", "areaA-secret".getBytes(StandardCharsets.UTF_8)))
+                .param("areaName", "AreaA")
+                .param("testClass", "ClassA")
+                .param("filename", "secret.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(new MockMultipartFile("file", "public.log", "text/plain", "areaB-public".getBytes(StandardCharsets.UTF_8)))
+                .param("areaName", "AreaB")
+                .param("testClass", "ClassB")
+                .param("filename", "public.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/ClassB/AreaA/ClassA/secret.log", runId))
+            .andExpect(MockMvcResultMatchers.status().isNotFound());
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/ClassB/AreaA/ClassA/secret.log", runId)
+                .param("area", "AreaB"))
+            .andExpect(MockMvcResultMatchers.status().isNotFound());
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/ClassA/secret.log", runId)
+                .param("area", "AreaA"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("areaA-secret"));
+    }
+
+    @Test
+    public void testSymlinkedStorageRootAllowsWritesWhileCrossRunSymlinkIsRejected(@TempDir final Path localTemp) throws Exception
+    {
+        final Path realRuns = Files.createDirectories(localTemp.resolve("real-runs"));
+        final Path symlinkRuns = localTemp.resolve("symlink-runs");
+        final Path realAtt = Files.createDirectories(localTemp.resolve("real-att"));
+        final Path symlinkAtt = localTemp.resolve("symlink-att");
+        boolean symlinkSupported = true;
+        try
+        {
+            Files.createSymbolicLink(symlinkRuns, realRuns);
+            Files.createSymbolicLink(symlinkAtt, realAtt);
+        }
+        catch (final IOException | UnsupportedOperationException e)
+        {
+            symlinkSupported = false;
+        }
+        Assumptions.assumeTrue(symlinkSupported, "Symlink creation not supported in test environment");
+
+        final AuraManagerProperties props = new AuraManagerProperties();
+        props.getStorage().setRunsDir(symlinkRuns.toString());
+        props.getStorage().setAttachmentsDir(symlinkAtt.toString());
+
+        final LocalRunJsonStorageService runStorage = new LocalRunJsonStorageService(props);
+        final Path written = runStorage.writeExecutionJson("new-sym-run", null, "SymTest", "exec-1", "{\"id\":\"exec-1\",\"status\":\"passed\"}");
+        Assertions.assertTrue(Files.exists(written), "Writing new run under symlinked runs root must succeed");
+
+        final LocalFolderAttachmentStorageService attStorage = new LocalFolderAttachmentStorageService(props);
+        final String storedUrl = attStorage.storeAttachment("new-sym-run", "sub/shot..1.png", "ok".getBytes(StandardCharsets.UTF_8), "image/png");
+        Assertions.assertEquals("/runs/new-sym-run/sub/shot..1.png", storedUrl);
+        Assertions.assertTrue(attStorage.readAttachment("new-sym-run", "sub/shot..1.png").isPresent());
+
+        // Cross-run symlink inside runs root must still be rejected
+        final Path attRunsRoot = Files.createDirectories(realAtt.resolve("runs"));
+        final Path runB = Files.createDirectories(attRunsRoot.resolve("runB"));
+        Files.writeString(runB.resolve("secret.png"), "secret", StandardCharsets.UTF_8);
+        Files.createSymbolicLink(attRunsRoot.resolve("runA"), runB);
+        Assertions.assertTrue(attStorage.readAttachment("runA", "secret.png").isEmpty(), "Cross-run symlink read must be rejected");
+        Assertions.assertEquals("", attStorage.storeAttachment("runA", "evil.png", "x".getBytes(StandardCharsets.UTF_8), "image/png"));
+    }
+
+    @Test
+    public void testMixedCategoryDirectoryWithDirectAndSubdirExecutionsClassifiesArea() throws Exception
+    {
+        final String runId = "mixed-category-area-1";
+        final Path runDir = tempHome.resolve("storage/runs").resolve(runId);
+        Files.createDirectories(runDir.resolve("Checkout/SubClass"));
+        Files.writeString(
+            runDir.resolve("Checkout/direct.json"),
+            "{\"id\":\"direct-1\",\"testClass\":\"DirectClass\",\"status\":\"passed\"}",
+            StandardCharsets.UTF_8
+        );
+        Files.writeString(
+            runDir.resolve("Checkout/SubClass/sub.json"),
+            "{\"id\":\"sub-1\",\"testClass\":\"SubClass\",\"status\":\"passed\"}",
+            StandardCharsets.UTF_8
+        );
+
+        final Optional<String> builtJsonOpt = runJsonStorageService.buildRunJsonContent(runDir.toFile(), runId, true, false, false);
+        Assertions.assertTrue(builtJsonOpt.isPresent());
+        final JsonNode root = new ObjectMapper().readTree(builtJsonOpt.get());
+        boolean directHasCheckoutArea = false;
+        for (final JsonNode metric : root.path("executionMetrics"))
+        {
+            if ("DirectClass".equals(metric.path("testClass").asText()))
+            {
+                directHasCheckoutArea = "Checkout".equals(metric.path("areaName").asText());
+            }
+        }
+        Assertions.assertTrue(directHasCheckoutArea, "Mixed category directory must classify direct.json under area 'Checkout'");
+    }
+
+    @Test
+    public void testCancelRunOnDiskDoesNotCorruptJsonAttachment() throws Exception
+    {
+        final String runId = "cancel-preserves-json-att-1";
+        final Path classDir = tempHome.resolve("storage/runs").resolve(runId).resolve("ApiTest");
+        Files.createDirectories(classDir);
+        Files.writeString(
+            classDir.resolve("console-execution-1.json"),
+            """
+            {
+              "id": "exec-1",
+              "testClass": "ApiTest",
+              "status": "running",
+              "attachments": [
+                { "name": "api-response.json", "path": "api-response.json", "type": "json" }
+              ]
+            }
+            """,
+            StandardCharsets.UTF_8
+        );
+        final String rawAttachmentJson = "{\"orderId\":\"123\",\"amount\":42}";
+        final Path attFile = classDir.resolve("api-response.json");
+        Files.writeString(attFile, rawAttachmentJson, StandardCharsets.UTF_8);
+
+        runJsonStorageService.cancelRunOnDisk(runId);
+
+        final JsonNode preserved = new ObjectMapper().readTree(attFile.toFile());
+        Assertions.assertEquals("123", preserved.path("orderId").asText());
+        Assertions.assertEquals(42, preserved.path("amount").asInt());
+        Assertions.assertTrue(preserved.path("status").isMissingNode(), "JSON attachment must not be mutated with status");
+        Assertions.assertTrue(preserved.path("runnerStatus").isMissingNode(), "JSON attachment must not be mutated with runnerStatus");
+    }
+
+    @Test
+    public void testClasslessNestedAttachmentUploadReturnsServableUrl() throws Exception
+    {
+        final String runId = "classless-nested-att-1";
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\"" + runId + "\"}"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final MockMultipartFile nested = new MockMultipartFile(
+            "file",
+            "step1.png",
+            "image/png",
+            "classless-png-bytes".getBytes(StandardCharsets.UTF_8)
+        );
+        final String resp = mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(nested)
+                .param("filename", "screenshots/step1.png"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/default/screenshots/step1.png"))
+            .andReturn().getResponse().getContentAsString();
+
+        final String returnedUrl = new ObjectMapper().readTree(resp).get("url").asText();
+        mockMvc.perform(MockMvcRequestBuilders.get(URI.create(returnedUrl)))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("classless-png-bytes"));
     }
 }

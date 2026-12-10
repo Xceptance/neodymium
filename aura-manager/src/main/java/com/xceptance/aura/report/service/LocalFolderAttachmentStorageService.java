@@ -24,12 +24,12 @@
 package com.xceptance.aura.report.service;
 
 import com.xceptance.aura.config.AuraManagerProperties;
+import com.xceptance.aura.config.SafePathResolver;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -78,7 +78,10 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
             Files.createDirectories(file.getParent());
             Files.write(file, content);
             LOG.info("Saved local attachment for run {}: {}", runId, file.toAbsolutePath());
-            return buildEncodedAttachmentUrl(runId.trim(), filename.trim());
+            final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+            final Path runDir = runsRoot.resolve(runId.trim()).normalize();
+            final String normalizedRelative = runDir.relativize(file).toString().replace('\\', '/');
+            return buildEncodedAttachmentUrl(runId.trim(), normalizedRelative);
         }
         catch (final IOException e)
         {
@@ -108,72 +111,37 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
 
     private Path resolveSafeAttachmentPath(final String runId, final String filename)
     {
-        if (runId == null || runId.isBlank() || filename == null || filename.isBlank())
+        if (!SafePathResolver.isSafeSegment(runId))
         {
             return null;
         }
-        final String trimmedRunId = runId.trim();
-        final String trimmedFilename = filename.trim();
-        if (".".equals(trimmedRunId) || trimmedRunId.contains("..") || trimmedRunId.contains("/") || trimmedRunId.contains("\\")
-            || trimmedRunId.contains(":") || trimmedRunId.indexOf('\0') >= 0
-            || ".".equals(trimmedFilename) || trimmedFilename.contains("..") || trimmedFilename.contains("\\")
-            || trimmedFilename.contains(":") || trimmedFilename.indexOf('\0') >= 0)
+        final String[] parts = SafePathResolver.splitSafeRelativePath(filename);
+        if (parts == null)
         {
             return null;
         }
         try
         {
             final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
-            final Path runDir = runsRoot.resolve(trimmedRunId).normalize();
+            final Path runDir = runsRoot.resolve(runId.trim()).normalize();
             if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
             {
                 return null;
             }
-            final Path resolved = runDir.resolve(trimmedFilename).normalize();
+            Path resolved = runDir;
+            for (final String part : parts)
+            {
+                resolved = resolved.resolve(part);
+            }
+            resolved = resolved.normalize();
             if (!resolved.startsWith(runDir) || resolved.equals(runDir))
             {
                 return null;
             }
-            if (Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(resolved))
-            {
-                return null;
-            }
-            if (Files.exists(runsRoot))
-            {
-                final Path realRunsRoot = runsRoot.toRealPath();
-                final Path realRunRoot = Files.exists(runDir) ? runDir.toRealPath() : null;
-                if (realRunRoot != null && !realRunRoot.startsWith(realRunsRoot))
-                {
-                    return null;
-                }
-                Path check = Files.exists(resolved) ? resolved : resolved.getParent();
-                while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
-                {
-                    if (check.equals(runsRoot))
-                    {
-                        break;
-                    }
-                    check = check.getParent();
-                }
-                if (check != null)
-                {
-                    if (Files.isSymbolicLink(check))
-                    {
-                        return null;
-                    }
-                    if (Files.exists(check))
-                    {
-                        final Path realCheck = check.toRealPath();
-                        if (!realCheck.startsWith(realRunsRoot) || (realRunRoot != null && !realCheck.startsWith(realRunRoot)))
-                        {
-                            return null;
-                        }
-                    }
-                }
-            }
+            SafePathResolver.verifySafeWriteTarget(runsRoot, resolved);
             return resolved;
         }
-        catch (final IOException | InvalidPathException e)
+        catch (final IllegalArgumentException | IOException e)
         {
             return null;
         }
@@ -223,22 +191,23 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
 
     private Path resolveSafeRunDir(final String runId)
     {
-        if (runId == null || runId.isBlank())
+        if (!SafePathResolver.isSafeSegment(runId))
         {
             return null;
         }
-        final String trimmed = runId.trim();
-        if (".".equals(trimmed) || trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\")
-            || trimmed.contains(":") || trimmed.indexOf('\0') >= 0)
+        try
+        {
+            final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+            final Path runDir = runsRoot.resolve(runId.trim()).normalize();
+            if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot) || Files.isSymbolicLink(runDir))
+            {
+                return null;
+            }
+            return runDir;
+        }
+        catch (final InvalidPathException e)
         {
             return null;
         }
-        final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
-        final Path runDir = runsRoot.resolve(trimmed).normalize();
-        if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
-        {
-            return null;
-        }
-        return runDir;
     }
 }

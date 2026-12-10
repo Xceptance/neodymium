@@ -461,7 +461,7 @@ public final class EndpointUploadWorker
         }
         catch (final Exception e)
         {
-            handleFailure(e.getClass().getSimpleName() + ": " + e.getMessage(), task);
+            handleFailure(e.getClass().getSimpleName() + ": " + sanitizeErrorMessage(e), task);
         }
     }
 
@@ -488,7 +488,7 @@ public final class EndpointUploadWorker
         }
         catch (final IllegalArgumentException e)
         {
-            LOG.warn("[Aura Upload] Invalid endpoint URL '{}': {}", displayEndpointUrl, e.getMessage());
+            LOG.warn("[Aura Upload] Invalid endpoint URL '{}': {}", displayEndpointUrl, sanitizeErrorMessage(e));
             return false;
         }
         catch (final Exception e)
@@ -726,7 +726,7 @@ public final class EndpointUploadWorker
         }
         finally
         {
-            attachmentUploadInFlight.set(false);
+            finishAttachmentUpload();
         }
         final int status = attResponse.statusCode();
         if (status >= 200 && status < 300)
@@ -1018,6 +1018,21 @@ public final class EndpointUploadWorker
         }
     }
 
+    private void finishAttachmentUpload()
+    {
+        progressLock.lock();
+        try
+        {
+            lastProgressMs.set(System.currentTimeMillis());
+            attachmentUploadInFlight.set(false);
+            progressCondition.signalAll();
+        }
+        finally
+        {
+            progressLock.unlock();
+        }
+    }
+
     /**
      * Signals shutdown and waits for queued uploads to drain using a progress-resetting idle timeout
      * bounded by a hard maximum cap. Wakes immediately when the queue empties or the endpoint trips.
@@ -1106,18 +1121,33 @@ public final class EndpointUploadWorker
         }
     }
 
+    private String sanitizeErrorMessage(final Throwable error)
+    {
+        if (error == null || error.getMessage() == null)
+        {
+            return "";
+        }
+        String msg = error.getMessage();
+        if (!endpointUrl.isEmpty() && msg.contains(endpointUrl))
+        {
+            msg = msg.replace(endpointUrl, displayEndpointUrl);
+        }
+        return msg;
+    }
+
     static String redactEndpointUrl(final String rawUrl)
     {
         if (rawUrl == null || rawUrl.isBlank())
         {
             return "";
         }
+        final String trimmed = rawUrl.trim();
         try
         {
-            final URI uri = URI.create(rawUrl.trim());
+            final URI uri = URI.create(trimmed);
             if (uri.getScheme() == null || uri.getHost() == null)
             {
-                return rawUrl.trim();
+                return redactRawUrlFallback(trimmed);
             }
             final StringBuilder sb = new StringBuilder();
             sb.append(uri.getScheme()).append("://").append(uri.getHost());
@@ -1133,8 +1163,42 @@ public final class EndpointUploadWorker
         }
         catch (final IllegalArgumentException e)
         {
-            return rawUrl.trim();
+            return redactRawUrlFallback(trimmed);
         }
+    }
+
+    private static String redactRawUrlFallback(final String raw)
+    {
+        final int queryIdx = raw.indexOf('?');
+        final int fragIdx = raw.indexOf('#');
+        int cutIdx = raw.length();
+        if (queryIdx >= 0)
+        {
+            cutIdx = Math.min(cutIdx, queryIdx);
+        }
+        if (fragIdx >= 0)
+        {
+            cutIdx = Math.min(cutIdx, fragIdx);
+        }
+        final String withoutQuery = raw.substring(0, cutIdx);
+        final int schemeEnd = withoutQuery.indexOf("://");
+        if (schemeEnd < 0)
+        {
+            return withoutQuery;
+        }
+        final int authStart = schemeEnd + 3;
+        final int pathStart = withoutQuery.indexOf('/', authStart);
+        final String authority = pathStart >= 0
+            ? withoutQuery.substring(authStart, pathStart)
+            : withoutQuery.substring(authStart);
+        final int atIdx = authority.lastIndexOf('@');
+        if (atIdx < 0)
+        {
+            return withoutQuery;
+        }
+        return withoutQuery.substring(0, authStart)
+            + authority.substring(atIdx + 1)
+            + (pathStart >= 0 ? withoutQuery.substring(pathStart) : "");
     }
 
     private static String sanitizeThreadName(final String url)

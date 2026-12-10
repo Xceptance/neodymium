@@ -24,6 +24,7 @@
 package com.xceptance.aura.report.controller;
 
 import com.xceptance.aura.config.AuraManagerProperties;
+import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.AreaRunPointDto;
 import com.xceptance.aura.report.dto.AreaSummaryDto;
 import com.xceptance.aura.report.dto.BatchAreaTrendDto;
@@ -5473,8 +5474,15 @@ public class AuraReportViewController
             }
         }
 
-        // 4. Fallback to run-level file (<runId>/<filename>)
-        return resolveSafeRelativePath(runDir, realRunDir, filename);
+        // 4. Fallback to run-level file (<runId>/<filename>) when no real ?area= is requested:
+        //    allow single-segment filenames, or nested run-root paths when testClass is "default" (classless uploads).
+        if (filename != null
+            && (area == null || area.isBlank() || !AuraReportDataService.isRealArea(area))
+            && (!filename.contains("/") || "default".equalsIgnoreCase(testClass)))
+        {
+            return resolveSafeRelativePath(runDir, realRunDir, filename);
+        }
+        return null;
     }
 
     private static Path resolveFileInParentByClassCandidates(
@@ -5608,62 +5616,12 @@ public class AuraReportViewController
 
     private static Path resolveSafeRelativePath(final Path rootDir, final Path canonicalRoot, final String relativeFilename)
     {
-        if (relativeFilename == null || relativeFilename.isBlank()
-            || relativeFilename.startsWith("/")
-            || relativeFilename.contains("\\")
-            || relativeFilename.contains(":")
-            || relativeFilename.indexOf('\0') >= 0)
-        {
-            return null;
-        }
-        try
-        {
-            final Path realRoot = rootDir.toRealPath();
-            if (!realRoot.startsWith(canonicalRoot))
-            {
-                return null;
-            }
-            final String[] parts = relativeFilename.split("/", -1);
-            Path current = rootDir;
-            for (final String part : parts)
-            {
-                if (part.isEmpty() || ".".equals(part) || "..".equals(part) || part.contains(".."))
-                {
-                    return null;
-                }
-                current = current.resolve(part);
-            }
-            final Path resolved = current.normalize();
-            if (!resolved.startsWith(rootDir) || !Files.isRegularFile(resolved) || !Files.isReadable(resolved))
-            {
-                return null;
-            }
-            final Path realResolved = resolved.toRealPath();
-            if (!realResolved.startsWith(realRoot) || !realResolved.startsWith(canonicalRoot))
-            {
-                return null;
-            }
-            return resolved;
-        }
-        catch (final IOException | InvalidPathException e)
-        {
-            return null;
-        }
+        return SafePathResolver.resolveExistingFile(rootDir, canonicalRoot, relativeFilename);
     }
 
     private static boolean isSafeSingleSegment(final String segment)
     {
-        if (segment == null || segment.isBlank())
-        {
-            return false;
-        }
-        final String trimmed = segment.trim();
-        return !".".equals(trimmed)
-            && !trimmed.contains("..")
-            && !trimmed.contains("/")
-            && !trimmed.contains("\\")
-            && !trimmed.contains(":")
-            && trimmed.indexOf('\0') < 0;
+        return SafePathResolver.isSafeSegment(segment);
     }
 
     private void servePath(

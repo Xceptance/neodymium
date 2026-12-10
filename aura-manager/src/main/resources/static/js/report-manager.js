@@ -6580,11 +6580,14 @@ function renderStepsForExecution(activeRow) {
                     return rawSrc;
                 }
                 const normalizedSrc = rawSrc.replace(/\\/g, '/');
+                if (normalizedSrc.startsWith('//')) {
+                    return '';
+                }
+                if (normalizedSrc.startsWith('/')) {
+                    return normalizedSrc;
+                }
                 const lowerSrc = normalizedSrc.toLowerCase();
-                if (normalizedSrc.includes('/') && (lowerSrc.endsWith('.png') || lowerSrc.endsWith('.jpg') || lowerSrc.endsWith('.jpeg') || lowerSrc.endsWith('.webp'))) {
-                    if (normalizedSrc.startsWith('/')) {
-                        return normalizedSrc;
-                    }
+                if (lowerSrc.endsWith('.png') || lowerSrc.endsWith('.jpg') || lowerSrc.endsWith('.jpeg') || lowerSrc.endsWith('.webp')) {
                     const stepRunId = (typeof resolveActiveRunId === 'function' ? resolveActiveRunId(null, activeRow) : '')
                         || (activeRow && activeRow.getAttribute('data-run-id'))
                         || (typeof activeRunId !== 'undefined' ? activeRunId : '');
@@ -7247,9 +7250,10 @@ function renderStepsForExecution(activeRow) {
             const areaAttr = resolveExecutionAreaName(activeRow);
             const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
             const normalizedVideoUrl = videoUrlAttr.replace(/\\/g, '/');
-            const encodedVideoPath = normalizedVideoUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
-            const src = (normalizedVideoUrl.startsWith('http://') || normalizedVideoUrl.startsWith('https://') || normalizedVideoUrl.startsWith('/'))
-                ? normalizedVideoUrl
+            const safeVideoUrl = normalizedVideoUrl.startsWith('//') ? normalizedVideoUrl.replace(/^\/+/, '') : normalizedVideoUrl;
+            const encodedVideoPath = safeVideoUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const src = (safeVideoUrl.startsWith('http://') || safeVideoUrl.startsWith('https://') || safeVideoUrl.startsWith('/'))
+                ? safeVideoUrl
                 : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedVideoPath}${areaQuery}`;
 
             videoPlayer.onerror = function() {
@@ -7283,9 +7287,10 @@ function renderStepsForExecution(activeRow) {
             const areaAttr = resolveExecutionAreaName(activeRow);
             const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
             const normalizedGifUrl = gifUrlAttr.replace(/\\/g, '/');
-            const encodedGifPath = normalizedGifUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
-            const gifSrc = (normalizedGifUrl.startsWith('http://') || normalizedGifUrl.startsWith('https://') || normalizedGifUrl.startsWith('/'))
-                ? normalizedGifUrl
+            const safeGifUrl = normalizedGifUrl.startsWith('//') ? normalizedGifUrl.replace(/^\/+/, '') : normalizedGifUrl;
+            const encodedGifPath = safeGifUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const gifSrc = (safeGifUrl.startsWith('http://') || safeGifUrl.startsWith('https://') || safeGifUrl.startsWith('/'))
+                ? safeGifUrl
                 : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedGifPath}${areaQuery}`;
 
             if (gifPlayer.getAttribute('src') !== gifSrc) {
@@ -7468,6 +7473,7 @@ function openAttachmentWindow(type, url) {
     if (!filename) return;
 
     let targetUrl = filename.replace(/\\/g, '/');
+    if (targetUrl.startsWith('//')) return;
     const isAbsolute = targetUrl.startsWith('/')
         || targetUrl.startsWith('http://')
         || targetUrl.startsWith('https://')

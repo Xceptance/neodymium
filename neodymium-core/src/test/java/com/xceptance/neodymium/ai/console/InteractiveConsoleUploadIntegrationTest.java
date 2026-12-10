@@ -572,6 +572,9 @@ public class InteractiveConsoleUploadIntegrationTest
         AiConfiguration.resetInstance();
         RemoteResultUploadDispatcher.resetInstanceForTests();
 
+        System.clearProperty("aura.storage.runs-dir");
+        System.clearProperty("aura.report.storage.runs.base-dir");
+        AiConfiguration.resetInstance();
         InteractiveConsoleEngine.registerManagerHost(hostRunsA);
         InteractiveConsoleEngine.registerManagerHost(hostRunsB);
         // Unregistered/duplicate AuraQueueService.shutdown() must not pop hostRunsB or hostRunsA
@@ -645,5 +648,42 @@ public class InteractiveConsoleUploadIntegrationTest
             attachmentBodies.stream().anyMatch(b -> b.contains("name=\"areaName\"\r\n\r\nCheckout")),
             "tags.area=['Default','Checkout'] must skip synthetic 'Default' and resolve 'Checkout'"
         );
+
+        // 5. Paused status must NOT enqueue a remote upload, and mismatched unregisterManagerHost must NOT evict active host
+        receivedPaths.clear();
+        final InteractiveConsoleEngine pausedEngine = new InteractiveConsoleEngine("run_paused_no_upload");
+        pausedEngine.pushState("""
+            {
+              "testClass": "PausedFlowTest",
+              "status": "paused",
+              "runFolder": "run_paused_no_upload"
+            }
+            """);
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+        Assertions.assertTrue(receivedPaths.isEmpty(), "Interactive paused state must not trigger remote upload");
+
+        System.clearProperty("aura.storage.runs-dir");
+        System.clearProperty("aura.report.storage.runs.base-dir");
+        AiConfiguration.resetInstance();
+        InteractiveConsoleEngine.registerManagerHost(hostRunsA);
+        InteractiveConsoleEngine.unregisterManagerHost(tempDir.resolve("unrelated-host-dir"));
+        final InteractiveConsoleEngine stillHostedEngine = new InteractiveConsoleEngine("run_mismatch_still_hosted");
+        stillHostedEngine.pushState("""
+            {
+              "testClass": "MismatchUnregisterTest",
+              "status": "passed",
+              "runFolder": "run_mismatch_still_hosted"
+            }
+            """);
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+        Assertions.assertTrue(
+            receivedPaths.isEmpty(),
+            "Mismatched unregisterManagerHost must not evict an active sibling host context"
+        );
+        Assertions.assertTrue(
+            Files.exists(hostRunsA.resolve("run_mismatch_still_hosted/MismatchUnregisterTest/console-execution-1.json")),
+            "Active host runs directory must remain intact after mismatched unregisterManagerHost"
+        );
+        InteractiveConsoleEngine.unregisterManagerHost(hostRunsA);
     }
 }

@@ -24,13 +24,12 @@
 package com.xceptance.aura.report.service;
 
 import com.xceptance.aura.config.AuraManagerProperties;
+import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.TestClassInfoDto;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -139,51 +138,27 @@ public class NeodymiumAuraFileService
             return null;
         }
         final String cleanPath = relativePath.startsWith("/") ? relativePath.substring(1) : relativePath;
+        final String[] parts = SafePathResolver.splitSafeRelativePath(cleanPath);
+        if (parts == null)
+        {
+            LOG.warn("Rejected unsafe data file path: {}", relativePath);
+            return null;
+        }
         final Path basePath = getDataRootDir().toPath().toAbsolutePath().normalize();
         try
         {
-            final Path resolved = basePath.resolve(cleanPath).normalize();
-            if (!resolved.startsWith(basePath) || resolved.equals(basePath))
+            Path resolved = basePath;
+            for (final String part : parts)
             {
-                LOG.warn("Rejected path traversal attempt outside data directory: {}", relativePath);
-                return null;
+                resolved = resolved.resolve(part);
             }
-            if (Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(resolved))
-            {
-                LOG.warn("Rejected symbolic link outside data directory policy: {}", relativePath);
-                return null;
-            }
-            if (Files.exists(basePath))
-            {
-                final Path realBase = basePath.toRealPath();
-                Path check = Files.exists(resolved) ? resolved : resolved.getParent();
-                while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
-                {
-                    if (check.equals(basePath))
-                    {
-                        break;
-                    }
-                    check = check.getParent();
-                }
-                if (check != null)
-                {
-                    if (Files.isSymbolicLink(check))
-                    {
-                        LOG.warn("Rejected symbolic link ancestor outside data directory: {}", relativePath);
-                        return null;
-                    }
-                    if (Files.exists(check) && !check.toRealPath().startsWith(realBase))
-                    {
-                        LOG.warn("Rejected symlink escape outside data directory: {}", relativePath);
-                        return null;
-                    }
-                }
-            }
+            resolved = resolved.normalize();
+            SafePathResolver.verifySafeWriteTarget(basePath, resolved);
             return resolved.toFile();
         }
-        catch (final IOException | InvalidPathException e)
+        catch (final IllegalArgumentException | IOException e)
         {
-            LOG.warn("Rejected invalid data file path '{}': {}", relativePath, e.getMessage());
+            LOG.warn("Rejected invalid or unsafe data file path '{}': {}", relativePath, e.getMessage());
             return null;
         }
     }
