@@ -8384,25 +8384,50 @@ public class AuraReportDataService
             }
         }
 
-        // 2. Query runRepository (non-deleted runs only)
+        // 2. Query runRepository (non-deleted runs only) via distinct scalar projections
         if (runRepository != null)
         {
-            for (final TestRunEntity r : runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc())
+            final List<String> envs = runRepository.findDistinctEnvironmentsByIsDeletedFalse();
+            if (envs != null)
             {
-                addTag.accept("environment", r.getEnvironment());
-                addTag.accept("batch", r.getBatchName());
-                if (r.getBrowsersCsv() != null)
+                for (final String env : envs)
                 {
-                    for (final String br : r.getBrowsersCsv().split(","))
+                    addTag.accept("environment", env);
+                }
+            }
+            final List<String> batches = runRepository.findDistinctBatchNamesByIsDeletedFalse();
+            if (batches != null)
+            {
+                for (final String batch : batches)
+                {
+                    addTag.accept("batch", batch);
+                }
+            }
+            final List<String> browsersCsvList = runRepository.findDistinctBrowsersCsvByIsDeletedFalse();
+            if (browsersCsvList != null)
+            {
+                for (final String browsersCsv : browsersCsvList)
+                {
+                    if (browsersCsv != null)
                     {
-                        addTag.accept("browser", br);
+                        for (final String br : browsersCsv.split(","))
+                        {
+                            addTag.accept("browser", br);
+                        }
                     }
                 }
-                if (r.getLocalesCsv() != null)
+            }
+            final List<String> localesCsvList = runRepository.findDistinctLocalesCsvByIsDeletedFalse();
+            if (localesCsvList != null)
+            {
+                for (final String localesCsv : localesCsvList)
                 {
-                    for (final String loc : r.getLocalesCsv().split(","))
+                    if (localesCsv != null)
                     {
-                        addTag.accept("location", loc);
+                        for (final String loc : localesCsv.split(","))
+                        {
+                            addTag.accept("location", loc);
+                        }
                     }
                 }
             }
