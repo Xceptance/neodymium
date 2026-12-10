@@ -23,6 +23,8 @@
  */
 package org.neodymium.ai.report.upload;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
@@ -31,9 +33,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.neodymium.ai.config.AiConfiguration;
 import org.slf4j.Logger;
@@ -49,6 +57,8 @@ import org.slf4j.LoggerFactory;
 public final class RunDirectoryUploader
 {
     private static final Logger LOG = LoggerFactory.getLogger(RunDirectoryUploader.class);
+    private static final Pattern CONSOLE_EXEC_FILE_PATTERN = Pattern.compile("^console-execution-(\\d+)\\.json$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern INDEXED_EXEC_ATTACHMENT_PATTERN = Pattern.compile("^(?:execution|video|playbook)-(\\d+)\\.[^.]+$", Pattern.CASE_INSENSITIVE);
 
     private RunDirectoryUploader()
     {
@@ -131,8 +141,25 @@ public final class RunDirectoryUploader
 
         try
         {
-            final int count = uploadRunDirectory(runDir, endpoints);
-            LOG.info("[Aura Upload] Uploaded {} execution(s) from {} to {}", count, runDir.toAbsolutePath(), endpoints);
+            final UploadSummary summary = uploadRunDirectoryInternal(runDir, endpoints);
+            if (summary.queuedExecutions() == 0)
+            {
+                LOG.info("[Aura Upload] No execution JSON files found in {}", runDir.toAbsolutePath());
+                return 0;
+            }
+            if (!summary.failedEndpoints().isEmpty() || summary.deliveredExecutions() == 0)
+            {
+                LOG.error(
+                    "[Aura Upload] Failed uploading run {} (delivered {}/{} execution(s), rejected {} attachment(s)); failed/incomplete endpoint(s): {}",
+                    runDir.toAbsolutePath(),
+                    summary.deliveredExecutions(),
+                    summary.queuedExecutions(),
+                    summary.rejectedAttachments(),
+                    summary.failedEndpoints()
+                );
+                return 1;
+            }
+            LOG.info("[Aura Upload] Uploaded {} execution(s) from {} to {}", summary.deliveredExecutions(), runDir.toAbsolutePath(), endpoints);
             return 0;
         }
         catch (final IOException e)
@@ -140,6 +167,10 @@ public final class RunDirectoryUploader
             LOG.error("Failed to upload run directory {}: {}", runDir.toAbsolutePath(), e.getMessage(), e);
             return 1;
         }
+    }
+
+    private record UploadSummary(int queuedExecutions, int deliveredExecutions, int rejectedAttachments, List<String> failedEndpoints)
+    {
     }
 
     private static List<String> parseEndpoints(final String endpointsArg)
@@ -151,10 +182,10 @@ public final class RunDirectoryUploader
         final List<String> endpoints = new ArrayList<>();
         for (final String part : endpointsArg.split(","))
         {
-            final String trimmed = part.trim();
+            final String trimmed = part.trim().replaceAll("/+$", "");
             if (!trimmed.isEmpty())
             {
-                endpoints.add(trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed);
+                endpoints.add(trimmed);
             }
         }
         return List.copyOf(endpoints);
@@ -167,14 +198,19 @@ public final class RunDirectoryUploader
      *
      * @param runDir path to the local run directory ({@code <runsDir>/<runId>})
      * @param endpoints target Aura Manager base URLs
-     * @return number of execution JSON files queued for upload
+     * @return number of execution JSON files successfully delivered to at least one endpoint
      * @throws IOException if the run directory cannot be traversed
      */
     public static int uploadRunDirectory(final Path runDir, final List<String> endpoints) throws IOException
     {
+        return uploadRunDirectoryInternal(runDir, endpoints).deliveredExecutions();
+    }
+
+    private static UploadSummary uploadRunDirectoryInternal(final Path runDir, final List<String> endpoints) throws IOException
+    {
         if (runDir == null || !Files.isDirectory(runDir) || endpoints == null || endpoints.isEmpty())
         {
-            return 0;
+            return new UploadSummary(0, 0, 0, List.of());
         }
         final Path normRunDir = runDir.toAbsolutePath().normalize();
         final String runId = normRunDir.getFileName().toString();
@@ -182,24 +218,71 @@ public final class RunDirectoryUploader
         final String batchName = batchMeta[0];
         final String environment = batchMeta[1];
 
-        final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
-            endpoints, 3000, 15000, 30000, 180000, 500, false
-        );
-
-        int count = 0;
+        final Map<Path, JsonObject> parsedCandidates = new HashMap<>();
+        final List<Path> candidateFiles = new ArrayList<>();
         try (final Stream<Path> walk = Files.walk(normRunDir))
         {
-            final List<Path> execJsonFiles = walk
+            final List<Path> shallowJsonFiles = walk
                 .filter(Files::isRegularFile)
                 .filter(p -> {
-                    final String name = p.getFileName().toString();
-                    return name.endsWith(".json")
-                        && !"run.json".equalsIgnoreCase(name)
-                        && !"batch.json".equalsIgnoreCase(name)
-                        && !"index-data.json".equalsIgnoreCase(name);
+                    final String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                    if (!name.endsWith(".json")
+                        || "run.json".equals(name)
+                        || "batch.json".equals(name)
+                        || "index-data.json".equals(name))
+                    {
+                        return false;
+                    }
+                    final Path rel = normRunDir.relativize(p.toAbsolutePath().normalize());
+                    return rel.getNameCount() <= 3;
                 })
                 .toList();
 
+            for (final Path jsonPath : shallowJsonFiles)
+            {
+                final JsonObject obj = parseJsonObject(jsonPath);
+                if (isExecutionJsonObject(obj))
+                {
+                    final Path normPath = jsonPath.toAbsolutePath().normalize();
+                    parsedCandidates.put(normPath, obj);
+                    candidateFiles.add(normPath);
+                }
+            }
+        }
+
+        final Set<Path> declaredAttachmentPaths = collectDeclaredAttachmentPaths(candidateFiles, parsedCandidates);
+        final List<Path> execJsonFiles = new ArrayList<>();
+        for (final Path candidate : candidateFiles)
+        {
+            if (!declaredAttachmentPaths.contains(candidate))
+            {
+                execJsonFiles.add(candidate);
+            }
+        }
+
+        if (execJsonFiles.isEmpty())
+        {
+            return new UploadSummary(0, 0, 0, List.of());
+        }
+        execJsonFiles.sort(Comparator.comparing(p -> p.toAbsolutePath().normalize().toString()));
+
+        final Set<Path> execJsonSet = Set.copyOf(execJsonFiles);
+        final AiConfiguration cfg = AiConfiguration.getInstance();
+        final int queueCapacity = Math.max(cfg.getReportUploadQueueCapacity(), execJsonFiles.size() + 2);
+        final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+            endpoints,
+            cfg.getReportUploadConnectTimeoutMs(),
+            cfg.getReportUploadRequestTimeoutMs(),
+            cfg.getReportUploadAttachmentTimeoutMs(),
+            cfg.getReportUploadIdleDrainTimeoutMs(),
+            cfg.getReportUploadMaxDrainTimeoutMs(),
+            queueCapacity,
+            false
+        );
+
+        int count = 0;
+        try
+        {
             final Set<Path> executionParentDirs = new HashSet<>();
             for (final Path execJson : execJsonFiles)
             {
@@ -209,36 +292,48 @@ public final class RunDirectoryUploader
                 }
             }
 
-            final Set<Path> seenAttachments = new HashSet<>();
+            final Set<String> seenScopedAttachments = new HashSet<>();
             for (final Path execJson : execJsonFiles)
             {
+                final JsonObject execObj = parsedCandidates.get(execJson);
                 final Path parentDir = execJson.getParent();
                 final Path relParent = (parentDir != null && !parentDir.equals(normRunDir))
                     ? normRunDir.relativize(parentDir)
                     : null;
 
                 String areaName = null;
-                final String testClass;
+                final String dirClass;
                 if (relParent != null && relParent.getNameCount() >= 2)
                 {
-                    areaName = relParent.getName(0).toString();
-                    testClass = relParent.getName(relParent.getNameCount() - 1).toString();
+                    areaName = normalizeUploadArea(relParent.getName(0).toString());
+                    dirClass = relParent.getName(relParent.getNameCount() - 1).toString();
                 }
                 else if (relParent != null && relParent.getNameCount() == 1)
                 {
-                    testClass = relParent.getName(0).toString();
+                    dirClass = relParent.getName(0).toString();
                 }
                 else
                 {
-                    testClass = "DefaultClass";
+                    dirClass = "DefaultClass";
                 }
                 if (areaName == null)
                 {
-                    areaName = readOptionalAreaName(execJson);
+                    areaName = resolveAreaFromExecutionJson(execObj);
                 }
+                final String testClass = resolveUploadTestClass(execObj, dirClass);
+                final int executionIndex = extractExecutionIndex(execJson.getFileName().toString());
+                final String scopeKeyPrefix = (areaName != null ? areaName : "") + "|" + testClass + "|";
 
                 final Path attachmentRootDir = parentDir != null ? parentDir : normRunDir;
-                final List<Path> attachments = collectSiblingAttachments(attachmentRootDir, normRunDir, executionParentDirs, seenAttachments);
+                final List<Path> attachments = collectSiblingAttachments(
+                    attachmentRootDir,
+                    normRunDir,
+                    executionParentDirs,
+                    execJsonSet,
+                    seenScopedAttachments,
+                    scopeKeyPrefix,
+                    executionIndex
+                );
                 dispatcher.enqueueExecution(
                     runId,
                     areaName,
@@ -258,7 +353,26 @@ public final class RunDirectoryUploader
         {
             dispatcher.flushAndShutdown();
         }
-        return count;
+
+        int maxDelivered = 0;
+        int totalRejectedAttachments = 0;
+        final List<String> failedEndpoints = new ArrayList<>();
+        for (final EndpointUploadWorker worker : dispatcher.getWorkers())
+        {
+            final int delivered = worker.getSucceededExecutionCount();
+            final int rejectedAtts = worker.getRejectedAttachmentCount();
+            maxDelivered = Math.max(maxDelivered, delivered);
+            totalRejectedAttachments += rejectedAtts;
+            if (worker.getState() == EndpointUploadWorker.EndpointState.TRIPPED
+                || worker.getPendingCount() > 0
+                || worker.getFailedTaskCount() > 0
+                || rejectedAtts > 0
+                || (count > 0 && delivered < count))
+            {
+                failedEndpoints.add(worker.getEndpointUrl());
+            }
+        }
+        return new UploadSummary(count, maxDelivered, totalRejectedAttachments, List.copyOf(failedEndpoints));
     }
 
     private static String[] readBatchMetadata(final Path runDir)
@@ -284,35 +398,293 @@ public final class RunDirectoryUploader
                     environment = obj.get("environment").getAsString().trim();
                 }
             }
-            catch (final Exception ignored)
+            catch (final Exception e)
             {
+                LOG.debug("Ignoring unreadable batch.json in {}: {}", runDir, e.getMessage());
             }
         }
         return new String[] { batchName, environment };
     }
 
-    private static String readOptionalAreaName(final Path execJson)
+    private static JsonObject parseJsonObject(final Path jsonPath)
     {
         try
         {
-            final JsonObject obj = JsonParser.parseString(Files.readString(execJson, StandardCharsets.UTF_8)).getAsJsonObject();
-            if (obj.has("areaName") && !obj.get("areaName").isJsonNull())
-            {
-                final String area = obj.get("areaName").getAsString().trim();
-                return area.isEmpty() ? null : area;
-            }
+            final JsonElement parsed = JsonParser.parseString(Files.readString(jsonPath, StandardCharsets.UTF_8));
+            return parsed != null && parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
         }
         catch (final Exception ignored)
         {
+            return null;
+        }
+    }
+
+    private static boolean isExecutionJsonObject(final JsonObject obj)
+    {
+        return obj != null && (obj.has("status") || obj.has("testClass") || obj.has("id") || obj.has("testName"));
+    }
+
+    private static Set<Path> collectDeclaredAttachmentPaths(
+        final List<Path> candidateFiles,
+        final Map<Path, JsonObject> parsedCandidates)
+    {
+        final Set<Path> declared = new HashSet<>();
+        for (final Path execPath : candidateFiles)
+        {
+            final JsonObject obj = parsedCandidates.get(execPath);
+            final Path parentDir = execPath.getParent();
+            if (obj == null || parentDir == null || !obj.has("attachments") || !obj.get("attachments").isJsonArray())
+            {
+                continue;
+            }
+            final JsonArray atts = obj.getAsJsonArray("attachments");
+            for (final JsonElement attEl : atts)
+            {
+                if (attEl != null && attEl.isJsonObject())
+                {
+                    final String relPath = readOptionalJsonString(attEl.getAsJsonObject(), "path");
+                    if (relPath != null)
+                    {
+                        declared.add(parentDir.resolve(relPath).toAbsolutePath().normalize());
+                    }
+                }
+            }
+        }
+        return declared;
+    }
+
+    private static String readOptionalJsonString(final JsonObject obj, final String key)
+    {
+        if (obj != null && obj.has(key) && !obj.get(key).isJsonNull() && obj.get(key).isJsonPrimitive())
+        {
+            final String val = obj.get(key).getAsString().trim();
+            return val.isEmpty() ? null : val;
         }
         return null;
+    }
+
+    private static String sanitizeMetadataSegment(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        String sanitized = raw.trim()
+            .replace("..", "_")
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace(':', '_')
+            .replace('\0', '_');
+        while (sanitized.startsWith("."))
+        {
+            sanitized = sanitized.substring(1);
+        }
+        return sanitized.isBlank() ? null : sanitized;
+    }
+
+    private static String resolveAreaFromExecutionJson(final JsonObject execObj)
+    {
+        String candidate = readOptionalJsonString(execObj, "areaName");
+        if (!isRealAreaValue(candidate) && execObj != null && execObj.has("tags") && execObj.get("tags").isJsonObject())
+        {
+            final JsonObject tagsObj = execObj.getAsJsonObject("tags");
+            for (final Map.Entry<String, JsonElement> entry : tagsObj.entrySet())
+            {
+                if ("area".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null && !entry.getValue().isJsonNull())
+                {
+                    if (entry.getValue().isJsonArray())
+                    {
+                        for (final JsonElement el : entry.getValue().getAsJsonArray())
+                        {
+                            if (el != null && el.isJsonPrimitive() && !el.getAsString().isBlank())
+                            {
+                                candidate = el.getAsString().trim();
+                                break;
+                            }
+                        }
+                    }
+                    else if (entry.getValue().isJsonPrimitive() && !entry.getValue().getAsString().isBlank())
+                    {
+                        candidate = entry.getValue().getAsString().trim();
+                    }
+                    if (candidate != null)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if (!isRealAreaValue(candidate) && execObj != null && execObj.has("localDataBindings") && execObj.get("localDataBindings").isJsonObject())
+        {
+            final JsonObject bindings = execObj.getAsJsonObject("localDataBindings");
+            final String fromAreaName = readOptionalJsonString(bindings, "areaName");
+            candidate = fromAreaName != null ? fromAreaName : readOptionalJsonString(bindings, "Area");
+        }
+        return normalizeUploadArea(candidate);
+    }
+
+    private static String normalizeUploadArea(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        String cleaned = raw.trim();
+        while (cleaned.startsWith("@"))
+        {
+            cleaned = cleaned.substring(1).trim();
+        }
+        if (!isRealAreaValue(cleaned))
+        {
+            return null;
+        }
+        return sanitizeMetadataSegment(cleaned);
+    }
+
+    private static boolean isRealAreaValue(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return false;
+        }
+        String cleaned = raw.trim();
+        while (cleaned.startsWith("@"))
+        {
+            cleaned = cleaned.substring(1).trim();
+        }
+        return !cleaned.isEmpty()
+            && !"Default".equalsIgnoreCase(cleaned)
+            && !"General".equalsIgnoreCase(cleaned)
+            && !"Browsing (default)".equalsIgnoreCase(cleaned);
+    }
+
+    private static String resolveUploadTestClass(final JsonObject execObj, final String dirClass)
+    {
+        final String rawJsonClass = readOptionalJsonString(execObj, "testClass");
+        if (rawJsonClass != null && !"yaml".equalsIgnoreCase(rawJsonClass))
+        {
+            final String sanitized = sanitizeMetadataSegment(rawJsonClass);
+            if (sanitized != null)
+            {
+                return sanitized;
+            }
+        }
+        final String playbookFile = readOptionalJsonString(execObj, "playbookFile");
+        if (playbookFile != null)
+        {
+            final String sanitized = sanitizeMetadataSegment(playbookFile);
+            if (sanitized != null)
+            {
+                return sanitized;
+            }
+        }
+        final String rawTestFile = readOptionalJsonString(execObj, "testFile");
+        if (rawTestFile != null)
+        {
+            final int fragIdx = rawTestFile.indexOf('#');
+            final String cleanTestFile = (fragIdx >= 0 ? rawTestFile.substring(0, fragIdx) : rawTestFile).trim();
+            if (isPlaybookFilename(cleanTestFile))
+            {
+                final String sanitized = sanitizeMetadataSegment(cleanTestFile);
+                if (sanitized != null)
+                {
+                    return sanitized;
+                }
+            }
+        }
+        final String rawTestName = readOptionalJsonString(execObj, "testName");
+        if (rawTestName != null)
+        {
+            String prefix = rawTestName;
+            if (prefix.contains("#"))
+            {
+                prefix = prefix.substring(0, prefix.indexOf('#'));
+            }
+            if (prefix.contains(" · "))
+            {
+                prefix = prefix.substring(0, prefix.indexOf(" · "));
+            }
+            else if (prefix.contains(" "))
+            {
+                prefix = prefix.substring(0, prefix.indexOf(' '));
+            }
+            prefix = prefix.trim();
+            if (isPlaybookFilename(prefix))
+            {
+                final String sanitized = sanitizeMetadataSegment(prefix);
+                if (sanitized != null)
+                {
+                    return sanitized;
+                }
+            }
+        }
+        return dirClass;
+    }
+
+    private static boolean isPlaybookFilename(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return false;
+        }
+        final String lower = raw.trim().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps");
+    }
+
+    private static int extractExecutionIndex(final String fileName)
+    {
+        if (fileName == null)
+        {
+            return -1;
+        }
+        final Matcher matcher = CONSOLE_EXEC_FILE_PATTERN.matcher(fileName.trim());
+        if (matcher.matches())
+        {
+            try
+            {
+                return Integer.parseInt(matcher.group(1));
+            }
+            catch (final NumberFormatException ignored)
+            {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isAttachmentForExecutionIndex(final String fileName, final int executionIndex)
+    {
+        if (executionIndex <= 0 || fileName == null)
+        {
+            return true;
+        }
+        if (executionIndex > 1 && ("execution.log".equalsIgnoreCase(fileName) || "playbook.yaml".equalsIgnoreCase(fileName)))
+        {
+            return false;
+        }
+        final Matcher matcher = INDEXED_EXEC_ATTACHMENT_PATTERN.matcher(fileName);
+        if (!matcher.matches())
+        {
+            return true;
+        }
+        try
+        {
+            return Integer.parseInt(matcher.group(1)) == executionIndex;
+        }
+        catch (final NumberFormatException e)
+        {
+            return true;
+        }
     }
 
     private static List<Path> collectSiblingAttachments(
         final Path dir,
         final Path normRunDir,
         final Set<Path> executionParentDirs,
-        final Set<Path> seenAttachments) throws IOException
+        final Set<Path> execJsonSet,
+        final Set<String> seenScopedAttachments,
+        final String scopeKeyPrefix,
+        final int executionIndex) throws IOException
     {
         if (dir == null || !Files.isDirectory(dir))
         {
@@ -327,7 +699,11 @@ public final class RunDirectoryUploader
                 for (final Path p : files.toList())
                 {
                     final Path normalized = p.toAbsolutePath().normalize();
-                    if (Files.isRegularFile(p) && !p.getFileName().toString().endsWith(".json") && seenAttachments.add(normalized))
+                    final String fileName = p.getFileName().toString();
+                    if (Files.isRegularFile(p)
+                        && !isSkippedJsonAttachment(normalized, execJsonSet)
+                        && isAttachmentForExecutionIndex(fileName, executionIndex)
+                        && seenScopedAttachments.add(scopeKeyPrefix + normalized))
                     {
                         attachments.add(p);
                     }
@@ -335,14 +711,17 @@ public final class RunDirectoryUploader
             }
             return attachments;
         }
-        collectAttachmentsRecursive(normDir, executionParentDirs, seenAttachments, attachments);
+        collectAttachmentsRecursive(normDir, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionIndex, attachments);
         return attachments;
     }
 
     private static void collectAttachmentsRecursive(
         final Path currentDir,
         final Set<Path> executionParentDirs,
-        final Set<Path> seenAttachments,
+        final Set<Path> execJsonSet,
+        final Set<String> seenScopedAttachments,
+        final String scopeKeyPrefix,
+        final int executionIndex,
         final List<Path> results) throws IOException
     {
         try (final Stream<Path> entries = Files.list(currentDir))
@@ -352,17 +731,30 @@ public final class RunDirectoryUploader
                 final Path normalized = p.toAbsolutePath().normalize();
                 if (Files.isRegularFile(p))
                 {
-                    if (!p.getFileName().toString().endsWith(".json") && seenAttachments.add(normalized))
+                    final String fileName = p.getFileName().toString();
+                    if (!isSkippedJsonAttachment(normalized, execJsonSet)
+                        && isAttachmentForExecutionIndex(fileName, executionIndex)
+                        && seenScopedAttachments.add(scopeKeyPrefix + normalized))
                     {
                         results.add(p);
                     }
                 }
                 else if (Files.isDirectory(p) && !containsExecutionDirBelow(normalized, executionParentDirs))
                 {
-                    collectAttachmentsRecursive(normalized, executionParentDirs, seenAttachments, results);
+                    collectAttachmentsRecursive(normalized, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionIndex, results);
                 }
             }
         }
+    }
+
+    private static boolean isSkippedJsonAttachment(final Path normalizedPath, final Set<Path> execJsonSet)
+    {
+        if (execJsonSet != null && execJsonSet.contains(normalizedPath))
+        {
+            return true;
+        }
+        final String name = normalizedPath.getFileName().toString().toLowerCase(Locale.ROOT);
+        return "run.json".equals(name) || "batch.json".equals(name) || "index-data.json".equals(name);
     }
 
     private static boolean containsExecutionDirBelow(final Path subDir, final Set<Path> executionParentDirs)

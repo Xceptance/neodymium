@@ -149,6 +149,8 @@ public class AuraReportViewController
     @Value("${aura.report.storage.runs.base-dir:storage/runs}")
     private String runsBaseDir = "storage/runs";
 
+    private boolean explicitRunsBaseDirOverride;
+
     @Autowired
     public AuraReportViewController(
         final AuraReportDataService dataService,
@@ -5269,6 +5271,7 @@ public class AuraReportViewController
     void setRunsBaseDir(final String runsBaseDir)
     {
         this.runsBaseDir = runsBaseDir;
+        this.explicitRunsBaseDirOverride = runsBaseDir != null && !runsBaseDir.isBlank();
     }
 
     public void serveRunFile(
@@ -5277,7 +5280,17 @@ public class AuraReportViewController
         final String filename,
         final HttpServletResponse response) throws IOException
     {
-        serveRunFile(runId, testClass, filename, null, response);
+        serveRunFile(runId, testClass, filename, null, null, response);
+    }
+
+    public void serveRunFile(
+        final String runId,
+        final String testClass,
+        final String filename,
+        final String rangeHeader,
+        final HttpServletResponse response) throws IOException
+    {
+        serveRunFile(runId, testClass, filename, rangeHeader, null, response);
     }
 
     @GetMapping("/api/runs/{runId}/{testClass}/{filename:.+}")
@@ -5286,9 +5299,10 @@ public class AuraReportViewController
         @PathVariable("testClass") final String testClass,
         @PathVariable("filename") final String filename,
         @RequestHeader(value = HttpHeaders.RANGE, required = false) final String rangeHeader,
+        @RequestParam(value = "area", required = false) final String area,
         final HttpServletResponse response) throws IOException
     {
-        final Path targetPath = resolveRunFilePath(runId, testClass, filename);
+        final Path targetPath = resolveRunFilePath(runId, testClass, filename, area);
         if (targetPath == null)
         {
             response.sendError(HttpServletResponse.SC_NOT_FOUND);
@@ -5304,12 +5318,13 @@ public class AuraReportViewController
         @PathVariable("subDir") final String subDir,
         @PathVariable("restPath") final String restPath,
         @RequestHeader(value = HttpHeaders.RANGE, required = false) final String rangeHeader,
+        @RequestParam(value = "area", required = false) final String area,
         final HttpServletResponse response) throws IOException
     {
         final String combinedFilename = (restPath != null && !restPath.isBlank())
             ? subDir + restPath
             : subDir;
-        final Path targetPath = resolveRunFilePath(runId, testClass, combinedFilename);
+        final Path targetPath = resolveRunFilePath(runId, testClass, combinedFilename, area);
         if (targetPath == null)
         {
             response.sendError(HttpServletResponse.SC_NOT_FOUND);
@@ -5318,10 +5333,10 @@ public class AuraReportViewController
         servePath(targetPath, targetPath.getFileName().toString(), rangeHeader, response);
     }
 
-    private Path resolveRunFilePath(final String runId, final String testClass, final String filename)
+    private Path resolveRunFilePath(final String runId, final String testClass, final String filename, final String area)
     {
         final Path baseStoragePath;
-        if (auraManagerProperties != null)
+        if (!explicitRunsBaseDirOverride && auraManagerProperties != null)
         {
             baseStoragePath = auraManagerProperties.resolveRunsDir().toAbsolutePath().normalize();
         }
@@ -5331,59 +5346,155 @@ public class AuraReportViewController
             baseStoragePath = Paths.get(effectiveBaseDir).toAbsolutePath().normalize();
         }
 
-        Path candidate = resolveSafePath(baseStoragePath, runId, testClass, filename);
-        if (candidate != null)
+        final Set<String> classCandidates = new LinkedHashSet<>();
+        addClassCandidate(classCandidates, testClass);
+        addClassCandidate(classCandidates, normalizeClassName(testClass));
+
+        if (!isSafeSingleSegment(runId))
         {
-            return candidate;
+            return null;
         }
 
-        final String normalizedClass = normalizeClassName(testClass);
-        if (normalizedClass != null && !normalizedClass.equals(testClass))
+        final Path runDir = baseStoragePath.resolve(runId.trim()).normalize();
+        if (!runDir.startsWith(baseStoragePath) || !Files.isDirectory(runDir))
         {
-            candidate = resolveSafePath(baseStoragePath, runId, normalizedClass, filename);
-            if (candidate != null)
+            return null;
+        }
+
+        // 1. Explicit real ?area= takes highest precedence over flat or cross-area matches
+        if (area != null && !area.isBlank() && AuraReportDataService.isRealArea(area))
+        {
+            final Set<String> areaCandidates = new LinkedHashSet<>();
+            final String trimmedArea = area.trim();
+            final String resolvedArea = AuraReportDataService.resolveDiskAreaSegment(trimmedArea);
+            if (resolvedArea != null && isSafeSingleSegment(resolvedArea))
             {
-                return candidate;
+                areaCandidates.add(resolvedArea);
+            }
+            if (isSafeSingleSegment(trimmedArea))
+            {
+                areaCandidates.add(trimmedArea);
+            }
+            final String sanitizedArea = AuraReportDataService.sanitizeDiskSegment(trimmedArea, null);
+            if (sanitizedArea != null && isSafeSingleSegment(sanitizedArea))
+            {
+                areaCandidates.add(sanitizedArea);
+            }
+            boolean matchedExistingAreaDir = false;
+            for (final String areaSeg : areaCandidates)
+            {
+                final Path areaDir = runDir.resolve(areaSeg).normalize();
+                if (areaDir.startsWith(runDir) && !areaDir.equals(runDir) && Files.isDirectory(areaDir))
+                {
+                    matchedExistingAreaDir = true;
+                    final Path matched = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename);
+                    if (matched != null)
+                    {
+                        return matched;
+                    }
+                }
+            }
+            if (matchedExistingAreaDir)
+            {
+                return null;
             }
         }
 
-        if (isSafeSingleSegment(runId))
+        // 2. Flat class folder under runDir (<runId>/<cls>/<filename> or <runId>/pkg.<cls>/<filename>)
+        final Path flatCandidate = resolveFileInParentByClassCandidates(runDir, classCandidates, filename);
+        if (flatCandidate != null)
         {
-            final Path runDir = baseStoragePath.resolve(runId).normalize();
-            if (runDir.startsWith(baseStoragePath) && Files.isDirectory(runDir))
+            return flatCandidate;
+        }
+
+        // 3. Scan area directories under runDir only when no real ?area= filter was requested
+        if (area == null || area.isBlank() || !AuraReportDataService.isRealArea(area))
+        {
+            try (final Stream<Path> areaDirs = Files.list(runDir))
             {
-                try (final Stream<Path> areaDirs = Files.list(runDir))
+                for (final Path areaDir : areaDirs.filter(Files::isDirectory).sorted().toList())
                 {
-                    for (final Path areaDir : areaDirs.filter(Files::isDirectory).toList())
+                    final Path areaCandidate = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename);
+                    if (areaCandidate != null)
                     {
-                        Path areaCandidate = resolveSafeClassFile(areaDir, testClass, filename);
-                        if (areaCandidate != null)
+                        return areaCandidate;
+                    }
+                }
+            }
+            catch (final IOException e)
+            {
+                LOG.debug("Failed scanning area directories under {}: {}", runDir, e.getMessage());
+            }
+        }
+
+        // 4. Fallback to run-level file (<runId>/<filename>)
+        return resolveSafeRelativePath(runDir, filename);
+    }
+
+    private static Path resolveFileInParentByClassCandidates(
+        final Path parentDir,
+        final Set<String> classCandidates,
+        final String filename)
+    {
+        for (final String cls : classCandidates)
+        {
+            final Path exactCandidate = resolveSafeClassFile(parentDir, cls, filename);
+            if (exactCandidate != null)
+            {
+                return exactCandidate;
+            }
+        }
+
+        try (final Stream<Path> subDirs = Files.list(parentDir))
+        {
+            for (final Path subDir : subDirs.filter(Files::isDirectory).sorted().toList())
+            {
+                final String dirName = subDir.getFileName().toString();
+                for (final String cls : classCandidates)
+                {
+                    if (dirName.endsWith("." + cls))
+                    {
+                        final Path suffixCandidate = resolveSafeRelativePath(subDir, filename);
+                        if (suffixCandidate != null)
                         {
-                            return areaCandidate;
-                        }
-                        if (normalizedClass != null && !normalizedClass.equals(testClass))
-                        {
-                            areaCandidate = resolveSafeClassFile(areaDir, normalizedClass, filename);
-                            if (areaCandidate != null)
-                            {
-                                return areaCandidate;
-                            }
+                            return suffixCandidate;
                         }
                     }
                 }
-                catch (final IOException ignored)
-                {
-                }
-
-                final Path runLevelCandidate = resolveSafeRelativePath(runDir, filename);
-                if (runLevelCandidate != null)
-                {
-                    return runLevelCandidate;
-                }
             }
         }
-
+        catch (final IOException e)
+        {
+            LOG.debug("Failed listing subdirectories under {}: {}", parentDir, e.getMessage());
+        }
         return null;
+    }
+
+    private static void addClassCandidate(final Set<String> target, final String rawClass)
+    {
+        if (rawClass == null || rawClass.isBlank())
+        {
+            return;
+        }
+        final String trimmed = rawClass.trim();
+        if (isSafeSingleSegment(trimmed))
+        {
+            target.add(trimmed);
+        }
+        final String sanitized = AuraReportDataService.sanitizeDiskSegment(trimmed, null);
+        if (sanitized != null && isSafeSingleSegment(sanitized))
+        {
+            target.add(sanitized);
+        }
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            final String legacyYamlClass = "Aura_" + trimmed.replaceAll("[^a-zA-Z0-9]", "_") + "_Test";
+            if (isSafeSingleSegment(legacyYamlClass))
+            {
+                target.add(legacyYamlClass);
+            }
+        }
     }
 
     private String normalizeClassName(final String rawClass)
@@ -5397,6 +5508,11 @@ public class AuraReportViewController
         {
             normalized = normalized.substring(0, normalized.indexOf('#'));
         }
+        final String lower = normalized.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            return normalized.trim();
+        }
         if (normalized.contains(".") && !normalized.endsWith("."))
         {
             normalized = normalized.substring(normalized.lastIndexOf('.') + 1);
@@ -5404,21 +5520,7 @@ public class AuraReportViewController
         return normalized.trim();
     }
 
-    private Path resolveSafePath(final Path baseDir, final String runId, final String className, final String filename)
-    {
-        if (!isSafeSingleSegment(runId) || !isSafeSingleSegment(className))
-        {
-            return null;
-        }
-        final Path classDir = baseDir.resolve(runId).resolve(className).normalize();
-        if (!classDir.startsWith(baseDir))
-        {
-            return null;
-        }
-        return resolveSafeRelativePath(classDir, filename);
-    }
-
-    private Path resolveSafeClassFile(final Path areaDir, final String className, final String filename)
+    private static Path resolveSafeClassFile(final Path areaDir, final String className, final String filename)
     {
         if (!isSafeSingleSegment(className))
         {
@@ -5462,13 +5564,17 @@ public class AuraReportViewController
 
     private static boolean isSafeSingleSegment(final String segment)
     {
-        return segment != null
-            && !segment.isBlank()
-            && !segment.contains("..")
-            && !segment.contains("/")
-            && !segment.contains("\\")
-            && !segment.contains(":")
-            && segment.indexOf('\0') < 0;
+        if (segment == null || segment.isBlank())
+        {
+            return false;
+        }
+        final String trimmed = segment.trim();
+        return !".".equals(trimmed)
+            && !trimmed.contains("..")
+            && !trimmed.contains("/")
+            && !trimmed.contains("\\")
+            && !trimmed.contains(":")
+            && trimmed.indexOf('\0') < 0;
     }
 
     private void servePath(

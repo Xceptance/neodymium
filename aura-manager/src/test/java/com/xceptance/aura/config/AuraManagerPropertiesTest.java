@@ -23,14 +23,18 @@
  */
 package com.xceptance.aura.config;
 
+import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.Connection;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.env.MockEnvironment;
 
 /**
- * Unit tests for {@link AuraManagerProperties} verifying home/workspace path resolution,
- * canonical and legacy property precedence, and local/hosted mode flags.
+ * Unit tests for {@link AuraManagerProperties} verifying home/workspace path resolution
+ * and canonical vs. legacy property precedence.
  *
  * @author AI-generated: Gemini 4 Neon
  * @author Xceptance GmbH 2026
@@ -110,5 +114,59 @@ public class AuraManagerPropertiesTest
         Assertions.assertEquals(Path.of("/canonical/attachments"), props.resolveAttachmentsDir());
         Assertions.assertEquals(Path.of("/canonical/settings.json"), props.resolveSettingsFile());
         Assertions.assertEquals(Path.of("/canonical/chat"), props.resolveChatHistoryDir());
+    }
+
+    @Test
+    public void testH2JdbcUrlNormalizerFixesRelativeAndEmptyAuraHome(@TempDir final Path tempDir) throws Exception
+    {
+        final Path cwd = Paths.get("").toAbsolutePath().normalize();
+        final String relHome = cwd.relativize(tempDir).toString().replace('\\', '/');
+
+        // Relative aura.home without ./ prefix must normalize to an absolute path accepted by H2 2.x
+        final String relNormalized = AuraH2DataSourceUrlNormalizer.normalizeH2JdbcUrl(
+            "jdbc:h2:file:" + relHome + "/data/auradb;DB_CLOSE_ON_EXIT=FALSE",
+            relHome,
+            tempDir
+        );
+        Assertions.assertEquals(
+            "jdbc:h2:file:" + tempDir.resolve("data/auradb").toAbsolutePath().normalize().toString().replace('\\', '/') + ";DB_CLOSE_ON_EXIT=FALSE",
+            relNormalized
+        );
+
+        // Empty --aura.home="" expands ${aura.home:.}/data/auradb to /data/auradb; normalizer must rescue it to resolvedHomeDir
+        final String emptyHomeNormalized = AuraH2DataSourceUrlNormalizer.normalizeH2JdbcUrl(
+            "jdbc:h2:file:/data/auradb;DB_CLOSE_ON_EXIT=FALSE",
+            "",
+            tempDir
+        );
+        Assertions.assertEquals(
+            "jdbc:h2:file:" + tempDir.resolve("data/auradb").toAbsolutePath().normalize().toString().replace('\\', '/') + ";DB_CLOSE_ON_EXIT=FALSE",
+            emptyHomeNormalized
+        );
+
+        // Tilde (~) home and in-memory URLs remain untouched
+        Assertions.assertEquals("jdbc:h2:file:~/auradb;DB_CLOSE_ON_EXIT=FALSE",
+            AuraH2DataSourceUrlNormalizer.normalizeH2JdbcUrl("jdbc:h2:file:~/auradb;DB_CLOSE_ON_EXIT=FALSE", "~", tempDir));
+        Assertions.assertEquals("jdbc:h2:mem:auradb_test",
+            AuraH2DataSourceUrlNormalizer.normalizeH2JdbcUrl("jdbc:h2:mem:auradb_test", "", tempDir));
+
+        // Verify a real file-backed HikariDataSource boots cleanly against the relative aura.home path
+        final AuraManagerProperties props = new AuraManagerProperties();
+        props.setHome(relHome);
+        final MockEnvironment env = new MockEnvironment().withProperty("aura.home", relHome);
+        final AuraH2DataSourceUrlNormalizer normalizer = new AuraH2DataSourceUrlNormalizer(env, props);
+
+        try (final HikariDataSource ds = new HikariDataSource())
+        {
+            ds.setJdbcUrl("jdbc:h2:file:" + relHome + "/data/auradb;DB_CLOSE_ON_EXIT=FALSE");
+            ds.setDriverClassName("org.h2.Driver");
+            ds.setUsername("sa");
+            ds.setPassword("");
+            normalizer.postProcessBeforeInitialization(ds, "dataSource");
+            try (final Connection conn = ds.getConnection())
+            {
+                Assertions.assertFalse(conn.isClosed());
+            }
+        }
     }
 }

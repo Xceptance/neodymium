@@ -380,6 +380,7 @@ public final class AuraFileService
 
     private final Set<String> expandedFiles = ConcurrentHashMap.newKeySet();
     private final File customResourcesDir;
+    private final boolean strictCustomDirectory;
     private volatile String activeEditingFile = null;
     private volatile File cachedResourcesDir = null;
     private final Map<String, CachedFragmentVars> fragmentVarsCache = new ConcurrentHashMap<>();
@@ -403,7 +404,13 @@ public final class AuraFileService
 
     public AuraFileService(final File customResourcesDir)
     {
+        this(customResourcesDir, false);
+    }
+
+    public AuraFileService(final File customResourcesDir, final boolean strictCustomDirectory)
+    {
         this.customResourcesDir = customResourcesDir;
+        this.strictCustomDirectory = strictCustomDirectory;
     }
 
     /**
@@ -413,7 +420,7 @@ public final class AuraFileService
      */
     public File getResourcesDirectory()
     {
-        if (customResourcesDir != null && customResourcesDir.exists() && customResourcesDir.isDirectory())
+        if (customResourcesDir != null && (strictCustomDirectory || (customResourcesDir.exists() && customResourcesDir.isDirectory())))
         {
             return customResourcesDir.getAbsoluteFile();
         }
@@ -710,6 +717,10 @@ public final class AuraFileService
         if (primary != null && primary.exists() && primary.isDirectory())
         {
             dirs.add(primary);
+        }
+        if (strictCustomDirectory)
+        {
+            return dirs;
         }
         for (final String moduleName : List.of("neodymium-core", "aura-manager", "neodymium-e2e-tests"))
         {

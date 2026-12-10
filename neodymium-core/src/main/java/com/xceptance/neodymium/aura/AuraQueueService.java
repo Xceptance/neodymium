@@ -66,6 +66,7 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.neodymium.ai.config.AiConfiguration;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 
 /**
  * Service managing the test execution queue, starting test processes, monitoring output,
@@ -390,6 +391,10 @@ public final class AuraQueueService
      */
     public void shutdown()
     {
+        if (this.runsBaseDir != null)
+        {
+            InteractiveConsoleEngine.clearConfiguredRunsDirectory(this.runsBaseDir);
+        }
         if (!runningQueue.get() && activeProcess.get() == null)
         {
             return;
@@ -1087,9 +1092,12 @@ public final class AuraQueueService
                     command.add("-Dtest=com.xceptance.neodymium.aura.sandbox." + className);
                     command.add("-Dneodymium.testFileFilter=" + file.replace(".", "\\."));
                     command.add("-Dneodymium.ai.console.screenshotsDir=" + resolveWorkspaceFile("target/aura-sandbox/ai-console-screenshots").getAbsolutePath());
+                    command.add("-Dneodymium.ai.report.endpoints=");
                     if (runsBaseDir != null)
                     {
-                        command.add("-Daura.report.storage.runs.base-dir=" + runsBaseDir.toAbsolutePath().normalize());
+                        final String resolvedRunsPath = runsBaseDir.toAbsolutePath().normalize().toString();
+                        command.add("-Dneodymium.ai.storageRuns.directory=" + resolvedRunsPath);
+                        command.add("-Daura.report.storage.runs.base-dir=" + resolvedRunsPath);
                     }
                     if (hasIds)
                     {

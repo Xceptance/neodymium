@@ -192,9 +192,12 @@ public class NeodymiumAuraQueueService
         final List<String> cmd = new ArrayList<>();
         cmd.add("mvn");
         cmd.add("test");
+        final String resolvedRunsDir = properties.resolveRunsDir().toAbsolutePath().normalize().toString();
         cmd.add("-Dtest=" + testClassPattern);
         cmd.add("-Dneodymium.browser=" + (browser != null ? browser : "Chrome"));
-        cmd.add("-Daura.report.storage.runs.base-dir=" + properties.resolveRunsDir().toAbsolutePath().normalize());
+        cmd.add("-Dneodymium.ai.storageRuns.directory=" + resolvedRunsDir);
+        cmd.add("-Daura.report.storage.runs.base-dir=" + resolvedRunsDir);
+        cmd.add("-Dneodymium.ai.report.endpoints=");
         return List.copyOf(cmd);
     }
 

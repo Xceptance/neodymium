@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.config;
 
+import com.sun.net.httpserver.HttpServer;
 import com.xceptance.aura.chat.service.AuraChatSessionService;
 import com.xceptance.aura.report.dto.TestClassInfoDto;
 import com.xceptance.aura.report.entity.TestRunEntity;
@@ -32,18 +33,22 @@ import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import com.xceptance.aura.report.service.NeodymiumAuraFileService;
 import com.xceptance.aura.report.service.NeodymiumAuraQueueService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import com.xceptance.neodymium.aura.AuraFileService;
 import com.xceptance.neodymium.aura.AuraQueueService;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.neodymium.ai.config.AiConfiguration;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -193,6 +198,66 @@ public class AuraManagerCustomDirectoriesIntegrationTest
         Assertions.assertTrue(
             mvnCmd.contains("-Daura.report.storage.runs.base-dir=" + expectedRunsDir),
             "Spawned Maven command must forward custom runs dir: " + mvnCmd
+        );
+        Assertions.assertTrue(
+            mvnCmd.contains("-Dneodymium.ai.storageRuns.directory=" + expectedRunsDir),
+            "Spawned Maven command must forward high-precedence runs dir: " + mvnCmd
+        );
+        Assertions.assertTrue(
+            mvnCmd.contains("-Dneodymium.ai.report.endpoints="),
+            "Spawned Maven command must suppress local self-upload endpoints: " + mvnCmd
+        );
+        Assertions.assertFalse(
+            mvnCmd.contains("-Dneodymium.managerActive=true"),
+            "NeodymiumAuraQueueService without managerUrl must not set managerActive=true: " + mvnCmd
+        );
+
+        // 6. Proxied InteractiveConsoleEngine pushState writes to custom aura.home/storage/runs (not CWD)
+        // and managerHostMode suppresses any remote self-upload feedback loop even when endpoints property is set
+        final AtomicInteger loopRequests = new AtomicInteger(0);
+        final HttpServer feedbackTrap = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        feedbackTrap.createContext("/", exchange -> {
+            loopRequests.incrementAndGet();
+            exchange.sendResponseHeaders(200, 0);
+            exchange.close();
+        });
+        feedbackTrap.start();
+
+        final String proxiedRunId = "run-proxied-custom-home-02";
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(proxiedRunId);
+        try
+        {
+            System.setProperty("neodymium.ai.report.endpoints", "http://127.0.0.1:" + feedbackTrap.getAddress().getPort());
+            AiConfiguration.resetInstance();
+            engine.pushState("""
+                {
+                  "testName": "ProxiedCustomHomeTest",
+                  "testClass": "ProxiedCustomHomeTest",
+                  "status": "passed",
+                  "runId": "%s"
+                }
+                """.formatted(proxiedRunId));
+            Assertions.assertTrue(
+                Files.exists(expectedRunsDir.resolve(proxiedRunId).resolve("ProxiedCustomHomeTest/console-execution-1.json")),
+                "Proxied pushState must persist execution JSON under custom aura.home/storage/runs"
+            );
+            Assertions.assertEquals(0, loopRequests.get(), "Manager host JVM must never self-upload proxied results");
+        }
+        finally
+        {
+            feedbackTrap.stop(0);
+            System.clearProperty("neodymium.ai.report.endpoints");
+            AiConfiguration.resetInstance();
+            InteractiveConsoleEngine.resetRunFolder();
+        }
+
+        // 7. Strict AuraFileService for explicit workspace does not fall back to CWD when directory does not yet exist
+        final Path missingTestsDir = tempWorkspace.resolve("missing-tests-dir").toAbsolutePath().normalize();
+        final AuraFileService strictFileService = new AuraFileService(missingTestsDir.toFile(), true);
+        Assertions.assertEquals(missingTestsDir, strictFileService.getResourcesDirectory().toPath().toAbsolutePath().normalize());
+        Assertions.assertTrue(
+            strictFileService.getAllResourceDirectories().isEmpty(),
+            "Strict AuraFileService must not leak host CWD module resource directories"
         );
     }
 }

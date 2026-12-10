@@ -23,26 +23,45 @@
  */
 package com.xceptance.aura.report.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.xceptance.aura.report.dto.RunReportDto;
+import com.xceptance.aura.report.dto.TestExecutionDto;
 import com.xceptance.aura.report.entity.TestBaseVariationEntity;
 import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.repository.TestBaseVariationRepository;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.service.LocalRunJsonStorageService;
+import com.xceptance.aura.report.service.RunStorageSyncService;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -82,6 +101,9 @@ public class ReportIngestionControllerIntegrationTest
 
     @Autowired
     private LocalRunJsonStorageService runJsonStorageService;
+
+    @Autowired
+    private AuraReportDataService reportDataService;
 
     private MockMvc mockMvc;
 
@@ -269,7 +291,7 @@ public class ReportIngestionControllerIntegrationTest
                 .param("filename", "screenshots/step1.png"))
             .andExpect(MockMvcResultMatchers.status().isOk())
             .andExpect(MockMvcResultMatchers.jsonPath("$.status").value("ACCEPTED"))
-            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/NestedUiTest/screenshots/step1.png"));
+            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/NestedUiTest/screenshots/step1.png?area=Checkout"));
 
         final Path expectedFile = tempHome.resolve("storage/runs")
             .resolve(runId)
@@ -386,5 +408,741 @@ public class ReportIngestionControllerIntegrationTest
         Assertions.assertTrue(varOpt.isPresent());
         Assertions.assertEquals(1, varOpt.get().getTotalExecutionsCount(),
             "Replacing an already-ingested execution in the same run must not double-count variation history");
+    }
+
+    @Test
+    public void testUnsafeRunIdRejectedAcrossAllIngestionEndpoints() throws Exception
+    {
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\"../escape\"}"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"runId\":\".\"}"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", ".")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"id\":\"bad\",\"status\":\"passed\"}"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", "bad:run")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"id\":\"bad\",\"status\":\"passed\"}"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        final MockMultipartFile okFile = new MockMultipartFile("file", "a.txt", "text/plain", "hi".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", ".")
+                .file(okFile)
+                .param("filename", "a.txt"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", "."))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        Assertions.assertFalse(Files.exists(tempHome.resolve("storage/escape")));
+    }
+
+    @Test
+    public void testCrossAreaAttachmentDisambiguationAndSlashAreaRunJsonRoundTrip() throws Exception
+    {
+        final String runId = "remote-cross-area-run-19";
+        final String execOne = """
+            {
+              "id": "exec-area-1",
+              "areaName": "Area/One",
+              "testClass": "tests/checkout/guest.yaml",
+              "testMethod": "executeYaml",
+              "title": "Case_One",
+              "status": "passed",
+              "browser": "Chrome",
+              "location": "US"
+            }
+            """;
+        final String execTwo = """
+            {
+              "id": "exec-area-2",
+              "areaName": "Area/Two",
+              "testClass": "tests/checkout/guest.yaml",
+              "testMethod": "executeYaml",
+              "title": "Case_Two",
+              "status": "passed",
+              "browser": "Chrome",
+              "location": "DE"
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(execOne))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(execTwo))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        // Upload attachments using raw slash-containing testClass and areaName
+        final MockMultipartFile logOne = new MockMultipartFile("file", "execution.log", "text/plain", "log-from-area-one".getBytes(StandardCharsets.UTF_8));
+        final MockMultipartFile logTwo = new MockMultipartFile("file", "execution.log", "text/plain", "log-from-area-two".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(logOne)
+                .param("areaName", "Area/One")
+                .param("testClass", "tests/checkout/guest.yaml")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/tests_checkout_guest.yaml/execution.log?area=Area_One"));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(logTwo)
+                .param("areaName", "Area/Two")
+                .param("testClass", "tests/checkout/guest.yaml")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "tests_checkout_guest.yaml")
+                .param("area", "Area/One"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("log-from-area-one"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "tests_checkout_guest.yaml")
+                .param("area", "Area/Two"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("log-from-area-two"));
+
+        // Verify two slash-area folders sharing identical execution filename (console-execution-1.json)
+        // round-trip cleanly via buildRunJsonContent + readRunJson without colliding
+        final String sharedNameRunId = "slash-shared-exec-filename-20";
+        final Path areaOneDir = tempHome.resolve("storage/runs").resolve(sharedNameRunId).resolve("Area_One").resolve("SharedTest");
+        final Path areaTwoDir = tempHome.resolve("storage/runs").resolve(sharedNameRunId).resolve("Area_Two").resolve("SharedTest");
+        Files.createDirectories(areaOneDir);
+        Files.createDirectories(areaTwoDir);
+        Files.writeString(areaOneDir.resolve("console-execution-1.json"),
+            "{\"id\":\"shared-1\",\"areaName\":\"Area/One\",\"testClass\":\"SharedTest\",\"title\":\"A1\",\"status\":\"passed\"}",
+            StandardCharsets.UTF_8);
+        Files.writeString(areaTwoDir.resolve("console-execution-1.json"),
+            "{\"id\":\"shared-2\",\"areaName\":\"Area/Two\",\"testClass\":\"SharedTest\",\"title\":\"A2\",\"status\":\"passed\"}",
+            StandardCharsets.UTF_8);
+
+        final Optional<String> runJsonOpt = runJsonStorageService.readRunJson(sharedNameRunId);
+        Assertions.assertTrue(runJsonOpt.isPresent());
+        final JsonNode runRoot = new ObjectMapper().readTree(runJsonOpt.get());
+        Assertions.assertEquals(2, runRoot.path("summary").path("total").asInt());
+        Assertions.assertEquals(2, runRoot.path("executionMetrics").size());
+        final Set<String> observedAreas = new HashSet<>();
+        runRoot.path("executionMetrics").elements().forEachRemaining(m -> observedAreas.add(m.path("areaName").asText()));
+        Assertions.assertTrue(observedAreas.contains("Area/One"));
+        Assertions.assertTrue(observedAreas.contains("Area/Two"));
+
+        // Verify a single-level class folder with nested screenshots/ is not misclassified as an area
+        final String soloRunId = "solo-class-nested-screenshots-21";
+        final Path soloClassDir = tempHome.resolve("storage/runs").resolve(soloRunId).resolve("SoloClass");
+        Files.createDirectories(soloClassDir.resolve("screenshots"));
+        Files.writeString(soloClassDir.resolve("console-execution-1.json"),
+            "{\"id\":\"solo-1\",\"title\":\"Solo\",\"status\":\"passed\"}",
+            StandardCharsets.UTF_8);
+        Files.writeString(soloClassDir.resolve("screenshots/step1.png"), "png", StandardCharsets.UTF_8);
+
+        final Optional<String> soloJsonOpt = runJsonStorageService.readRunJson(soloRunId);
+        Assertions.assertTrue(soloJsonOpt.isPresent());
+        final JsonNode soloRoot = new ObjectMapper().readTree(soloJsonOpt.get());
+        final JsonNode firstMetric = soloRoot.path("executionMetrics").elements().next();
+        Assertions.assertEquals("Default", firstMetric.path("areaName").asText());
+        Assertions.assertEquals("SoloClass", firstMetric.path("testClass").asText());
+    }
+
+    @Test
+    public void testYamlAndFqcnAttachmentResolutionPreservesSimpleNameAndDiskAttachments() throws Exception
+    {
+        final String runId = "remote-yaml-fqcn-run-31";
+        final String yamlExec = """
+            {
+              "id": "exec-yaml-1",
+              "areaName": "Checkout",
+              "testClass": "tests/checkout/guest.yaml",
+              "testMethod": "executeYaml",
+              "title": "Guest_YAML",
+              "status": "passed",
+              "attachments": [
+                { "name": "execution.log", "path": "execution.log", "type": "log", "contentType": "text/plain" }
+              ]
+            }
+            """;
+        final String fqcnExec = """
+            {
+              "id": "exec-fqcn-1",
+              "areaName": "Checkout",
+              "testClass": "com.example.shop.CheckoutFlowTest",
+              "testMethod": "checkout",
+              "title": "Guest_Java",
+              "status": "passed",
+              "attachments": [
+                { "name": "execution.log", "path": "execution.log", "type": "log", "contentType": "text/plain" }
+              ]
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(yamlExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(fqcnExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final MockMultipartFile yamlLog = new MockMultipartFile("file", "execution.log", "text/plain", "yaml-log-bytes".getBytes(StandardCharsets.UTF_8));
+        final MockMultipartFile fqcnLog = new MockMultipartFile("file", "execution.log", "text/plain", "fqcn-log-bytes".getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(yamlLog)
+                .param("areaName", "Checkout")
+                .param("testClass", "tests_checkout_guest.yaml")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(fqcnLog)
+                .param("areaName", "Checkout")
+                .param("testClass", "com.example.shop.CheckoutFlowTest")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        // Serving by simple class name (for FQCN) and by sanitized YAML name must both succeed
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "CheckoutFlowTest")
+                .param("area", "Checkout"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("fqcn-log-bytes"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "tests_checkout_guest.yaml")
+                .param("area", "Checkout"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("yaml-log-bytes"));
+
+        // Verify report DTO preserves YAML extension and execution details resolve disk attachments with sizes
+        final RunReportDto report = reportDataService.getRunReport(runId);
+        final TestExecutionDto yamlSummary = report.getExecutions().stream()
+            .filter(e -> "exec-yaml-1".equals(e.getId()))
+            .findFirst()
+            .orElseThrow();
+        Assertions.assertEquals("tests/checkout/guest.yaml", yamlSummary.getSimpleClassName());
+
+        final TestExecutionDto yamlDetails = reportDataService.getExecutionDetails(runId, "exec-yaml-1");
+        Assertions.assertNotNull(yamlDetails);
+        Assertions.assertFalse(yamlDetails.getAttachments().isEmpty(), "YAML execution attachments must resolve on disk");
+        Assertions.assertEquals("yaml-log-bytes", yamlDetails.getAttachments().getFirst().getContent());
+        Assertions.assertTrue(yamlDetails.getAttachments().getFirst().getSize() > 0L);
+
+        final TestExecutionDto fqcnDetails = reportDataService.getExecutionDetails(runId, "exec-fqcn-1");
+        Assertions.assertNotNull(fqcnDetails);
+        Assertions.assertFalse(fqcnDetails.getAttachments().isEmpty(), "FQCN execution attachments must resolve on disk");
+        Assertions.assertEquals("fqcn-log-bytes", fqcnDetails.getAttachments().getFirst().getContent());
+        Assertions.assertTrue(fqcnDetails.getAttachments().getFirst().getSize() > 0L);
+    }
+
+    @Test
+    public void testExplicitAreaParameterTakesPrecedenceOverFlatClassFile() throws Exception
+    {
+        final String runId = "remote-area-precedence-32";
+        final MockMultipartFile flatLog = new MockMultipartFile("file", "execution.log", "text/plain", "flat-log".getBytes(StandardCharsets.UTF_8));
+        final MockMultipartFile areaLog = new MockMultipartFile("file", "execution.log", "text/plain", "checkout-area-log".getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(flatLog)
+                .param("testClass", "PrecedenceTest")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(areaLog)
+                .param("areaName", "Checkout")
+                .param("testClass", "PrecedenceTest")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "PrecedenceTest")
+                .param("area", "Checkout"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("checkout-area-log"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "PrecedenceTest"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("flat-log"));
+    }
+
+    @Test
+    public void testLateExecutionAfterFinishPreservesTotalsAndNullClassDefaultsSafely() throws Exception
+    {
+        final String runId = "remote-post-finish-33";
+        for (int i = 1; i <= 2; i++)
+        {
+            final String execJson = """
+                {
+                  "id": "exec-init-%d",
+                  "areaName": "Search",
+                  "testClass": "LateMergeTest",
+                  "testMethod": "m%d",
+                  "title": "Case_%d",
+                  "status": "passed",
+                  "browser": "Chrome",
+                  "location": "DE"
+                }
+                """.formatted(i, i, i);
+            mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(execJson))
+                .andExpect(MockMvcResultMatchers.status().isOk());
+        }
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        // Late shard arrives after /finish — must NOT wipe DB totalTests down to 1
+        final String lateExecJson = """
+            {
+              "id": "exec-late-3",
+              "areaName": "Search",
+              "testClass": "LateMergeTest",
+              "testMethod": "m3",
+              "title": "Case_3",
+              "status": "passed",
+              "browser": "Chrome",
+              "location": "US"
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(lateExecJson))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final TestRunEntity afterLate = runRepository.findById(runId).orElseThrow();
+        Assertions.assertEquals(3, afterLate.getTotalTests(), "Late post-finish execution must refresh DB totalTests immediately without wiping down to 1");
+        final RunReportDto immediateReport = reportDataService.getRunReport(runId);
+        Assertions.assertEquals(3, immediateReport.getTotalCount(), "Late execution must be visible in report immediately even within same mtime tick");
+
+        // Second /finish recalculates from full disk run (3 total) without double-counting variation 1
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final TestRunEntity afterSecondFinish = runRepository.findById(runId).orElseThrow();
+        Assertions.assertEquals(3, afterSecondFinish.getTotalTests());
+        Assertions.assertEquals(3, afterSecondFinish.getPassedCount());
+
+        final String var1Id = AuraReportDataService.generateVariationId("LateMergeTest", "m1", "Case_1", "DE", "Chrome");
+        Assertions.assertEquals(1, variationRepository.findById(var1Id).orElseThrow().getTotalExecutionsCount());
+
+        // Attachment with areaName and null testClass defaults to DefaultClass and returns servable URL with ?area=
+        final MockMultipartFile areaOnlyFile = new MockMultipartFile("file", "note.txt", "text/plain", "area-only-note".getBytes(StandardCharsets.UTF_8));
+        final String uploadBody = mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(areaOnlyFile)
+                .param("areaName", "Search")
+                .param("filename", "note.txt"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.jsonPath("$.url").value("/api/runs/" + runId + "/DefaultClass/note.txt?area=Search"))
+            .andReturn()
+            .getResponse()
+            .getContentAsString();
+        final String returnedUrl = new ObjectMapper().readTree(uploadBody).path("url").asText();
+        mockMvc.perform(MockMvcRequestBuilders.get(returnedUrl))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("area-only-note"));
+    }
+
+    @Test
+    public void testExplicitAreaBlocksCrossAreaLeakageWhenMissingButAllowsSyntheticDefaultForFlatRuns() throws Exception
+    {
+        final String runId = "remote-area-isolation-35";
+        final MockMultipartFile areaAVideo = new MockMultipartFile("file", "video-1.mp4", "video/mp4", "area-a-video".getBytes(StandardCharsets.UTF_8));
+        final MockMultipartFile areaBLog = new MockMultipartFile("file", "execution.log", "text/plain", "area-b-log".getBytes(StandardCharsets.UTF_8));
+        final MockMultipartFile flatLog = new MockMultipartFile("file", "flat.log", "text/plain", "flat-log".getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(areaAVideo)
+                .param("areaName", "AreaA")
+                .param("testClass", "SharedClass")
+                .param("filename", "video-1.mp4"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(areaBLog)
+                .param("areaName", "AreaB")
+                .param("testClass", "SharedClass")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(flatLog)
+                .param("testClass", "FlatClass")
+                .param("filename", "flat.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        // Missing video-1.mp4 under AreaB must return 404 instead of leaking AreaA's video
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/video-1.mp4", runId, "SharedClass")
+                .param("area", "AreaB"))
+            .andExpect(MockMvcResultMatchers.status().isNotFound());
+
+        // AreaA still serves its own video
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/video-1.mp4", runId, "SharedClass")
+                .param("area", "AreaA"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("area-a-video"));
+
+        // Synthetic default area from UI still resolves flat class files
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/flat.log", runId, "FlatClass")
+                .param("area", "Browsing (default)"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("flat-log"));
+    }
+
+    @Test
+    public void testNestedNonExecutionJsonAttachmentUnderFlatClassDoesNotTriggerAreaClassification() throws Exception
+    {
+        final String runId = "remote-nested-json-att-36";
+        final String flatExec = """
+            {
+              "id": "exec-flat-json-1",
+              "testClass": "FlatJsonClass",
+              "testMethod": "runTest",
+              "title": "Case_Flat",
+              "status": "passed",
+              "attachments": [
+                { "name": "payload.json", "path": "debug/payload.json", "type": "json" }
+              ]
+            }
+            """;
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(flatExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final MockMultipartFile nestedJson = new MockMultipartFile(
+            "file",
+            "payload.json",
+            "application/json",
+            "{\"request\":\"GET /cart\",\"items\":[1,2]}".getBytes(StandardCharsets.UTF_8)
+        );
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(nestedJson)
+                .param("testClass", "FlatJsonClass")
+                .param("filename", "debug/payload.json"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final RunReportDto report = reportDataService.getRunReport(runId);
+        Assertions.assertNotNull(report);
+        Assertions.assertEquals(1, report.getExecutions().size());
+        final TestExecutionDto exec = report.getExecutions().getFirst();
+        Assertions.assertEquals("FlatJsonClass", exec.getTestClass());
+        Assertions.assertTrue(
+            exec.getAreaName() == null || "Default".equalsIgnoreCase(exec.getAreaName()) || "Browsing (default)".equalsIgnoreCase(exec.getAreaName()),
+            "FlatJsonClass must not be misclassified as areaName when debug/payload.json exists; got: " + exec.getAreaName()
+        );
+    }
+
+    @Test
+    public void testUploadAttachmentReturns500OnServerIoErrorAnd400OnUnsafePath() throws Exception
+    {
+        final String runId = "remote-io-error-37";
+        final MockMultipartFile badRelative = new MockMultipartFile("file", "note.txt", "text/plain", "data".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(badRelative)
+                .param("testClass", "SafeClass")
+                .param("filename", "../escape.txt"))
+            .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        final LocalRunJsonStorageService failingStorage = Mockito.mock(LocalRunJsonStorageService.class);
+        Mockito.when(failingStorage.writeRunAttachment(
+                Mockito.anyString(),
+                Mockito.nullable(String.class),
+                Mockito.nullable(String.class),
+                Mockito.anyString(),
+                Mockito.any(InputStream.class)))
+            .thenThrow(new IOException("Simulated disk full"));
+
+        final ReportIngestionController controller = new ReportIngestionController(
+            reportDataService,
+            Mockito.mock(RunStorageSyncService.class),
+            failingStorage
+        );
+        final ResponseEntity<Map<String, String>> response = controller.uploadAttachment(runId, "Area", "Cls", "shot.png", badRelative);
+        Assertions.assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, response.getStatusCode());
+    }
+
+    @Test
+    public void testConcurrentStartRunRequestsWithSameRunIdAreIdempotent() throws Exception
+    {
+        final String runId = "remote-concurrent-start-34";
+        final int threads = 6;
+        final CountDownLatch ready = new CountDownLatch(threads);
+        final CountDownLatch go = new CountDownLatch(1);
+        final ExecutorService pool = Executors.newFixedThreadPool(threads);
+        final List<Future<Integer>> futures = new ArrayList<>();
+        try
+        {
+            for (int i = 0; i < threads; i++)
+            {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    go.await(5, TimeUnit.SECONDS);
+                    return mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/start")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"runId\":\"" + runId + "\",\"batchName\":\"Parallel\",\"environment\":\"STG\"}"))
+                        .andReturn()
+                        .getResponse()
+                        .getStatus();
+                }));
+            }
+            ready.await(5, TimeUnit.SECONDS);
+            go.countDown();
+            for (final Future<Integer> f : futures)
+            {
+                Assertions.assertEquals(200, f.get(15, TimeUnit.SECONDS));
+            }
+        }
+        finally
+        {
+            pool.shutdown();
+        }
+    }
+
+    @Test
+    public void testTagsAreaAtPrefixDefaultAreaMultiBrowserAndYamlTestClassEndToEnd() throws Exception
+    {
+        final String runId = "remote-tags-area-multibrowser-38";
+        // 1. Execution with @-prefixed areaName and "testClass": "yaml" + "playbookFile"
+        final String taggedYamlExec = """
+            {
+              "testClass": "yaml",
+              "playbookFile": "tests/checkout/guest.yaml",
+              "testName": "tests/checkout/guest.yaml · Guest_US",
+              "datasetId": "Guest_US",
+              "title": "Guest_US",
+              "areaName": "@Checkout",
+              "tags": { "area": ["Checkout"] },
+              "browser": "Chrome",
+              "location": "US",
+              "status": "passed",
+              "attachments": [
+                { "name": "execution.log", "path": "execution.log", "type": "log" }
+              ]
+            }
+            """;
+        // 2. Second browser sharing same datasetId ("Guest_US") and tagless (default area)
+        final String flatChromeExec = """
+            {
+              "testClass": "SharedDatasetTest",
+              "testMethod": "run",
+              "datasetId": "Guest_US",
+              "title": "Guest_US",
+              "browser": "Chrome",
+              "location": "US",
+              "status": "passed",
+              "attachments": [
+                { "name": "video-1.mp4", "path": "video-1.mp4", "type": "video" }
+              ]
+            }
+            """;
+        final String flatFirefoxExec = """
+            {
+              "testClass": "SharedDatasetTest",
+              "testMethod": "run",
+              "datasetId": "Guest_US",
+              "title": "Guest_US",
+              "browser": "Firefox",
+              "location": "US",
+              "status": "passed"
+            }
+            """;
+
+        for (final String body : List.of(taggedYamlExec, flatChromeExec, flatFirefoxExec))
+        {
+            mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(body))
+                .andExpect(MockMvcResultMatchers.status().isOk());
+        }
+
+        // Upload attachments: @Checkout should strip @ and align with Checkout; tagless has no areaName
+        final MockMultipartFile yamlLog = new MockMultipartFile("file", "execution.log", "text/plain", "yaml-checkout-log".getBytes(StandardCharsets.UTF_8));
+        final MockMultipartFile flatVideo = new MockMultipartFile("file", "video-1.mp4", "video/mp4", "flat-default-video".getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(yamlLog)
+                .param("areaName", "@Checkout")
+                .param("testClass", "tests_checkout_guest.yaml")
+                .param("filename", "execution.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(flatVideo)
+                .param("testClass", "SharedDatasetTest")
+                .param("filename", "video-1.mp4"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        // Multi-browser SharedDatasetTest must NOT overwrite Chrome with Firefox (totalTests == 3)
+        final RunReportDto report = reportDataService.getRunReport(runId);
+        Assertions.assertEquals(3, report.getTotalCount(), "All 3 executions (including both browsers with same datasetId) must persist");
+        Assertions.assertTrue(
+            report.getExecutions().stream()
+                .anyMatch(e -> "tests/checkout/guest.yaml".equals(e.getTestClass()) && "Checkout".equals(e.getAreaName())),
+            "YAML execution must resolve testClass from playbookFile and areaName from tags.area"
+        );
+
+        // No spurious <runId>/Default/ folder created on disk
+        Assertions.assertFalse(Files.exists(tempHome.resolve("storage/runs").resolve(runId).resolve("Default")));
+
+        // UI queries ?area=Checkout (for yaml testClass resolved from playbookFile) and ?area=Default (for tagless)
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/execution.log", runId, "tests_checkout_guest.yaml")
+                .param("area", "Checkout"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("yaml-checkout-log"));
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/{testClass}/video-1.mp4", runId, "SharedDatasetTest")
+                .param("area", "Default"))
+            .andExpect(MockMvcResultMatchers.status().isOk())
+            .andExpect(MockMvcResultMatchers.content().string("flat-default-video"));
+
+        // 0-byte attachment is accepted (HTTP 200) and saved safely; reserved root metadata filenames are rejected (HTTP 400)
+        final MockMultipartFile zeroByteAtt = new MockMultipartFile("file", "empty-marker.log", "text/plain", new byte[0]);
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(zeroByteAtt)
+                .param("testClass", "SharedDatasetTest")
+                .param("filename", "empty-marker.log"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        for (final String reserved : List.of("run.json", "batch.json", "index-data.json"))
+        {
+            final MockMultipartFile reservedFile = new MockMultipartFile("file", reserved, "application/json", "{}".getBytes(StandardCharsets.UTF_8));
+            mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                    .file(reservedFile)
+                    .param("filename", reserved))
+                .andExpect(MockMvcResultMatchers.status().isBadRequest());
+        }
+
+        // Attached JSON files containing "id" and "status" must NOT become phantom executions or misclassify flat classes as areas
+        final String classWithApiPayload = """
+            {
+              "testClass": "ApiPayloadClassTest",
+              "testMethod": "verifyApi",
+              "title": "US",
+              "browser": "Chrome",
+              "location": "US",
+              "status": "passed",
+              "attachments": [
+                { "name": "api/resp.json", "path": "api/resp.json", "type": "json" },
+                { "name": "sib.json", "path": "sib.json", "type": "json" }
+              ]
+            }
+            """;
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(classWithApiPayload))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(new MockMultipartFile("file", "resp.json", "application/json", "{\"id\":\"api-1\",\"status\":\"200\"}".getBytes(StandardCharsets.UTF_8)))
+                .param("testClass", "ApiPayloadClassTest")
+                .param("filename", "api/resp.json"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/api/v1/runs/{runId}/attachments", runId)
+                .file(new MockMultipartFile("file", "sib.json", "application/json", "{\"id\":\"sib-1\",\"status\":\"passed\"}".getBytes(StandardCharsets.UTF_8)))
+                .param("testClass", "ApiPayloadClassTest")
+                .param("filename", "sib.json"))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        final RunReportDto reportAfterApiAttachments = reportDataService.getRunReport(runId);
+        Assertions.assertEquals(4, reportAfterApiAttachments.getTotalCount(), "Attached JSONs with id/status must not create phantom executions");
+        Assertions.assertTrue(
+            reportAfterApiAttachments.getExecutions().stream()
+                .anyMatch(e -> "ApiPayloadClassTest".equals(e.getTestClass()) && "Default".equals(e.getAreaName())),
+            "Flat ApiPayloadClassTest with nested api/resp.json must keep Default area and ApiPayloadClassTest class"
+        );
+
+        // Orphaned startup CANCELLED run (0 tests, not in liveRunBuffer after restart) rescues back to IN_PROGRESS for >=2 executions and finishes COMPLETED
+        final String orphanRunId = "remote-startup-orphan-39";
+        final TestRunEntity orphanEntity = new TestRunEntity(
+            orphanRunId, "OrphanBatch", "CANCELLED", "remote", "PROD", "US", "Chrome", "Just Now", System.currentTimeMillis()
+        );
+        orphanEntity.setTotalTests(0);
+        runRepository.save(orphanEntity);
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", orphanRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(flatChromeExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", orphanRunId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(flatFirefoxExec))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", orphanRunId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        final TestRunEntity finishedOrphan = runRepository.findById(orphanRunId).orElseThrow();
+        Assertions.assertEquals("COMPLETED", finishedOrphan.getStatus());
+        Assertions.assertEquals(2, finishedOrphan.getTotalTests());
+
+        // Finished runs whose execution JSON carried runActive=true must stay COMPLETED immediately after /finish
+        // and even when a late detached execution arrives carrying runActive=true within the 120s lease window
+        final String runActiveFinishId = "remote-run-active-finish-40";
+        final String activeExecOne = """
+            {
+              "testClass": "ActiveLeaseFinishTest",
+              "testMethod": "stepOne",
+              "datasetId": "Case1",
+              "title": "Case1",
+              "browser": "Chrome",
+              "location": "US",
+              "status": "passed",
+              "runActive": true
+            }
+            """;
+        final String activeExecLate = """
+            {
+              "testClass": "ActiveLeaseFinishTest",
+              "testMethod": "stepTwo",
+              "datasetId": "Case2",
+              "title": "Case2",
+              "browser": "Chrome",
+              "location": "US",
+              "status": "passed",
+              "runActive": true
+            }
+            """;
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runActiveFinishId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(activeExecOne))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/finish", runActiveFinishId))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+
+        Assertions.assertFalse(runJsonStorageService.isRunCurrentlyActiveOnDisk(runActiveFinishId),
+            "finishRun must clear runActive=true disk lease immediately");
+        final TestRunEntity completedImmediately = runRepository.findById(runActiveFinishId).orElseThrow();
+        Assertions.assertEquals("COMPLETED", completedImmediately.getStatus(),
+            "finishRun must stay COMPLETED even when uploaded execution carried runActive=true");
+
+        final RunReportDto immediateReport = reportDataService.getRunReport(runActiveFinishId);
+        Assertions.assertEquals(1, immediateReport.getTotalCount());
+        Assertions.assertEquals("COMPLETED", runRepository.findById(runActiveFinishId).orElseThrow().getStatus(),
+            "getRunReport within 2 minutes of finishRun must not revert COMPLETED back to IN_PROGRESS");
+
+        mockMvc.perform(MockMvcRequestBuilders.post("/api/v1/runs/{runId}/executions", runActiveFinishId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(activeExecLate))
+            .andExpect(MockMvcResultMatchers.status().isOk());
+        Assertions.assertFalse(runJsonStorageService.isRunCurrentlyActiveOnDisk(runActiveFinishId),
+            "Late detached execution on COMPLETED run must not re-enable active disk lease");
+        final TestRunEntity stillCompleted = runRepository.findById(runActiveFinishId).orElseThrow();
+        Assertions.assertEquals("COMPLETED", stillCompleted.getStatus());
+        Assertions.assertEquals(2, stillCompleted.getTotalTests());
     }
 }

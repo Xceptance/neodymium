@@ -204,6 +204,26 @@ public class AuraManagerProperties
     }
 
     /**
+     * Returns {@code true} if the user explicitly configured a test resources directory or a non-default
+     * workspace root (i.e. not {@code "."}).
+     *
+     * @return {@code true} when strict workspace directory resolution should be used
+     */
+    public boolean hasExplicitTestsDirConfig()
+    {
+        if (workspace == null)
+        {
+            return false;
+        }
+        if (workspace.getTestsDir() != null && !workspace.getTestsDir().isBlank())
+        {
+            return true;
+        }
+        final String root = workspace.getRoot();
+        return root != null && !root.isBlank() && !".".equals(root.trim());
+    }
+
+    /**
      * Resolves the Java test source directory within the workspace.
      * Defaults to {@code <aura.workspace.root>/src/test/java}.
      *
@@ -239,6 +259,15 @@ public class AuraManagerProperties
         return resolveAgainstBase(resolveWorkspaceRoot(), explicit, "config");
     }
 
+    /**
+     * Resolves an explicit override path (normalized relative to the process CWD when relative,
+     * preserving legacy CLI flag semantics) or falls back to {@code base.resolve(defaultRelative)}.
+     *
+     * @param base base directory used when no explicit override is configured
+     * @param explicitPath optional explicit path override
+     * @param defaultRelative relative subpath under {@code base} when {@code explicitPath} is blank
+     * @return normalized resolved path
+     */
     private static Path resolveAgainstBase(final Path base, final String explicitPath, final String defaultRelative)
     {
         if (explicitPath != null && !explicitPath.isBlank())

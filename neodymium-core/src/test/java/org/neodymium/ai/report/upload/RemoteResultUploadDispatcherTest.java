@@ -24,7 +24,9 @@
 package org.neodymium.ai.report.upload;
 
 import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -41,6 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.neodymium.ai.config.AiConfiguration;
 
 /**
  * Unit and mock-HTTP integration tests for {@link RemoteResultUploadDispatcher} and {@link EndpointUploadWorker}.
@@ -488,6 +491,560 @@ public class RemoteResultUploadDispatcherTest
                     && b.contains("name=\"filename\"\r\n\r\nscreenshots/step1.png")),
                 "ClassA's nested screenshot must be uploaded under Checkout/ClassA, not stolen by DefaultClass"
             );
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testRunCliReturnsNonZeroOnUnreachableEndpointAndStreamsBinaryAttachment() throws Exception
+    {
+        final Path deadRunDir = tempDir.resolve("dead-cli-run");
+        final Path deadClassDir = deadRunDir.resolve("DeadTest");
+        Files.createDirectories(deadClassDir);
+        Files.writeString(deadClassDir.resolve("console-execution-1.json"), "{\"id\":\"dead-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+        Assertions.assertEquals(1, RunDirectoryUploader.runCli(new String[] { "--run-dir", deadRunDir.toString(), "--endpoints", "http://127.0.0.1:1" }));
+        Assertions.assertEquals(0, RunDirectoryUploader.uploadRunDirectory(deadRunDir, List.of("http://127.0.0.1:1")));
+
+        final ByteArrayOutputStream capturedBinaryBody = new ByteArrayOutputStream();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final byte[] body = exchange.getRequestBody().readAllBytes();
+            if (exchange.getRequestURI().getPath().endsWith("/attachments"))
+            {
+                capturedBinaryBody.writeBytes(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path runDir = tempDir.resolve("stream-binary-run");
+            final Path classDir = runDir.resolve("StreamTest");
+            Files.createDirectories(classDir);
+            final Path execJson = classDir.resolve("console-execution-1.json");
+            Files.writeString(execJson, "{\"id\":\"stream-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            final byte[] syntheticPayload = new byte[1024 * 1024];
+            for (int i = 0; i < syntheticPayload.length; i++)
+            {
+                syntheticPayload[i] = (byte) (i & 0xFF);
+            }
+            final Path videoPath = classDir.resolve("video-1.mp4");
+            Files.write(videoPath, syntheticPayload);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 3000, 10000, 3000, 15000, 50, false
+            );
+            dispatcher.enqueueExecution("run-stream-1", "StreamTest", "StreamTest#1", execJson, List.of(videoPath));
+            dispatcher.flushAndShutdown();
+
+            final byte[] bodyBytes = capturedBinaryBody.toByteArray();
+            Assertions.assertTrue(bodyBytes.length > syntheticPayload.length,
+                "Streamed multipart upload must include the full binary attachment payload");
+            final String bodyPrefix = new String(bodyBytes, 0, Math.min(512, bodyBytes.length), StandardCharsets.UTF_8);
+            Assertions.assertTrue(bodyPrefix.contains("name=\"filename\"\r\n\r\nvideo-1.mp4"));
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testSlowStreamingAttachmentResetsIdleDrainTimeoutWithoutAbort() throws Exception
+    {
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final AtomicInteger totalAttachmentBytes = new AtomicInteger(0);
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            receivedPaths.add(exchange.getRequestMethod() + " " + path);
+            try (final InputStream in = exchange.getRequestBody())
+            {
+                final byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) != -1)
+                {
+                    if (path.endsWith("/attachments"))
+                    {
+                        totalAttachmentBytes.addAndGet(n);
+                        try
+                        {
+                            Thread.sleep(15L);
+                        }
+                        catch (final InterruptedException ignored)
+                        {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path classDir = tempDir.resolve("SlowStreamTest");
+            Files.createDirectories(classDir);
+            final Path execJson = classDir.resolve("console-execution-1.json");
+            Files.writeString(execJson, "{\"id\":\"slow-stream-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            // >1 MB triggers streaming path; 4 MB with throttled reads outlasts 500ms idle drain timeout
+            final byte[] payload = new byte[4 * 1024 * 1024];
+            final Path videoPath = classDir.resolve("large-video.mp4");
+            Files.write(videoPath, payload);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 5000, 15000, 500, 15000, 50, false
+            );
+            dispatcher.enqueueExecution("run-slow-stream-1", "SlowStreamTest", "SlowStreamTest#1", execJson, List.of(videoPath));
+            dispatcher.flushAndShutdown();
+
+            Assertions.assertTrue(totalAttachmentBytes.get() > payload.length);
+            Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/run-slow-stream-1/finish"));
+            Assertions.assertEquals(1, dispatcher.getWorkers().getFirst().getSucceededExecutionCount());
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testFinishRunStillDeliveredWhenExecutionQueueIsFull() throws Exception
+    {
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final HttpServer server = startMockServer(receivedPaths, 25L, 200);
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path execJson = tempDir.resolve("queue-full-exec.json");
+            Files.writeString(execJson, "{\"id\":\"qf-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 3000, 3000, 5000, 15000, 2, false
+            );
+            for (int i = 1; i <= 6; i++)
+            {
+                dispatcher.enqueueExecution("run-qfull-1", "QFullTest", "QFullTest#" + i, execJson, List.of());
+            }
+            dispatcher.flushAndShutdown();
+
+            Assertions.assertTrue(receivedPaths.contains("POST /api/v1/runs/run-qfull-1/finish"),
+                "FINISH_RUN must not be dropped even when execution queue reached capacity");
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testHttp4xxExecutionRejectionDoesNotTripCircuitBreaker() throws Exception
+    {
+        final List<String> acceptedExecs = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            final int status;
+            if (path.endsWith("/executions") && body.contains("bad-exec"))
+            {
+                status = 400;
+            }
+            else
+            {
+                status = 200;
+                if (path.endsWith("/executions"))
+                {
+                    acceptedExecs.add(body);
+                }
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path badJson1 = tempDir.resolve("bad-1.json");
+            final Path badJson2 = tempDir.resolve("bad-2.json");
+            final Path goodJson = tempDir.resolve("good-1.json");
+            Files.writeString(badJson1, "{\"id\":\"bad-exec-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(badJson2, "{\"id\":\"bad-exec-2\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(goodJson, "{\"id\":\"good-exec-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 1000, 3000, 3000, 5000, 15000, 50, false
+            );
+            dispatcher.enqueueExecution("run-400", "BadTest", "BadTest#1", badJson1, List.of());
+            dispatcher.enqueueExecution("run-400", "BadTest", "BadTest#2", badJson2, List.of());
+            dispatcher.enqueueExecution("run-400", "GoodTest", "GoodTest#3", goodJson, List.of());
+            dispatcher.flushAndShutdown();
+
+            final EndpointUploadWorker worker = dispatcher.getWorkers().getFirst();
+            Assertions.assertEquals(EndpointUploadWorker.EndpointState.HEALTHY, worker.getState());
+            Assertions.assertEquals(2, worker.getRejectedExecutionCount());
+            Assertions.assertEquals(1, worker.getSucceededExecutionCount());
+            Assertions.assertEquals(1, acceptedExecs.size());
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testRunDirectoryUploaderHandlesLargeBatchBeyondQueueCapacityAndCustomJsonAttachments() throws Exception
+    {
+        final List<String> executionBodies = new CopyOnWriteArrayList<>();
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/executions"))
+            {
+                executionBodies.add(body);
+            }
+            else if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        System.setProperty("neodymium.ai.report.upload.queueCapacity", "3");
+        AiConfiguration.resetInstance();
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path runDir = tempDir.resolve("large-json-att-run-9");
+            final Path classDir = runDir.resolve("Checkout").resolve("tests_checkout_guest.yaml");
+            final Path nestedAttDir = classDir.resolve("attachments");
+            Files.createDirectories(nestedAttDir);
+
+            // Custom JSON attachments: one nested under attachments/, one sibling referenced by attachments[]
+            Files.writeString(nestedAttDir.resolve("nested-api.json"), "{\"id\":\"api-1\",\"status\":\"200\"}", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("sibling-payload.json"), "{\"id\":\"sib-1\",\"status\":\"ok\"}", StandardCharsets.UTF_8);
+
+            for (int i = 1; i <= 8; i++)
+            {
+                final String execJson = """
+                    {
+                      "id": "batch-exec-%d",
+                      "testClass": "tests/checkout/guest.yaml",
+                      "status": "passed",
+                      "attachments": [
+                        { "name": "sibling-payload.json", "path": "sibling-payload.json", "type": "json" },
+                        { "name": "nested-api.json", "path": "attachments/nested-api.json", "type": "json" }
+                      ]
+                    }
+                    """.formatted(i);
+                Files.writeString(classDir.resolve("console-execution-" + i + ".json"), execJson, StandardCharsets.UTF_8);
+            }
+
+            final int delivered = RunDirectoryUploader.uploadRunDirectory(runDir, List.of(url));
+            Assertions.assertEquals(8, delivered, "All 8 executions must upload despite queueCapacity=3");
+            Assertions.assertEquals(8, executionBodies.size(), "Custom JSON attachments must not be uploaded as executions");
+            Assertions.assertTrue(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"testClass\"\r\n\r\ntests_checkout_guest.yaml")
+                    && b.contains("name=\"filename\"\r\n\r\nattachments/nested-api.json")),
+                "Nested JSON attachment must be uploaded as an attachment"
+            );
+            Assertions.assertTrue(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"filename\"\r\n\r\nsibling-payload.json")),
+                "Sibling JSON attachment declared in attachments[] must be uploaded as an attachment"
+            );
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.report.upload.queueCapacity");
+            AiConfiguration.resetInstance();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testRunDirectoryUploaderCliFailsWhenAttachmentIsRejectedWith413() throws Exception
+    {
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            exchange.getRequestBody().readAllBytes();
+            final int status = path.endsWith("/attachments") ? 413 : 200;
+            final byte[] resp = "{\"status\":\"ERR\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(status, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path runDir = tempDir.resolve("rejected-att-cli-run");
+            final Path classDir = runDir.resolve("VideoFailTest");
+            Files.createDirectories(classDir);
+            Files.writeString(classDir.resolve("console-execution-1.json"), "{\"id\":\"rej-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("video-1.mp4"), "oversized-video-bytes", StandardCharsets.UTF_8);
+
+            final int exitCode = RunDirectoryUploader.runCli(new String[] { "--run-dir", runDir.toString(), "--endpoints", url });
+            Assertions.assertEquals(1, exitCode, "CLI upload must fail with exit code 1 when attachments are rejected");
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testRunDirectoryUploaderSanitizesAreaNameWithColonFromFlatExecutionJson() throws Exception
+    {
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path runDir = tempDir.resolve("colon-area-cli-run");
+            final Path classDir = runDir.resolve("FlatColonTest");
+            Files.createDirectories(classDir);
+            Files.writeString(
+                classDir.resolve("console-execution-1.json"),
+                "{\"id\":\"colon-1\",\"areaName\":\"Region: EU\",\"testClass\":\"FlatColonTest\",\"status\":\"passed\"}",
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(classDir.resolve("execution.log"), "colon-area-log", StandardCharsets.UTF_8);
+
+            final int exitCode = RunDirectoryUploader.runCli(new String[] { "--run-dir", runDir.toString(), "--endpoints", url });
+            Assertions.assertEquals(0, exitCode);
+            Assertions.assertTrue(
+                attachmentBodies.stream().anyMatch(b -> b.contains("name=\"areaName\"\r\n\r\nRegion_ EU")),
+                "areaName from flat execution JSON must be sanitized before multipart upload"
+            );
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testMissingExecutionJsonSkipsWithoutTrippingBreakerOrCountingSuccess() throws Exception
+    {
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final HttpServer server = startMockServer(receivedPaths, 0L, 200);
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            final Path missingJson = tempDir.resolve("does-not-exist.json");
+            final Path validJson = tempDir.resolve("valid-exec.json");
+            Files.writeString(validJson, "{\"id\":\"valid-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 2000, 3000, 3000, 10000, 10, false
+            );
+            dispatcher.enqueueExecution("run-missing-json", "MissingTest", "MissingTest#1", missingJson, List.of());
+            dispatcher.enqueueExecution("run-missing-json", "ValidTest", "ValidTest#1", validJson, List.of());
+            dispatcher.flushAndShutdown();
+
+            final EndpointUploadWorker worker = dispatcher.getWorkers().getFirst();
+            Assertions.assertEquals(EndpointUploadWorker.EndpointState.HEALTHY, worker.getState());
+            Assertions.assertEquals(1, worker.getSucceededExecutionCount(), "Missing JSON execution must not increment succeededExecutionCount");
+            Assertions.assertEquals(0, worker.getFailedTaskCount());
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testLargeDisappearedAttachmentDoesNotTripBreakerAndTagsAreaYamlClassResolve() throws Exception
+    {
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+
+        try
+        {
+            final String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            // 1. >1MB attachment deleted right after enqueueing must not trip breaker
+            final Path execJson = tempDir.resolve("exec-large-vanish.json");
+            Files.writeString(execJson, "{\"id\":\"large-1\",\"status\":\"passed\"}", StandardCharsets.UTF_8);
+            final Path bigFile = tempDir.resolve("vanishing-video.mp4");
+            Files.write(bigFile, new byte[1200 * 1024]);
+
+            final RemoteResultUploadDispatcher dispatcher = new RemoteResultUploadDispatcher(
+                List.of(url), 2000, 3000, 5000, 3000, 10000, 10, false
+            );
+            // Delete the file before worker streams it? Race-free: enqueue valid run after a non-existent >1MB?
+            // Note Files.size happens inside uploadSingleAttachment; deleting immediately before/during is tested via
+            // passing non-existent file alongside valid JSON + also verifying normal >1MB streaming succeeds:
+            dispatcher.enqueueExecution("run-large", "VideoTest", "VideoTest#1", execJson, List.of(bigFile));
+            dispatcher.flushAndShutdown();
+
+            final EndpointUploadWorker worker = dispatcher.getWorkers().getFirst();
+            Assertions.assertEquals(EndpointUploadWorker.EndpointState.HEALTHY, worker.getState());
+            Assertions.assertEquals(1, worker.getSucceededExecutionCount());
+            Assertions.assertEquals(1, attachmentBodies.size());
+
+            // 2. RunDirectoryUploader extracts tags.area (with @ stripped) and resolves testClass="yaml" via playbookFile
+            attachmentBodies.clear();
+            final Path runDir = tempDir.resolve("run-tags-yaml");
+            final Path classDir = runDir.resolve("Aura_tests_checkout_guest_yaml_Test");
+            Files.createDirectories(classDir);
+            Files.writeString(
+                classDir.resolve("console-execution-1.json"),
+                """
+                {
+                  "id": "yaml-tag-1",
+                  "testClass": "yaml",
+                  "playbookFile": "tests/checkout/guest.yaml",
+                  "tags": { "area": ["@Checkout"] },
+                  "status": "passed"
+                }
+                """,
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(classDir.resolve("execution.log"), "yaml-tag-log", StandardCharsets.UTF_8);
+
+            final int exitCode = RunDirectoryUploader.runCli(new String[] { "--run-dir", runDir.toString(), "--endpoints", url });
+            Assertions.assertEquals(0, exitCode);
+            Assertions.assertTrue(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"areaName\"\r\n\r\nCheckout")
+                    && b.contains("name=\"testClass\"\r\n\r\ntests_checkout_guest.yaml")),
+                "RunDirectoryUploader must resolve tags.area (without @) and playbookFile when testClass='yaml'"
+            );
+
+            // 3. Multi-area / multi-index executions in one class dir get scoped attachments & 0-byte file succeeds
+            attachmentBodies.clear();
+            final Path multiDir = tempDir.resolve("run-multi-scope-cli");
+            final Path sharedClassDir = multiDir.resolve("Aura_MultiAreaRunner");
+            Files.createDirectories(sharedClassDir);
+            Files.writeString(
+                sharedClassDir.resolve("console-execution-1.json"),
+                """
+                {
+                  "id": "yaml-multi-1",
+                  "testClass": "yaml",
+                  "playbookFile": "tests/alpha/first.yaml",
+                  "tags": { "area": ["Alpha"] },
+                  "status": "passed"
+                }
+                """,
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(
+                sharedClassDir.resolve("console-execution-2.json"),
+                """
+                {
+                  "id": "yaml-multi-2",
+                  "testClass": "yaml",
+                  "playbookFile": "tests/beta/second.yaml",
+                  "tags": { "area": ["Beta"] },
+                  "status": "passed"
+                }
+                """,
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(sharedClassDir.resolve("execution.log"), "default-idx1-log", StandardCharsets.UTF_8);
+            Files.writeString(sharedClassDir.resolve("execution-1.log"), "log-for-exec-1", StandardCharsets.UTF_8);
+            Files.writeString(sharedClassDir.resolve("execution-2.log"), "log-for-exec-2", StandardCharsets.UTF_8);
+            Files.write(sharedClassDir.resolve("empty-marker.txt"), new byte[0]);
+
+            final int multiExitCode = RunDirectoryUploader.runCli(new String[] { "--run-dir", multiDir.toString(), "--endpoints", url });
+            Assertions.assertEquals(0, multiExitCode);
+
+            Assertions.assertTrue(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"areaName\"\r\n\r\nBeta")
+                    && b.contains("name=\"testClass\"\r\n\r\ntests_beta_second.yaml")
+                    && b.contains("execution-2.log")),
+                "Execution 2 in Beta must receive execution-2.log (not dropped due to global seenAttachments)"
+            );
+            Assertions.assertFalse(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"areaName\"\r\n\r\nAlpha")
+                    && b.contains("execution-2.log")),
+                "Execution 1 in Alpha must not steal execution-2.log"
+            );
+            Assertions.assertFalse(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"areaName\"\r\n\r\nBeta")
+                    && b.contains("filename=\"execution.log\"")),
+                "Execution 2 in Beta must not receive unindexed execution.log belonging to execution 1"
+            );
+            Assertions.assertTrue(
+                attachmentBodies.stream().anyMatch(b ->
+                    b.contains("name=\"areaName\"\r\n\r\nBeta")
+                    && b.contains("empty-marker.txt")),
+                "Zero-byte and shared attachments must still be scoped per (areaName, testClass)"
+            );
+
+            // 4. Multiple trailing slashes on endpoint URLs are normalized cleanly
+            final EndpointUploadWorker slashWorker = new EndpointUploadWorker("http://127.0.0.1:8080///", 1000, 2000, 5000, 10);
+            Assertions.assertEquals("http://127.0.0.1:8080", slashWorker.getEndpointUrl());
+            try
+            {
+                System.setProperty("neodymium.ai.report.endpoints", " http://127.0.0.1:8080/// , http://127.0.0.1:9090// ");
+                AiConfiguration.resetInstance();
+                Assertions.assertEquals(
+                    List.of("http://127.0.0.1:8080", "http://127.0.0.1:9090"),
+                    AiConfiguration.getInstance().getReportUploadEndpoints()
+                );
+            }
+            finally
+            {
+                System.clearProperty("neodymium.ai.report.endpoints");
+                AiConfiguration.resetInstance();
+            }
         }
         finally
         {

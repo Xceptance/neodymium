@@ -35,6 +35,7 @@ import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraReportingService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.QueueRunProgressListener;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -59,13 +60,18 @@ public class AuraServiceConfiguration
     @Bean
     public AuraFileService auraFileService(final AuraManagerProperties properties)
     {
-        return new AuraFileService(properties.resolveTestsDir().toFile());
+        if (properties != null && properties.hasExplicitTestsDirConfig())
+        {
+            return new AuraFileService(properties.resolveTestsDir().toFile(), true);
+        }
+        return new AuraFileService();
     }
 
     @Bean
     public AuraSettingsService auraSettingsService(final AuraManagerProperties properties)
     {
-        return new AuraSettingsService(properties.resolveConfigDir());
+        final AuraManagerProperties effectiveProps = properties != null ? properties : new AuraManagerProperties();
+        return new AuraSettingsService(effectiveProps.resolveConfigDir());
     }
 
     @Bean
@@ -91,10 +97,13 @@ public class AuraServiceConfiguration
     {
         final AuraQueueService queueService = new AuraQueueService(reportingService, interactiveService);
         queueService.setFileService(fileService);
+        InteractiveConsoleEngine.setManagerHostMode(true);
         if (properties != null)
         {
+            final Path resolvedRunsDir = properties.resolveRunsDir().toAbsolutePath().normalize();
             queueService.setWorkspaceRoot(properties.resolveWorkspaceRoot().toAbsolutePath().normalize());
-            queueService.setRunsBaseDir(properties.resolveRunsDir().toAbsolutePath().normalize());
+            queueService.setRunsBaseDir(resolvedRunsDir);
+            InteractiveConsoleEngine.setConfiguredRunsDirectory(resolvedRunsDir);
         }
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {

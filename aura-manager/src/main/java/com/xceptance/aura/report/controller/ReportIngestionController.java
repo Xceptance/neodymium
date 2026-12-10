@@ -27,8 +27,11 @@ import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -39,6 +42,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.util.UriUtils;
 
 /**
  * REST controller for live execution streaming, run lifecycle signals, attachment ingestion,
@@ -50,6 +54,17 @@ import org.springframework.web.multipart.MultipartFile;
 @RequestMapping("/api/v1")
 public class ReportIngestionController
 {
+    private static final int LOCK_STRIPES = 64;
+    private static final Object[] RUN_LOCKS = new Object[LOCK_STRIPES];
+
+    static
+    {
+        for (int i = 0; i < LOCK_STRIPES; i++)
+        {
+            RUN_LOCKS[i] = new Object();
+        }
+    }
+
     private final AuraReportDataService reportDataService;
     private final RunStorageSyncService storageSyncService;
     private final LocalRunJsonStorageService runJsonStorageService;
@@ -80,20 +95,51 @@ public class ReportIngestionController
     public ResponseEntity<Map<String, Object>> startRun(@RequestBody final Map<String, String> payload)
     {
         final String requestedRunId = payload != null ? payload.get("runId") : null;
+        if (requestedRunId != null && !requestedRunId.isBlank() && !LocalRunJsonStorageService.isSafePathSegment(requestedRunId))
+        {
+            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", "Invalid runId."));
+        }
         final String batchName = payload != null ? payload.getOrDefault("batchName", "Default") : "Default";
         final String env = payload != null ? payload.getOrDefault("environment", "Default") : "Default";
         final String trigger = payload != null ? payload.getOrDefault("triggerSource", "Unknown") : "Unknown";
-        final String runId = (requestedRunId != null && !requestedRunId.isBlank())
-            ? reportDataService.startRun(requestedRunId, batchName, env, trigger)
-            : reportDataService.startRun(batchName, env, trigger);
+        final String runId;
+        synchronized (lockForRun(requestedRunId))
+        {
+            runId = (requestedRunId != null && !requestedRunId.isBlank())
+                ? reportDataService.startRun(requestedRunId.trim(), batchName, env, trigger)
+                : reportDataService.startRun(batchName, env, trigger);
+        }
         return ResponseEntity.ok(Map.of("runId", runId, "status", "IN_PROGRESS", "message", "Run initialized successfully."));
     }
 
     @PostMapping("/runs/{runId}/executions")
     public ResponseEntity<Map<String, String>> addExecution(@PathVariable final String runId, @RequestBody final Map<String, Object> payload)
     {
-        reportDataService.ingestExecution(runId, payload, true);
-        return ResponseEntity.ok(Map.of("runId", runId, "status", "ACCEPTED"));
+        if (!LocalRunJsonStorageService.isSafePathSegment(runId))
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, "Invalid runId.", "Invalid runId.");
+        }
+        if (payload == null)
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, "Execution payload must not be null.", "Invalid execution payload.");
+        }
+        final String safeRunId = runId.trim();
+        try
+        {
+            synchronized (lockForRun(safeRunId))
+            {
+                reportDataService.ingestExecution(safeRunId, payload, true);
+            }
+            return ResponseEntity.ok(Map.of("runId", safeRunId, "status", "ACCEPTED"));
+        }
+        catch (final IllegalArgumentException e)
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, e.getMessage(), "Invalid execution payload.");
+        }
+        catch (final Exception e)
+        {
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), "Failed to ingest execution.");
+        }
     }
 
     @PostMapping("/runs/{runId}/attachments")
@@ -106,36 +152,130 @@ public class ReportIngestionController
     {
         if (runJsonStorageService == null)
         {
-            return ResponseEntity.internalServerError().body(Map.of("status", "ERROR", "message", "Run storage service unavailable."));
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, "Run storage service unavailable.", "Run storage service unavailable.");
         }
-        if (file == null || file.isEmpty())
+        if (!LocalRunJsonStorageService.isSafePathSegment(runId))
         {
-            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", "Attachment file must not be empty."));
+            return errorResponse(HttpStatus.BAD_REQUEST, "Invalid runId.", "Invalid runId.");
         }
+        if (file == null)
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, "Attachment file must not be missing.", "Attachment file must not be missing.");
+        }
+        if (hasUnsafeTraversalCharacters(areaName) || hasUnsafeTraversalCharacters(testClass))
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, "Unsafe areaName or testClass.", "Unsafe attachment metadata.");
+        }
+        final String safeRunId = runId.trim();
         final String effectiveFilename = (filename != null && !filename.isBlank()) ? filename.trim() : file.getOriginalFilename();
-        final String effectiveArea = (areaName != null && !areaName.isBlank()
-                && !areaName.contains("..") && !areaName.contains("\\")
-                && !areaName.contains(":") && areaName.indexOf('\0') < 0)
-            ? areaName.trim().replace('/', '_')
-            : areaName;
-        try
+        final String effectiveArea = AuraReportDataService.resolveDiskAreaSegment(areaName);
+        String sanitizedClass = AuraReportDataService.sanitizeDiskSegment(testClass, null);
+        if (effectiveArea != null && sanitizedClass == null)
         {
-            runJsonStorageService.writeRunAttachment(runId, effectiveArea, testClass, effectiveFilename, file.getBytes());
-            final String effectiveClass = (testClass != null && !testClass.isBlank()) ? testClass.trim() : "default";
-            final String url = "/api/runs/" + runId + "/" + effectiveClass + "/" + effectiveFilename;
-            return ResponseEntity.ok(Map.of("runId", runId, "filename", effectiveFilename, "url", url, "status", "ACCEPTED"));
+            sanitizedClass = "DefaultClass";
+        }
+        try (final InputStream in = file.getInputStream())
+        {
+            runJsonStorageService.writeRunAttachment(safeRunId, effectiveArea, sanitizedClass, effectiveFilename, in);
+            final String responseClass = sanitizedClass != null ? sanitizedClass : "default";
+            final String url = buildAttachmentServeUrl(safeRunId, effectiveArea, responseClass, effectiveFilename);
+            return ResponseEntity.ok(Map.of(
+                "runId", safeRunId,
+                "filename", effectiveFilename != null ? effectiveFilename : "",
+                "url", url,
+                "status", "ACCEPTED"
+            ));
+        }
+        catch (final IllegalArgumentException e)
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, e.getMessage(), "Invalid attachment upload.");
         }
         catch (final IOException e)
         {
-            return ResponseEntity.badRequest().body(Map.of("status", "ERROR", "message", e.getMessage()));
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), "Failed to persist attachment.");
         }
     }
 
     @PostMapping("/runs/{runId}/finish")
     public ResponseEntity<Map<String, String>> finishRun(@PathVariable final String runId)
     {
-        reportDataService.finishRun(runId);
-        return ResponseEntity.ok(Map.of("runId", runId, "status", "COMPLETED", "message", "Run finished and saved to disk."));
+        if (!LocalRunJsonStorageService.isSafePathSegment(runId))
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, "Invalid runId.", "Invalid runId.");
+        }
+        final String safeRunId = runId.trim();
+        try
+        {
+            synchronized (lockForRun(safeRunId))
+            {
+                reportDataService.finishRun(safeRunId);
+            }
+            return ResponseEntity.ok(Map.of("runId", safeRunId, "status", "COMPLETED", "message", "Run finished and saved to disk."));
+        }
+        catch (final IllegalArgumentException e)
+        {
+            return errorResponse(HttpStatus.BAD_REQUEST, e.getMessage(), "Invalid runId.");
+        }
+        catch (final Exception e)
+        {
+            return errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), "Failed to finalize run.");
+        }
+    }
+
+    private static Object lockForRun(final String runId)
+    {
+        final String key = (runId != null && !runId.isBlank()) ? runId.trim() : "__auto__";
+        return RUN_LOCKS[Math.floorMod(key.hashCode(), LOCK_STRIPES)];
+    }
+
+    private static String buildAttachmentServeUrl(
+        final String runId,
+        final String areaName,
+        final String testClass,
+        final String relativeFilename)
+    {
+        final StringBuilder sb = new StringBuilder("/api/runs/");
+        sb.append(UriUtils.encodePathSegment(runId, StandardCharsets.UTF_8));
+        sb.append('/');
+        sb.append(UriUtils.encodePathSegment(testClass, StandardCharsets.UTF_8));
+        if (relativeFilename != null && !relativeFilename.isBlank())
+        {
+            for (final String seg : relativeFilename.split("/", -1))
+            {
+                if (!seg.isEmpty())
+                {
+                    sb.append('/').append(UriUtils.encodePathSegment(seg, StandardCharsets.UTF_8));
+                }
+            }
+        }
+        if (areaName != null && !areaName.isBlank())
+        {
+            sb.append("?area=").append(UriUtils.encodeQueryParam(areaName, StandardCharsets.UTF_8));
+        }
+        return sb.toString();
+    }
+
+    private static boolean hasUnsafeTraversalCharacters(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return false;
+        }
+        final String trimmed = raw.trim();
+        return ".".equals(trimmed)
+            || trimmed.contains("..")
+            || trimmed.contains("\\")
+            || trimmed.contains(":")
+            || trimmed.indexOf('\0') >= 0;
+    }
+
+    private static ResponseEntity<Map<String, String>> errorResponse(
+        final HttpStatus status,
+        final String message,
+        final String fallback)
+    {
+        final String safeMessage = (message != null && !message.isBlank()) ? message : fallback;
+        return ResponseEntity.status(status).body(Map.of("status", "ERROR", "message", safeMessage));
     }
 
     @DeleteMapping("/runs/{runId}")

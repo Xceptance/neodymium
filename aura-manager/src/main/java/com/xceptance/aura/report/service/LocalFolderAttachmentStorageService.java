@@ -74,7 +74,7 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
             Files.createDirectories(file.getParent());
             Files.write(file, content);
             LOG.info("Saved local attachment for run {}: {}", runId, file.toAbsolutePath());
-            return "/runs/" + runId + "/" + filename;
+            return "/runs/" + runId.trim() + "/" + filename.trim();
         }
         catch (final IOException e)
         {
@@ -108,18 +108,23 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
         {
             return null;
         }
-        if (runId.contains("..") || runId.contains("/") || runId.contains("\\") || filename.contains(".."))
+        final String trimmedRunId = runId.trim();
+        final String trimmedFilename = filename.trim();
+        if (".".equals(trimmedRunId) || trimmedRunId.contains("..") || trimmedRunId.contains("/") || trimmedRunId.contains("\\")
+            || trimmedRunId.contains(":") || trimmedRunId.indexOf('\0') >= 0
+            || ".".equals(trimmedFilename) || trimmedFilename.contains("..") || trimmedFilename.contains("\\")
+            || trimmedFilename.contains(":") || trimmedFilename.indexOf('\0') >= 0)
         {
             return null;
         }
         final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
-        final Path runDir = runsRoot.resolve(runId).normalize();
-        if (!runDir.startsWith(runsRoot))
+        final Path runDir = runsRoot.resolve(trimmedRunId).normalize();
+        if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
         {
             return null;
         }
-        final Path resolved = runDir.resolve(filename).normalize();
-        if (!resolved.startsWith(runDir))
+        final Path resolved = runDir.resolve(trimmedFilename).normalize();
+        if (!resolved.startsWith(runDir) || resolved.equals(runDir))
         {
             return null;
         }
@@ -156,12 +161,18 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
 
     private Path resolveSafeRunDir(final String runId)
     {
-        if (runId == null || runId.isBlank() || runId.contains("..") || runId.contains("/") || runId.contains("\\"))
+        if (runId == null || runId.isBlank())
+        {
+            return null;
+        }
+        final String trimmed = runId.trim();
+        if (".".equals(trimmed) || trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\")
+            || trimmed.contains(":") || trimmed.indexOf('\0') >= 0)
         {
             return null;
         }
         final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
-        final Path runDir = runsRoot.resolve(runId).normalize();
+        final Path runDir = runsRoot.resolve(trimmed).normalize();
         if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
         {
             return null;

@@ -23,6 +23,8 @@
  */
 package com.xceptance.neodymium.ai.console;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -67,10 +69,13 @@ public class InteractiveConsoleUploadIntegrationTest
         InteractiveConsoleEngine.resetUploadTrackingForTests();
         InteractiveConsoleEngine.resetRunFolder();
         System.clearProperty("neodymium.ai.report.endpoints");
+        System.clearProperty("aura.storage.runs-dir");
+        System.clearProperty("neodymium.ai.storageRuns.directory");
         System.clearProperty("aura.report.storage.runs.base-dir");
         System.clearProperty("neodymium.ai.consoleLogs.dir");
         System.clearProperty("neodymium.ai.diskReport.dir");
         System.clearProperty("allure.results.directory");
+        System.clearProperty("neodymium.managerActive");
         AiConfiguration.resetInstance();
         if (mockServer != null)
         {
@@ -153,6 +158,364 @@ public class InteractiveConsoleUploadIntegrationTest
         Assertions.assertEquals(2, executionPaths.size(), "Expected 1 initial terminal upload + 1 post-video update");
         Assertions.assertTrue(
             attachmentBodies.stream().anyMatch(b -> b.contains("video-1.mp4") && b.contains("name=\"areaName\"\r\n\r\nCheckout_Cart"))
+        );
+    }
+
+    @Test
+    public void testUploadsExecutionAndVideoEvenWhenAuraStorageRunsDirIsDisabled() throws Exception
+    {
+        final List<String> executionPaths = new CopyOnWriteArrayList<>();
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+
+        mockServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/executions"))
+            {
+                executionPaths.add(path);
+            }
+            else if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockServer.start();
+
+        final String endpoint = "http://127.0.0.1:" + mockServer.getAddress().getPort();
+        final Path consoleDir = tempDir.resolve("console-disabled-mirror");
+        final Path reportsDir = tempDir.resolve("reports-disabled-mirror");
+        final Path allureDir = tempDir.resolve("allure-disabled-mirror");
+
+        System.setProperty("neodymium.ai.report.endpoints", endpoint);
+        System.setProperty("aura.report.storage.runs.base-dir", "");
+        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
+        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("allure.results.directory", allureDir.toString());
+        AiConfiguration.resetInstance();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        final String runId = "run_disabled_local_mirror";
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+        final String terminalState = """
+            {
+              "testName": "MirrorOffTest",
+              "testClass": "MirrorOffTest",
+              "status": "passed",
+              "runFolder": "%s"
+            }
+            """.formatted(runId);
+
+        engine.pushState(terminalState);
+
+        final Path videoFile = tempDir.resolve("mirror-off.mp4");
+        Files.writeString(videoFile, "mp4-mirror-off-content", StandardCharsets.UTF_8);
+        InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoFile.toFile(), "MirrorOffTest");
+
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        Assertions.assertEquals(2, executionPaths.size(), "Execution + post-video update must upload even when aura.report.storage.runs.base-dir is empty");
+        Assertions.assertTrue(
+            attachmentBodies.stream().anyMatch(b -> b.contains("video-1.mp4") && b.contains("mp4-mirror-off-content"))
+        );
+    }
+
+    @Test
+    public void testYamlTestClassMatchesServerSanitizationAndFallsBackWhenAuraRunsDirUnwritable() throws Exception
+    {
+        final List<String> executionPaths = new CopyOnWriteArrayList<>();
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+
+        mockServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/executions"))
+            {
+                executionPaths.add(path);
+            }
+            else if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockServer.start();
+
+        final String endpoint = "http://127.0.0.1:" + mockServer.getAddress().getPort();
+        // Point aura.report.storage.runs.base-dir at a regular file so mkdirs() fails silently
+        final Path unwritableRunsMarker = tempDir.resolve("not-a-directory");
+        Files.writeString(unwritableRunsMarker, "block-dir-creation", StandardCharsets.UTF_8);
+        final Path consoleDir = tempDir.resolve("console-unwritable-fallback");
+        final Path reportsDir = tempDir.resolve("reports-unwritable-fallback");
+        final Path allureDir = tempDir.resolve("allure-unwritable-fallback");
+
+        System.setProperty("neodymium.ai.report.endpoints", endpoint);
+        System.setProperty("aura.report.storage.runs.base-dir", unwritableRunsMarker.toString());
+        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
+        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("allure.results.directory", allureDir.toString());
+        AiConfiguration.resetInstance();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        final String runId = "run_yaml_unwritable_fallback";
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+        final String terminalState = """
+            {
+              "testName": "tests/checkout/guest.yaml",
+              "testClass": "tests/checkout/guest.yaml",
+              "areaName": "Checkout",
+              "status": "passed",
+              "runFolder": "%s"
+            }
+            """.formatted(runId);
+
+        engine.pushState(terminalState);
+
+        final Path videoFile = tempDir.resolve("yaml-fallback.mp4");
+        Files.writeString(videoFile, "mp4-yaml-fallback-content", StandardCharsets.UTF_8);
+        InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoFile.toFile(), "tests/checkout/guest.yaml");
+
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        Assertions.assertEquals(2, executionPaths.size(), "Execution + post-video update must fall back to structuredDir when runs base-dir is unwritable");
+        Assertions.assertTrue(
+            attachmentBodies.stream().anyMatch(b ->
+                b.contains("video-1.mp4")
+                && b.contains("mp4-yaml-fallback-content")
+                && b.contains("name=\"testClass\"\r\n\r\ntests_checkout_guest.yaml")),
+            "YAML attachment upload must use sanitized testClass matching execution storage instead of Aura_*_Test"
+        );
+    }
+
+    @Test
+    public void testMultiAreaExecutionsSharingClassDoNotCrossSweepIndexedLogsOrSuppressSharedAttachments() throws Exception
+    {
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+
+        mockServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockServer.start();
+
+        final String endpoint = "http://127.0.0.1:" + mockServer.getAddress().getPort();
+        final Path runsDir = tempDir.resolve("runs-multi-area");
+        final Path consoleDir = tempDir.resolve("console-multi-area");
+        final Path reportsDir = tempDir.resolve("reports-multi-area");
+        final Path allureDir = tempDir.resolve("allure-multi-area");
+        final String runId = "run_multi_area_isolation";
+        final Path classDir = runsDir.resolve(runId).resolve("SharedMultiAreaTest");
+        Files.createDirectories(classDir.resolve("screenshots"));
+        Files.writeString(classDir.resolve("screenshots/shared.png"), "shared-png-bytes", StandardCharsets.UTF_8);
+        Files.writeString(classDir.resolve("execution-1.log"), "log-for-exec-1", StandardCharsets.UTF_8);
+        Files.writeString(classDir.resolve("execution-2.log"), "log-for-exec-2", StandardCharsets.UTF_8);
+
+        System.setProperty("neodymium.ai.report.endpoints", endpoint);
+        System.setProperty("aura.report.storage.runs.base-dir", runsDir.toString());
+        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
+        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("allure.results.directory", allureDir.toString());
+        AiConfiguration.resetInstance();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+        final String areaAState = """
+            {
+              "testName": "SharedMultiAreaTest",
+              "testClass": "SharedMultiAreaTest",
+              "datasetId": "CaseA",
+              "areaName": "AreaA",
+              "status": "passed",
+              "runFolder": "%s"
+            }
+            """.formatted(runId);
+        final String areaBState = """
+            {
+              "testName": "SharedMultiAreaTest",
+              "testClass": "SharedMultiAreaTest",
+              "datasetId": "CaseB",
+              "areaName": "AreaB",
+              "status": "passed",
+              "runFolder": "%s"
+            }
+            """.formatted(runId);
+
+        engine.pushState(areaAState);
+        engine.pushState(areaBState);
+
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        // AreaA (index 1) must NOT sweep execution-2.log
+        Assertions.assertFalse(
+            attachmentBodies.stream().anyMatch(b ->
+                b.contains("name=\"areaName\"\r\n\r\nAreaA")
+                && b.contains("name=\"filename\"\r\n\r\nexecution-2.log")),
+            "AreaA (index 1) must not upload execution-2.log from sibling execution"
+        );
+        // Shared screenshot must upload to both AreaA and AreaB (not suppressed by unscoped signature cache)
+        Assertions.assertTrue(
+            attachmentBodies.stream().anyMatch(b ->
+                b.contains("name=\"areaName\"\r\n\r\nAreaA")
+                && b.contains("name=\"filename\"\r\n\r\nscreenshots/shared.png")),
+            "Shared screenshot must upload for AreaA"
+        );
+        Assertions.assertTrue(
+            attachmentBodies.stream().anyMatch(b ->
+                b.contains("name=\"areaName\"\r\n\r\nAreaB")
+                && b.contains("name=\"filename\"\r\n\r\nscreenshots/shared.png")),
+            "Shared screenshot must also upload for AreaB"
+        );
+
+        // Null path entry in attachments JSON array must be safely ignored
+        final JsonArray malformedAtts = new JsonArray();
+        final JsonObject nullPathAtt = new JsonObject();
+        nullPathAtt.addProperty("name", "broken");
+        nullPathAtt.add("path", null);
+        malformedAtts.add(nullPathAtt);
+        final List<Path> collected = InteractiveConsoleEngine.collectAllAttachments(classDir.toFile(), malformedAtts, 1);
+        Assertions.assertTrue(collected.stream().anyMatch(p -> p.getFileName().toString().equals("execution-1.log")));
+        Assertions.assertFalse(collected.stream().anyMatch(p -> p.getFileName().toString().equals("execution-2.log")));
+    }
+
+    @Test
+    public void testManagerActiveSuppressesSubprocessRemoteUploadsAndNormalizesTagsAreaAndYamlClass() throws Exception
+    {
+        final List<String> receivedPaths = new CopyOnWriteArrayList<>();
+        final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
+
+        mockServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            receivedPaths.add(path);
+            if (path.endsWith("/attachments"))
+            {
+                attachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        mockServer.start();
+
+        final String endpoint = "http://127.0.0.1:" + mockServer.getAddress().getPort();
+        final Path runsDir = tempDir.resolve("runs-manager-active");
+        final Path consoleDir = tempDir.resolve("console-manager-active");
+        final Path reportsDir = tempDir.resolve("reports-manager-active");
+        final Path allureDir = tempDir.resolve("allure-manager-active");
+        final String runId = "run_manager_active_guard";
+        final Path classDir = runsDir.resolve(runId).resolve("GuardTest");
+        Files.createDirectories(classDir);
+        Files.writeString(
+            classDir.resolve("console-execution-1.json"),
+            "{\"testClass\":\"GuardTest\",\"status\":\"passed\"}",
+            StandardCharsets.UTF_8
+        );
+
+        // 1. When neodymium.managerActive=true, attachVideoToLatestExecutionLog must NOT enqueue remote uploads
+        System.setProperty("neodymium.ai.report.endpoints", endpoint);
+        System.setProperty("neodymium.managerActive", "true");
+        System.setProperty("aura.report.storage.runs.base-dir", runsDir.toString());
+        System.setProperty("neodymium.ai.consoleLogs.dir", consoleDir.toString());
+        System.setProperty("neodymium.ai.diskReport.dir", reportsDir.toString());
+        System.setProperty("allure.results.directory", allureDir.toString());
+        AiConfiguration.resetInstance();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+        InteractiveConsoleEngine.setRunFolder(runId);
+
+        final Path videoFile = tempDir.resolve("guard.mp4");
+        Files.writeString(videoFile, "guard-mp4", StandardCharsets.UTF_8);
+        InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoFile.toFile(), "GuardTest");
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        Assertions.assertTrue(receivedPaths.isEmpty(), "Manager-active subprocess must not send remote HTTP uploads");
+
+        // 2. When managerActive=false, @Checkout and testClass="yaml" + playbookFile align with server conventions
+        System.clearProperty("neodymium.managerActive");
+        AiConfiguration.resetInstance();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        final String yamlRunId = "run_at_area_yaml_playbook";
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(yamlRunId);
+        engine.pushState("""
+            {
+              "testClass": "yaml",
+              "playbookFile": "tests/checkout/guest.yaml",
+              "testName": "tests/checkout/guest.yaml · Case1",
+              "areaName": "@Checkout",
+              "status": "passed",
+              "runFolder": "%s"
+            }
+            """.formatted(yamlRunId));
+        InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoFile.toFile(), "tests/checkout/guest.yaml");
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        Assertions.assertTrue(
+            attachmentBodies.stream().anyMatch(b ->
+                b.contains("name=\"areaName\"\r\n\r\nCheckout")
+                && b.contains("name=\"testClass\"\r\n\r\ntests_checkout_guest.yaml")),
+            "Live upload must strip @ from areaName and resolve testClass='yaml' via playbookFile"
+        );
+
+        // 3. Index > 1 execution in a second area must not upload Execution #1's unindexed execution.log / playbook.yaml,
+        // and -Daura.storage.runs-dir must override runs directory cleanly in AiConfiguration + InteractiveConsoleEngine
+        attachmentBodies.clear();
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+        InteractiveConsoleEngine.resetUploadTrackingForTests();
+        InteractiveConsoleEngine.resetRunFolder();
+
+        final Path canonicalRunsDir = tempDir.resolve("canonical-runs-prop");
+        System.clearProperty("aura.report.storage.runs.base-dir");
+        System.setProperty("aura.storage.runs-dir", canonicalRunsDir.toString());
+        AiConfiguration.resetInstance();
+        Assertions.assertEquals(canonicalRunsDir.toString(), AiConfiguration.getInstance().getAuraStorageRunsDirectory());
+
+        final String multiLiveRunId = "run_live_multi_area_index_isolation";
+        final InteractiveConsoleEngine liveRunner = new InteractiveConsoleEngine(multiLiveRunId);
+        liveRunner.pushState("""
+            {
+              "testClass": "SharedRunnerTest",
+              "datasetId": "Order1",
+              "areaName": "@Orders",
+              "playbookContent": "steps: [order]",
+              "status": "passed",
+              "runId": "%s"
+            }
+            """.formatted(multiLiveRunId));
+        liveRunner.pushState("""
+            {
+              "testClass": "SharedRunnerTest",
+              "datasetId": "Billing1",
+              "areaName": "@Billing",
+              "status": "passed",
+              "runId": "%s"
+            }
+            """.formatted(multiLiveRunId));
+        RemoteResultUploadDispatcher.resetInstanceForTests();
+
+        Assertions.assertTrue(
+            Files.exists(canonicalRunsDir.resolve(multiLiveRunId).resolve("SharedRunnerTest/console-execution-2.json")),
+            "-Daura.storage.runs-dir must direct InteractiveConsoleEngine writes cleanly"
+        );
+        Assertions.assertFalse(
+            attachmentBodies.stream().anyMatch(b ->
+                b.contains("name=\"areaName\"\r\n\r\nBilling")
+                && (b.contains("filename=\"execution.log\"") || b.contains("filename=\"playbook.yaml\""))),
+            "Execution 2 in Billing must never inherit Execution 1's unindexed execution.log or playbook.yaml"
         );
     }
 }

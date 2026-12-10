@@ -53,6 +53,7 @@ public final class RemoteResultUploadDispatcher
     private final Object runStartLock = new Object();
     private final AtomicBoolean shutdownHookRegistered = new AtomicBoolean(false);
     private final AtomicBoolean shutdownExecuted = new AtomicBoolean(false);
+    private volatile Thread shutdownHookThread;
 
     public static RemoteResultUploadDispatcher getInstance()
     {
@@ -67,6 +68,7 @@ public final class RemoteResultUploadDispatcher
                         cfg.getReportUploadEndpoints(),
                         cfg.getReportUploadConnectTimeoutMs(),
                         cfg.getReportUploadRequestTimeoutMs(),
+                        cfg.getReportUploadAttachmentTimeoutMs(),
                         cfg.getReportUploadIdleDrainTimeoutMs(),
                         cfg.getReportUploadMaxDrainTimeoutMs(),
                         cfg.getReportUploadQueueCapacity(),
@@ -87,7 +89,19 @@ public final class RemoteResultUploadDispatcher
         {
             if (instance != null)
             {
+                final Thread hook = instance.shutdownHookThread;
                 instance.flushAndShutdown();
+                if (hook != null)
+                {
+                    try
+                    {
+                        Runtime.getRuntime().removeShutdownHook(hook);
+                    }
+                    catch (final IllegalStateException | SecurityException ignored)
+                    {
+                    }
+                    instance.shutdownHookThread = null;
+                }
                 instance = null;
             }
         }
@@ -102,6 +116,28 @@ public final class RemoteResultUploadDispatcher
         final int queueCapacity,
         final boolean registerJvmShutdownHook)
     {
+        this(
+            endpoints,
+            connectTimeoutMs,
+            requestTimeoutMs,
+            Math.max(requestTimeoutMs, 60000),
+            idleDrainTimeoutMs,
+            maxDrainTimeoutMs,
+            queueCapacity,
+            registerJvmShutdownHook
+        );
+    }
+
+    public RemoteResultUploadDispatcher(
+        final List<String> endpoints,
+        final int connectTimeoutMs,
+        final int requestTimeoutMs,
+        final int attachmentTimeoutMs,
+        final long idleDrainTimeoutMs,
+        final long maxDrainTimeoutMs,
+        final int queueCapacity,
+        final boolean registerJvmShutdownHook)
+    {
         final List<EndpointUploadWorker> created = new ArrayList<>();
         if (endpoints != null)
         {
@@ -109,7 +145,7 @@ public final class RemoteResultUploadDispatcher
             {
                 if (ep != null && !ep.isBlank())
                 {
-                    created.add(new EndpointUploadWorker(ep.trim(), connectTimeoutMs, requestTimeoutMs, queueCapacity));
+                    created.add(new EndpointUploadWorker(ep.trim(), connectTimeoutMs, requestTimeoutMs, attachmentTimeoutMs, queueCapacity));
                 }
             }
         }
@@ -244,6 +280,10 @@ public final class RemoteResultUploadDispatcher
 
         synchronized (runStartLock)
         {
+            if (shutdownExecuted.get())
+            {
+                return;
+            }
             if (startedRuns.add(runId))
             {
                 final ResultUploadTask startTask = ResultUploadTask.startRun(runId, effectiveBatch, effectiveEnv, effectiveTrigger);
@@ -252,20 +292,19 @@ public final class RemoteResultUploadDispatcher
                     worker.enqueue(startTask);
                 }
             }
-        }
-
-        final ResultUploadTask execTask = ResultUploadTask.execution(
-            runId,
-            areaName,
-            testClass,
-            testLabel != null ? testLabel : testClass,
-            executionJsonPath,
-            attachmentRootDir != null ? attachmentRootDir : executionJsonPath.getParent(),
-            attachmentPaths
-        );
-        for (final EndpointUploadWorker worker : workers)
-        {
-            worker.enqueue(execTask);
+            final ResultUploadTask execTask = ResultUploadTask.execution(
+                runId,
+                areaName,
+                testClass,
+                testLabel != null ? testLabel : testClass,
+                executionJsonPath,
+                attachmentRootDir != null ? attachmentRootDir : executionJsonPath.getParent(),
+                attachmentPaths
+            );
+            for (final EndpointUploadWorker worker : workers)
+            {
+                worker.enqueue(execTask);
+            }
         }
     }
 
@@ -275,16 +314,23 @@ public final class RemoteResultUploadDispatcher
      */
     public void flushAndShutdown()
     {
-        if (workers.isEmpty() || !shutdownExecuted.compareAndSet(false, true))
+        if (workers.isEmpty())
         {
             return;
         }
-        for (final String runId : startedRuns)
+        synchronized (runStartLock)
         {
-            final ResultUploadTask finishTask = ResultUploadTask.finishRun(runId);
-            for (final EndpointUploadWorker worker : workers)
+            if (!shutdownExecuted.compareAndSet(false, true))
             {
-                worker.enqueue(finishTask);
+                return;
+            }
+            for (final String runId : startedRuns)
+            {
+                final ResultUploadTask finishTask = ResultUploadTask.finishRun(runId);
+                for (final EndpointUploadWorker worker : workers)
+                {
+                    worker.enqueueFinish(finishTask);
+                }
             }
         }
         if (workers.size() == 1)
@@ -304,11 +350,17 @@ public final class RemoteResultUploadDispatcher
             drainThread.start();
             drainThreads.add(drainThread);
         }
+        final long joinDeadlineMs = System.currentTimeMillis() + Math.max(1000L, maxDrainTimeoutMs) + 1000L;
         for (final Thread drainThread : drainThreads)
         {
+            final long remainingMs = joinDeadlineMs - System.currentTimeMillis();
+            if (remainingMs <= 0L)
+            {
+                break;
+            }
             try
             {
-                drainThread.join(maxDrainTimeoutMs + 1000L);
+                drainThread.join(remainingMs);
             }
             catch (final InterruptedException e)
             {
@@ -323,6 +375,7 @@ public final class RemoteResultUploadDispatcher
         if (shutdownHookRegistered.compareAndSet(false, true))
         {
             final Thread hook = new Thread(this::flushAndShutdown, "AuraResultUploader-ShutdownHook");
+            this.shutdownHookThread = hook;
             Runtime.getRuntime().addShutdownHook(hook);
         }
     }

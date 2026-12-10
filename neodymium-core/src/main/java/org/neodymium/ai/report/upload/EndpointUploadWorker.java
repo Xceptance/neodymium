@@ -24,8 +24,13 @@
 package org.neodymium.ai.report.upload;
 
 import com.google.gson.JsonObject;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -33,12 +38,16 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -67,31 +76,40 @@ public final class EndpointUploadWorker
         TRIPPED
     }
 
-    private enum AttachmentUploadResult
+    private enum UploadHttpResult
     {
         OK,
         CLIENT_REJECTED,
-        SERVER_ERROR
+        SERVER_ERROR,
+        SKIPPED_MISSING
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(EndpointUploadWorker.class);
     private static final int MAX_CONSECUTIVE_FAILURES = 2;
     private static final long DRAIN_LOG_INTERVAL_MS = 3000L;
+    private static final long SNAPSHOT_THRESHOLD_BYTES = 1024L * 1024L;
+    private static final long STREAM_PROGRESS_HEARTBEAT_MS = 250L;
 
     private final String endpointUrl;
     private final int connectTimeoutMs;
     private final int requestTimeoutMs;
+    private final int attachmentTimeoutMs;
     private final BlockingQueue<ResultUploadTask> queue;
+    private final Queue<ResultUploadTask> finishQueue = new ConcurrentLinkedQueue<>();
     private final HttpClient httpClient;
 
     private final AtomicReference<EndpointState> state = new AtomicReference<>(EndpointState.UNKNOWN);
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final AtomicInteger pendingCount = new AtomicInteger(0);
     private final AtomicInteger rejectedAttachmentCount = new AtomicInteger(0);
+    private final AtomicInteger rejectedExecutionCount = new AtomicInteger(0);
+    private final AtomicInteger succeededExecutionCount = new AtomicInteger(0);
+    private final AtomicInteger failedTaskCount = new AtomicInteger(0);
     private final AtomicLong lastProgressMs = new AtomicLong(System.currentTimeMillis());
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean stopping = new AtomicBoolean(false);
     private final AtomicBoolean queueFullWarned = new AtomicBoolean(false);
+    private final AtomicBoolean attachmentUploadInFlight = new AtomicBoolean(false);
 
     private final ReentrantLock progressLock = new ReentrantLock();
     private final Condition progressCondition = progressLock.newCondition();
@@ -104,9 +122,20 @@ public final class EndpointUploadWorker
         final int requestTimeoutMs,
         final int queueCapacity)
     {
-        this.endpointUrl = endpointUrl.endsWith("/") ? endpointUrl.substring(0, endpointUrl.length() - 1) : endpointUrl;
+        this(endpointUrl, connectTimeoutMs, requestTimeoutMs, Math.max(requestTimeoutMs, 60000), queueCapacity);
+    }
+
+    public EndpointUploadWorker(
+        final String endpointUrl,
+        final int connectTimeoutMs,
+        final int requestTimeoutMs,
+        final int attachmentTimeoutMs,
+        final int queueCapacity)
+    {
+        this.endpointUrl = endpointUrl.trim().replaceAll("/+$", "");
         this.connectTimeoutMs = Math.max(500, connectTimeoutMs);
         this.requestTimeoutMs = Math.max(1000, requestTimeoutMs);
+        this.attachmentTimeoutMs = Math.max(this.requestTimeoutMs, attachmentTimeoutMs);
         this.queue = new LinkedBlockingQueue<>(Math.max(1, queueCapacity));
         this.httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofMillis(this.connectTimeoutMs))
@@ -131,6 +160,21 @@ public final class EndpointUploadWorker
     public int getRejectedAttachmentCount()
     {
         return rejectedAttachmentCount.get();
+    }
+
+    public int getRejectedExecutionCount()
+    {
+        return rejectedExecutionCount.get();
+    }
+
+    public int getSucceededExecutionCount()
+    {
+        return succeededExecutionCount.get();
+    }
+
+    public int getFailedTaskCount()
+    {
+        return failedTaskCount.get();
     }
 
     public boolean isStarted()
@@ -178,6 +222,39 @@ public final class EndpointUploadWorker
         }
     }
 
+    /**
+     * Enqueues a {@code FINISH_RUN} lifecycle task on an unbounded finish queue so run finalization
+     * is never dropped even when the bounded execution queue reaches capacity.
+     *
+     * @param task the finish task to enqueue
+     * @return {@code true} if queued, {@code false} if skipped because endpoint is tripped or stopping
+     */
+    public boolean enqueueFinish(final ResultUploadTask task)
+    {
+        if (task == null)
+        {
+            return false;
+        }
+        progressLock.lock();
+        try
+        {
+            if (stopping.get() || state.get() == EndpointState.TRIPPED)
+            {
+                return false;
+            }
+            finishQueue.offer(task);
+            pendingCount.incrementAndGet();
+            lastProgressMs.set(System.currentTimeMillis());
+            progressCondition.signalAll();
+            ensureThreadStarted();
+            return true;
+        }
+        finally
+        {
+            progressLock.unlock();
+        }
+    }
+
     private void ensureThreadStarted()
     {
         if (started.compareAndSet(false, true))
@@ -191,14 +268,30 @@ public final class EndpointUploadWorker
 
     private void runLoop()
     {
-        while (!stopping.get() || !queue.isEmpty())
+        while (!stopping.get() || !queue.isEmpty() || !finishQueue.isEmpty())
         {
             try
             {
-                final ResultUploadTask task = queue.poll(250L, TimeUnit.MILLISECONDS);
+                ResultUploadTask task = queue.poll();
                 if (task == null)
                 {
-                    continue;
+                    task = finishQueue.poll();
+                }
+                if (task == null)
+                {
+                    if (stopping.get())
+                    {
+                        break;
+                    }
+                    task = queue.poll(250L, TimeUnit.MILLISECONDS);
+                    if (task == null)
+                    {
+                        task = finishQueue.poll();
+                    }
+                    if (task == null)
+                    {
+                        continue;
+                    }
                 }
                 try
                 {
@@ -231,6 +324,7 @@ public final class EndpointUploadWorker
         {
             if (!probeHealth())
             {
+                failedTaskCount.incrementAndGet();
                 tripCircuitBreaker("endpoint not reachable");
                 return;
             }
@@ -240,16 +334,30 @@ public final class EndpointUploadWorker
 
         try
         {
-            final boolean ok = switch (task.getType())
+            final UploadHttpResult result = switch (task.getType())
             {
-                case START_RUN -> sendStartRun(task);
+                case START_RUN -> sendStartRun(task) ? UploadHttpResult.OK : UploadHttpResult.SERVER_ERROR;
                 case EXECUTION -> sendExecutionAndAttachments(task);
-                case FINISH_RUN -> sendFinishRun(task);
+                case FINISH_RUN -> sendFinishRun(task) ? UploadHttpResult.OK : UploadHttpResult.SERVER_ERROR;
             };
 
-            if (ok)
+            if (result == UploadHttpResult.OK)
             {
                 consecutiveFailures.set(0);
+                if (task.getType() == ResultUploadTask.TaskType.EXECUTION)
+                {
+                    succeededExecutionCount.incrementAndGet();
+                }
+                recordProgress();
+            }
+            else if (result == UploadHttpResult.CLIENT_REJECTED)
+            {
+                consecutiveFailures.set(0);
+                failedTaskCount.incrementAndGet();
+                recordProgress();
+            }
+            else if (result == UploadHttpResult.SKIPPED_MISSING)
+            {
                 recordProgress();
             }
             else
@@ -275,6 +383,11 @@ public final class EndpointUploadWorker
             final HttpResponse<Void> response = httpClient.send(request, HttpResponse.BodyHandlers.discarding());
             return response.statusCode() >= 200 && response.statusCode() < 300;
         }
+        catch (final IllegalArgumentException e)
+        {
+            LOG.warn("[Aura Upload] Invalid endpoint URL '{}': {}", endpointUrl, e.getMessage());
+            return false;
+        }
         catch (final Exception e)
         {
             return false;
@@ -299,12 +412,13 @@ public final class EndpointUploadWorker
         return response.statusCode() >= 200 && response.statusCode() < 300;
     }
 
-    private boolean sendExecutionAndAttachments(final ResultUploadTask task) throws IOException, InterruptedException
+    private UploadHttpResult sendExecutionAndAttachments(final ResultUploadTask task) throws IOException, InterruptedException
     {
         final Path jsonPath = task.getExecutionJsonPath();
         if (jsonPath == null || !Files.isRegularFile(jsonPath))
         {
-            return true;
+            LOG.warn("[Aura Upload] [{}] Execution JSON missing ({}); skipping upload.", task.getTestLabel(), jsonPath);
+            return UploadHttpResult.SKIPPED_MISSING;
         }
 
         final String jsonContent = Files.readString(jsonPath, StandardCharsets.UTF_8);
@@ -316,9 +430,17 @@ public final class EndpointUploadWorker
             .POST(HttpRequest.BodyPublishers.ofString(jsonContent, StandardCharsets.UTF_8))
             .build();
         final HttpResponse<Void> execResponse = httpClient.send(execRequest, HttpResponse.BodyHandlers.discarding());
-        if (execResponse.statusCode() < 200 || execResponse.statusCode() >= 300)
+        final int execStatus = execResponse.statusCode();
+        if (execStatus >= 400 && execStatus < 500)
         {
-            return false;
+            LOG.warn("[Aura Upload] [{}] Execution JSON rejected by {} with HTTP {} — skipping without tripping circuit breaker.",
+                task.getTestLabel(), endpointUrl, execStatus);
+            rejectedExecutionCount.incrementAndGet();
+            return UploadHttpResult.CLIENT_REJECTED;
+        }
+        if (execStatus < 200 || execStatus >= 300)
+        {
+            return UploadHttpResult.SERVER_ERROR;
         }
         recordProgress();
 
@@ -328,23 +450,23 @@ public final class EndpointUploadWorker
         {
             if (attPath != null && Files.isRegularFile(attPath))
             {
-                final AttachmentUploadResult attResult = uploadSingleAttachment(
+                final UploadHttpResult attResult = uploadSingleAttachment(
                     encodedRunId,
                     task.getAreaName(),
                     task.getTestClass(),
                     task.getAttachmentRootDir(),
                     attPath
                 );
-                if (attResult == AttachmentUploadResult.SERVER_ERROR)
+                if (attResult == UploadHttpResult.SERVER_ERROR)
                 {
-                    return false;
+                    return UploadHttpResult.SERVER_ERROR;
                 }
-                if (attResult == AttachmentUploadResult.CLIENT_REJECTED)
+                if (attResult == UploadHttpResult.CLIENT_REJECTED)
                 {
                     rejectedAttachments++;
                     rejectedAttachmentCount.incrementAndGet();
                 }
-                else
+                else if (attResult == UploadHttpResult.OK)
                 {
                     uploadedAttachments++;
                 }
@@ -361,10 +483,10 @@ public final class EndpointUploadWorker
         {
             LOG.info("[Aura Upload] [{}] Uploaded results to {}", task.getTestLabel(), endpointUrl);
         }
-        return true;
+        return UploadHttpResult.OK;
     }
 
-    private AttachmentUploadResult uploadSingleAttachment(
+    private UploadHttpResult uploadSingleAttachment(
         final String encodedRunId,
         final String areaName,
         final String testClass,
@@ -374,45 +496,298 @@ public final class EndpointUploadWorker
     {
         final String relativeFilename = resolveRelativeAttachmentFilename(attachmentRootDir, attPath);
         final String dispositionFilename = sanitizeDispositionFilename(attPath.getFileName().toString());
-        final byte[] fileBytes = Files.readAllBytes(attPath);
         final String boundary = "----AuraUpload" + UUID.randomUUID().toString().replace("-", "");
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(fileBytes.length + 512);
 
+        final ByteArrayOutputStream prefixOut = new ByteArrayOutputStream(512);
         if (areaName != null && !areaName.isBlank())
         {
-            writeFormField(baos, boundary, "areaName", areaName);
+            writeFormField(prefixOut, boundary, "areaName", areaName);
         }
         if (testClass != null && !testClass.isBlank())
         {
-            writeFormField(baos, boundary, "testClass", testClass);
+            writeFormField(prefixOut, boundary, "testClass", testClass);
         }
-        writeFormField(baos, boundary, "filename", relativeFilename);
-        baos.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-        baos.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + dispositionFilename + "\"\r\n").getBytes(StandardCharsets.UTF_8));
-        baos.write("Content-Type: application/octet-stream\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-        baos.write(fileBytes);
-        baos.write("\r\n".getBytes(StandardCharsets.UTF_8));
-        baos.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        writeFormField(prefixOut, boundary, "filename", relativeFilename);
+        prefixOut.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        prefixOut.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + dispositionFilename + "\"\r\n").getBytes(StandardCharsets.UTF_8));
+        prefixOut.write("Content-Type: application/octet-stream\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+        final byte[] prefixBytes = prefixOut.toByteArray();
+        final byte[] suffixBytes = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
 
-        final HttpRequest attRequest = HttpRequest.newBuilder()
-            .uri(URI.create(endpointUrl + "/api/v1/runs/" + encodedRunId + "/attachments"))
-            .timeout(Duration.ofMillis(requestTimeoutMs))
-            .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-            .POST(HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray()))
-            .build();
-        final HttpResponse<Void> attResponse = httpClient.send(attRequest, HttpResponse.BodyHandlers.discarding());
+        final long fileSize;
+        try
+        {
+            fileSize = Files.size(attPath);
+        }
+        catch (final NoSuchFileException e)
+        {
+            LOG.warn("[Aura Upload] Attachment '{}' disappeared before upload; skipping.", attPath);
+            return UploadHttpResult.SKIPPED_MISSING;
+        }
+
+        final HttpResponse<Void> attResponse;
+        attachmentUploadInFlight.set(true);
+        try
+        {
+            if (fileSize <= SNAPSHOT_THRESHOLD_BYTES)
+            {
+                final byte[] fileBytes;
+                try
+                {
+                    fileBytes = Files.readAllBytes(attPath);
+                }
+                catch (final NoSuchFileException e)
+                {
+                    LOG.warn("[Aura Upload] Attachment '{}' disappeared before upload; skipping.", attPath);
+                    return UploadHttpResult.SKIPPED_MISSING;
+                }
+                final ByteArrayOutputStream bodyOut = new ByteArrayOutputStream(prefixBytes.length + fileBytes.length + suffixBytes.length);
+                bodyOut.write(prefixBytes);
+                bodyOut.write(fileBytes);
+                bodyOut.write(suffixBytes);
+                final HttpRequest attRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(endpointUrl + "/api/v1/runs/" + encodedRunId + "/attachments"))
+                    .timeout(Duration.ofMillis(attachmentTimeoutMs))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bodyOut.toByteArray()))
+                    .build();
+                attResponse = httpClient.send(attRequest, HttpResponse.BodyHandlers.discarding());
+            }
+            else
+            {
+                final long contentLength = prefixBytes.length + fileSize + suffixBytes.length;
+                final List<InputStream> openedStreams = Collections.synchronizedList(new ArrayList<>());
+                try
+                {
+                    final HttpRequest attRequest = HttpRequest.newBuilder()
+                        .uri(URI.create(endpointUrl + "/api/v1/runs/" + encodedRunId + "/attachments"))
+                        .timeout(Duration.ofMillis(attachmentTimeoutMs))
+                        .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                        .POST(HttpRequest.BodyPublishers.fromPublisher(
+                            HttpRequest.BodyPublishers.ofInputStream(() -> {
+                                try
+                                {
+                                    final InputStream fileStream = new FixedLengthInputStream(
+                                        new ProgressTrackingInputStream(Files.newInputStream(attPath)),
+                                        fileSize,
+                                        attPath.getFileName().toString()
+                                    );
+                                    openedStreams.add(fileStream);
+                                    return new SequenceInputStream(Collections.enumeration(List.of(
+                                        new ByteArrayInputStream(prefixBytes),
+                                        fileStream,
+                                        new ByteArrayInputStream(suffixBytes)
+                                    )));
+                                }
+                                catch (final IOException e)
+                                {
+                                    throw new UncheckedIOException(e);
+                                }
+                            }),
+                            contentLength
+                        ))
+                        .build();
+                    attResponse = httpClient.send(attRequest, HttpResponse.BodyHandlers.discarding());
+                }
+                catch (final UncheckedIOException | IOException e)
+                {
+                    if (hasCause(e, NoSuchFileException.class))
+                    {
+                        LOG.warn("[Aura Upload] Attachment '{}' disappeared during upload; skipping.", attPath);
+                        return UploadHttpResult.SKIPPED_MISSING;
+                    }
+                    if (e instanceof IOException ioEx)
+                    {
+                        throw ioEx;
+                    }
+                    if (e.getCause() instanceof IOException causeIo)
+                    {
+                        throw causeIo;
+                    }
+                    throw new IOException(e);
+                }
+                finally
+                {
+                    closeStreamsQuietly(openedStreams);
+                }
+            }
+        }
+        finally
+        {
+            attachmentUploadInFlight.set(false);
+        }
         final int status = attResponse.statusCode();
         if (status >= 200 && status < 300)
         {
-            return AttachmentUploadResult.OK;
+            return UploadHttpResult.OK;
         }
         if (status >= 400 && status < 500)
         {
             LOG.warn("[Aura Upload] Attachment '{}' rejected by {} with HTTP {}", relativeFilename, endpointUrl, status);
-            return AttachmentUploadResult.CLIENT_REJECTED;
+            return UploadHttpResult.CLIENT_REJECTED;
         }
         LOG.warn("[Aura Upload] Attachment '{}' upload to {} returned HTTP {}", relativeFilename, endpointUrl, status);
-        return AttachmentUploadResult.SERVER_ERROR;
+        return UploadHttpResult.SERVER_ERROR;
+    }
+
+    private static void closeStreamsQuietly(final List<InputStream> streams)
+    {
+        synchronized (streams)
+        {
+            for (final InputStream stream : streams)
+            {
+                if (stream != null)
+                {
+                    try
+                    {
+                        stream.close();
+                    }
+                    catch (final IOException ignored)
+                    {
+                    }
+                }
+            }
+        }
+    }
+
+    private final class ProgressTrackingInputStream extends FilterInputStream
+    {
+        private long lastHeartbeatMs = System.currentTimeMillis();
+
+        private ProgressTrackingInputStream(final InputStream in)
+        {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException
+        {
+            final int b = super.read();
+            if (b >= 0)
+            {
+                touchHeartbeat();
+            }
+            return b;
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) throws IOException
+        {
+            final int read = super.read(b, off, len);
+            if (read > 0)
+            {
+                touchHeartbeat();
+            }
+            return read;
+        }
+
+        private void touchHeartbeat()
+        {
+            final long now = System.currentTimeMillis();
+            if (now - lastHeartbeatMs >= STREAM_PROGRESS_HEARTBEAT_MS)
+            {
+                lastHeartbeatMs = now;
+                lastProgressMs.set(now);
+            }
+        }
+    }
+
+    private static final class FixedLengthInputStream extends FilterInputStream
+    {
+        private final String attachmentName;
+        private long remaining;
+        private boolean underflowWarned;
+
+        private FixedLengthInputStream(final InputStream in, final long expectedBytes, final String attachmentName)
+        {
+            super(in);
+            this.attachmentName = attachmentName;
+            this.remaining = Math.max(0L, expectedBytes);
+        }
+
+        @Override
+        public int read() throws IOException
+        {
+            if (remaining <= 0L)
+            {
+                return -1;
+            }
+            final int b = super.read();
+            remaining--;
+            if (b < 0 && !underflowWarned)
+            {
+                underflowWarned = true;
+                LOG.warn("[Aura Upload] Attachment '{}' shrank while streaming; zero-padding remainder to maintain Content-Length.", attachmentName);
+            }
+            return b >= 0 ? b : 0;
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) throws IOException
+        {
+            if (len <= 0)
+            {
+                return 0;
+            }
+            if (remaining <= 0L)
+            {
+                return -1;
+            }
+            final int cappedLen = (int) Math.min(len, remaining);
+            final int read = super.read(b, off, cappedLen);
+            if (read >= 0)
+            {
+                remaining -= read;
+                return read;
+            }
+            if (!underflowWarned)
+            {
+                underflowWarned = true;
+                LOG.warn("[Aura Upload] Attachment '{}' shrank while streaming; zero-padding remainder to maintain Content-Length.", attachmentName);
+            }
+            for (int i = 0; i < cappedLen; i++)
+            {
+                b[off + i] = 0;
+            }
+            remaining -= cappedLen;
+            return cappedLen;
+        }
+
+        @Override
+        public void close() throws IOException
+        {
+            try
+            {
+                if (remaining == 0L && super.read() >= 0)
+                {
+                    LOG.warn("[Aura Upload] Attachment '{}' grew while streaming; truncated at initial byte length.", attachmentName);
+                }
+            }
+            catch (final IOException ignored)
+            {
+                // Best-effort growth probe only
+            }
+            finally
+            {
+                super.close();
+            }
+        }
+    }
+
+    private static boolean hasCause(final Throwable error, final Class<? extends Throwable> targetType)
+    {
+        Throwable current = error;
+        int depth = 0;
+        while (current != null && depth < 16)
+        {
+            if (targetType.isInstance(current))
+            {
+                return true;
+            }
+            current = current.getCause();
+            depth++;
+        }
+        return false;
     }
 
     private static String resolveRelativeAttachmentFilename(final Path attachmentRootDir, final Path attPath)
@@ -467,6 +842,7 @@ public final class EndpointUploadWorker
 
     private void handleFailure(final String reason, final ResultUploadTask task)
     {
+        failedTaskCount.incrementAndGet();
         final int failures = consecutiveFailures.incrementAndGet();
         if (failures >= MAX_CONSECUTIVE_FAILURES)
         {
@@ -489,9 +865,14 @@ public final class EndpointUploadWorker
             {
                 final List<ResultUploadTask> drained = new ArrayList<>();
                 queue.drainTo(drained);
-                if (!drained.isEmpty())
+                int drainedCount = drained.size();
+                while (finishQueue.poll() != null)
                 {
-                    pendingCount.addAndGet(-drained.size());
+                    drainedCount++;
+                }
+                if (drainedCount > 0)
+                {
+                    pendingCount.addAndGet(-drainedCount);
                 }
                 lastProgressMs.set(System.currentTimeMillis());
                 progressCondition.signalAll();
@@ -536,54 +917,64 @@ public final class EndpointUploadWorker
      */
     public void flushAndShutdown(final long idleTimeoutMs, final long maxCapMs)
     {
-        final long startMs = System.currentTimeMillis();
-        final long hardDeadlineMs = startMs + Math.max(1000L, maxCapMs);
-        final long effectiveIdleMs = Math.max(500L, idleTimeoutMs);
-        long lastLogMs = startMs;
-
-        progressLock.lock();
         try
         {
-            stopping.set(true);
-            if (!started.get() || state.get() == EndpointState.TRIPPED)
-            {
-                return;
-            }
-            while (pendingCount.get() > 0 && state.get() != EndpointState.TRIPPED)
-            {
-                final long now = System.currentTimeMillis();
-                final long remainingHard = hardDeadlineMs - now;
-                final long remainingIdle = (lastProgressMs.get() + effectiveIdleMs) - now;
-                if (remainingHard <= 0L || remainingIdle <= 0L)
-                {
-                    LOG.warn("[Aura Upload] Drain timeout reached for {} with {} item(s) still pending; exiting cleanly.",
-                        endpointUrl, pendingCount.get());
-                    break;
-                }
+            final long startMs = System.currentTimeMillis();
+            final long hardDeadlineMs = startMs + Math.max(1000L, maxCapMs);
+            final long effectiveIdleMs = Math.max(500L, idleTimeoutMs);
+            long lastLogMs = startMs;
 
-                if (now - lastLogMs >= DRAIN_LOG_INTERVAL_MS)
+            progressLock.lock();
+            try
+            {
+                stopping.set(true);
+                if (!started.get() || state.get() == EndpointState.TRIPPED)
                 {
-                    LOG.info("[Aura Upload] Finalizing uploads to {}: {} item(s) remaining...", endpointUrl, pendingCount.get());
-                    lastLogMs = now;
+                    return;
                 }
+                while (pendingCount.get() > 0 && state.get() != EndpointState.TRIPPED)
+                {
+                    final long now = System.currentTimeMillis();
+                    final long remainingHard = hardDeadlineMs - now;
+                    final long activeIdleBudgetMs = attachmentUploadInFlight.get()
+                        ? Math.max(effectiveIdleMs, attachmentTimeoutMs)
+                        : effectiveIdleMs;
+                    final long remainingIdle = (lastProgressMs.get() + activeIdleBudgetMs) - now;
+                    if (remainingHard <= 0L || remainingIdle <= 0L)
+                    {
+                        LOG.warn("[Aura Upload] Drain timeout reached for {} with {} item(s) still pending; exiting cleanly.",
+                            endpointUrl, pendingCount.get());
+                        break;
+                    }
 
-                final long waitMs = Math.min(Math.min(remainingHard, remainingIdle), DRAIN_LOG_INTERVAL_MS);
-                progressCondition.await(waitMs, TimeUnit.MILLISECONDS);
+                    if (now - lastLogMs >= DRAIN_LOG_INTERVAL_MS)
+                    {
+                        LOG.info("[Aura Upload] Finalizing uploads to {}: {} item(s) remaining...", endpointUrl, pendingCount.get());
+                        lastLogMs = now;
+                    }
+
+                    final long waitMs = Math.min(Math.min(remainingHard, remainingIdle), DRAIN_LOG_INTERVAL_MS);
+                    progressCondition.await(waitMs, TimeUnit.MILLISECONDS);
+                }
             }
-        }
-        catch (final InterruptedException e)
-        {
-            Thread.currentThread().interrupt();
+            catch (final InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+            }
+            finally
+            {
+                progressLock.unlock();
+            }
+
+            final Thread t = this.workerThread;
+            if (t != null && t.isAlive())
+            {
+                t.interrupt();
+            }
         }
         finally
         {
-            progressLock.unlock();
-        }
-
-        final Thread t = this.workerThread;
-        if (t != null && t.isAlive())
-        {
-            t.interrupt();
+            httpClient.shutdownNow();
         }
     }
 
