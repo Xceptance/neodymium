@@ -242,6 +242,19 @@ public class BoundedRunQueriesIntegrationTest
     }
 
     @Test
+    public void testServeRunFileDoesNotTriggerGlobalModelAdviceQueries() throws Exception
+    {
+        sqlInspector.clear();
+        mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/run_hist_00/SomeTest/screenshot.png"))
+            .andExpect(MockMvcResultMatchers.status().isNotFound());
+
+        final List<String> sqls = sqlInspector.snapshot();
+        Assertions.assertTrue(sqls.isEmpty(),
+            "Expected 0 SQL statements on direct-response serveRunFile endpoint, got " + sqls.size() + ": " + sqls);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void testGlobalModelAdvicePageAttributesBoundRunQueriesAndTagHydration()
     {
         sqlInspector.clear();
@@ -253,11 +266,26 @@ public class BoundedRunQueriesIntegrationTest
         final int maxTagPlaceholders = maxTestRunTagInPlaceholders(sqls);
         final int testBatchQueries = countTableQueries(sqls, "test_batch");
         final int testVariationQueries = countTableQueries(sqls, "test_base_variation");
+        final int distinctTestRunQueries = countDistinctTestRunQueries(sqls);
+        final List<String> candidateBrowsers = (List<String>) model.getAttribute("candidateBrowsers");
+        final List<String> candidateLocales = (List<String>) model.getAttribute("candidateLocales");
+        final List<String> candidateEnvs = (List<String>) model.getAttribute("candidateEnvs");
+        final List<String> candidateAreas = (List<String>) model.getAttribute("candidateAreas");
         Assertions.assertAll(
             () -> Assertions.assertEquals(Boolean.TRUE, model.getAttribute("hasRunContext")),
             () -> Assertions.assertEquals("run_tag_derived", model.getAttribute("activeRunId")),
+            () -> Assertions.assertNotNull(candidateBrowsers),
+            () -> Assertions.assertTrue(candidateBrowsers.contains("Chrome")),
+            () -> Assertions.assertNotNull(candidateLocales),
+            () -> Assertions.assertTrue(candidateLocales.contains("en_US")),
+            () -> Assertions.assertNotNull(candidateEnvs),
+            () -> Assertions.assertTrue(candidateEnvs.contains("staging")),
+            () -> Assertions.assertNotNull(candidateAreas),
+            () -> Assertions.assertTrue(candidateAreas.contains("Storefront")),
             () -> Assertions.assertEquals(0, unboundedScans,
                 "Expected 0 unbounded test_run scans in AuraGlobalModelAdvice, got " + unboundedScans),
+            () -> Assertions.assertTrue(distinctTestRunQueries <= 5,
+                "Expected at most 5 distinct test_run queries (deduplicated), got " + distinctTestRunQueries),
             () -> Assertions.assertTrue(maxTagPlaceholders <= 1,
                 "Expected test_run_tag IN placeholders <= 1 in AuraGlobalModelAdvice, got " + maxTagPlaceholders),
             () -> Assertions.assertTrue(testBatchQueries <= 1,
@@ -482,6 +510,20 @@ public class BoundedRunQueriesIntegrationTest
         for (final String sql : sqls)
         {
             if (tableName.equalsIgnoreCase(extractTopLevelFromTable(sql)))
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int countDistinctTestRunQueries(final List<String> sqls)
+    {
+        int count = 0;
+        for (final String sql : sqls)
+        {
+            final String lower = sql.toLowerCase(Locale.ROOT).trim();
+            if ("test_run".equals(extractTopLevelFromTable(lower)) && lower.startsWith("select distinct "))
             {
                 count++;
             }

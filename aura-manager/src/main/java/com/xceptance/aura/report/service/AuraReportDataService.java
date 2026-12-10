@@ -8480,14 +8480,36 @@ public class AuraReportDataService
 
     public List<String> getAllKnownTagsList()
     {
+        return flattenKnownTagMap(getAllKnownTagMap());
+    }
+
+    /**
+     * Flattens a known-tag dimension map into sorted {@code "key: value"} display strings.
+     *
+     * @param tagMap map of canonical tag dimension names to their known values, or {@code null}
+     * @return sorted list of flattened {@code "key: value"} entries
+     */
+    public static List<String> flattenKnownTagMap(final Map<String, List<String>> tagMap)
+    {
+        if (tagMap == null || tagMap.isEmpty())
+        {
+            return new ArrayList<>();
+        }
         final Set<String> result = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        final Map<String, List<String>> tagMap = getAllKnownTagMap();
         for (final Map.Entry<String, List<String>> entry : tagMap.entrySet())
         {
             final String key = entry.getKey();
-            for (final String val : entry.getValue())
+            final List<String> values = entry.getValue();
+            if (key == null || values == null)
             {
-                result.add(key + ": " + val);
+                continue;
+            }
+            for (final String val : values)
+            {
+                if (val != null)
+                {
+                    result.add(key + ": " + val);
+                }
             }
         }
         return new ArrayList<>(result);

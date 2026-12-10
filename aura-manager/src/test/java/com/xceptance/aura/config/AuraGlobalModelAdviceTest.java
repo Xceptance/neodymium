@@ -38,6 +38,9 @@ import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import com.xceptance.neodymium.aura.dto.RunRequest;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +54,8 @@ import org.mockito.Mockito;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.ui.ConcurrentModel;
 import org.springframework.ui.Model;
+import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.servlet.HandlerMapping;
 
 /**
  * Unit test verifying AuraGlobalModelAdvice controller advice model attribute population.
@@ -563,5 +568,93 @@ public final class AuraGlobalModelAdviceTest
 
         Mockito.verify(mockDataService, Mockito.atMostOnce()).getCandidateCustomTags();
         Mockito.verify(mockDataService, Mockito.atMostOnce()).getAllKnownTagMap();
+    }
+
+    @Test
+    public final void testAddGlobalAttributesSkipsDirectResponseVoidHandler() throws Exception
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+
+        final DummyVoidHandlers dummyHandlers = new DummyVoidHandlers();
+        final Method writeDirectMethod = DummyVoidHandlers.class.getMethod("writeDirect", HttpServletResponse.class);
+        final HandlerMethod directHandler = new HandlerMethod(dummyHandlers, writeDirectMethod);
+        final HttpServletRequest directRequest = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(directRequest.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE)).thenReturn(directHandler);
+
+        final Model directModel = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(null, directRequest, directModel);
+
+        Assertions.assertTrue(directModel.asMap().isEmpty(),
+            "Expected empty model for direct-response void handler, got " + directModel.asMap());
+        Mockito.verifyNoInteractions(mockRunRepo, mockDataService);
+
+        final Method defaultViewMethod = DummyVoidHandlers.class.getMethod("defaultView");
+        final HandlerMethod viewHandler = new HandlerMethod(dummyHandlers, defaultViewMethod);
+        final HttpServletRequest viewRequest = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(viewRequest.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE)).thenReturn(viewHandler);
+
+        final Model viewModel = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(null, viewRequest, viewModel);
+
+        Assertions.assertTrue(viewModel.containsAttribute("hasRunContext"),
+            "Expected default-view void handler without servlet response/stream parameter not to be skipped");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public final void testAddGlobalAttributesSkipsRedundantDistinctRunQueriesWhenKnownTagMapPresent()
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        Mockito.when(mockQueueService.isRunningQueue()).thenReturn(false);
+        Mockito.when(mockQueueService.getCurrentRunId()).thenReturn("");
+
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+        Mockito.when(mockRunRepo.findDistinctAreasCsvByIsDeletedFalse()).thenReturn(List.of("Checkout"));
+
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+        Mockito.when(mockDataService.getAllKnownTagMap()).thenReturn(Map.of(
+            "browser", List.of("Firefox"),
+            "location", List.of("de_DE"),
+            "environment", List.of("prod"),
+            "area", List.of("Cart")
+        ));
+
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+        final Model model = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(model);
+
+        final List<String> candidateBrowsers = (List<String>) model.getAttribute("candidateBrowsers");
+        final List<String> candidateLocales = (List<String>) model.getAttribute("candidateLocales");
+        final List<String> candidateEnvs = (List<String>) model.getAttribute("candidateEnvs");
+        final List<String> candidateAreas = (List<String>) model.getAttribute("candidateAreas");
+
+        Assertions.assertAll(
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findDistinctBrowsersCsvByIsDeletedFalse(),
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findDistinctLocalesCsvByIsDeletedFalse(),
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findDistinctEnvironmentsByIsDeletedFalse(),
+            () -> Mockito.verify(mockRunRepo, Mockito.times(1)).findDistinctAreasCsvByIsDeletedFalse(),
+            () -> Assertions.assertNotNull(candidateBrowsers),
+            () -> Assertions.assertTrue(candidateBrowsers.contains("Firefox")),
+            () -> Assertions.assertNotNull(candidateLocales),
+            () -> Assertions.assertTrue(candidateLocales.contains("de_DE")),
+            () -> Assertions.assertNotNull(candidateEnvs),
+            () -> Assertions.assertTrue(candidateEnvs.contains("prod")),
+            () -> Assertions.assertNotNull(candidateAreas),
+            () -> Assertions.assertTrue(candidateAreas.contains("Cart")),
+            () -> Assertions.assertTrue(candidateAreas.contains("Checkout")));
+    }
+
+    private static final class DummyVoidHandlers
+    {
+        public void writeDirect(final HttpServletResponse response)
+        {
+        }
+
+        public void defaultView()
+        {
+        }
     }
 }

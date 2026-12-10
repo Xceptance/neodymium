@@ -34,7 +34,10 @@ import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import com.xceptance.neodymium.aura.dto.RunRequest;
+import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.OutputStream;
+import java.io.Writer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -46,7 +49,7 @@ import java.util.TreeSet;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpEntity;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ModelAttribute;
@@ -55,6 +58,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerMapping;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 /**
@@ -505,24 +509,30 @@ public class AuraGlobalModelAdvice
         final Set<String> aSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         final List<String> availableIdentityTags = new ArrayList<>();
 
+        final Map<String, List<String>> allKnown = dataService != null ? dataService.getAllKnownTagMap() : null;
+        final boolean hasKnownTagMap = allKnown != null && !allKnown.isEmpty();
+
         if (runRepository != null)
         {
-            for (final String browsersCsv : safeList(runRepository.findDistinctBrowsersCsvByIsDeletedFalse()))
+            if (!hasKnownTagMap)
             {
-                Arrays.stream(browsersCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).forEach(bSet::add);
-            }
-            for (final String localesCsv : safeList(runRepository.findDistinctLocalesCsvByIsDeletedFalse()))
-            {
-                Arrays.stream(localesCsv.split(","))
-                    .map(String::trim)
-                    .filter(AuraReportDataService::isRealLocale)
-                    .forEach(lSet::add);
-            }
-            for (final String env : safeList(runRepository.findDistinctEnvironmentsByIsDeletedFalse()))
-            {
-                if (AuraReportDataService.isRealEnvironment(env))
+                for (final String browsersCsv : safeList(runRepository.findDistinctBrowsersCsvByIsDeletedFalse()))
                 {
-                    eSet.add(env.trim());
+                    Arrays.stream(browsersCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).forEach(bSet::add);
+                }
+                for (final String localesCsv : safeList(runRepository.findDistinctLocalesCsvByIsDeletedFalse()))
+                {
+                    Arrays.stream(localesCsv.split(","))
+                        .map(String::trim)
+                        .filter(AuraReportDataService::isRealLocale)
+                        .forEach(lSet::add);
+                }
+                for (final String env : safeList(runRepository.findDistinctEnvironmentsByIsDeletedFalse()))
+                {
+                    if (AuraReportDataService.isRealEnvironment(env))
+                    {
+                        eSet.add(env.trim());
+                    }
                 }
             }
             for (final String areasCsv : safeList(runRepository.findDistinctAreasCsvByIsDeletedFalse()))
@@ -534,32 +544,28 @@ public class AuraGlobalModelAdvice
                     .forEach(aSet::add);
             }
         }
-        if (dataService != null)
+        if (allKnown != null)
         {
-            final Map<String, List<String>> allKnown = dataService.getAllKnownTagMap();
-            if (allKnown != null)
+            bSet.addAll(safeList(allKnown.get("browser")));
+            for (final String loc : safeList(allKnown.get("location")))
             {
-                bSet.addAll(safeList(allKnown.get("browser")));
-                for (final String loc : safeList(allKnown.get("location")))
+                if (AuraReportDataService.isRealLocale(loc))
                 {
-                    if (AuraReportDataService.isRealLocale(loc))
-                    {
-                        lSet.add(loc.trim());
-                    }
+                    lSet.add(loc.trim());
                 }
-                for (final String env : safeList(allKnown.get("environment")))
+            }
+            for (final String env : safeList(allKnown.get("environment")))
+            {
+                if (AuraReportDataService.isRealEnvironment(env))
                 {
-                    if (AuraReportDataService.isRealEnvironment(env))
-                    {
-                        eSet.add(env.trim());
-                    }
+                    eSet.add(env.trim());
                 }
-                for (final String area : safeList(allKnown.get("area")))
+            }
+            for (final String area : safeList(allKnown.get("area")))
+            {
+                if (AuraReportDataService.isRealArea(area))
                 {
-                    if (AuraReportDataService.isRealArea(area))
-                    {
-                        aSet.add(AuraReportDataService.normalizeArea(area));
-                    }
+                    aSet.add(AuraReportDataService.normalizeArea(area));
                 }
             }
         }
@@ -616,7 +622,16 @@ public class AuraGlobalModelAdvice
         model.addAttribute("candidateCustomTags", candidateCustomTags);
     }
 
-    private static boolean isNonViewRequest(final HttpServletRequest request)
+    /**
+     * Checks whether the matched Spring MVC handler produces a non-view response
+     * ({@link RestController}, {@link ResponseBody}, {@link HttpEntity}, {@link ResponseBodyEmitter},
+     * {@link StreamingResponseBody}, or a direct-response {@code void}/{@link Void} handler accepting
+     * {@link ServletResponse}, {@link OutputStream}, or {@link Writer}).
+     *
+     * @param request current HTTP servlet request, or {@code null}
+     * @return {@code true} if the handler writes directly without rendering a view template
+     */
+    public static boolean isNonViewRequest(final HttpServletRequest request)
     {
         if (request == null)
         {
@@ -630,8 +645,28 @@ public class AuraGlobalModelAdvice
             return AnnotatedElementUtils.hasAnnotation(beanType, RestController.class)
                 || AnnotatedElementUtils.hasAnnotation(beanType, ResponseBody.class)
                 || AnnotatedElementUtils.hasAnnotation(handlerMethod.getMethod(), ResponseBody.class)
-                || ResponseEntity.class.isAssignableFrom(returnType)
-                || StreamingResponseBody.class.isAssignableFrom(returnType);
+                || HttpEntity.class.isAssignableFrom(returnType)
+                || ResponseBodyEmitter.class.isAssignableFrom(returnType)
+                || StreamingResponseBody.class.isAssignableFrom(returnType)
+                || isDirectResponseVoidHandler(handlerMethod, returnType);
+        }
+        return false;
+    }
+
+    private static boolean isDirectResponseVoidHandler(final HandlerMethod handlerMethod, final Class<?> returnType)
+    {
+        if (!void.class.equals(returnType) && !Void.class.equals(returnType))
+        {
+            return false;
+        }
+        for (final Class<?> paramType : handlerMethod.getMethod().getParameterTypes())
+        {
+            if (ServletResponse.class.isAssignableFrom(paramType)
+                || OutputStream.class.isAssignableFrom(paramType)
+                || Writer.class.isAssignableFrom(paramType))
+            {
+                return true;
+            }
         }
         return false;
     }
