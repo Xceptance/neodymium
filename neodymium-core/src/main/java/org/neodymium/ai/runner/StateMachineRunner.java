@@ -35,6 +35,7 @@ import java.util.stream.Collectors;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.LlmCapability;
 import org.neodymium.ai.client.LlmProvider;
+import org.neodymium.ai.client.LlmRegistry;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
@@ -138,22 +139,31 @@ public final class StateMachineRunner
         if (LOGGER.isTraceEnabled())
         {
             final AiConfiguration config = AiConfiguration.getInstance();
+            final LlmRegistry llmRegistry = this.session != null ? this.session.getLlmRegistry() : null;
+            final boolean deferredBootstrap = llmRegistry != null && llmRegistry.hasPendingBootstrap();
             LOGGER.trace("   ┌─ [Configured LLM Capabilities & Providers] ──────────────────────────────");
             for (final LlmCapability cap : LlmCapability.values())
             {
                 final String roleKey = cap.name().toLowerCase();
                 String provName = "Unknown";
-                try
+                if (deferredBootstrap)
                 {
-                    final LlmProvider prov = this.session.getLlmRegistry().getProvider(cap);
-                    if (prov != null)
-                    {
-                        provName = prov.getClass().getSimpleName();
-                    }
+                    provName = config.getProvider(roleKey) + " (deferred)";
                 }
-                catch (final Exception ignored)
+                else
                 {
-                    provName = config.getProvider(roleKey);
+                    try
+                    {
+                        final LlmProvider prov = llmRegistry != null ? llmRegistry.getProvider(cap) : null;
+                        if (prov != null)
+                        {
+                            provName = prov.getClass().getSimpleName();
+                        }
+                    }
+                    catch (final Exception ignored)
+                    {
+                        provName = config.getProvider(roleKey);
+                    }
                 }
 
                 final String modelName = config.getModel(roleKey);
@@ -916,6 +926,25 @@ public final class StateMachineRunner
     }
 
     /**
+     * Resolves the effective {@link ExecutionMode} from the active {@link ExecutionContext} or session.
+     *
+     * @param context the execution context
+     * @return the resolved execution mode, or {@code null} if unavailable
+     */
+    private ExecutionMode resolveExecutionMode(final ExecutionContext context)
+    {
+        if (context != null)
+        {
+            final Object modeObj = context.getTransientData().get(ExecutionContext.KEY_EXECUTION_MODE);
+            if (modeObj instanceof ExecutionMode em)
+            {
+                return em;
+            }
+        }
+        return this.session != null ? this.session.getExecutionMode() : null;
+    }
+
+    /**
      * Captures SUT state and schedules Vision-based LLM query to analyze and document visual root causes.
      */
     private void runVisualRca(final ExecutionContext context, final Throwable exception)
@@ -929,9 +958,17 @@ public final class StateMachineRunner
         try
         {
             ExecutionContext.setActiveContext(context);
-            if (!AiConfiguration.getInstance().isVisualRcaEnabled())
+            final ExecutionMode activeMode = resolveExecutionMode(context);
+            if (!AiConfiguration.getInstance().isVisualRcaEnabled(activeMode))
             {
-                LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+                if (activeMode == ExecutionMode.REPLAY_STRICT)
+                {
+                    LOGGER.debug("Visual RCA is disabled by default in REPLAY_STRICT mode (set neodymium.ai.visualRca.enabled=true to opt in). Skipping Visual RCA analysis.");
+                }
+                else
+                {
+                    LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+                }
                 return;
             }
 

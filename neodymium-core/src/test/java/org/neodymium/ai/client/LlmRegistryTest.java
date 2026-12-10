@@ -23,13 +23,32 @@
  */
 package org.neodymium.ai.client;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.config.ExecutionMode;
+import org.neodymium.ai.pipeline.ExecutionContext;
 
 /**
  * Unit tests for {@link LlmRegistry}.
@@ -41,6 +60,51 @@ import org.junit.jupiter.api.Test;
  */
 public class LlmRegistryTest
 {
+    private static final List<String> MANAGED_PROPERTIES = List.of(
+        "neodymium.ai.provider",
+        "neodymium.ai.gemini.apiKey",
+        "neodymium.ai.apiKey",
+        "neodymium.ai.global.provider",
+        "neodymium.ai.global.apiKey",
+        "neodymium.ai.vision.provider",
+        "neodymium.ai.vision.model",
+        "neodymium.ai.vision.apiKey",
+        "neodymium.ai.visual.provider",
+        "neodymium.ai.visual.model",
+        "neodymium.ai.visual.apiKey",
+        "neodymium.ai.provider.concurrentvision.class"
+    );
+
+    private final Map<String, String> savedProperties = new HashMap<>();
+
+    @BeforeEach
+    public void snapshotProperties()
+    {
+        this.savedProperties.clear();
+        for (final String key : MANAGED_PROPERTIES)
+        {
+            this.savedProperties.put(key, System.getProperty(key));
+        }
+    }
+
+    @AfterEach
+    public void resetConfig()
+    {
+        for (final Map.Entry<String, String> entry : this.savedProperties.entrySet())
+        {
+            if (entry.getValue() == null)
+            {
+                System.clearProperty(entry.getKey());
+            }
+            else
+            {
+                System.setProperty(entry.getKey(), entry.getValue());
+            }
+        }
+        ExecutionContext.setActiveContext(null);
+        AiConfiguration.resetInstance();
+    }
+
     @Test
     public void testRegisterAndRetrieveByCapability()
     {
@@ -95,5 +159,226 @@ public class LlmRegistryTest
 
         assertNull(registry.getDefaultProvider(), "Default provider should be null when unset.");
         assertThrows(IllegalStateException.class, () -> registry.getProvider(LlmCapability.TEXT_ONLY), "Unmapped capability without default should throw IllegalStateException.");
+    }
+
+    @Test
+    public void testBootstrapWithReplayStrictDefersProviderInstantiationWithoutApiKey()
+    {
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        AiConfiguration.resetInstance();
+
+        final AiConfiguration config = AiConfiguration.getInstance();
+        final LlmRegistry registry = new LlmRegistry();
+
+        LlmRegistry.bootstrap(registry, config, ExecutionMode.REPLAY_STRICT);
+
+        assertTrue(registry.hasPendingBootstrap(), "REPLAY_STRICT bootstrap must remain deferred on startup.");
+        assertNull(registry.getDefaultProvider(), "getDefaultProvider() must remain null without eager instantiation.");
+
+        final IllegalStateException firstError = assertThrows(IllegalStateException.class,
+            () -> registry.getProvider(LlmCapability.TEXT_ONLY),
+            "First on-demand lookup without API key must fail clearly.");
+        assertTrue(firstError.getMessage().contains("Gemini API key is missing"),
+            "Failure must surface missing API key diagnostics.");
+        assertTrue(registry.hasPendingBootstrap(),
+            "Failed lazy bootstrap must remain atomic and not poison pending state.");
+
+        final IllegalStateException secondError = assertThrows(IllegalStateException.class,
+            () -> registry.getProvider(LlmCapability.VISION),
+            "Subsequent on-demand lookups without API key must still fail clearly with the same diagnostic.");
+        assertTrue(secondError.getMessage().contains("Gemini API key is missing"));
+        assertTrue(registry.hasPendingBootstrap());
+    }
+
+    @Test
+    public void testBootstrapLazyMaterializesOnDemandWhenProviderSucceeds()
+    {
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "mock");
+        AiConfiguration.resetInstance();
+
+        final AiConfiguration config = AiConfiguration.getInstance();
+        final LlmRegistry registry = new LlmRegistry();
+
+        LlmRegistry.bootstrap(registry, config, ExecutionMode.REPLAY_STRICT);
+
+        assertTrue(registry.hasPendingBootstrap());
+        assertNull(registry.getDefaultProvider());
+
+        final LlmProvider provider = registry.getProvider(LlmCapability.TEXT_ONLY);
+        assertNotNull(provider);
+        assertTrue(provider instanceof MockLlmProvider);
+        assertFalse(registry.hasPendingBootstrap(), "Pending bootstrap must clear after successful materialization.");
+        assertNotNull(registry.getDefaultProvider());
+    }
+
+    @Test
+    public void testBootstrapLazyRespectsExplicitRegistrationWithoutBootstrapping()
+    {
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        AiConfiguration.resetInstance();
+
+        final LlmRegistry registry = new LlmRegistry();
+        final MockLlmProvider explicitProvider = new MockLlmProvider();
+        registry.registerProvider(LlmCapability.TEXT_ONLY, explicitProvider);
+
+        LlmRegistry.bootstrapLazy(registry, AiConfiguration.getInstance());
+
+        assertSame(explicitProvider, registry.getProvider(LlmCapability.TEXT_ONLY),
+            "Explicitly registered capability provider must resolve without triggering lazy bootstrap.");
+        assertTrue(registry.hasPendingBootstrap());
+    }
+
+    @Test
+    public void testBootstrapEagerForNonStrictModes()
+    {
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        AiConfiguration.resetInstance();
+
+        final AiConfiguration config = AiConfiguration.getInstance();
+
+        final IllegalStateException healingEx = assertThrows(IllegalStateException.class,
+            () -> LlmRegistry.bootstrap(new LlmRegistry(), config, ExecutionMode.REPLAY_WITH_HEALING));
+        assertTrue(healingEx.getMessage().contains("Gemini API key is missing"));
+
+        final IllegalStateException liveEx = assertThrows(IllegalStateException.class,
+            () -> LlmRegistry.bootstrap(new LlmRegistry(), config, ExecutionMode.LLM_ONLY));
+        assertTrue(liveEx.getMessage().contains("Gemini API key is missing"));
+    }
+
+    @Test
+    public void testSetDefaultProviderClearsPendingBootstrap()
+    {
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        AiConfiguration.resetInstance();
+
+        final AiConfiguration config = AiConfiguration.getInstance();
+        final LlmRegistry registry = new LlmRegistry();
+        final MockLlmProvider customDefault = new MockLlmProvider();
+
+        LlmRegistry.bootstrapLazy(registry, config);
+        assertTrue(registry.hasPendingBootstrap());
+
+        registry.setDefaultProvider(customDefault);
+        assertFalse(registry.hasPendingBootstrap(),
+            "setDefaultProvider must clear pending lazy bootstrap state.");
+        assertSame(customDefault, registry.getProvider(LlmCapability.TEXT_ONLY));
+
+        registry.setDefaultProvider(null);
+        assertFalse(registry.hasPendingBootstrap(),
+            "Clearing default provider via setDefaultProvider(null) must not resurrect stale lazy config.");
+        assertThrows(IllegalStateException.class, () -> registry.getProvider(LlmCapability.TEXT_ONLY));
+
+        final LlmRegistry reverseOrderRegistry = new LlmRegistry();
+        reverseOrderRegistry.setDefaultProvider(customDefault);
+        LlmRegistry.bootstrapLazy(reverseOrderRegistry, config);
+        assertFalse(reverseOrderRegistry.hasPendingBootstrap(),
+            "hasPendingBootstrap() must be false when defaultProvider is already set.");
+        assertSame(customDefault, reverseOrderRegistry.getProvider(LlmCapability.TEXT_ONLY));
+    }
+
+    @Test
+    public void testConcurrentLazyBootstrapPublishesCapabilitySpecificProvider() throws Exception
+    {
+        CountingVisionMockProvider.CONSTRUCTED_COUNT.set(0);
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.clearProperty("neodymium.ai.vision.provider");
+        System.clearProperty("neodymium.ai.vision.model");
+        System.clearProperty("neodymium.ai.vision.apiKey");
+        System.setProperty("neodymium.ai.provider", "mock");
+        System.setProperty("neodymium.ai.visual.provider", "concurrentvision");
+        System.setProperty("neodymium.ai.provider.concurrentvision.class", CountingVisionMockProvider.class.getName());
+        AiConfiguration.resetInstance();
+
+        final LlmRegistry registry = new LlmRegistry();
+        LlmRegistry.bootstrap(registry, AiConfiguration.getInstance(), ExecutionMode.REPLAY_STRICT);
+
+        final int threadCount = 8;
+        final CountDownLatch ready = new CountDownLatch(threadCount);
+        final CountDownLatch startGate = new CountDownLatch(1);
+        final ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        final List<Future<LlmProvider>> futures = new ArrayList<>();
+
+        try
+        {
+            for (int i = 0; i < threadCount; i++)
+            {
+                final Callable<LlmProvider> task = () -> {
+                    ready.countDown();
+                    assertTrue(startGate.await(5, TimeUnit.SECONDS), "Worker threads timed out waiting at start gate.");
+                    return registry.getProvider(LlmCapability.VISION);
+                };
+                futures.add(executor.submit(task));
+            }
+
+            assertTrue(ready.await(5, TimeUnit.SECONDS), "Worker threads failed to reach ready latch.");
+            startGate.countDown();
+
+            LlmProvider first = null;
+            for (final Future<LlmProvider> future : futures)
+            {
+                final LlmProvider resolved = future.get(10, TimeUnit.SECONDS);
+                assertTrue(resolved instanceof CountingVisionMockProvider,
+                    "Every concurrent caller must receive the capability-specific VISION provider rather than global fallback.");
+                if (first == null)
+                {
+                    first = resolved;
+                }
+                else
+                {
+                    assertSame(first, resolved, "All concurrent callers must observe the same singleton VISION provider.");
+                }
+            }
+
+            assertEquals(1, CountingVisionMockProvider.CONSTRUCTED_COUNT.get(),
+                "Capability-specific provider must be instantiated exactly once under contention.");
+            assertFalse(registry.hasPendingBootstrap());
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * Test provider counting instantiations for concurrent lazy-bootstrap verification.
+     */
+    public static final class CountingVisionMockProvider implements LlmProvider
+    {
+        static final AtomicInteger CONSTRUCTED_COUNT = new AtomicInteger(0);
+
+        /**
+         * Public no-arg constructor required by {@link LlmProviderFactory}.
+         */
+        public CountingVisionMockProvider()
+        {
+            CONSTRUCTED_COUNT.incrementAndGet();
+        }
+
+        @Override
+        public LlmResponse chat(final LlmRequest request)
+        {
+            return new LlmResponse("vision-mock", new TokenUsage(1, 1, 2), "counting-vision-mock");
+        }
+
+        @Override
+        public Set<LlmCapability> getCapabilities()
+        {
+            return Set.of(LlmCapability.VISION);
+        }
     }
 }

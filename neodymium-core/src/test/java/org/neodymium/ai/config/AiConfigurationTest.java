@@ -760,5 +760,53 @@ public class AiConfigurationTest
                 "Invalid value '" + invalid + "' should fall back to 0.95 when strong DOM identity is unverified.");
         }
     }
+
+    @Test
+    public void testIsVisualRcaEnabledModeAwareDefaultsAndOverrides()
+    {
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
+        final AiConfiguration defaultConfig = AiConfiguration.getInstance();
+
+        assertFalse(defaultConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Visual RCA must default to false in REPLAY_STRICT mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_WITH_HEALING),
+            "Visual RCA must default to true in REPLAY_WITH_HEALING mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.LLM_ONLY),
+            "Visual RCA must default to true in LLM_ONLY mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.FORCE_RECORDING),
+            "Visual RCA must default to true in FORCE_RECORDING mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.AUTO),
+            "Visual RCA must default to true in AUTO mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(null),
+            "Visual RCA must default to true when execution mode is null.");
+
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+        final AiConfiguration optInConfig = AiConfiguration.getInstance();
+        assertTrue(optInConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Explicit neodymium.ai.visualRca.enabled=true must enable Visual RCA in REPLAY_STRICT.");
+        assertTrue(optInConfig.isVisualRcaEnabled(ExecutionMode.LLM_ONLY));
+
+        System.setProperty("neodymium.ai.visualRca.enabled", "false");
+        AiConfiguration.resetInstance();
+        final AiConfiguration optOutConfig = AiConfiguration.getInstance();
+        assertFalse(optOutConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT));
+        assertFalse(optOutConfig.isVisualRcaEnabled(ExecutionMode.LLM_ONLY));
+        assertFalse(optOutConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_WITH_HEALING));
+
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
+
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("neodymium.ai.visualRca.enabled", true, false);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+        assertTrue(AiConfiguration.getInstance().isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Dynamic SessionData override true must opt in Visual RCA for REPLAY_STRICT.");
+
+        ExecutionContext.setActiveContext(null);
+        assertFalse(AiConfiguration.getInstance().isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Clearing active ExecutionContext must revert REPLAY_STRICT Visual RCA to false.");
+    }
 }
 

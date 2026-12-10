@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.config.ExecutionMode;
 
 /**
  * Thread-safe registry that maps LLM capabilities to their corresponding
@@ -46,6 +47,16 @@ public final class LlmRegistry
      * The designated default provider to fall back on.
      */
     private volatile LlmProvider defaultProvider;
+
+    /**
+     * Monitor object synchronizing deferred lazy bootstrap initialization.
+     */
+    private final Object bootstrapLock = new Object();
+
+    /**
+     * Configuration retained for lazy provider bootstrapping when initialized via {@link #bootstrapLazy}.
+     */
+    private volatile AiConfiguration deferredConfig;
 
     /**
      * Constructs a default LlmRegistry.
@@ -91,14 +102,18 @@ public final class LlmRegistry
      */
     public void setDefaultProvider(final LlmProvider provider)
     {
-        this.defaultProvider = provider;
+        synchronized (this.bootstrapLock)
+        {
+            this.defaultProvider = provider;
+            this.deferredConfig = null;
+        }
     }
 
 
     /**
-     * Retrieves the default fallback provider.
+     * Retrieves the default fallback provider without triggering deferred lazy bootstrap.
      *
-     * @return the default provider instance, or null if none is configured
+     * @return the default provider instance, or null if none is configured or not yet lazily initialized
      */
     public LlmProvider getDefaultProvider()
     {
@@ -106,8 +121,19 @@ public final class LlmRegistry
     }
 
     /**
+     * Checks whether this registry holds a deferred configuration awaiting lazy provider bootstrap.
+     *
+     * @return {@code true} if lazy bootstrap is still pending, {@code false} otherwise
+     */
+    public boolean hasPendingBootstrap()
+    {
+        return this.deferredConfig != null && this.defaultProvider == null;
+    }
+
+    /**
      * Resolves the active provider dynamically for a required capability.
      * Falls back to the default provider if no specialized matching provider is found.
+     * Triggers deferred lazy bootstrapping on first lookup if initialized via {@link #bootstrapLazy}.
      *
      * @param requiredCapability the capability required by the caller
      * @return the resolved LlmProvider instance
@@ -115,10 +141,30 @@ public final class LlmRegistry
      */
     public LlmProvider getProvider(final LlmCapability requiredCapability)
     {
-        final LlmProvider provider = this.providers.get(requiredCapability);
-        if (provider != null)
+        final boolean wasPending = this.deferredConfig != null;
+        if (requiredCapability != null)
         {
-            return provider;
+            final LlmProvider provider = this.providers.get(requiredCapability);
+            if (provider != null)
+            {
+                return provider;
+            }
+        }
+
+        if (wasPending)
+        {
+            if (this.defaultProvider == null && this.deferredConfig != null)
+            {
+                ensureBootstrapped();
+            }
+            if (requiredCapability != null)
+            {
+                final LlmProvider bootstrappedProvider = this.providers.get(requiredCapability);
+                if (bootstrappedProvider != null)
+                {
+                    return bootstrappedProvider;
+                }
+            }
         }
 
         final LlmProvider fallback = this.defaultProvider;
@@ -132,6 +178,27 @@ public final class LlmRegistry
     }
 
     /**
+     * Atomically materializes any deferred provider configuration into a staged registry
+     * before merging into this instance so failed bootstraps never leave partial state.
+     */
+    private void ensureBootstrapped()
+    {
+        synchronized (this.bootstrapLock)
+        {
+            final AiConfiguration currentCfg = this.deferredConfig;
+            if (currentCfg == null || this.defaultProvider != null)
+            {
+                return;
+            }
+            final LlmRegistry staged = new LlmRegistry();
+            bootstrap(staged, currentCfg);
+            staged.providers.forEach(this.providers::putIfAbsent);
+            this.defaultProvider = staged.defaultProvider;
+            this.deferredConfig = null;
+        }
+    }
+
+    /**
      * Gets all currently registered capabilities.
      *
      * @return the set of registered LlmCapabilities
@@ -139,6 +206,49 @@ public final class LlmRegistry
     public Set<LlmCapability> getRegisteredCapabilities()
     {
         return this.providers.keySet();
+    }
+
+    /**
+     * Bootstraps the registry based on execution mode. In {@link ExecutionMode#REPLAY_STRICT},
+     * provider instantiation is deferred via {@link #bootstrapLazy(LlmRegistry, AiConfiguration)}
+     * so offline strict replay requires zero LLM credentials at startup. All other modes bootstrap eagerly.
+     *
+     * @param registry the registry instance to populate
+     * @param config the active configuration loaded from properties files
+     * @param executionMode the active execution mode, or {@code null} for eager bootstrap
+     */
+    public static void bootstrap(final LlmRegistry registry, final AiConfiguration config, final ExecutionMode executionMode)
+    {
+        if (registry == null || config == null)
+        {
+            return;
+        }
+        if (executionMode == ExecutionMode.REPLAY_STRICT)
+        {
+            bootstrapLazy(registry, config);
+        }
+        else
+        {
+            bootstrap(registry, config);
+        }
+    }
+
+    /**
+     * Defers registry provider instantiation until an LLM capability is actually requested via
+     * {@link #getProvider(LlmCapability)}.
+     *
+     * @param registry the registry instance to configure for lazy bootstrap
+     * @param config the active configuration loaded from properties files
+     */
+    public static void bootstrapLazy(final LlmRegistry registry, final AiConfiguration config)
+    {
+        if (registry != null && config != null)
+        {
+            synchronized (registry.bootstrapLock)
+            {
+                registry.deferredConfig = config;
+            }
+        }
     }
 
     /**
@@ -151,6 +261,10 @@ public final class LlmRegistry
     {
         if (registry != null && config != null)
         {
+            synchronized (registry.bootstrapLock)
+            {
+                registry.deferredConfig = null;
+            }
             // 1. Resolve and register the global fallback default provider
             final LlmProvider defaultProvider = LlmProviderFactory.createProvider("global", config);
             registry.setDefaultProvider(defaultProvider);

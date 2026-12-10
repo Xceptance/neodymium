@@ -961,7 +961,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             
             final LlmRegistry registry = new LlmRegistry();
             final AiConfiguration config = AiConfiguration.getInstance();
-            LlmRegistry.bootstrap(registry, config);
+            LlmRegistry.bootstrap(registry, config, this.mode);
 
             final ExecutionEventBus eventBus = new ExecutionEventBus();
             final SelenideTargetExecutor executor = new SelenideTargetExecutor();
