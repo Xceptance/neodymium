@@ -2079,12 +2079,69 @@ public final class PreliminaryReportListener implements ExecutionListener
 
             final String activeModel = (String) ctx.getTransientData().getOrDefault(ExecutionContext.KEY_ACTIVE_MODEL, "default");
 
-            final TestExecutionReport.CategoryTokenUsage actCat = buildCategoryUsage(standardCalls, effectiveStandardUsage, activeModel);
-            final TestExecutionReport.CategoryTokenUsage judgeCat = buildCategoryUsage(judgeCalls, judgeUsage, activeModel);
-            final TestExecutionReport.CategoryTokenUsage verifCat = buildCategoryUsage(verificationCalls, verificationUsage, activeModel);
-            final TestExecutionReport.CategoryTokenUsage rcaCat = buildCategoryUsage(rcaCalls, rcaUsage, activeModel);
-            final TestExecutionReport.CategoryTokenUsage linterCat = buildCategoryUsage(linterCalls, linterUsage, activeModel);
-            final TestExecutionReport.CategoryTokenUsage postFlightCat = buildCategoryUsage(postFlightCalls, postFlightUsage, activeModel);
+            final List<TestExecutionReport.ReportLlmCallEntry> recordedCalls = this.report.getLlmCalls();
+            int directActCalls = 0;
+            double directActCost = 0.0;
+            int directJudgeCalls = 0;
+            double directJudgeCost = 0.0;
+            int directVerifCalls = 0;
+            double directVerifCost = 0.0;
+            int directRcaCalls = 0;
+            double directRcaCost = 0.0;
+            int directLinterCalls = 0;
+            double directLinterCost = 0.0;
+            int directPostFlightCalls = 0;
+            double directPostFlightCost = 0.0;
+            if (recordedCalls != null)
+            {
+                for (final TestExecutionReport.ReportLlmCallEntry entry : recordedCalls)
+                {
+                    final String cap = entry.getCapability();
+                    if ("RCA".equalsIgnoreCase(cap) || "VISUAL_RCA".equalsIgnoreCase(cap))
+                    {
+                        directRcaCalls++;
+                        directRcaCost += entry.getEstimatedCostUsd();
+                    }
+                    else if ("JUDGE".equalsIgnoreCase(cap) || "JUDGE_DISCUSSION".equalsIgnoreCase(cap))
+                    {
+                        directJudgeCalls++;
+                        directJudgeCost += entry.getEstimatedCostUsd();
+                    }
+                    else if ("VERIFICATION".equalsIgnoreCase(cap))
+                    {
+                        directVerifCalls++;
+                        directVerifCost += entry.getEstimatedCostUsd();
+                    }
+                    else if ("LINTER".equalsIgnoreCase(cap))
+                    {
+                        directLinterCalls++;
+                        directLinterCost += entry.getEstimatedCostUsd();
+                    }
+                    else if ("POST_FLIGHT_LINTER".equalsIgnoreCase(cap))
+                    {
+                        directPostFlightCalls++;
+                        directPostFlightCost += entry.getEstimatedCostUsd();
+                    }
+                    else
+                    {
+                        directActCalls++;
+                        directActCost += entry.getEstimatedCostUsd();
+                    }
+                }
+            }
+
+            final TestExecutionReport.CategoryTokenUsage actCat = buildCategoryUsage(
+                standardCalls, effectiveStandardUsage, activeModel, directActCalls, directActCost);
+            final TestExecutionReport.CategoryTokenUsage judgeCat = buildCategoryUsage(
+                judgeCalls, judgeUsage, activeModel, directJudgeCalls, directJudgeCost);
+            final TestExecutionReport.CategoryTokenUsage verifCat = buildCategoryUsage(
+                verificationCalls, verificationUsage, activeModel, directVerifCalls, directVerifCost);
+            final TestExecutionReport.CategoryTokenUsage rcaCat = buildCategoryUsage(
+                rcaCalls, rcaUsage, activeModel, directRcaCalls, directRcaCost);
+            final TestExecutionReport.CategoryTokenUsage linterCat = buildCategoryUsage(
+                linterCalls, linterUsage, activeModel, directLinterCalls, directLinterCost);
+            final TestExecutionReport.CategoryTokenUsage postFlightCat = buildCategoryUsage(
+                postFlightCalls, postFlightUsage, activeModel, directPostFlightCalls, directPostFlightCost);
 
             m.setAction(actCat);
             m.setJudge(judgeCat);
@@ -2145,12 +2202,26 @@ public final class PreliminaryReportListener implements ExecutionListener
         }
     }
 
-    private static TestExecutionReport.CategoryTokenUsage buildCategoryUsage(final int calls, final TokenUsage usage, final String modelName)
+    private static TestExecutionReport.CategoryTokenUsage buildCategoryUsage(
+        final int calls,
+        final TokenUsage usage,
+        final String modelName,
+        final int directCalls,
+        final double directCost
+    )
     {
         final long in = usage != null ? usage.inputTokenCount() : 0;
         final long out = usage != null ? usage.outputTokenCount() : 0;
         final long cached = usage != null ? usage.cachedTokenCount() : 0;
-        final double cost = usage != null ? MetricsCollector.calculateCost(usage, modelName) : 0.0;
+        final double cost;
+        if (calls > 0 && directCalls == calls)
+        {
+            cost = directCost;
+        }
+        else
+        {
+            cost = usage != null ? MetricsCollector.calculateCost(usage, modelName) : 0.0;
+        }
         return new TestExecutionReport.CategoryTokenUsage(calls, in, out, cached, cost);
     }
 

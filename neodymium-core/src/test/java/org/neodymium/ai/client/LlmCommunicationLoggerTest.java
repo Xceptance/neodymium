@@ -57,9 +57,6 @@ public class LlmCommunicationLoggerTest
         System.clearProperty("neodymium.ai.communicationLog");
         System.clearProperty("neodymium.ai.communication.log");
         System.clearProperty("neodymium.ai.openai.apiKey");
-        System.clearProperty("neodymium.ai.mistral.apiKey");
-        System.clearProperty("neodymium.ai.vertex.apiKey");
-        System.clearProperty("neodymium.ai.vertex.projectId");
         System.clearProperty("neodymium.ai.gemini.apiKey");
         AiConfiguration.resetInstance();
         Configurator.setLevel(LlmCommunicationLogger.LOGGER_NAME, Level.OFF);
@@ -72,9 +69,6 @@ public class LlmCommunicationLoggerTest
         System.clearProperty("neodymium.ai.communicationLog");
         System.clearProperty("neodymium.ai.communication.log");
         System.clearProperty("neodymium.ai.openai.apiKey");
-        System.clearProperty("neodymium.ai.mistral.apiKey");
-        System.clearProperty("neodymium.ai.vertex.apiKey");
-        System.clearProperty("neodymium.ai.vertex.projectId");
         System.clearProperty("neodymium.ai.gemini.apiKey");
         AiConfiguration.resetInstance();
         Configurator.setLevel(LlmCommunicationLogger.LOGGER_NAME, Level.OFF);
@@ -193,9 +187,6 @@ public class LlmCommunicationLoggerTest
     {
         System.setProperty("neodymium.ai.communicationLog.enabled", "true");
         System.setProperty("neodymium.ai.openai.apiKey", "test-key");
-        System.setProperty("neodymium.ai.mistral.apiKey", "test-key");
-        System.setProperty("neodymium.ai.vertex.apiKey", "test-key");
-        System.setProperty("neodymium.ai.vertex.projectId", "test-project");
         System.setProperty("neodymium.ai.gemini.apiKey", "test-key");
         AiConfiguration.resetInstance();
 
@@ -204,12 +195,6 @@ public class LlmCommunicationLoggerTest
         // Ensure instantiation of providers succeeds with communication logging enabled
         final OpenAiLlmProvider openAi = new OpenAiLlmProvider();
         assertNotNull(openAi);
-
-        final MistralLlmProvider mistral = new MistralLlmProvider();
-        assertNotNull(mistral);
-
-        final VertexAiLlamaProvider vertex = new VertexAiLlamaProvider();
-        assertNotNull(vertex);
 
         final GeminiLlmProvider gemini = new GeminiLlmProvider();
         assertNotNull(gemini);

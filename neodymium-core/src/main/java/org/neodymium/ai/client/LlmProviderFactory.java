@@ -23,14 +23,14 @@
  */
 package org.neodymium.ai.client;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.InvocationTargetException;
+import java.util.Objects;
+import java.util.function.Function;
 import org.neodymium.ai.config.AiConfiguration;
 
 /**
- * Factory class for instantiating {@link LlmProvider} instances based on configuration settings.
+ * Factory class for instantiating {@link LlmProvider} instances directly based on configuration settings.
  *
- * @author AI-generated: Gemini 3.8 Flash
+ * @author AI-generated: Gemini 4 Carbon
  * @author Xceptance GmbH 2026
  */
 public final class LlmProviderFactory
@@ -42,84 +42,97 @@ public final class LlmProviderFactory
     /**
      * Creates an {@link LlmProvider} instance for a specific role based on the configuration.
      *
-     * @param role the execution role (e.g., "execution", "vision", "audit")
+     * @param role the execution role (e.g., "global", "execution", "vision", "verification", "linter")
      * @param config the configuration provider
      * @return the instantiated provider
-     * @throws IllegalStateException if provider is not configured, unknown, or cannot be instantiated
+     * @throws IllegalStateException if provider is not configured, unsupported, or cannot be instantiated
      */
     public static LlmProvider createProvider(final String role, final AiConfiguration config)
     {
+        if (config == null)
+        {
+            throw new IllegalStateException("AiConfiguration must not be null.");
+        }
+
         final String providerType = config.getProvider(role);
         if (providerType == null || providerType.isBlank())
         {
             throw new IllegalStateException(String.format(
                 "LLM provider is not configured for role '%s'. "
                 + "Please set 'neodymium.ai.%s.provider' or 'neodymium.ai.provider' "
-                + "(e.g. 'gemini', 'openai', 'mistral', 'vertexaillama', 'mock').",
+                + "(supported providers: 'gemini', 'openai', 'mock').",
                 role, role
             ));
         }
 
-        final String defaultClass = switch (providerType.trim().toLowerCase())
-        {
-            case "gemini" -> "org.neodymium.ai.client.GeminiLlmProvider";
-            case "openai" -> "org.neodymium.ai.client.OpenAiLlmProvider";
-            case "mistral" -> "org.neodymium.ai.client.MistralLlmProvider";
-            case "vertexaillama", "vertexai", "vertex", "llama" -> "org.neodymium.ai.client.VertexAiLlamaProvider";
-            case "mock" -> "org.neodymium.ai.client.MockLlmProvider";
-            default -> null;
-        };
-
-        final String className = config.getProperty("neodymium.ai.provider." + providerType.trim() + ".class", defaultClass);
-        if (className == null || className.isBlank())
-        {
-            throw new IllegalStateException(String.format(
-                "Unknown LLM provider '%s' configured for role '%s'. "
-                + "No provider class is configured for 'neodymium.ai.provider.%s.class'. "
-                + "Please configure 'neodymium.ai.provider.%s.class' with a fully qualified class name implementing %s, "
-                + "or use one of the standard providers ('gemini', 'openai', 'mistral', 'vertexaillama', 'mock').",
-                providerType, role, providerType, providerType, LlmProvider.class.getName()
-            ));
-        }
-
+        final String normalized = LangChain4jLlmSupport.canonicalizeProvider(providerType);
         try
         {
-            final Class<?> clazz = Class.forName(className.trim());
-            if (!LlmProvider.class.isAssignableFrom(clazz))
+            return switch (normalized)
             {
-                throw new IllegalStateException(String.format(
-                    "Configured provider class '%s' for provider '%s' (role '%s') does not implement %s.",
-                    className, providerType, role, LlmProvider.class.getName()
+                case LangChain4jLlmSupport.PROVIDER_GEMINI -> new GeminiLlmProvider(config, role);
+                case LangChain4jLlmSupport.PROVIDER_OPENAI -> new OpenAiLlmProvider(config, role);
+                case LangChain4jLlmSupport.PROVIDER_MOCK -> new MockLlmProvider();
+                default -> throw new IllegalStateException(String.format(
+                    "Unsupported LLM provider '%s' configured for role '%s'. "
+                    + "Supported providers are: 'gemini', 'openai' (or 'openai-compatible'), 'mock'.",
+                    providerType.trim(), role
                 ));
+            };
+        }
+        catch (final IllegalStateException e)
+        {
+            throw e;
+        }
+        catch (final RuntimeException e)
+        {
+            throw new IllegalStateException(String.format(
+                "Failed to instantiate LLM provider '%s' (role '%s'): %s",
+                providerType.trim(), role, e.getMessage()
+            ), e);
+        }
+    }
+
+    /**
+     * Checks whether valid credentials (or keyless configuration) exist for the provider configured on {@code role},
+     * using the exact same provider-isolated resolution contract as {@link #createProvider(String, AiConfiguration)}.
+     *
+     * @param role the execution role (e.g., {@code "execution"}, {@code "global"})
+     * @param config active AI configuration
+     * @param envLookup environment variable lookup function
+     * @return {@code true} if the resolved provider is ready to authenticate (or requires no key)
+     */
+    public static boolean hasConfiguredCredentials(
+        final String role,
+        final AiConfiguration config,
+        final Function<String, String> envLookup
+    )
+    {
+        if (config == null)
+        {
+            return false;
+        }
+        final Function<String, String> effectiveEnv = Objects.requireNonNull(envLookup, "envLookup must not be null");
+        final String canonical = LangChain4jLlmSupport.canonicalizeProvider(config.getProvider(role));
+        if (canonical == null)
+        {
+            return false;
+        }
+        return switch (canonical)
+        {
+            case LangChain4jLlmSupport.PROVIDER_MOCK -> true;
+            case LangChain4jLlmSupport.PROVIDER_GEMINI ->
+                LangChain4jLlmSupport.resolveApiKey(config, role, canonical, null, effectiveEnv) != null;
+            case LangChain4jLlmSupport.PROVIDER_OPENAI ->
+            {
+                if (!LangChain4jLlmSupport.isOpenAiApiKeyRequired(config, role))
+                {
+                    yield true;
+                }
+                final String baseUrl = LangChain4jLlmSupport.resolveOpenAiBaseUrl(config, role);
+                yield LangChain4jLlmSupport.resolveApiKey(config, role, canonical, baseUrl, effectiveEnv) != null;
             }
-            final Constructor<?> constructor = clazz.getDeclaredConstructor();
-            constructor.setAccessible(true);
-            return (LlmProvider) constructor.newInstance();
-        }
-        catch (final ClassNotFoundException e)
-        {
-            throw new IllegalStateException(String.format(
-                "LLM provider class '%s' for provider '%s' (role '%s') was not found on the classpath. "
-                + "Please verify that the class name is correct and the dependency is included in your project.",
-                className, providerType, role
-            ), e);
-        }
-        catch (final NoSuchMethodException e)
-        {
-            throw new IllegalStateException(String.format(
-                "LLM provider class '%s' for provider '%s' (role '%s') does not provide a public no-arguments constructor.",
-                className, providerType, role
-            ), e);
-        }
-        catch (final Exception e)
-        {
-            final Throwable cause = (e instanceof InvocationTargetException && e.getCause() != null)
-                ? e.getCause()
-                : e;
-            throw new IllegalStateException(String.format(
-                "Failed to instantiate LLM provider class '%s' for provider '%s' (role '%s'): %s",
-                className, providerType, role, cause.getMessage()
-            ), cause);
-        }
+            default -> false;
+        };
     }
 }

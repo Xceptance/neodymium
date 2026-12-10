@@ -50,8 +50,7 @@ public final class MockLlmProvider implements LlmProvider
     private final Set<LlmCapability> capabilities;
 
     /**
-     * Constructs a MockLlmProvider with standard default capabilities
-     * (TEXT_ONLY, VISION, EXECUTION).
+     * Constructs a MockLlmProvider supporting all defined {@link LlmCapability} values.
      */
     public MockLlmProvider()
     {

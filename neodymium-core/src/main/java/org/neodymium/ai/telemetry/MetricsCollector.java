@@ -26,10 +26,14 @@ package org.neodymium.ai.telemetry;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.neodymium.ai.client.TokenUsage;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.event.ExecutionEvent;
 import org.neodymium.ai.event.ExecutionListener;
 import org.neodymium.ai.event.llm.LlmResponseReceivedEvent;
@@ -51,6 +55,8 @@ import org.slf4j.LoggerFactory;
 public final class MetricsCollector implements ExecutionListener
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(MetricsCollector.class);
+    private static final int MAX_WARNED_UNKNOWN_MODELS = 256;
+    private static final Set<String> WARNED_UNKNOWN_MODELS = ConcurrentHashMap.newKeySet();
 
     /** Standard default output path for session audit telemetry JSON */
     public static final Path DEFAULT_OUTPUT_PATH = Paths.get("target/ai-audit/session-telemetry.json");
@@ -212,11 +218,12 @@ public final class MetricsCollector implements ExecutionListener
 
     /**
      * Resolves the token price rates for a given model.
-     * Supported models: gemini-3.5-flash-lite, gemini-2.5-flash-lite, gemini-3.8-flash, gemini-3.7-flash, gemini-3.5-flash, gemini-3.6-flash.
-     * For any unknown model, a warning is logged and {@code null} is returned.
+     * Checks explicit property overrides first ({@code neodymium.ai.pricing.<model>.*} and global
+     * {@code neodymium.ai.pricing.*}), then built-in Gemini Flash defaults.
+     * For any unknown model without configured rates, logs a warning once per model and returns {@code null}.
      *
      * @param modelName the model identifier
-     * @return the resolved ModelRate, or {@code null} if the model is unknown
+     * @return the resolved ModelRate, or {@code null} if the model is unknown and no custom pricing is configured
      */
     public static ModelRate getModelRate(final String modelName)
     {
@@ -225,7 +232,14 @@ public final class MetricsCollector implements ExecutionListener
             return null;
         }
 
-        final String normalized = modelName.toLowerCase().replace('_', '-').trim();
+        final String trimmedModel = modelName.trim().toLowerCase(Locale.ROOT);
+        final ModelRate modelSpecificRate = resolveModelSpecificRate(trimmedModel);
+        if (modelSpecificRate != null)
+        {
+            return modelSpecificRate;
+        }
+
+        final String normalized = trimmedModel.replace('_', '-');
 
         if (normalized.contains("3.5-flash-lite"))
         {
@@ -252,7 +266,97 @@ public final class MetricsCollector implements ExecutionListener
             return new ModelRate(0.50, 3.00, 0.125);
         }
 
-        LOGGER.warn("⚠️ Unknown model '{}' encountered for cost estimation. Cost calculation skipped (set to $0.00).", modelName);
+        final ModelRate globalFallbackRate = resolveGlobalFallbackRate();
+        if (globalFallbackRate != null)
+        {
+            return globalFallbackRate;
+        }
+
+        if (WARNED_UNKNOWN_MODELS.size() < MAX_WARNED_UNKNOWN_MODELS && WARNED_UNKNOWN_MODELS.add(trimmedModel))
+        {
+            LOGGER.warn("⚠️ Unknown model '{}' encountered for cost estimation. Cost calculation skipped (set to $0.00). "
+                + "Configure neodymium.ai.pricing.inputPerMillion / outputPerMillion to enable custom cost tracking.", modelName);
+        }
+        return null;
+    }
+
+    private static AiConfiguration safeGetConfig()
+    {
+        try
+        {
+            return AiConfiguration.getInstance();
+        }
+        catch (final Throwable ignored)
+        {
+            return null;
+        }
+    }
+
+    private static ModelRate resolveModelSpecificRate(final String normalizedModel)
+    {
+        final AiConfiguration config = safeGetConfig();
+        if (config == null)
+        {
+            return null;
+        }
+
+        final ModelRate exactRate = readRateForPrefix(config, "neodymium.ai.pricing." + normalizedModel + ".");
+        if (exactRate != null)
+        {
+            return exactRate;
+        }
+
+        final String slugified = normalizedModel.replaceAll("[:/_\\s]+", "-");
+        if (!slugified.equals(normalizedModel))
+        {
+            return readRateForPrefix(config, "neodymium.ai.pricing." + slugified + ".");
+        }
+        return null;
+    }
+
+    private static ModelRate resolveGlobalFallbackRate()
+    {
+        final AiConfiguration config = safeGetConfig();
+        if (config == null)
+        {
+            return null;
+        }
+        return readRateForPrefix(config, "neodymium.ai.pricing.");
+    }
+
+    private static ModelRate readRateForPrefix(final AiConfiguration config, final String prefix)
+    {
+        final Double input = parseNonNegativeRate(config.getProperty(prefix + "inputPerMillion", null));
+        final Double output = parseNonNegativeRate(config.getProperty(prefix + "outputPerMillion", null));
+        final Double cached = parseNonNegativeRate(config.getProperty(prefix + "cachedPerMillion", null));
+        if (input != null || output != null || cached != null)
+        {
+            return new ModelRate(
+                input != null ? input.doubleValue() : 0.0,
+                output != null ? output.doubleValue() : 0.0,
+                cached != null ? cached.doubleValue() : 0.0
+            );
+        }
+        return null;
+    }
+
+    private static Double parseNonNegativeRate(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        try
+        {
+            final double parsed = Double.parseDouble(raw.trim());
+            if (Double.isFinite(parsed) && parsed >= 0.0)
+            {
+                return Double.valueOf(parsed);
+            }
+        }
+        catch (final NumberFormatException ignored)
+        {
+        }
         return null;
     }
 

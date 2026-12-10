@@ -38,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.TokenUsage;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.event.llm.LlmRequestSentEvent;
 import org.neodymium.ai.event.llm.LlmResponseReceivedEvent;
@@ -90,6 +91,46 @@ public class MetricsCollectorTest
         // Unknown model: should return 0.0 and skip price calculation
         final double unknownCost = MetricsCollector.calculateCost(usage, "custom-unknown-model");
         assertEquals(0.0, unknownCost, 0.00001);
+    }
+
+    @Test
+    public void testConfigurableModelPricingOverrides()
+    {
+        final TokenUsage usage = new TokenUsage(1_000_000, 200_000, 1_300_000, 100_000);
+        try
+        {
+            System.setProperty("neodymium.ai.pricing.inputPerMillion", "2.00");
+            System.setProperty("neodymium.ai.pricing.outputPerMillion", "6.00");
+            System.setProperty("neodymium.ai.pricing.cachedPerMillion", "0.50");
+            System.setProperty("neodymium.ai.pricing.gpm-hetzner.inputPerMillion", "0.20");
+            System.setProperty("neodymium.ai.pricing.gpm-hetzner.outputPerMillion", "0.40");
+            AiConfiguration.resetInstance();
+
+            // Global pricing fallback for arbitrary OpenAI-compatible model: (1M * 2.0) + (0.2M * 6.0) + (0.1M * 0.5) = 3.25
+            assertEquals(3.25, MetricsCollector.calculateCost(usage, "mistral-large-latest"), 0.00001);
+
+            // Built-in Gemini Flash rates must NOT be clobbered by global fallback pricing in mixed-vendor runs:
+            // gemini-3.8-flash: (1M * 0.75) + (0.2M * 3.75) + (0.1M * 0.1875) = 0.75 + 0.75 + 0.01875 = 1.51875
+            assertEquals(1.51875, MetricsCollector.calculateCost(usage, "gemini-3.8-flash"), 0.00001);
+
+            // Model-specific pricing takes precedence (including slugified Ollama model:tag names): (1M * 0.20) + (0.2M * 0.40) + 0.0 = 0.28
+            assertEquals(0.28, MetricsCollector.calculateCost(usage, "GPM-Hetzner"), 0.00001);
+            System.setProperty("neodymium.ai.pricing.qwen2.5-7b.inputPerMillion", "0.10");
+            System.setProperty("neodymium.ai.pricing.qwen2.5-7b.outputPerMillion", "0.25");
+            AiConfiguration.resetInstance();
+            assertEquals(0.15, MetricsCollector.calculateCost(usage, "qwen2.5:7b"), 0.00001);
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.pricing.qwen2.5-7b.inputPerMillion");
+            System.clearProperty("neodymium.ai.pricing.qwen2.5-7b.outputPerMillion");
+            System.clearProperty("neodymium.ai.pricing.inputPerMillion");
+            System.clearProperty("neodymium.ai.pricing.outputPerMillion");
+            System.clearProperty("neodymium.ai.pricing.cachedPerMillion");
+            System.clearProperty("neodymium.ai.pricing.gpm-hetzner.inputPerMillion");
+            System.clearProperty("neodymium.ai.pricing.gpm-hetzner.outputPerMillion");
+            AiConfiguration.resetInstance();
+        }
     }
 
     @Test

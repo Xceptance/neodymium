@@ -42,6 +42,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.neodymium.ai.client.LlmCapability;
+import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.config.AiConfiguration;
 
 /**
  * Unit tests for AuraSettingsService property file parsing, ordering, log4j exclusion,
@@ -654,6 +657,115 @@ public final class AuraSettingsServiceTest
         finally
         {
             System.clearProperty("neodymium.ai.apiKey");
+            AiConfiguration.resetInstance();
+        }
+    }
+
+    @Test
+    public void testHasConfiguredApiKey_ProviderScopedIsolationAndLegacyRejection(@TempDir final Path tempDir)
+    {
+        try
+        {
+            System.setProperty("neodymium.ai.provider", "openai");
+            System.clearProperty("neodymium.ai.apiKey");
+            System.clearProperty("neodymium.ai.openai.apiKey");
+            AiConfiguration.resetInstance();
+
+            final AuraSettingsService serviceWithOnlyGeminiEnv = new AuraSettingsService(
+                tempDir,
+                env -> "GEMINI_API_KEY".equals(env) ? "gemini-only-secret" : null
+            );
+            Assertions.assertFalse(
+                serviceWithOnlyGeminiEnv.hasConfiguredApiKey(),
+                "OpenAI provider must not report configured when only GEMINI_API_KEY is present"
+            );
+
+            final AuraSettingsService serviceWithOpenAiEnv = new AuraSettingsService(
+                tempDir,
+                env -> "OPENAI_API_KEY".equals(env) ? "sk-openai-env" : null
+            );
+            Assertions.assertTrue(
+                serviceWithOpenAiEnv.hasConfiguredApiKey(),
+                "OpenAI provider must detect OPENAI_API_KEY environment variable"
+            );
+
+            System.setProperty("neodymium.ai.openai.apiKey", "sk-openai-prop");
+            AiConfiguration.resetInstance();
+            final AuraSettingsService serviceWithOpenAiProp = new AuraSettingsService(tempDir, env -> null);
+            Assertions.assertTrue(
+                serviceWithOpenAiProp.hasConfiguredApiKey(),
+                "OpenAI provider must detect neodymium.ai.openai.apiKey property"
+            );
+
+            System.clearProperty("neodymium.ai.openai.apiKey");
+            System.setProperty("neodymium.ai.provider", "openai-compatible");
+            System.setProperty("neodymium.ai.openai.apiKeyRequired", "false");
+            AiConfiguration.resetInstance();
+            final AuraSettingsService keylessService = new AuraSettingsService(tempDir, env -> null);
+            Assertions.assertTrue(
+                keylessService.hasConfiguredApiKey(),
+                "Keyless self-hosted OpenAI-compatible provider must report configured when apiKeyRequired=false"
+            );
+
+            // Mixed-vendor capability override lacking credentials must report false even when base provider is keyless
+            System.setProperty("neodymium.ai.vision.provider", "gemini");
+            AiConfiguration.resetInstance();
+            final AuraSettingsService missingVisionKeyService = new AuraSettingsService(tempDir, env -> null);
+            Assertions.assertFalse(
+                missingVisionKeyService.hasConfiguredApiKey(),
+                "Keyless global provider with uncredentialed vision.provider=gemini override must report unconfigured"
+            );
+            System.clearProperty("neodymium.ai.vision.provider");
+            System.clearProperty("neodymium.ai.openai.apiKeyRequired");
+
+            // Cross-provider isolation: global Gemini key must NOT report configured when execution.provider=openai
+            System.setProperty("neodymium.ai.provider", "gemini");
+            System.setProperty("neodymium.ai.apiKey", "global-gemini-key");
+            System.setProperty("neodymium.ai.execution.provider", "openai");
+            AiConfiguration.resetInstance();
+            final AuraSettingsService crossProviderService = new AuraSettingsService(tempDir, env -> null);
+            Assertions.assertFalse(
+                crossProviderService.hasConfiguredApiKey(),
+                "Global Gemini key must not satisfy execution.provider=openai without an OpenAI key"
+            );
+
+            // Role-scoped Gemini key must report configured and bootstrap cleanly without global credentials
+            System.clearProperty("neodymium.ai.apiKey");
+            System.setProperty("neodymium.ai.execution.provider", "gemini");
+            System.setProperty("neodymium.ai.execution.apiKey", "exec-scoped-gemini-key");
+            AiConfiguration.resetInstance();
+            final AuraSettingsService execGeminiService = new AuraSettingsService(tempDir, env -> null);
+            Assertions.assertTrue(
+                execGeminiService.hasConfiguredApiKey(),
+                "Role-scoped neodymium.ai.execution.apiKey must be detected for Gemini"
+            );
+            final LlmRegistry bootstrappedRegistry = new LlmRegistry();
+            LlmRegistry.bootstrap(bootstrappedRegistry, AiConfiguration.getInstance());
+            Assertions.assertNotNull(bootstrappedRegistry.getProvider(LlmCapability.VISION));
+            System.clearProperty("neodymium.ai.execution.provider");
+            System.clearProperty("neodymium.ai.execution.apiKey");
+
+            for (final String legacyProvider : List.of("mistral", "vertex", "anthropic"))
+            {
+                System.setProperty("neodymium.ai.provider", legacyProvider);
+                AiConfiguration.resetInstance();
+                final AuraSettingsService legacyService = new AuraSettingsService(tempDir, env -> "any-secret");
+                Assertions.assertFalse(
+                    legacyService.hasConfiguredApiKey(),
+                    "Removed legacy provider '" + legacyProvider + "' must not report configured"
+                );
+            }
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.provider");
+            System.clearProperty("neodymium.ai.openai.apiKey");
+            System.clearProperty("neodymium.ai.openai.apiKeyRequired");
+            System.clearProperty("neodymium.ai.vision.provider");
+            System.clearProperty("neodymium.ai.execution.provider");
+            System.clearProperty("neodymium.ai.execution.apiKey");
+            System.clearProperty("neodymium.ai.apiKey");
+            AiConfiguration.resetInstance();
         }
     }
 }

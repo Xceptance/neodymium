@@ -38,9 +38,6 @@ public enum LlmCapability
     /** Multimodal image and screenshot analysis. */
     VISION,
 
-    /** Primary step execution loop and structured action extraction. */
-    EXECUTION,
-
     /** Specialized validation of step execution outcomes and assertions. */
     VERIFICATION,
 

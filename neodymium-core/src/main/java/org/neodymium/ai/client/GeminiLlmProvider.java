@@ -26,24 +26,10 @@ package org.neodymium.ai.client;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import dev.langchain4j.agent.tool.ToolExecutionRequest;
-import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
-import dev.langchain4j.data.message.Content;
-import dev.langchain4j.data.message.ImageContent;
-import dev.langchain4j.data.message.SystemMessage;
-import dev.langchain4j.data.message.TextContent;
-import dev.langchain4j.data.message.ToolExecutionResultMessage;
-import dev.langchain4j.data.message.UserMessage;
-import dev.langchain4j.exception.HttpException;
-import dev.langchain4j.exception.RetriableException;
-import dev.langchain4j.http.client.HttpClient;
 import dev.langchain4j.http.client.HttpClientBuilder;
 import dev.langchain4j.http.client.HttpClientBuilderLoader;
 import dev.langchain4j.http.client.HttpRequest;
-import dev.langchain4j.http.client.SuccessfulHttpResponse;
-import dev.langchain4j.http.client.sse.ServerSentEventListener;
-import dev.langchain4j.http.client.sse.ServerSentEventParser;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
@@ -53,35 +39,26 @@ import dev.langchain4j.model.googleai.GoogleAiGeminiTokenUsage;
 import dev.langchain4j.model.output.FinishReason;
 import java.io.IOException;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Base64;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.neodymium.ai.client.ChatMessage.Role;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.prompt.SanitizedPayload;
 import org.neodymium.ai.tool.ToolCall;
-import org.neodymium.ai.tool.ToolDefinition;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Native Google Gemini AI provider backed by LangChain4j.
  * Translates Neodymium requests into standard LangChain4j Gemini interactions,
  * supporting native tool calling, multi-turn messages, and multimodal image attachments.
  *
- * @author AI-generated: Gemini 3.7 Flash
+ * @author AI-generated: Gemini 4 Carbon
  * @author Xceptance GmbH 2026
  */
 public final class GeminiLlmProvider implements LlmProvider
@@ -106,9 +83,12 @@ public final class GeminiLlmProvider implements LlmProvider
     }
 
     private final AiConfiguration config;
+    private final String role;
     private final String apiKey;
     private final String modelName;
+    private final String baseUrl;
     private final boolean includeThoughts;
+    private final Map<String, String> customHeaders;
     private final ChatModelFactory modelFactory;
     private final ConcurrentHashMap<String, ChatModel> modelCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> thinkingSignatureCache = new ConcurrentHashMap<>();
@@ -118,19 +98,47 @@ public final class GeminiLlmProvider implements LlmProvider
      */
     public GeminiLlmProvider()
     {
-        this.config = AiConfiguration.getInstance();
+        this(AiConfiguration.getInstance(), "global");
+    }
 
-        // Resolve Gemini specific properties or fallback to globals
-        final String resolvedKey = this.config.getProperty("neodymium.ai.gemini.apiKey", this.config.getApiKey("gemini"));
-        this.apiKey = resolvedKey != null ? resolvedKey : System.getenv("GEMINI_API_KEY");
+    /**
+     * Constructs a GeminiLlmProvider with role-scoped configuration settings.
+     *
+     * @param config active AI configuration
+     * @param role execution role (e.g., {@code "global"}, {@code "execution"}, {@code "vision"})
+     */
+    public GeminiLlmProvider(final AiConfiguration config, final String role)
+    {
+        this.config = config != null ? config : AiConfiguration.getInstance();
+        this.role = (role != null && !role.isBlank()) ? role.trim() : "global";
+        this.apiKey = LangChain4jLlmSupport.resolveApiKey(
+            this.config,
+            this.role,
+            LangChain4jLlmSupport.PROVIDER_GEMINI,
+            null,
+            System::getenv
+        );
 
         if (this.apiKey == null || this.apiKey.isBlank())
         {
             throw new IllegalArgumentException("Gemini API key is missing. Please configure neodymium.ai.gemini.apiKey or set GEMINI_API_KEY.");
         }
 
-        this.modelName = this.config.getProperty("neodymium.ai.gemini.model", this.config.getModel("gemini"));
-        this.includeThoughts = this.config.isIncludeThoughts();
+        this.baseUrl = LangChain4jLlmSupport.resolveGeminiBaseUrl(this.config, this.role);
+        this.modelName = LangChain4jLlmSupport.resolveModelName(
+            this.config,
+            this.role,
+            LangChain4jLlmSupport.PROVIDER_GEMINI,
+            this.baseUrl,
+            LangChain4jLlmSupport.DEFAULT_GEMINI_MODEL
+        );
+        this.includeThoughts = resolveIncludeThoughts(this.config, this.role);
+        this.customHeaders = LangChain4jLlmSupport.resolveCustomHeaders(
+            this.config,
+            this.role,
+            LangChain4jLlmSupport.PROVIDER_GEMINI,
+            LOGGER
+        );
         this.modelFactory = this::buildChatModel;
     }
 
@@ -143,11 +151,92 @@ public final class GeminiLlmProvider implements LlmProvider
      */
     GeminiLlmProvider(final AiConfiguration config, final String modelName, final ChatModelFactory modelFactory)
     {
+        this(config, "global", modelName, modelFactory);
+    }
+
+    /**
+     * Package-private role-scoped constructor for hermetic unit testing.
+     *
+     * @param config configuration instance to resolve properties from
+     * @param role execution role
+     * @param modelName model identifier to expose on returned responses
+     * @param modelFactory factory used to instantiate or supply {@link ChatModel} instances
+     */
+    GeminiLlmProvider(
+        final AiConfiguration config,
+        final String role,
+        final String modelName,
+        final ChatModelFactory modelFactory
+    )
+    {
         this.config = config != null ? config : AiConfiguration.getInstance();
+        this.role = (role != null && !role.isBlank()) ? role.trim() : "global";
         this.apiKey = "test-key";
+        this.baseUrl = LangChain4jLlmSupport.resolveGeminiBaseUrl(this.config, this.role);
         this.modelName = modelName;
-        this.includeThoughts = this.config.isIncludeThoughts();
+        this.includeThoughts = resolveIncludeThoughts(this.config, this.role);
+        this.customHeaders = LangChain4jLlmSupport.resolveCustomHeaders(
+            this.config,
+            this.role,
+            LangChain4jLlmSupport.PROVIDER_GEMINI,
+            LOGGER
+        );
         this.modelFactory = modelFactory != null ? modelFactory : this::buildChatModel;
+    }
+
+    private static boolean resolveIncludeThoughts(final AiConfiguration config, final String role)
+    {
+        final String normRole = LangChain4jLlmSupport.normalizeRole(role);
+        if (normRole != null)
+        {
+            final String roleGemini = LangChain4jLlmSupport.trimToNull(
+                config.getProperty("neodymium.ai." + normRole + ".gemini.includeThoughts", null)
+            );
+            if (roleGemini != null)
+            {
+                return Boolean.parseBoolean(roleGemini);
+            }
+            final String roleVal = LangChain4jLlmSupport.trimToNull(
+                config.getProperty("neodymium.ai." + normRole + ".includeThoughts", null)
+            );
+            if (roleVal != null)
+            {
+                return Boolean.parseBoolean(roleVal);
+            }
+        }
+        return config.isIncludeThoughts();
+    }
+
+    ReasoningEffort resolveEffectiveReasoningEffort(final ReasoningEffort requestEffort, final ResponseSchema schema)
+    {
+        final ReasoningEffort configured = LangChain4jLlmSupport.resolveConfiguredReasoningEffort(
+            this.config,
+            this.role,
+            LangChain4jLlmSupport.PROVIDER_GEMINI,
+            schema
+        );
+        if (configured != null)
+        {
+            final String normRole = LangChain4jLlmSupport.normalizeRole(this.role);
+            final boolean allowDynamicTurnEscalation = LangChain4jLlmSupport.isExecutionSchema(schema)
+                && (normRole == null || "execution".equals(normRole));
+            if (allowDynamicTurnEscalation
+                && configured != ReasoningEffort.OFF
+                && requestEffort != null
+                && requestEffort.ordinal() > configured.ordinal())
+            {
+                return requestEffort;
+            }
+            return configured;
+        }
+
+        return requestEffort != null ? requestEffort : ResponseSchema.resolveReasoningEffort(schema);
+    }
+
+    private String timeoutRole()
+    {
+        final String normRole = LangChain4jLlmSupport.normalizeRole(this.role);
+        return normRole != null ? normRole : "execution";
     }
 
     /**
@@ -177,13 +266,12 @@ public final class GeminiLlmProvider implements LlmProvider
     )
     {
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(responseSchema);
-
-        final int effectiveTimeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : this.config.getTimeoutSeconds("execution");
+        final int effectiveTimeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : this.config.getTimeoutSeconds(timeoutRole());
         final Duration timeout = Duration.ofSeconds(effectiveTimeoutSeconds);
 
         final GoogleAiGeminiChatModel.GoogleAiGeminiChatModelBuilder builder = GoogleAiGeminiChatModel.builder()
             .apiKey(this.apiKey)
-            .modelName(this.modelName != null ? this.modelName : "gemini-3.5-flash-lite")
+            .modelName(this.modelName != null ? this.modelName : LangChain4jLlmSupport.DEFAULT_GEMINI_MODEL)
             .temperature(temperature)
             .maxOutputTokens(maxOutputTokens)
             .thinkingConfig(buildThinkingConfig(effort, this.includeThoughts))
@@ -192,6 +280,14 @@ public final class GeminiLlmProvider implements LlmProvider
             .timeout(timeout)
             .httpClientBuilder(createDecoratedHttpClientBuilder(timeout));
 
+        if (this.baseUrl != null)
+        {
+            builder.baseUrl(this.baseUrl);
+        }
+        if (!this.customHeaders.isEmpty())
+        {
+            builder.customHeaders(this.customHeaders);
+        }
         if (LlmCommunicationLogger.isLoggingActive())
         {
             builder.logRequestsAndResponses(true);
@@ -213,162 +309,23 @@ public final class GeminiLlmProvider implements LlmProvider
 
     HttpClientBuilder createDecoratedHttpClientBuilder(final Duration configuredTimeout, final HttpClientBuilder delegateBuilder)
     {
-        return new HttpClientBuilder()
-        {
-            private Duration readTimeout = configuredTimeout;
-
-            @Override
-            public Duration connectTimeout()
+        return LangChain4jLlmSupport.createWatchdogHttpClientBuilder(
+            configuredTimeout,
+            delegateBuilder,
+            this.config,
+            timeoutRole(),
+            "Gemini",
+            req ->
             {
-                return delegateBuilder.connectTimeout();
-            }
-
-            @Override
-            public HttpClientBuilder connectTimeout(final Duration timeout)
-            {
-                delegateBuilder.connectTimeout(timeout);
-                return this;
-            }
-
-            @Override
-            public Duration readTimeout()
-            {
-                return delegateBuilder.readTimeout();
-            }
-
-            @Override
-            public HttpClientBuilder readTimeout(final Duration timeout)
-            {
-                if (timeout != null)
+                final HttpRequest repaired = repairThoughtSignatures(req);
+                if (repaired != req && LlmCommunicationLogger.isLoggingActive())
                 {
-                    this.readTimeout = timeout;
+                    LlmCommunicationLogger.getLogger().info("Repaired thought signature in Gemini request body:\n{}\n", repaired.body());
                 }
-                delegateBuilder.readTimeout(timeout);
-                return this;
-            }
-
-            @Override
-            public HttpClient build()
-            {
-                final HttpClient delegate = delegateBuilder.build();
-                final Duration effectiveTimeout = (this.readTimeout != null && !this.readTimeout.isZero() && !this.readTimeout.isNegative())
-                    ? this.readTimeout
-                    : (configuredTimeout != null && !configuredTimeout.isZero() && !configuredTimeout.isNegative()
-                        ? configuredTimeout
-                        : Duration.ofSeconds(GeminiLlmProvider.this.config.getTimeoutSeconds("execution")));
-
-                return new HttpClient()
-                {
-                    @Override
-                    public SuccessfulHttpResponse execute(final HttpRequest request)
-                    {
-                        final HttpRequest repairedRequest = repairThoughtSignatures(request);
-                        if (repairedRequest != request && LlmCommunicationLogger.isLoggingActive())
-                        {
-                            LlmCommunicationLogger.getLogger().info("Repaired thought signature in Gemini request body:\n{}\n", repairedRequest.body());
-                        }
-
-                        final int bufferSeconds = GeminiLlmProvider.this.config.getLlmWatchdogBufferSeconds();
-                        final Duration watchdogDeadline = effectiveTimeout.plusSeconds(bufferSeconds);
-                        final CompletableFuture<SuccessfulHttpResponse> future = delegate.executeAsync(repairedRequest);
-                        try
-                        {
-                            return future.get(watchdogDeadline.toMillis(), TimeUnit.MILLISECONDS);
-                        }
-                        catch (final TimeoutException te)
-                        {
-                            future.cancel(true);
-                            LOGGER.warn("Gemini HTTP call timed out after {}s (watchdog aborted stalled socket; buffer: {}s). URL: {}",
-                                watchdogDeadline.toSeconds(), bufferSeconds, request.url());
-                            throw new RetriableException(
-                                "Gemini HTTP request timed out after " + watchdogDeadline.toSeconds() + " seconds (socket watchdog triggered)", te);
-                        }
-                        catch (final ExecutionException ee)
-                        {
-                            final Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
-                            if (cause instanceof final HttpException httpEx)
-                            {
-                                throw httpEx;
-                            }
-                            if (cause instanceof final RetriableException retriableEx)
-                            {
-                                throw retriableEx;
-                            }
-                            if (cause instanceof final RuntimeException runtimeEx)
-                            {
-                                throw runtimeEx;
-                            }
-                            throw new RuntimeException("Gemini HTTP call failed: " + cause.getMessage(), cause);
-                        }
-                        catch (final InterruptedException ie)
-                        {
-                            future.cancel(true);
-                            Thread.currentThread().interrupt();
-                            throw new RuntimeException("Gemini HTTP call interrupted", ie);
-                        }
-                    }
-
-                    @Override
-                    public CompletableFuture<SuccessfulHttpResponse> executeAsync(final HttpRequest request)
-                    {
-                        final HttpRequest repairedRequest = repairThoughtSignatures(request);
-                        if (repairedRequest != request && LlmCommunicationLogger.isLoggingActive())
-                        {
-                            LlmCommunicationLogger.getLogger().info("Repaired thought signature in Gemini request body:\n{}\n", repairedRequest.body());
-                        }
-
-                        final int bufferSeconds = GeminiLlmProvider.this.config.getLlmWatchdogBufferSeconds();
-                        final Duration watchdogDeadline = effectiveTimeout.plusSeconds(bufferSeconds);
-                        final CompletableFuture<SuccessfulHttpResponse> future = delegate.executeAsync(repairedRequest);
-
-                        final CompletableFuture<SuccessfulHttpResponse> watchdogFuture = new CompletableFuture<>();
-
-                        future.whenComplete((res, ex) ->
-                        {
-                            if (ex != null)
-                            {
-                                watchdogFuture.completeExceptionally(ex);
-                            }
-                            else
-                            {
-                                watchdogFuture.complete(res);
-                            }
-                        });
-
-                        watchdogFuture.orTimeout(watchdogDeadline.toMillis(), TimeUnit.MILLISECONDS)
-                            .whenComplete((res, ex) ->
-                            {
-                                if (ex instanceof TimeoutException)
-                                {
-                                    future.cancel(true);
-                                    LOGGER.warn("Gemini async HTTP call timed out after {}s (watchdog aborted stalled socket; buffer: {}s). URL: {}",
-                                        watchdogDeadline.toSeconds(), bufferSeconds, request.url());
-                                }
-                                else if (watchdogFuture.isCancelled())
-                                {
-                                    future.cancel(true);
-                                }
-                            });
-
-                        return watchdogFuture;
-                    }
-
-                    @Override
-                    public void execute(final HttpRequest request, final ServerSentEventListener listener)
-                    {
-                        final HttpRequest repairedRequest = repairThoughtSignatures(request);
-                        delegate.execute(repairedRequest, listener);
-                    }
-
-                    @Override
-                    public void execute(final HttpRequest request, final ServerSentEventParser parser, final ServerSentEventListener listener)
-                    {
-                        final HttpRequest repairedRequest = repairThoughtSignatures(request);
-                        delegate.execute(repairedRequest, parser, listener);
-                    }
-                };
-            }
-        };
+                return repaired;
+            },
+            LOGGER
+        );
     }
 
     /**
@@ -411,7 +368,6 @@ public final class GeminiLlmProvider implements LlmProvider
                     final JsonNode partsNode = contentObj.get("parts");
                     if (partsNode != null && partsNode.isArray())
                     {
-                        // 1. Locate any existing thoughtSignature in this content turn
                         String turnSignature = null;
                         for (final JsonNode partNode : partsNode)
                         {
@@ -432,7 +388,6 @@ public final class GeminiLlmProvider implements LlmProvider
                             ? turnSignature
                             : "skip_thought_signature_validator";
 
-                        // 2. Ensure every functionCall part has thoughtSignature populated
                         for (final JsonNode partNode : partsNode)
                         {
                             if (partNode instanceof final ObjectNode partObj && partObj.has("functionCall"))
@@ -485,115 +440,33 @@ public final class GeminiLlmProvider implements LlmProvider
     )
     {
         final double temp = temperature >= 0.0 ? temperature : 0.0;
-        final int timeout = timeoutSeconds > 0 ? timeoutSeconds : this.config.getTimeoutSeconds("execution");
+        final int timeout = timeoutSeconds > 0 ? timeoutSeconds : this.config.getTimeoutSeconds(timeoutRole());
         final ResponseSchema schema = responseSchema != null ? responseSchema : ResponseSchema.TEXT;
         final ReasoningEffort effort = reasoningEffort != null ? reasoningEffort : ResponseSchema.resolveReasoningEffort(schema);
         final boolean isLoggingActive = LlmCommunicationLogger.isLoggingActive();
-        final String cacheKey = String.format("%s:%.2f:%d:%s:%s:%d:%b",
+        final String cacheKey = String.format(Locale.ROOT, "%s:%.2f:%d:%s:%s:%d:%b",
             this.modelName, temp, timeout, schema.name(), effort.name(), maxOutputTokens, isLoggingActive);
         return this.modelCache.computeIfAbsent(cacheKey, k -> this.modelFactory.create(temp, timeout, schema, effort, maxOutputTokens));
     }
 
-    /**
-     * Maps an internal ChatMessage to LangChain4j ChatMessage representation.
-     */
-    private dev.langchain4j.data.message.ChatMessage toLangChainMessage(
-        final ChatMessage msg,
-        final List<SutAttachment> attachments,
-        final boolean isLastUserMessage
-    )
+    private Map<String, Object> resolveThinkingSignatureAttributes(final List<ToolCall> toolCalls)
     {
-        return switch (msg.role())
+        String thinkingSig = null;
+        for (final ToolCall tc : toolCalls)
         {
-            case SYSTEM -> SystemMessage.from(msg.content() != null ? msg.content() : "");
-            case USER -> {
-                if (isLastUserMessage && attachments != null && !attachments.isEmpty())
-                {
-                    final List<Content> contents = new ArrayList<>();
-                    if (msg.content() != null && !msg.content().isBlank())
-                    {
-                        contents.add(TextContent.from(msg.content()));
-                    }
-                    for (final SutAttachment attachment : attachments)
-                    {
-                        if (attachment.base64Data() != null)
-                        {
-                            final boolean isImage = attachment.mediaType() != null &&
-                                (attachment.mediaType().startsWith("image/") || "screenshot".equalsIgnoreCase(attachment.mediaType()));
-                            if (isImage)
-                            {
-                                final String mimeType = (attachment.mediaType() != null && attachment.mediaType().startsWith("image/"))
-                                    ? attachment.mediaType() : "image/png";
-                                contents.add(ImageContent.from(attachment.base64Data(), mimeType));
-                            }
-                            else
-                            {
-                                try
-                                {
-                                    final String decoded = new String(Base64.getDecoder().decode(attachment.base64Data()), StandardCharsets.UTF_8);
-                                    contents.add(TextContent.from("\n--- Attachment: " + attachment.mediaType() + " ---\n" + decoded));
-                                }
-                                catch (final Exception e)
-                                {
-                                    contents.add(TextContent.from("\n--- [Unreadable Attachment: " + attachment.mediaType() + "] ---\n"));
-                                }
-                            }
-                        }
-                    }
-                    yield UserMessage.from(contents);
-                }
-                else
-                {
-                    yield UserMessage.from(msg.content() != null ? msg.content() : "");
-                }
+            if (thinkingSig == null && tc.callId() != null)
+            {
+                thinkingSig = this.thinkingSignatureCache.get(tc.callId());
             }
-            case ASSISTANT -> {
-                if (msg.hasToolCalls())
-                {
-                    final List<ToolExecutionRequest> requests = new ArrayList<>();
-                    String thinkingSig = null;
-                    for (final ToolCall tc : msg.toolCalls())
-                    {
-                        final String id = tc.callId() != null ? tc.callId() : tc.toolName();
-                        final String args = tc.arguments() != null ? tc.arguments().toString() : "{}";
-                        requests.add(ToolExecutionRequest.builder()
-                            .id(id)
-                            .name(tc.toolName())
-                            .arguments(args)
-                            .build());
-                        if (thinkingSig == null && tc.callId() != null)
-                        {
-                            thinkingSig = this.thinkingSignatureCache.get(tc.callId());
-                        }
-                        if (thinkingSig == null && tc.toolName() != null)
-                        {
-                            thinkingSig = this.thinkingSignatureCache.get(tc.toolName());
-                        }
-                    }
-                    final AiMessage.Builder builder = AiMessage.builder()
-                        .toolExecutionRequests(requests);
-                    if (msg.content() != null && !msg.content().isBlank())
-                    {
-                        builder.text(msg.content());
-                    }
-                    final String effectiveSig = (thinkingSig != null && !thinkingSig.isBlank())
-                        ? thinkingSig
-                        : "skip_thought_signature_validator";
-                    builder.attributes(Map.of("thinking_signature", effectiveSig));
-                    yield builder.build();
-                }
-                else
-                {
-                    yield AiMessage.from(msg.content() != null ? msg.content() : "");
-                }
+            if (thinkingSig == null && tc.toolName() != null)
+            {
+                thinkingSig = this.thinkingSignatureCache.get(tc.toolName());
             }
-            case TOOL -> {
-                final String id = msg.toolCallId() != null ? msg.toolCallId() : (msg.toolName() != null ? msg.toolName() : "call_1");
-                final String name = msg.toolName() != null ? msg.toolName() : "tool";
-                final String content = msg.content() != null ? msg.content() : "";
-                yield ToolExecutionResultMessage.from(id, name, content);
-            }
-        };
+        }
+        final String effectiveSig = (thinkingSig != null && !thinkingSig.isBlank())
+            ? thinkingSig
+            : "skip_thought_signature_validator";
+        return Map.of("thinking_signature", effectiveSig);
     }
 
     @Override
@@ -602,51 +475,24 @@ public final class GeminiLlmProvider implements LlmProvider
         final SanitizedPayload sanitizedPayload = LlmSanitizerHelper.sanitizeRequest(rawRequest);
         final LlmRequest request = LlmSanitizerHelper.toSanitizedRequest(rawRequest, sanitizedPayload);
 
-        final List<dev.langchain4j.data.message.ChatMessage> lcMessages = new ArrayList<>();
-        final List<ChatMessage> sourceMessages = request.messages();
-
-        int lastUserIndex = -1;
-        for (int i = sourceMessages.size() - 1; i >= 0; i--)
-        {
-            if (sourceMessages.get(i).role() == Role.USER)
-            {
-                lastUserIndex = i;
-                break;
-            }
-        }
-
-        for (int i = 0; i < sourceMessages.size(); i++)
-        {
-            final ChatMessage msg = sourceMessages.get(i);
-            final boolean isLastUser = (i == lastUserIndex);
-            lcMessages.add(toLangChainMessage(msg, request.attachments(), isLastUser));
-        }
-
-        final List<ToolSpecification> toolSpecifications = new ArrayList<>();
-        if (request.tools() != null && !request.tools().isEmpty())
-        {
-            for (final ToolDefinition td : request.tools())
-            {
-                final ObjectNode specJson = MAPPER.createObjectNode();
-                specJson.put("name", td.name());
-                specJson.put("description", td.description());
-                specJson.set("parameters", sanitizeSchema(td.parametersSchema().deepCopy()));
-                toolSpecifications.add(ToolSpecification.fromJson(specJson.toString()));
-            }
-        }
-
-        final ChatRequest.Builder requestBuilder = ChatRequest.builder().messages(lcMessages);
-        if (!toolSpecifications.isEmpty())
-        {
-            requestBuilder.toolSpecifications(toolSpecifications);
-        }
-        final ChatRequest chatRequest = requestBuilder.build();
+        final ChatRequest chatRequest = LangChain4jLlmSupport.buildChatRequest(
+            request,
+            MAPPER,
+            true,
+            false,
+            false,
+            this::resolveThinkingSignatureAttributes,
+            LOGGER
+        );
 
         final ResponseSchema effectiveSchema = request.responseSchema() != null ? request.responseSchema() : ResponseSchema.TEXT;
-        final int initialMaxTokens = this.config.getMaxOutputTokens(effectiveSchema);
-        final ReasoningEffort initialEffort = request.reasoningEffort() != null
-            ? request.reasoningEffort()
-            : ResponseSchema.resolveReasoningEffort(effectiveSchema);
+        final int initialMaxTokens = LangChain4jLlmSupport.resolveInitialMaxOutputTokens(
+            this.config,
+            this.role,
+            LangChain4jLlmSupport.PROVIDER_GEMINI,
+            effectiveSchema
+        );
+        final ReasoningEffort initialEffort = resolveEffectiveReasoningEffort(request.reasoningEffort(), effectiveSchema);
 
         final int[] firstThoughtsHolder = new int[] { -1 };
         final LlmResponse firstAttempt = executeSingleChatAttempt(
@@ -677,7 +523,6 @@ public final class GeminiLlmProvider implements LlmProvider
             ? stepDownReasoningEffort(initialEffort)
             : initialEffort;
 
-        // If neither maxOutputTokens nor reasoningEffort can be adjusted further, return the truncated response cleanly.
         if (retryMaxTokens == initialMaxTokens && retryEffort == initialEffort)
         {
             LOGGER.warn("⚠️ Gemini truncation recovery skipped: already at maxOutputTokens ({}) and reasoningEffort ({}).",
@@ -733,7 +578,8 @@ public final class GeminiLlmProvider implements LlmProvider
         final int[] thoughtsTokensOut
     ) throws IOException
     {
-        return LlmRetryHelper.executeWithRetry(() -> {
+        return LlmRetryHelper.executeWithRetry(() ->
+        {
             try
             {
                 final ChatModel activeModel = getChatModel(temperature, timeoutSeconds, schema, effort, maxOutputTokens);
@@ -757,45 +603,24 @@ public final class GeminiLlmProvider implements LlmProvider
                 }
 
                 final AiMessage aiMsg = response.aiMessage();
-                final List<ToolCall> toolCalls = new ArrayList<>();
-                if (aiMsg != null && aiMsg.hasToolExecutionRequests())
-                {
-                    final String thinkingSig = (String) aiMsg.attribute("thinking_signature", String.class);
-                    for (final ToolExecutionRequest ter : aiMsg.toolExecutionRequests())
+                final String thinkingSig = aiMsg != null ? (String) aiMsg.attribute("thinking_signature", String.class) : null;
+                final List<ToolCall> toolCalls = LangChain4jLlmSupport.parseToolCalls(
+                    aiMsg,
+                    truncated,
+                    MAPPER,
+                    (callId, ter) ->
                     {
-                        final JsonNode argsNode;
-                        if (ter.arguments() != null && !ter.arguments().isBlank())
-                        {
-                            try
-                            {
-                                argsNode = MAPPER.readTree(ter.arguments());
-                            }
-                            catch (final Exception parseEx)
-                            {
-                                if (truncated)
-                                {
-                                    LOGGER.debug("Skipping partial tool-call arguments on truncated Gemini response for '{}': {}",
-                                        ter.name(), parseEx.getMessage());
-                                    continue;
-                                }
-                                throw parseEx;
-                            }
-                        }
-                        else
-                        {
-                            argsNode = MAPPER.createObjectNode();
-                        }
-                        final String callId = (ter.id() != null && !ter.id().isBlank())
-                            ? ter.id()
-                            : (ter.name() + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8));
-                        if (!truncated && thinkingSig != null)
+                        if (thinkingSig != null)
                         {
                             this.thinkingSignatureCache.put(callId, thinkingSig);
-                            this.thinkingSignatureCache.put(ter.name(), thinkingSig);
+                            if (ter.name() != null)
+                            {
+                                this.thinkingSignatureCache.put(ter.name(), thinkingSig);
+                            }
                         }
-                        toolCalls.add(new ToolCall(callId, ter.name(), argsNode));
-                    }
-                }
+                    },
+                    LOGGER
+                );
 
                 final String thinking = (aiMsg != null && aiMsg.thinking() != null && !aiMsg.thinking().isBlank())
                     ? aiMsg.thinking()
@@ -810,48 +635,16 @@ public final class GeminiLlmProvider implements LlmProvider
         });
     }
 
-    /**
-     * Steps down reasoning effort by one tier to reserve output token headroom on truncation retries.
-     */
     static ReasoningEffort stepDownReasoningEffort(final ReasoningEffort effort)
     {
-        if (effort == null)
-        {
-            return ReasoningEffort.LOW;
-        }
-        return switch (effort)
-        {
-            case HIGH -> ReasoningEffort.MEDIUM;
-            case MEDIUM -> ReasoningEffort.LOW;
-            case LOW, OFF -> ReasoningEffort.OFF;
-        };
+        return LangChain4jLlmSupport.stepDownReasoningEffort(effort);
     }
 
-    /**
-     * Sums token metrics across initial and retry attempts so total billed usage is preserved.
-     */
     static TokenUsage combineTokenUsage(final TokenUsage first, final TokenUsage second)
     {
-        if (first == null)
-        {
-            return second;
-        }
-        if (second == null)
-        {
-            return first;
-        }
-        return new TokenUsage(
-            first.inputTokenCount() + second.inputTokenCount(),
-            first.outputTokenCount() + second.outputTokenCount(),
-            first.totalTokenCount() + second.totalTokenCount(),
-            first.cachedTokenCount() + second.cachedTokenCount()
-        );
+        return LangChain4jLlmSupport.combineTokenUsage(first, second);
     }
 
-    /**
-     * Extracts thinking/thoughts token count from a vendor token usage object when available,
-     * returning {@code -1} if unsupported or unset.
-     */
     int extractThoughtsTokens(final Object usage)
     {
         if (usage == null)
@@ -906,38 +699,12 @@ public final class GeminiLlmProvider implements LlmProvider
         return 0;
     }
 
-    private static JsonNode sanitizeSchema(final JsonNode node)
-    {
-        if (node == null)
-        {
-            return null;
-        }
-        if (node.isObject())
-        {
-            final ObjectNode obj = (ObjectNode) node;
-            if ("array".equalsIgnoreCase(obj.path("type").asText()) && !obj.has("items"))
-            {
-                obj.putObject("items").put("type", "string");
-            }
-            obj.fields().forEachRemaining(entry -> sanitizeSchema(entry.getValue()));
-        }
-        else if (node.isArray())
-        {
-            for (final JsonNode child : node)
-            {
-                sanitizeSchema(child);
-            }
-        }
-        return node;
-    }
-
     @Override
     public Set<LlmCapability> getCapabilities()
     {
         return EnumSet.of(
             LlmCapability.TEXT_ONLY,
             LlmCapability.VISION,
-            LlmCapability.EXECUTION,
             LlmCapability.VERIFICATION,
             LlmCapability.LINTER
         );

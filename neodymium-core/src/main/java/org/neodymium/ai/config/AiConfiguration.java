@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -668,12 +669,159 @@ public final class AiConfiguration
      */
     public String getModel(final String role)
     {
-        final String roleVal = getProperty("neodymium.ai." + role + ".model", null);
-        if (roleVal != null)
+        final String normRole = normalizeRoleName(role);
+        final String canonicalProvider = canonicalizeProviderName(getProvider(normRole != null ? normRole : "global"));
+
+        if (normRole != null && canonicalProvider != null && !normRole.equals(canonicalProvider))
         {
-            return roleVal;
+            final String roleProviderModel = trimToNull(
+                getProperty("neodymium.ai." + normRole + "." + canonicalProvider + ".model", null)
+            );
+            if (roleProviderModel != null)
+            {
+                return roleProviderModel;
+            }
         }
-        return getProperty("neodymium.ai.model", "gemini-3.5-flash-lite");
+
+        if (normRole != null)
+        {
+            final String roleVal = trimToNull(getProperty("neodymium.ai." + normRole + ".model", null));
+            if (roleVal != null)
+            {
+                return roleVal;
+            }
+        }
+
+        if (canonicalProvider != null)
+        {
+            final String providerModel = trimToNull(getProperty("neodymium.ai." + canonicalProvider + ".model", null));
+            if (providerModel != null)
+            {
+                return providerModel;
+            }
+        }
+
+        final String globalProviderRaw = trimToNull(getProperty("neodymium.ai.provider", "gemini"));
+        final String globalCanonical = globalProviderRaw != null ? canonicalizeProviderName(globalProviderRaw) : "gemini";
+
+        if (canonicalProvider == null || "mock".equals(canonicalProvider) || canonicalProvider.equals(globalCanonical))
+        {
+            final String globalModel = trimToNull(getProperty("neodymium.ai.model", null));
+            if (globalModel != null)
+            {
+                final String baseUrl = resolveBaseUrlForModelGuard(normRole, canonicalProvider, globalCanonical);
+                final boolean isShippedGeminiModelOnNonGoogleEndpoint = "openai".equals(canonicalProvider)
+                    && globalModel.toLowerCase(Locale.ROOT).startsWith("gemini-")
+                    && !urlMatchesGoogleApis(baseUrl);
+                if (!isShippedGeminiModelOnNonGoogleEndpoint)
+                {
+                    return globalModel;
+                }
+            }
+        }
+
+        return "openai".equals(canonicalProvider) ? "gpt-4o" : "gemini-3.5-flash-lite";
+    }
+
+    private static String normalizeRoleName(final String role)
+    {
+        final String trimmed = trimToNull(role);
+        if (trimmed == null || "global".equalsIgnoreCase(trimmed) || "default".equalsIgnoreCase(trimmed))
+        {
+            return null;
+        }
+        return trimmed.toLowerCase(Locale.ROOT);
+    }
+
+    private static String canonicalizeProviderName(final String rawProvider)
+    {
+        final String trimmed = trimToNull(rawProvider);
+        if (trimmed == null)
+        {
+            return null;
+        }
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if ("openai-compatible".equals(lower))
+        {
+            return "openai";
+        }
+        if ("google".equals(lower) || "google-genai".equals(lower))
+        {
+            return "gemini";
+        }
+        return lower;
+    }
+
+    private String resolveBaseUrlForModelGuard(
+        final String normRole,
+        final String canonicalProvider,
+        final String globalCanonical
+    )
+    {
+        if (normRole != null && canonicalProvider != null && !normRole.equals(canonicalProvider))
+        {
+            final String roleProvUrl = trimToNull(
+                getProperty("neodymium.ai." + normRole + "." + canonicalProvider + ".baseUrl", null)
+            );
+            if (roleProvUrl != null)
+            {
+                return roleProvUrl;
+            }
+        }
+        if (normRole != null)
+        {
+            final String roleUrl = trimToNull(getProperty("neodymium.ai." + normRole + ".baseUrl", null));
+            if (roleUrl != null)
+            {
+                return roleUrl;
+            }
+        }
+        if (canonicalProvider != null)
+        {
+            final String provUrl = trimToNull(getProperty("neodymium.ai." + canonicalProvider + ".baseUrl", null));
+            if (provUrl != null)
+            {
+                return provUrl;
+            }
+        }
+        if (canonicalProvider != null && canonicalProvider.equals(globalCanonical))
+        {
+            return trimToNull(getProperty("neodymium.ai.baseUrl", null));
+        }
+        return null;
+    }
+
+    private static boolean urlMatchesGoogleApis(final String rawUrl)
+    {
+        final String trimmed = trimToNull(rawUrl);
+        if (trimmed == null)
+        {
+            return false;
+        }
+        try
+        {
+            final String host = URI.create(trimmed).getHost();
+            if (host == null || host.isBlank())
+            {
+                return false;
+            }
+            final String lowerHost = host.toLowerCase(Locale.ROOT);
+            return "googleapis.com".equals(lowerHost) || lowerHost.endsWith(".googleapis.com");
+        }
+        catch (final IllegalArgumentException ignored)
+        {
+            return false;
+        }
+    }
+
+    private static String trimToNull(final String value)
+    {
+        if (value == null)
+        {
+            return null;
+        }
+        final String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     /**
@@ -767,10 +915,14 @@ public final class AiConfiguration
      */
     public String getProvider(final String role)
     {
-        final String roleVal = getProperty("neodymium.ai." + role + ".provider", null);
-        if (roleVal != null)
+        final String normRole = normalizeRoleName(role);
+        if (normRole != null)
         {
-            return roleVal;
+            final String roleVal = trimToNull(getProperty("neodymium.ai." + normRole + ".provider", null));
+            if (roleVal != null)
+            {
+                return roleVal;
+            }
         }
         return getProperty("neodymium.ai.provider", "gemini");
     }

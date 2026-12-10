@@ -35,11 +35,14 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.neodymium.ai.client.LlmRegistry;
 import org.neodymium.ai.config.AiConfiguration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,6 +65,7 @@ public final class AuraSettingsService
             "^\\s*[#!]+\\s*(?:[a-zA-Z][a-zA-Z0-9_.-]*\\s*=|[a-zA-Z][a-zA-Z0-9_-]*(?:\\.[a-zA-Z0-9_-]+)+\\s*:).*$");
 
     private final Path configDirectory;
+    private final Function<String, String> envLookup;
     private volatile boolean apiKeyWarningIgnored = false;
 
     public AuraSettingsService()
@@ -71,7 +75,19 @@ public final class AuraSettingsService
 
     public AuraSettingsService(final Path configDirectory)
     {
+        this(configDirectory, System::getenv);
+    }
+
+    /**
+     * Constructs an {@link AuraSettingsService} with a custom config directory and environment lookup.
+     *
+     * @param configDirectory directory containing configuration property files
+     * @param envLookup lookup function for environment variables
+     */
+    public AuraSettingsService(final Path configDirectory, final Function<String, String> envLookup)
+    {
         this.configDirectory = configDirectory;
+        this.envLookup = Objects.requireNonNull(envLookup, "envLookup must not be null");
     }
 
     /**
@@ -110,94 +126,21 @@ public final class AuraSettingsService
     }
 
     /**
-     * Checks whether an AI API key is configured and valid in configuration files,
-     * system properties, or environment variables without unresolved placeholders.
+     * Checks whether an AI API key is configured and valid for the active LLM provider
+     * in configuration files, system properties, or environment variables without unresolved placeholders.
      *
-     * @return {@code true} if an API key is detected and configured
+     * @return {@code true} if an API key is detected and configured for the active provider
      */
     public boolean hasConfiguredApiKey()
     {
-        // 1. Direct configuration from AiConfiguration
         try
         {
-            final String aiApiKey = AiConfiguration.getInstance().aiApiKey();
-            if (isValidApiKey(aiApiKey))
-            {
-                return true;
-            }
+            return LlmRegistry.hasConfiguredBootstrapCredentials(AiConfiguration.getInstance(), this.envLookup);
         }
         catch (final Throwable ignored)
         {
-        }
-
-        // 2. Check System properties
-        final String sysPropKey = System.getProperty("neodymium.ai.apiKey");
-        if (isValidApiKey(sysPropKey))
-        {
-            return true;
-        }
-
-        // 3. Check environment variables (standard Gemini or Neodymium AI)
-        final String geminiEnv = System.getenv("GEMINI_API_KEY");
-        if (isValidApiKey(geminiEnv))
-        {
-            return true;
-        }
-
-        final String neoEnv = System.getenv("NEODYMIUM_AI_API_KEY");
-        if (isValidApiKey(neoEnv))
-        {
-            return true;
-        }
-
-        // 4. Check active provider-specific keys (e.g. OpenAI, Anthropic, Vertex, Mistral)
-        String resolvedProvider = "gemini";
-        try
-        {
-            resolvedProvider = AiConfiguration.getInstance().getProperty("neodymium.ai.provider", "gemini");
-        }
-        catch (final Throwable ignored)
-        {
-        }
-        final String provider = resolvedProvider;
-
-        if ("openai".equalsIgnoreCase(provider) && isValidApiKey(System.getenv("OPENAI_API_KEY")))
-        {
-            return true;
-        }
-        if ("anthropic".equalsIgnoreCase(provider) && isValidApiKey(System.getenv("ANTHROPIC_API_KEY")))
-        {
-            return true;
-        }
-        if ("vertex".equalsIgnoreCase(provider) && isValidApiKey(System.getenv("VERTEX_API_KEY")))
-        {
-            return true;
-        }
-        if ("mistral".equalsIgnoreCase(provider) && isValidApiKey(System.getenv("MISTRAL_API_KEY")))
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    private static boolean isValidApiKey(final String key)
-    {
-        if (key == null)
-        {
             return false;
         }
-        final String trimmed = key.trim();
-        if (trimmed.isEmpty())
-        {
-            return false;
-        }
-        // Unresolved placeholder check (e.g. ${env:GEMINI_API_KEY} or ${GEMINI_API_KEY})
-        if (trimmed.startsWith("${") || trimmed.startsWith("#{"))
-        {
-            return false;
-        }
-        return true;
     }
 
     /**

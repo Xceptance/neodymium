@@ -35,7 +35,6 @@ import org.mockito.Mockito;
 import org.neodymium.ai.config.AiConfiguration;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.google.genai.GoogleGenAiChatModel;
-import org.springframework.ai.mistralai.MistralAiChatModel;
 import org.springframework.ai.openai.OpenAiChatModel;
 
 /**
@@ -63,34 +62,34 @@ public class AuraChatModelFactoryTest
         final String resolvedModel = factory.resolveModelName(config, "openai");
         final String resolvedKey = factory.resolveApiKey(config, "openai");
 
-        Assertions.assertNull(resolvedModel);
+        Assertions.assertEquals("gpt-4o", resolvedModel);
         Assertions.assertEquals("sk-test-openai", resolvedKey);
 
         final ChatModel chatModel = factory.createChatModel(config);
         Assertions.assertInstanceOf(OpenAiChatModel.class, chatModel);
+        Assertions.assertEquals("gpt-4o", chatModel.getDefaultOptions().getModel());
     }
 
     @Test
-    public void testMistralProviderUsesExplicitModelAndEnvFallbackWithoutGeminiLeak()
+    public void testOpenAiProviderUsesExplicitModelAndEnvFallbackWithoutGeminiLeak()
     {
         final AiConfiguration config = mockConfig(Map.of(
                 "neodymium.ai.provider", "gemini",
                 "neodymium.ai.apiKey", "gemini-key-unused",
-                "neodymium.ai.chat.provider", "mistral",
-                "neodymium.ai.mistral.model", "mistral-large-latest"
+                "neodymium.ai.chat.provider", "openai",
+                "neodymium.ai.openai.model", "gpt-4o-mini"
         ));
-        Mockito.when(config.getProvider("chat")).thenReturn("mistral");
-        Mockito.when(config.aiApiKey()).thenReturn("gemini-key-unused");
+        Mockito.when(config.getProvider("chat")).thenReturn("openai");
         Mockito.when(config.getTemperature("chat")).thenReturn(0.1);
 
         final AuraChatModelFactory factory = new AuraChatModelFactory(
-                env -> "MISTRAL_API_KEY".equals(env) ? "mistral-env-secret" : null);
+                env -> "OPENAI_API_KEY".equals(env) ? "openai-env-secret" : null);
 
-        Assertions.assertEquals("mistral-large-latest", factory.resolveModelName(config, "mistral"));
-        Assertions.assertEquals("mistral-env-secret", factory.resolveApiKey(config, "mistral"));
+        Assertions.assertEquals("gpt-4o-mini", factory.resolveModelName(config, "openai"));
+        Assertions.assertEquals("openai-env-secret", factory.resolveApiKey(config, "openai"));
 
         final ChatModel chatModel = factory.createChatModel(config);
-        Assertions.assertInstanceOf(MistralAiChatModel.class, chatModel);
+        Assertions.assertInstanceOf(OpenAiChatModel.class, chatModel);
     }
 
     @Test
@@ -129,6 +128,14 @@ public class AuraChatModelFactoryTest
         final AuraChatModelFactory factory = new AuraChatModelFactory(key -> null);
         Assertions.assertThrows(IllegalStateException.class, () -> factory.createChatModel(unsupportedConfig));
 
+        final AiConfiguration removedMistralConfig = mockConfig(Map.of());
+        Mockito.when(removedMistralConfig.getProvider("chat")).thenReturn("mistral");
+        Mockito.when(removedMistralConfig.getTemperature("chat")).thenReturn(0.0);
+        final IllegalStateException mistralEx = Assertions.assertThrows(
+                IllegalStateException.class, () -> factory.createChatModel(removedMistralConfig));
+        Assertions.assertTrue(mistralEx.getMessage().contains("Unsupported chat LLM provider"),
+                "Unsupported provider must fail fast before API key lookup even when no API key is configured");
+
         final AiConfiguration missingKeyConfig = mockConfig(Map.of());
         Mockito.when(missingKeyConfig.getProvider("chat")).thenReturn("openai");
         Mockito.when(missingKeyConfig.getTemperature("chat")).thenReturn(0.0);
@@ -143,7 +150,6 @@ public class AuraChatModelFactoryTest
                 "neodymium.ai.chat.provider", "openai"
         ));
         Mockito.when(geminiGlobalOpenAiChatConfig.getProvider("chat")).thenReturn("openai");
-        Mockito.when(geminiGlobalOpenAiChatConfig.aiApiKey()).thenReturn("gemini-global-secret");
         Mockito.when(geminiGlobalOpenAiChatConfig.getTemperature("chat")).thenReturn(0.0);
 
         final IllegalStateException isolatedKeyEx = Assertions.assertThrows(
@@ -155,9 +161,12 @@ public class AuraChatModelFactoryTest
     public void testGeminiTimeoutAppliedAndCacheBounded()
     {
         final HttpOptions opts = AuraChatModelFactory.buildGeminiHttpOptions(
-                Duration.ofSeconds(45), "https://custom.gemini.endpoint");
+                Duration.ofSeconds(45),
+                "https://custom.gemini.endpoint",
+                Map.of("X-Corporate-Token", "gw-secret"));
         Assertions.assertEquals(45_000, opts.timeout().orElseThrow());
         Assertions.assertEquals("https://custom.gemini.endpoint", opts.baseUrl().orElseThrow());
+        Assertions.assertEquals(Map.of("X-Corporate-Token", "gw-secret"), opts.headers().orElseThrow());
 
         final HttpOptions defaultOpts = AuraChatModelFactory.buildGeminiHttpOptions(Duration.ofSeconds(180), null);
         Assertions.assertEquals(180_000, defaultOpts.timeout().orElseThrow());
@@ -200,11 +209,102 @@ public class AuraChatModelFactoryTest
     }
 
     @Test
-    public void testMistralRestClientBuilderSupportsTimeoutAndNegativeTimeoutSafely()
+    public void testOpenAiCompatibleAliasKeylessEndpointAndUnresolvedPlaceholderGuard()
     {
-        Assertions.assertNotNull(AuraChatModelFactory.buildMistralRestClientBuilder(Duration.ofSeconds(45)).build());
-        Assertions.assertNotNull(AuraChatModelFactory.buildMistralRestClientBuilder(Duration.ZERO).build());
-        Assertions.assertNotNull(AuraChatModelFactory.buildMistralRestClientBuilder(null).build());
+        final Map<String, String> props = new HashMap<>();
+        props.put("neodymium.ai.provider", "openai-compatible");
+        props.put("neodymium.ai.model", "gemini-3.8-flash");
+        props.put("neodymium.ai.apiKey", "${GEMINI_API_KEY}");
+        props.put("neodymium.ai.openai.baseUrl", "http://hetzner-vllm.internal:8000/v1");
+        props.put("neodymium.ai.openai.model", "gpm-chat");
+        props.put("neodymium.ai.openai.apiKeyRequired", "false");
+        props.put("neodymium.ai.openai.sendTemperature", "false");
+        props.put("neodymium.ai.openai.headers.x-gateway", "provider-gw");
+        props.put("neodymium.ai.chat.headers.X-Gateway", "chat-gw-override");
+        props.put("neodymium.ai.chat.headers.X-Unresolved", "Bearer ${UNSET_TOKEN}");
+
+        final AiConfiguration keylessConfig = mockConfig(props);
+        Mockito.when(keylessConfig.getProvider("chat")).thenReturn("openai-compatible");
+        Mockito.when(keylessConfig.getTemperature("chat")).thenReturn(0.0);
+
+        final AuraChatModelFactory factory = new AuraChatModelFactory(key -> null);
+        Assertions.assertEquals("openai", factory.resolveProvider(keylessConfig));
+        Assertions.assertEquals("gpm-chat", factory.resolveModelName(keylessConfig, "openai"));
+        Assertions.assertEquals("", factory.resolveApiKey(keylessConfig, "openai"),
+                "Keyless Spring AI OpenAiSetup requires empty string to activate no-auth client options");
+
+        final Map<String, String> headers = AuraChatModelFactory.resolveCustomHeaders(keylessConfig, "openai");
+        Assertions.assertEquals(Map.of("X-Gateway", "chat-gw-override"), headers);
+
+        final ChatModel keylessModel = factory.createChatModel(keylessConfig);
+        Assertions.assertInstanceOf(OpenAiChatModel.class, keylessModel);
+        Assertions.assertNull(keylessModel.getDefaultOptions().getTemperature(),
+                "Temperature must be omitted when sendTemperature=false");
+
+        // Google's OpenAI-compatible endpoint accepts GEMINI_API_KEY
+        final AiConfiguration googleCompatConfig = mockConfig(Map.of(
+                "neodymium.ai.provider", "openai",
+                "neodymium.ai.openai.baseUrl", "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "neodymium.ai.model", "gemini-2.5-flash"
+        ));
+        Mockito.when(googleCompatConfig.getProvider("chat")).thenReturn("openai");
+        final AuraChatModelFactory googleCompatFactory = new AuraChatModelFactory(
+                env -> "GEMINI_API_KEY".equals(env) ? "gem-compat-key" : null);
+        Assertions.assertEquals("gemini-2.5-flash", googleCompatFactory.resolveModelName(googleCompatConfig, "openai"));
+        Assertions.assertEquals("gem-compat-key", googleCompatFactory.resolveApiKey(googleCompatConfig, "openai"));
+
+        // Lookalike or query-parameter googleapis.com strings must NOT match host check or accept GEMINI_API_KEY
+        Assertions.assertFalse(AuraChatModelFactory.urlMatchesDomain("https://googleapis.com.evil.example/v1", "googleapis.com"));
+        Assertions.assertFalse(AuraChatModelFactory.urlMatchesDomain("https://evil.example/v1?next=googleapis.com", "googleapis.com"));
+        Assertions.assertTrue(AuraChatModelFactory.urlMatchesDomain("https://generativelanguage.googleapis.com/v1beta/openai/", "googleapis.com"));
+
+        // Mixed-vendor isolation: execution.apiKey (via aiApiKey()) and global OpenAI model must NOT leak into Gemini chat role
+        final AiConfiguration mixedGeminiChatConfig = mockConfig(Map.of(
+                "neodymium.ai.provider", "gemini",
+                "neodymium.ai.execution.provider", "openai",
+                "neodymium.ai.execution.apiKey", "sk-execution-only"
+        ));
+        Mockito.when(mixedGeminiChatConfig.getProvider("chat")).thenReturn("gemini");
+        Mockito.when(mixedGeminiChatConfig.aiApiKey()).thenReturn("sk-execution-only");
+        final AuraChatModelFactory mixedFactory = new AuraChatModelFactory(
+                env -> "GEMINI_API_KEY".equals(env) ? "gemini-env-for-chat" : null);
+        Assertions.assertEquals("gemini-env-for-chat", mixedFactory.resolveApiKey(mixedGeminiChatConfig, "gemini"),
+                "execution.apiKey returned by aiApiKey() must never leak into chat role");
+
+        final AiConfiguration globalOpenAiGeminiChatConfig = mockConfig(Map.of(
+                "neodymium.ai.provider", "openai",
+                "neodymium.ai.model", "gpt-4o",
+                "neodymium.ai.chat.provider", "gemini",
+                "neodymium.ai.gemini.apiKey", "gem-key"
+        ));
+        Mockito.when(globalOpenAiGeminiChatConfig.getProvider("chat")).thenReturn("gemini");
+        Mockito.when(globalOpenAiGeminiChatConfig.getModel("chat")).thenReturn("gpt-4o");
+        Assertions.assertEquals("gemini-3.5-flash-lite",
+                mixedFactory.resolveModelName(globalOpenAiGeminiChatConfig, "gemini"),
+                "Global OpenAI model must not leak into chat.provider=gemini");
+
+        // Unconfigured OpenAI baseUrl defaults explicitly to https://api.openai.com/v1 to prevent ambient env hijacking
+        final AiConfiguration defaultOpenAiUrlConfig = mockConfig(Map.of("neodymium.ai.chat.provider", "openai"));
+        Assertions.assertEquals("https://api.openai.com/v1",
+                AuraChatModelFactory.resolveBaseUrl(defaultOpenAiUrlConfig, "openai"));
+        Assertions.assertNull(AuraChatModelFactory.resolveBaseUrl(defaultOpenAiUrlConfig, "gemini"));
+
+        // Keyless endpoint with custom Authorization header installs an interceptor customizer restoring the header
+        Assertions.assertEquals(1,
+                AuraChatModelFactory.buildKeylessAuthHeaderCustomizers("", Map.of("Authorization", "Basic dXNlcjpwYXNz")).size());
+        Assertions.assertEquals(0,
+                AuraChatModelFactory.buildKeylessAuthHeaderCustomizers("sk-normal", Map.of("Authorization", "Basic dXNlcjpwYXNz")).size());
+        Assertions.assertEquals(0,
+                AuraChatModelFactory.buildKeylessAuthHeaderCustomizers("", Map.of("X-Gateway", "token")).size());
+
+        // Blank neodymium.ai.chat.provider falls back to global neodymium.ai.provider rather than misrouting to Gemini
+        final AiConfiguration blankChatProviderConfig = mockConfig(Map.of(
+                "neodymium.ai.provider", "openai",
+                "neodymium.ai.chat.provider", "   "
+        ));
+        Mockito.when(blankChatProviderConfig.getProvider("chat")).thenReturn("   ");
+        Assertions.assertEquals("openai", mixedFactory.resolveProvider(blankChatProviderConfig),
+                "Blank neodymium.ai.chat.provider must fall back to global provider");
     }
 
     @Test
@@ -220,6 +320,7 @@ public class AuraChatModelFactoryTest
     private static AiConfiguration mockConfig(final Map<String, String> properties)
     {
         final AiConfiguration config = Mockito.mock(AiConfiguration.class);
+        Mockito.when(config.getAllProperties()).thenReturn(properties);
         Mockito.when(config.getProperty(Mockito.anyString(), Mockito.any()))
                 .thenAnswer(invocation -> {
                     final String key = invocation.getArgument(0);

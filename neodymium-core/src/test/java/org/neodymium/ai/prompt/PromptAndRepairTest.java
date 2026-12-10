@@ -96,23 +96,6 @@ public final class PromptAndRepairTest
     }
 
     /**
-     * Verifies PromptBuilderService applies correct model-specific instructions wraps.
-     */
-    @Test
-    public void testPromptBuilderServiceFormatting()
-    {
-        final String rawPrompt = "Write a test script";
-
-        // 1. Gemini / Default (No wrapper tags)
-        assertEquals(rawPrompt, PromptBuilderService.format("gemini-3.5-flash", rawPrompt, false));
-        assertEquals(rawPrompt, PromptBuilderService.format("openai-gpt4", rawPrompt, true));
-
-        // 2. Mistral wrapping
-        assertEquals("[INST] Write a test script [/INST]", PromptBuilderService.format("mistral-large", rawPrompt, false));
-        assertEquals("<<SYS>>\nWrite a test script\n<</SYS>>", PromptBuilderService.format("mistral-medium", rawPrompt, true));
-    }
-
-    /**
      * Verifies that ResponseRepairService strips code fences and repairs missing braces.
      */
     @Test

@@ -23,16 +23,21 @@
  */
 package org.neodymium.ai.client;
 
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import org.neodymium.ai.config.AiConfiguration;
 
 /**
  * Thread-safe registry that maps LLM capabilities to their corresponding
  * provider instances, supporting dynamic capability routing and fallback resolution.
  *
- * @author AI-generated: Gemini 3.5 Flash
+ * @author AI-generated: Gemini 4 Carbon
  * @author Xceptance GmbH 2026
  */
 public final class LlmRegistry
@@ -151,59 +156,140 @@ public final class LlmRegistry
     {
         if (registry != null && config != null)
         {
-            // 1. Resolve and register the global fallback default provider
-            final LlmProvider defaultProvider = LlmProviderFactory.createProvider("global", config);
+            final boolean hasExecOverride = hasRoleOverride(config, "execution");
+            final boolean useExecutionAsDefault = hasExecOverride
+                && !LlmProviderFactory.hasConfiguredCredentials("global", config, System::getenv);
+
+            // 1. Resolve and register the fallback default provider (falling back to role 'execution' when
+            //    global credentials are unconfigured and the user configured an explicit execution role override)
+            final LlmProvider defaultProvider = useExecutionAsDefault
+                ? LlmProviderFactory.createProvider("execution", config)
+                : LlmProviderFactory.createProvider("global", config);
             registry.setDefaultProvider(defaultProvider);
 
             // 2. Resolve and register capability-specific providers dynamically
             for (final LlmCapability capability : LlmCapability.values())
             {
-                String roleKey = capability.name().toLowerCase();
-
-                // Allow "visual" as an alias for "vision"
-                if (capability == LlmCapability.VISION)
-                {
-                    final boolean hasVisualConfig = config.getProperty("neodymium.ai.visual.provider", null) != null
-                        || config.getProperty("neodymium.ai.visual.model", null) != null
-                        || config.getProperty("neodymium.ai.visual.apiKey", null) != null;
-                    if (hasVisualConfig)
-                    {
-                        roleKey = "visual";
-                    }
-                }
-
-                final boolean hasOverride = config.getProperty("neodymium.ai." + roleKey + ".provider", null) != null
-                    || config.getProperty("neodymium.ai." + roleKey + ".model", null) != null
-                    || config.getProperty("neodymium.ai." + roleKey + ".apiKey", null) != null;
-
-                if (hasOverride)
+                final String roleKey = capability.name().toLowerCase(Locale.ROOT);
+                if (hasRoleOverride(config, roleKey))
                 {
                     final LlmProvider capabilityProvider = LlmProviderFactory.createProvider(roleKey, config);
                     registry.registerProvider(capability, capabilityProvider);
                 }
             }
 
-            // 3. Resolve and register legacy role-specific providers: "execution", "vision", "audit"
-            final String[] roles = {"execution", "vision", "audit"};
-            for (final String role : roles)
+            // 3. Resolve and register execution role overrides strictly onto agent execution capabilities
+            //    (TEXT_ONLY and VISION) when not already overridden by capability-specific configs, keeping
+            //    batch LINTER and VERIFICATION roles on defaultProvider ('global') when global credentials exist
+            if (hasExecOverride && !useExecutionAsDefault)
             {
-                final boolean hasOverride = config.getProperty("neodymium.ai." + role + ".provider", null) != null
-                    || config.getProperty("neodymium.ai." + role + ".model", null) != null
-                    || config.getProperty("neodymium.ai." + role + ".apiKey", null) != null;
-
-                if (hasOverride)
+                final LlmProvider executionProvider = LlmProviderFactory.createProvider("execution", config);
+                for (final LlmCapability capability : EnumSet.of(LlmCapability.TEXT_ONLY, LlmCapability.VISION))
                 {
-                    final LlmProvider roleProvider = LlmProviderFactory.createProvider(role, config);
-                    for (final LlmCapability capability : roleProvider.getCapabilities())
+                    if (executionProvider.getCapabilities().contains(capability)
+                        && registry.getProvider(capability) == defaultProvider)
                     {
-                        // Fall back to legacy role only if not explicitly overridden by a capability-specific config
-                        if (registry.getProvider(capability) == defaultProvider)
-                        {
-                            registry.registerProvider(capability, roleProvider);
-                        }
+                        registry.registerProvider(capability, executionProvider);
                     }
                 }
             }
         }
+    }
+
+    /**
+     * Checks whether all providers that {@link #bootstrap(LlmRegistry, AiConfiguration)} will instantiate
+     * have valid credentials (or keyless configuration), keeping preflight UI readiness checks in sync
+     * with actual runtime bootstrap behavior across global, execution, and capability-specific overrides.
+     *
+     * @param config active AI configuration
+     * @param envLookup environment variable lookup function
+     * @return {@code true} if {@link #bootstrap(LlmRegistry, AiConfiguration)} has valid credentials for all active roles
+     */
+    public static boolean hasConfiguredBootstrapCredentials(
+        final AiConfiguration config,
+        final Function<String, String> envLookup
+    )
+    {
+        if (config == null)
+        {
+            return false;
+        }
+        final Function<String, String> effectiveEnv = Objects.requireNonNull(envLookup, "envLookup must not be null");
+        final boolean hasExecOverride = hasRoleOverride(config, "execution");
+        final boolean globalReady = LlmProviderFactory.hasConfiguredCredentials("global", config, effectiveEnv);
+        final boolean execReady = hasExecOverride
+            && LlmProviderFactory.hasConfiguredCredentials("execution", config, effectiveEnv);
+
+        if (!globalReady && !execReady)
+        {
+            return false;
+        }
+        if (hasExecOverride && !execReady)
+        {
+            return false;
+        }
+        for (final LlmCapability capability : LlmCapability.values())
+        {
+            final String roleKey = capability.name().toLowerCase(Locale.ROOT);
+            if (hasRoleOverride(config, roleKey)
+                && !LlmProviderFactory.hasConfiguredCredentials(roleKey, config, effectiveEnv))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static final List<String> ROLE_LLM_PROPERTY_KEYS = List.of(
+        "provider",
+        "model",
+        "apiKey",
+        "apiKeyRequired",
+        "baseUrl",
+        "vision",
+        "reasoningEffort",
+        "thinkingLevel",
+        "includeThoughts",
+        "timeoutSeconds",
+        "maxOutputTokens",
+        "temperature",
+        "useMaxCompletionTokens",
+        "sendMaxTokens",
+        "sendTemperature",
+        "sendReasoningEffort",
+        "strictToolCallIds"
+    );
+
+    private static boolean hasRoleOverride(final AiConfiguration config, final String roleKey)
+    {
+        final String prefix = "neodymium.ai." + roleKey + ".";
+        for (final String suffix : ROLE_LLM_PROPERTY_KEYS)
+        {
+            if (LangChain4jLlmSupport.trimToNull(config.getProperty(prefix + suffix, null)) != null)
+            {
+                return true;
+            }
+        }
+
+        final String openAiPrefix = prefix + "openai.";
+        final String geminiPrefix = prefix + "gemini.";
+        final String headersPrefix = prefix + "headers.";
+        for (final String key : config.getAllProperties().keySet())
+        {
+            if ((key.startsWith(openAiPrefix) || key.startsWith(geminiPrefix) || key.startsWith(headersPrefix))
+                && LangChain4jLlmSupport.trimToNull(config.getProperty(key, null)) != null)
+            {
+                return true;
+            }
+        }
+        for (final String sysKey : System.getProperties().stringPropertyNames())
+        {
+            if ((sysKey.startsWith(openAiPrefix) || sysKey.startsWith(geminiPrefix) || sysKey.startsWith(headersPrefix))
+                && LangChain4jLlmSupport.trimToNull(config.getProperty(sysKey, null)) != null)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

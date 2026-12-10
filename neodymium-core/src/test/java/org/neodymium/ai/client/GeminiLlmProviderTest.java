@@ -110,8 +110,8 @@ public class GeminiLlmProviderTest
         assertNotNull(capabilities, "Capabilities should not be null.");
         assertTrue(capabilities.contains(LlmCapability.TEXT_ONLY), "Should support TEXT_ONLY.");
         assertTrue(capabilities.contains(LlmCapability.VISION), "Should support VISION.");
-        assertTrue(capabilities.contains(LlmCapability.EXECUTION), "Should support EXECUTION.");
         assertTrue(capabilities.contains(LlmCapability.VERIFICATION), "Should support VERIFICATION.");
+        assertTrue(capabilities.contains(LlmCapability.LINTER), "Should support LINTER.");
     }
 
     @Test
@@ -906,5 +906,127 @@ public class GeminiLlmProviderTest
         assertFalse(result.isTruncated());
         assertEquals(1, result.toolCalls().size());
         assertEquals("#btn", result.toolCalls().get(0).arguments().path("target").asText());
+    }
+
+    @Test
+    public void testRoleScopedMaxOutputTokensAndReasoningEffortAppliedWhilePreservingExecutionEscalation() throws Exception
+    {
+        try
+        {
+            System.setProperty("neodymium.ai.vision.maxOutputTokens", "4096");
+            System.setProperty("neodymium.ai.vision.reasoningEffort", "HIGH");
+            System.setProperty("neodymium.ai.execution.reasoningEffort", "LOW");
+            System.setProperty("neodymium.ai.execution.maxOutputTokens", "5120");
+            System.setProperty("neodymium.ai.assertion.maxOutputTokens", "24576");
+            System.setProperty("neodymium.ai.judge.maxOutputTokens", "12288");
+            AiConfiguration.resetInstance();
+            ExecutionContext.setActiveContext(new ExecutionContext(new SessionData()));
+
+            final List<Integer> visionMaxTokens = new ArrayList<>();
+            final List<ReasoningEffort> visionEfforts = new ArrayList<>();
+            final GeminiLlmProvider visionProvider = new GeminiLlmProvider(
+                AiConfiguration.getInstance(),
+                "vision",
+                "gemini-3.8-flash",
+                (temp, timeout, schema, effort, maxOutputTokens) ->
+                {
+                    visionMaxTokens.add(maxOutputTokens);
+                    visionEfforts.add(effort);
+                    return new ChatModel()
+                    {
+                        @Override
+                        public ChatResponse chat(final ChatRequest request)
+                        {
+                            return ChatResponse.builder()
+                                .aiMessage(AiMessage.from("ok"))
+                                .finishReason(FinishReason.STOP)
+                                .tokenUsage(new TokenUsage(10, 5, 15))
+                                .build();
+                        }
+                    };
+                }
+            );
+
+            // AgentToolLoopStep passes LOW for turn 1, but vision capability override configures HIGH and 4096 tokens
+            visionProvider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.TEXT, 0.0, 30, ReasoningEffort.LOW));
+            assertEquals(List.of(4096), visionMaxTokens);
+            assertEquals(List.of(ReasoningEffort.HIGH), visionEfforts);
+
+            // Execution role honors LOW on turn 1 while still allowing dynamic escalation to HIGH on retry turns,
+            // and never lets execution.maxOutputTokens / execution.reasoningEffort override JUDGE or ASSERTION calls
+            final List<ReasoningEffort> execEfforts = new ArrayList<>();
+            final List<Integer> execMaxTokens = new ArrayList<>();
+            final GeminiLlmProvider execProvider = new GeminiLlmProvider(
+                AiConfiguration.getInstance(),
+                "execution",
+                "gemini-3.8-flash",
+                (temp, timeout, schema, effort, maxOutputTokens) ->
+                {
+                    execEfforts.add(effort);
+                    execMaxTokens.add(maxOutputTokens);
+                    return new ChatModel()
+                    {
+                        @Override
+                        public ChatResponse chat(final ChatRequest request)
+                        {
+                            return ChatResponse.builder()
+                                .aiMessage(AiMessage.from("ok"))
+                                .finishReason(FinishReason.STOP)
+                                .tokenUsage(new TokenUsage(10, 5, 15))
+                                .build();
+                        }
+                    };
+                }
+            );
+            execProvider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.TEXT, 0.0, 30, ReasoningEffort.LOW));
+            execProvider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.TEXT, 0.0, 30, ReasoningEffort.HIGH));
+            execProvider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.JUDGE, 0.0, 30));
+            execProvider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.ASSERTION, 0.0, 30));
+            assertEquals(
+                List.of(ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH),
+                execEfforts
+            );
+            assertEquals(List.of(5120, 5120, 12288, 24576), execMaxTokens);
+
+            // Global/provider-level Gemini reasoningEffort applies to 6-arg ASSERTION calls without mis-escalating to MEDIUM
+            System.clearProperty("neodymium.ai.execution.reasoningEffort");
+            System.setProperty("neodymium.ai.gemini.reasoningEffort", "LOW");
+            AiConfiguration.resetInstance();
+            final List<ReasoningEffort> globalAssertionEfforts = new ArrayList<>();
+            final GeminiLlmProvider globalProvider = new GeminiLlmProvider(
+                AiConfiguration.getInstance(),
+                "global",
+                "gemini-3.8-flash",
+                (temp, timeout, schema, effort, maxOutputTokens) ->
+                {
+                    globalAssertionEfforts.add(effort);
+                    return new ChatModel()
+                    {
+                        @Override
+                        public ChatResponse chat(final ChatRequest request)
+                        {
+                            return ChatResponse.builder()
+                                .aiMessage(AiMessage.from("ok"))
+                                .finishReason(FinishReason.STOP)
+                                .tokenUsage(new TokenUsage(10, 5, 15))
+                                .build();
+                        }
+                    };
+                }
+            );
+            globalProvider.chat(new LlmRequest("sys", "usr", List.of(), ResponseSchema.ASSERTION, 0.0, 30));
+            assertEquals(List.of(ReasoningEffort.LOW), globalAssertionEfforts);
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.vision.maxOutputTokens");
+            System.clearProperty("neodymium.ai.vision.reasoningEffort");
+            System.clearProperty("neodymium.ai.execution.reasoningEffort");
+            System.clearProperty("neodymium.ai.execution.maxOutputTokens");
+            System.clearProperty("neodymium.ai.assertion.maxOutputTokens");
+            System.clearProperty("neodymium.ai.judge.maxOutputTokens");
+            System.clearProperty("neodymium.ai.gemini.reasoningEffort");
+            AiConfiguration.resetInstance();
+        }
     }
 }
