@@ -106,6 +106,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -127,6 +128,27 @@ public final class BrowserToolProvider
     private static final long ASSERT_COUNT_POLL_INTERVAL_MS = 100L;
 
     private static final long ASSERT_COUNT_STALE_RETRY_MS = 25L;
+
+    /**
+     * Hard character cap applied to sanitized {@code outerHTML} returned by {@code inspect}.
+     */
+    static final int MAX_INSPECT_OUTER_HTML_CHARS = 16_000;
+
+    /**
+     * Hard character cap applied to extracted {@code text} returned by {@code inspect}.
+     */
+    static final int MAX_INSPECT_TEXT_CHARS = 4_000;
+
+    private static final int MAX_INSPECT_STYLE_ATTR_CHARS = 200;
+
+    private static final int MAX_INSPECT_SRCSET_ATTR_CHARS = 160;
+
+    private static final int MAX_INSPECT_GENERIC_ATTR_CHARS = 1_000;
+
+    private static final int INSPECT_TRUNCATED_GENERIC_ATTR_PREVIEW_CHARS = 300;
+
+    private static final Pattern BASE64_DATA_URI_PATTERN = Pattern.compile(
+            "(?i)(data:[^,\"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)");
 
     /**
      * Domain-neutral CSS selector list matching single-field form wrappers for guarded
@@ -1305,7 +1327,7 @@ public final class BrowserToolProvider
                 final JsonNode args = call.arguments();
                 if (args == null || !args.hasNonNull("fields"))
                 {
-                    return ToolResult.error(call.callId(), "Argument 'fields' is required.");
+                    return ToolResult.error(call.callId(), errorNode("Argument 'fields' is required.").toString());
                 }
 
                 final List<FormFieldEntry> fieldEntries = new ArrayList<>();
@@ -1313,7 +1335,7 @@ public final class BrowserToolProvider
 
                 if (fieldEntries.isEmpty())
                 {
-                    return ToolResult.error(call.callId(), "Argument 'fields' must contain at least one field entry.");
+                    return ToolResult.error(call.callId(), errorNode("Argument 'fields' must contain at least one field entry.").toString());
                 }
 
                 final ArrayNode filledList = MAPPER.createArrayNode();
@@ -2081,7 +2103,7 @@ public final class BrowserToolProvider
 
                 if (selector.isBlank() && text.isBlank())
                 {
-                    return ToolResult.error(call.callId(), "Target selector or text must be specified for hover action");
+                    return ToolResult.error(call.callId(), errorNode("Target selector or text must be specified for hover action").toString());
                 }
 
                 final String targetDesc = !selector.isBlank() ? selector : text;
@@ -5360,6 +5382,13 @@ public final class BrowserToolProvider
                             return 0;
                         });
 
+                        function redactBase64(str) {
+                            if (!str || str.toLowerCase().indexOf(';base64,') === -1) return str;
+                            return str.replace(/(data:[^,"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)/gi, function(_, prefix, payload) {
+                                return prefix + '[omitted ' + payload.length + ' chars]';
+                            });
+                        }
+
                         var results = [];
                         var seen = new Set();
 
@@ -5413,6 +5442,7 @@ public final class BrowserToolProvider
                             var elText = (el.innerText || el.textContent || '').trim();
                             var maxTextLen = ancestorLevels > 0 ? 150 : 80;
                             var maxHtmlLen = ancestorLevels > 0 ? 500 : 200;
+                            var cleanOuterHtml = redactBase64(el.outerHTML || '');
 
                             results.push({
                                 tag: tag,
@@ -5423,7 +5453,7 @@ public final class BrowserToolProvider
                                 domIndex: domIdx,
                                 dataAi: autoId || null,
                                 y: Math.round(rect.top + window.scrollY),
-                                outerHtml: el.outerHTML.length > maxHtmlLen ? el.outerHTML.substring(0, maxHtmlLen) + '…' : el.outerHTML
+                                outerHtml: cleanOuterHtml.length > maxHtmlLen ? cleanOuterHtml.substring(0, maxHtmlLen) + '…' : cleanOuterHtml
                             });
                             if (results.length >= maxCount) break;
                         }
@@ -5482,6 +5512,17 @@ public final class BrowserToolProvider
                     }
                     catch (final Exception ignored)
                     {
+                    }
+                }
+
+                if (matchesNode != null && matchesNode.isArray())
+                {
+                    for (final JsonNode match : matchesNode)
+                    {
+                        if (match instanceof final ObjectNode matchObj && matchObj.hasNonNull("outerHtml"))
+                        {
+                            matchObj.put("outerHtml", redactBase64DataUris(matchObj.path("outerHtml").asText()));
+                        }
                     }
                 }
 
@@ -5553,6 +5594,99 @@ public final class BrowserToolProvider
         return selector.replaceAll("\\[([a-zA-Z0-9_:-]+[~|^$*]?=(?:\"[^\"]*\"|'[^']*'|[^\\]\\s]+))\\]", "[$1 i]");
     }
 
+    /**
+     * Redacts inline {@code data:...;base64,...} URI payloads while preserving the MIME prefix
+     * and reporting the omitted character count.
+     *
+     * @param input raw HTML, attribute value, or text string
+     * @return sanitized string with inline base64 payloads replaced, or original string when none are present
+     */
+    static String redactBase64DataUris(final String input)
+    {
+        if (input == null || input.isEmpty() || !input.toLowerCase(Locale.ROOT).contains(";base64,"))
+        {
+            return input;
+        }
+        final Matcher matcher = BASE64_DATA_URI_PATTERN.matcher(input);
+        final StringBuilder sb = new StringBuilder(input.length());
+        boolean found = false;
+        while (matcher.find())
+        {
+            found = true;
+            final String replacement = matcher.group(1) + "[omitted " + matcher.group(2).length() + " chars]";
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        if (!found)
+        {
+            return input;
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    /**
+     * Truncates a string to {@code maxChars} and appends an explicit length indicator.
+     *
+     * @param input    text to cap
+     * @param maxChars maximum characters to retain before the indicator
+     * @return original string if within limit, otherwise capped string with total length notice
+     */
+    static String capWithTruncationNotice(final String input, final int maxChars)
+    {
+        if (input == null || input.length() <= maxChars)
+        {
+            return input;
+        }
+        return input.substring(0, maxChars) + "... [truncated, total " + input.length() + " chars]";
+    }
+
+    /**
+     * Applies defensive Java-side base64 redaction and hard length caps to the JSON payload
+     * produced by the {@code inspect} browser script.
+     *
+     * @param node parsed JSON object returned from the {@code inspect} script
+     */
+    static void sanitizeAndCapInspectNode(final ObjectNode node)
+    {
+        if (node == null)
+        {
+            return;
+        }
+        final String rawOuterHtml = node.path("outerHTML").asText("");
+        final int originalOuterHtmlLength = node.hasNonNull("originalOuterHtmlLength")
+                ? node.path("originalOuterHtmlLength").asInt(rawOuterHtml.length())
+                : rawOuterHtml.length();
+        final boolean jsTruncated = node.path("truncated").asBoolean(false);
+        boolean htmlTruncated = node.path("outerHtmlTruncated").asBoolean(false);
+        boolean textTruncated = node.path("textTruncated").asBoolean(false);
+        node.remove("outerHtmlTruncated");
+        node.remove("textTruncated");
+
+        String sanitizedHtml = redactBase64DataUris(rawOuterHtml);
+        if (!htmlTruncated && sanitizedHtml.length() > MAX_INSPECT_OUTER_HTML_CHARS)
+        {
+            sanitizedHtml = capWithTruncationNotice(sanitizedHtml, MAX_INSPECT_OUTER_HTML_CHARS);
+            htmlTruncated = true;
+        }
+
+        String sanitizedText = redactBase64DataUris(node.path("text").asText(""));
+        if (!textTruncated && sanitizedText.length() > MAX_INSPECT_TEXT_CHARS)
+        {
+            sanitizedText = capWithTruncationNotice(sanitizedText, MAX_INSPECT_TEXT_CHARS);
+            textTruncated = true;
+        }
+
+        node.put("outerHTML", sanitizedHtml);
+        node.put("text", sanitizedText);
+        node.put("originalOuterHtmlLength", originalOuterHtmlLength);
+        node.put("truncated", jsTruncated || htmlTruncated || textTruncated);
+        if (htmlTruncated && !node.hasNonNull("note"))
+        {
+            node.put("note", "outerHTML exceeded " + MAX_INSPECT_OUTER_HTML_CHARS
+                    + " chars and was truncated. Inspect a narrower child selector or use query_dom to locate specific descendant elements.");
+        }
+    }
+
     private static AiTool createInspectTool()
     {
         final ObjectNode schema = MAPPER.createObjectNode();
@@ -5560,7 +5694,10 @@ public final class BrowserToolProvider
         schema.putObject("properties").putObject("selector").put("type", "string").put("description", "Selector of the element to inspect");
         schema.putArray("required").add("selector");
 
-        final ToolDefinition def = new ToolDefinition("inspect", "Inspects a specific DOM element, returning its full outerHTML, attributes, and visibility", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "inspect",
+                "Inspects a specific DOM element, returning its sanitized outerHTML (capped, with scripts, SVG vector bodies, and base64 data URIs omitted), text, attributes, bounding box, and visibility",
+                schema);
         return new AiTool()
         {
             @Override
@@ -5593,25 +5730,202 @@ public final class BrowserToolProvider
                 }
 
                 final String inspectScript = """
+                    var outerArgs = arguments;
                     return (function(el, sel) {
                         if (!el) return null;
+                        var maxHtmlLen = typeof outerArgs[2] === 'number' ? outerArgs[2] : 16000;
+                        var maxTextLen = typeof outerArgs[3] === 'number' ? outerArgs[3] : 4000;
+                        var maxStyleLen = typeof outerArgs[4] === 'number' ? outerArgs[4] : 200;
+                        var maxSrcsetLen = typeof outerArgs[5] === 'number' ? outerArgs[5] : 160;
+                        var maxGenericAttrLen = typeof outerArgs[6] === 'number' ? outerArgs[6] : 1000;
+                        var genericAttrPreviewLen = typeof outerArgs[7] === 'number' ? outerArgs[7] : 300;
+
+                        function redactBase64(str) {
+                            if (!str || str.toLowerCase().indexOf(';base64,') === -1) return str;
+                            return str.replace(/(data:[^,"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)/gi, function(_, prefix, payload) {
+                                return prefix + '[omitted ' + payload.length + ' chars]';
+                            });
+                        }
+
                         var rect = el.getBoundingClientRect();
-                        var style = window.getComputedStyle(el);
-                        return JSON.stringify({
+                        var computedStyle = window.getComputedStyle(el);
+                        var rawOuterHtml = el.outerHTML || '';
+                        var originalOuterHtmlLength = rawOuterHtml.length;
+
+                        var clone = el.cloneNode(true);
+
+                        // 1. Strip script, style, and noscript blocks inside the cloned subtree
+                        var noiseEls = clone.querySelectorAll('script, style, noscript');
+                        for (var ni = 0; ni < noiseEls.length; ni++) {
+                            if (noiseEls[ni].parentNode) {
+                                noiseEls[ni].parentNode.removeChild(noiseEls[ni]);
+                            }
+                        }
+
+                        // 2. Strip HTML comment nodes
+                        if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+                            var commentWalker = document.createTreeWalker(clone, NodeFilter.SHOW_COMMENT, null);
+                            var comments = [];
+                            var cNode;
+                            while ((cNode = commentWalker.nextNode())) {
+                                comments.push(cNode);
+                            }
+                            for (var ci = 0; ci < comments.length; ci++) {
+                                if (comments[ci].parentNode) {
+                                    comments[ci].parentNode.removeChild(comments[ci]);
+                                }
+                            }
+                        }
+
+                        // 3. Strip redundant <source> elements inside <picture> when an <img> is present
+                        var pictures = [];
+                        if (clone.tagName && clone.tagName.toLowerCase() === 'picture') {
+                            pictures.push(clone);
+                        }
+                        var descPictures = clone.querySelectorAll('picture');
+                        for (var pi = 0; pi < descPictures.length; pi++) {
+                            pictures.push(descPictures[pi]);
+                        }
+                        for (var pj = 0; pj < pictures.length; pj++) {
+                            var pic = pictures[pj];
+                            if (pic.querySelector('img')) {
+                                var sources = pic.querySelectorAll('source');
+                                for (var si = 0; si < sources.length; si++) {
+                                    if (sources[si] !== clone && sources[si].parentNode) {
+                                        sources[si].parentNode.removeChild(sources[si]);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Collapse SVG vector bodies while preserving <svg> attributes and accessible titles
+                        var svgs = [];
+                        if (clone.tagName && clone.tagName.toLowerCase() === 'svg') {
+                            svgs.push(clone);
+                        }
+                        var descSvgs = clone.querySelectorAll('svg');
+                        for (var vi = 0; vi < descSvgs.length; vi++) {
+                            svgs.push(descSvgs[vi]);
+                        }
+                        var vectorSelector = 'path, defs, clipPath, clippath, mask, linearGradient, lineargradient, radialGradient, radialgradient, stop, polygon, polyline, circle, rect, ellipse, line, use, symbol, filter, pattern, image, metadata';
+                        for (var vj = 0; vj < svgs.length; vj++) {
+                            var svg = svgs[vj];
+                            var vectorNodes = svg.querySelectorAll(vectorSelector);
+                            var removedVectorCount = 0;
+                            for (var vk = 0; vk < vectorNodes.length; vk++) {
+                                if (vectorNodes[vk].parentNode) {
+                                    vectorNodes[vk].parentNode.removeChild(vectorNodes[vk]);
+                                    removedVectorCount++;
+                                }
+                            }
+                            var groups = svg.querySelectorAll('g');
+                            for (var gi = groups.length - 1; gi >= 0; gi--) {
+                                var grp = groups[gi];
+                                if (grp.children.length === 0 && !grp.querySelector('title, desc, text, tspan, foreignObject') && (grp.textContent || '').trim() === '' && grp.parentNode) {
+                                    grp.parentNode.removeChild(grp);
+                                    removedVectorCount++;
+                                }
+                            }
+                            for (var sc = svg.childNodes.length - 1; sc >= 0; sc--) {
+                                var ch = svg.childNodes[sc];
+                                if (ch.nodeType === 3 && !ch.nodeValue.trim()) {
+                                    svg.removeChild(ch);
+                                }
+                            }
+                            if (removedVectorCount > 0) {
+                                svg.appendChild(document.createComment(' svg vector content omitted '));
+                            }
+                        }
+
+                        // 5. Sanitize attributes (base64 data URIs, srcset, oversized style, and mega-attributes)
+                        var allNodes = [clone];
+                        var descNodes = clone.querySelectorAll('*');
+                        for (var di = 0; di < descNodes.length; di++) {
+                            allNodes.push(descNodes[di]);
+                        }
+                        for (var ai = 0; ai < allNodes.length; ai++) {
+                            var node = allNodes[ai];
+                            if (!node.attributes) continue;
+                            for (var aj = 0; aj < node.attributes.length; aj++) {
+                                var attr = node.attributes[aj];
+                                var aName = (attr.name || '').toLowerCase();
+                                var aVal = attr.value || '';
+                                var updated = redactBase64(aVal);
+                                if ((aName === 'srcset' || aName === 'data-srcset') && updated.length > maxSrcsetLen) {
+                                    if (node !== clone) {
+                                        var omittedSrcset = '[omitted ' + updated.length + ' chars]';
+                                        if (omittedSrcset.length < updated.length) {
+                                            updated = omittedSrcset;
+                                        }
+                                    } else {
+                                        var cappedSrcset = updated.substring(0, maxSrcsetLen) + '... [omitted ' + (updated.length - maxSrcsetLen) + ' chars]';
+                                        if (cappedSrcset.length < updated.length) {
+                                            updated = cappedSrcset;
+                                        }
+                                    }
+                                } else if (aName === 'style' && updated.length > maxStyleLen) {
+                                    var cappedStyle = updated.substring(0, maxStyleLen) + '... [omitted ' + (updated.length - maxStyleLen) + ' chars]';
+                                    if (cappedStyle.length < updated.length) {
+                                        updated = cappedStyle;
+                                    }
+                                } else if (updated.length > maxGenericAttrLen) {
+                                    var cappedAttr = updated.substring(0, genericAttrPreviewLen) + '... [omitted ' + (updated.length - genericAttrPreviewLen) + ' chars]';
+                                    if (cappedAttr.length < updated.length) {
+                                        updated = cappedAttr;
+                                    }
+                                }
+                                if (updated !== aVal) {
+                                    attr.value = updated;
+                                }
+                            }
+                        }
+
+                        var sanitizedHtml = redactBase64(clone.outerHTML || '');
+                        var outerHtmlTruncated = false;
+                        if (sanitizedHtml.length > maxHtmlLen) {
+                            sanitizedHtml = sanitizedHtml.substring(0, maxHtmlLen) + '... [truncated, total ' + sanitizedHtml.length + ' chars]';
+                            outerHtmlTruncated = true;
+                        }
+
+                        var rawText = redactBase64(((typeof el.innerText === 'string' ? el.innerText : (clone.textContent || '')) || '').trim());
+                        var textTruncated = false;
+                        if (rawText.length > maxTextLen) {
+                            rawText = rawText.substring(0, maxTextLen) + '... [truncated, total ' + rawText.length + ' chars]';
+                            textTruncated = true;
+                        }
+
+                        var payload = {
                             selector: sel,
                             tagName: (el.tagName || '').toLowerCase(),
-                            outerHTML: el.outerHTML,
-                            text: (el.innerText || '').trim(),
-                            visible: style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0,
+                            outerHTML: sanitizedHtml,
+                            originalOuterHtmlLength: originalOuterHtmlLength,
+                            truncated: outerHtmlTruncated || textTruncated,
+                            outerHtmlTruncated: outerHtmlTruncated,
+                            textTruncated: textTruncated,
+                            text: rawText,
+                            visible: computedStyle.display !== 'none' && computedStyle.visibility !== 'hidden' && rect.width > 0 && rect.height > 0,
                             boundingBox: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) }
-                        });
+                        };
+                        if (outerHtmlTruncated) {
+                            payload.note = 'outerHTML exceeded ' + maxHtmlLen + ' chars and was truncated. Inspect a narrower child selector or use query_dom to locate specific descendant elements.';
+                        }
+                        return JSON.stringify(payload);
                     })(arguments[0], arguments[1]);
                     """;
 
                 final Object result;
                 try
                 {
-                    result = Selenide.executeJavaScript(inspectScript, el.getWrappedElement(), selector);
+                    result = Selenide.executeJavaScript(
+                            inspectScript,
+                            el.getWrappedElement(),
+                            selector,
+                            MAX_INSPECT_OUTER_HTML_CHARS,
+                            MAX_INSPECT_TEXT_CHARS,
+                            MAX_INSPECT_STYLE_ATTR_CHARS,
+                            MAX_INSPECT_SRCSET_ATTR_CHARS,
+                            MAX_INSPECT_GENERIC_ATTR_CHARS,
+                            INSPECT_TRUNCATED_GENERIC_ATTR_PREVIEW_CHARS);
                 }
                 catch (final Exception e)
                 {
@@ -5625,13 +5939,14 @@ public final class BrowserToolProvider
                 try
                 {
                     final ObjectNode node = (ObjectNode) MAPPER.readTree(result.toString());
+                    sanitizeAndCapInspectNode(node);
                     node.put("status", "SUCCESS");
                     node.put("action", "inspect");
                     return ToolResult.success(call.callId(), node.toString());
                 }
                 catch (final Exception e)
                 {
-                    return ToolResult.success(call.callId(), result.toString());
+                    return ToolResult.success(call.callId(), redactBase64DataUris(result.toString()));
                 }
             }
         };
