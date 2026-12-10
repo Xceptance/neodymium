@@ -24,10 +24,17 @@
 package org.neodymium.ai.junit;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -64,6 +71,7 @@ import org.neodymium.ai.recorder.PlaybookRecorder;
 import org.neodymium.ai.report.PreliminaryReportListener;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.resources.PlaybookResourceManager;
+import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.resources.InMemoryResourceManager;
 import org.neodymium.ai.session.AiSession;
@@ -73,11 +81,16 @@ import org.neodymium.common.browser.WebDriverCache;
 import org.neodymium.common.browser.WebDriverStateContainer;
 import org.neodymium.common.recording.FilmTestExecution;
 import org.neodymium.util.Neodymium;
+import org.openqa.selenium.Capabilities;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WrapsDriver;
+import com.codeborne.selenide.WebDriverProvider;
 import com.codeborne.selenide.WebDriverRunner;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.gson.JsonObject;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleServer;
 import java.lang.reflect.InvocationHandler;
 
 /**
@@ -2565,6 +2578,230 @@ public class NeodymiumAiRunnerTest
             System.clearProperty("neodymium.ai.console.executionLogs.directory");
             AiConfiguration.resetInstance();
             Neodymium.clearThreadContext();
+        }
+    }
+
+    @NeodymiumAiTest
+    @AiProvider("mock")
+    @AiJudge(false)
+    @AiLinter(false)
+    @AiOutcomeVerification(value = {false}, failOnError = false)
+    public static class SampleStandaloneInteractiveAbortTestClass
+    {
+        @AiMode(ExecutionMode.LLM_ONLY)
+        @AiPlaybook(AiPlaybook.PROGRAMMATIC)
+        public void testStandaloneAbort()
+        {
+        }
+    }
+
+    /**
+     * Zero-browser {@link WebDriverProvider} stub used to verify that {@link NeodymiumAiRunner}'s
+     * {@code afterEach} stops the standalone {@link InteractiveConsoleServer} and quits its console driver
+     * when the user triggers ABORT at the final interactive pause.
+     */
+    public static final class StandaloneAbortMockWebDriverProvider implements WebDriverProvider
+    {
+        private static final AtomicBoolean CREATED = new AtomicBoolean(false);
+        private static final AtomicBoolean QUIT_CALLED = new AtomicBoolean(false);
+
+        public static void reset()
+        {
+            CREATED.set(false);
+            QUIT_CALLED.set(false);
+        }
+
+        public static boolean wasCreated()
+        {
+            return CREATED.get();
+        }
+
+        public static boolean wasQuitCalled()
+        {
+            return QUIT_CALLED.get();
+        }
+
+        @Override
+        public WebDriver createDriver(final Capabilities capabilities)
+        {
+            CREATED.set(true);
+            final WebDriver.Navigation navigation = (WebDriver.Navigation) Proxy.newProxyInstance(
+                WebDriver.Navigation.class.getClassLoader(),
+                new Class<?>[]{WebDriver.Navigation.class},
+                (p, m, args) -> null
+            );
+            final WebDriver.Window window = (WebDriver.Window) Proxy.newProxyInstance(
+                WebDriver.Window.class.getClassLoader(),
+                new Class<?>[]{WebDriver.Window.class},
+                (p, m, args) -> null
+            );
+            final WebDriver.Timeouts timeouts = (WebDriver.Timeouts) Proxy.newProxyInstance(
+                WebDriver.Timeouts.class.getClassLoader(),
+                new Class<?>[]{WebDriver.Timeouts.class},
+                (p, m, args) -> p
+            );
+            final WebDriver.Options options = (WebDriver.Options) Proxy.newProxyInstance(
+                WebDriver.Options.class.getClassLoader(),
+                new Class<?>[]{WebDriver.Options.class},
+                (p, m, args) -> switch (m.getName())
+                {
+                    case "window" -> window;
+                    case "timeouts" -> timeouts;
+                    default -> null;
+                }
+            );
+            return createWebDriverProxy(
+                new Class<?>[]{WebDriver.class},
+                (proxy, m, args) -> switch (m.getName())
+                {
+                    case "navigate" -> navigation;
+                    case "manage" -> options;
+                    case "getCurrentUrl" -> "http://localhost/";
+                    case "getWindowHandle" -> "mock-console-window";
+                    case "getWindowHandles" -> Collections.singleton("mock-console-window");
+                    case "quit" -> {
+                        QUIT_CALLED.set(true);
+                        yield null;
+                    }
+                    default -> null;
+                }
+            );
+        }
+    }
+
+    /**
+     * Goal: Verifies that aborting a standalone interactive test during {@code pause-final-*}
+     * still triggers {@link InteractiveConsoleServer#stop()} and quits its browser driver in {@code afterEach}.
+     */
+    @Test
+    public void testAfterEachStopsStandaloneConsoleServerWhenAbortedDuringFinalPause(@TempDir final Path tempDir) throws Exception
+    {
+        final String origInteractive = System.getProperty("neodymium.ai.interactive");
+        final String origManagerActive = System.getProperty("neodymium.managerActive");
+        final String origDiskDir = System.getProperty("neodymium.ai.report.disk.directory");
+        final String origDiskEnabled = System.getProperty("neodymium.ai.report.disk.enabled");
+        final String origConsoleLogsEnabled = System.getProperty("neodymium.ai.console.executionLogs.enabled");
+        final String origConsoleLogsDir = System.getProperty("neodymium.ai.console.executionLogs.directory");
+        StandaloneAbortMockWebDriverProvider.reset();
+        InteractiveConsoleServer consoleServer = null;
+
+        try
+        {
+            System.setProperty("neodymium.ai.interactive", "true");
+            System.clearProperty("neodymium.managerActive");
+            System.setProperty("neodymium.ai.report.disk.directory", tempDir.resolve("reports").toString());
+            System.setProperty("neodymium.ai.report.disk.enabled", "false");
+            System.setProperty("neodymium.ai.console.executionLogs.enabled", "false");
+            System.setProperty("neodymium.ai.console.executionLogs.directory", tempDir.resolve("console-logs").toString());
+            AiConfiguration.resetInstance();
+
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final Method method = SampleStandaloneInteractiveAbortTestClass.class.getMethod("testStandaloneAbort");
+            final ExtensionContext extensionContext = createMockExtensionContext(SampleStandaloneInteractiveAbortTestClass.class, method, null);
+
+            final List<TestTemplateInvocationContext> contexts = runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertEquals(1, contexts.size());
+
+            final List<Extension> extensions = contexts.get(0).getAdditionalExtensions();
+            final BeforeEachCallback beforeEach = (BeforeEachCallback) extensions.stream()
+                .filter(e -> e instanceof BeforeEachCallback)
+                .findFirst()
+                .orElseThrow();
+            final AfterEachCallback afterEach = (AfterEachCallback) extensions.stream()
+                .filter(e -> e instanceof AfterEachCallback)
+                .findFirst()
+                .orElseThrow();
+
+            Neodymium.setBrowserName(StandaloneAbortMockWebDriverProvider.class.getName());
+            beforeEach.beforeEach(extensionContext);
+
+            final ExecutionContext execCtx = (ExecutionContext) extensionContext.getStore(null).get(ExecutionContext.class);
+            Assertions.assertNotNull(execCtx, "ExecutionContext must be stored by beforeEach");
+            final Object serverObj = execCtx.getTransientData().get("interactiveConsoleServer");
+            Assertions.assertTrue(serverObj instanceof InteractiveConsoleServer,
+                "Standalone interactive beforeEach must create and register InteractiveConsoleServer");
+            consoleServer = (InteractiveConsoleServer) serverObj;
+            Assertions.assertTrue(StandaloneAbortMockWebDriverProvider.wasCreated(),
+                "Standalone InteractiveConsoleServer must start console driver");
+
+            final Field engineField = InteractiveConsoleServer.class.getDeclaredField("engine");
+            engineField.setAccessible(true);
+            final InteractiveConsoleEngine engine = (InteractiveConsoleEngine) engineField.get(consoleServer);
+
+            final Thread abortWatcher = new Thread(() -> {
+                final long deadline = System.currentTimeMillis() + 10_000L;
+                while (System.currentTimeMillis() < deadline)
+                {
+                    final String pauseId = engine.getCurrentPauseId();
+                    if (pauseId != null && pauseId.startsWith("pause-final-"))
+                    {
+                        final JsonObject abortReq = new JsonObject();
+                        abortReq.addProperty("pauseId", pauseId);
+                        abortReq.addProperty("action", "ABORT");
+                        engine.submitAction(abortReq);
+                        return;
+                    }
+                    try
+                    {
+                        Thread.sleep(25);
+                    }
+                    catch (final InterruptedException e)
+                    {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }, "TestAbortWatcher");
+            abortWatcher.setDaemon(true);
+            abortWatcher.start();
+
+            final RuntimeException thrown = Assertions.assertThrows(RuntimeException.class,
+                () -> afterEach.afterEach(extensionContext),
+                "ABORT action during pause-final-* must propagate test abort failure");
+            Assertions.assertTrue(thrown.getCause() instanceof ConclusiveFailureException,
+                "Abort exception must wrap ConclusiveFailureException");
+
+            Assertions.assertTrue(StandaloneAbortMockWebDriverProvider.wasQuitCalled(),
+                "Standalone console WebDriver must be quit in afterEach even when ABORT throws");
+
+            final int serverPort = consoleServer.getPort();
+            final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+            Assertions.assertThrows(IOException.class, () -> http.send(
+                HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:" + serverPort + "/"))
+                    .timeout(Duration.ofSeconds(2))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.discarding()),
+                "Standalone InteractiveConsoleServer HTTP endpoint must be closed after afterEach ABORT");
+        }
+        finally
+        {
+            if (consoleServer != null)
+            {
+                consoleServer.stop();
+            }
+            restoreOrClearProperty("neodymium.ai.interactive", origInteractive);
+            restoreOrClearProperty("neodymium.managerActive", origManagerActive);
+            restoreOrClearProperty("neodymium.ai.report.disk.directory", origDiskDir);
+            restoreOrClearProperty("neodymium.ai.report.disk.enabled", origDiskEnabled);
+            restoreOrClearProperty("neodymium.ai.console.executionLogs.enabled", origConsoleLogsEnabled);
+            restoreOrClearProperty("neodymium.ai.console.executionLogs.directory", origConsoleLogsDir);
+            AiConfiguration.resetInstance();
+            Neodymium.clearThreadContext();
+            StandaloneAbortMockWebDriverProvider.reset();
+        }
+    }
+
+    private static void restoreOrClearProperty(final String key, final String originalValue)
+    {
+        if (originalValue != null)
+        {
+            System.setProperty(key, originalValue);
+        }
+        else
+        {
+            System.clearProperty(key);
         }
     }
 }

@@ -26,20 +26,36 @@ package com.xceptance.neodymium.ai.console;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.util.Neodymium;
+import org.openqa.selenium.Capabilities;
+import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.chrome.ChromeOptions;
+import org.openqa.selenium.edge.EdgeOptions;
 
+import com.codeborne.selenide.SelenideConfig;
+import com.codeborne.selenide.SelenideDriver;
+import com.codeborne.selenide.WebDriverProvider;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
@@ -907,6 +923,233 @@ public class InteractiveConsoleServerTest
                 "requestFixSuggestion must pass flatIndex in payload");
             assertTrue(jsContent.contains("instruction: stepInstruction"),
                 "requestFixSuggestion must pass instruction in payload");
+        }
+    }
+
+    @Test
+    public void testCreateConsoleConfigMapsMicrosoftEdgeToEdgeWithAppFlag()
+    {
+        final String url = "http://localhost:18090";
+        final SelenideConfig edgeConfig = InteractiveConsoleServer.createConsoleConfig("MicrosoftEdge", url);
+        assertEquals("edge", edgeConfig.browser(), "MicrosoftEdge must be mapped to Selenide's 'edge' browser name");
+        assertFalse(edgeConfig.headless(), "Console browser must never run headless");
+
+        final Object edgeCapsObj = edgeConfig.browserCapabilities().asMap().get(EdgeOptions.CAPABILITY);
+        assertNotNull(edgeCapsObj, "Edge console capabilities must define ms:edgeOptions");
+        assertTrue(edgeCapsObj instanceof Map<?, ?>, "ms:edgeOptions capability must be a Map");
+        final Object edgeArgs = ((Map<?, ?>) edgeCapsObj).get("args");
+        assertTrue(edgeArgs instanceof List<?>, "ms:edgeOptions must define args list");
+        assertTrue(((List<?>) edgeArgs).contains("--app=" + url), "Edge console args must include --app=" + url);
+
+        final SelenideConfig chromeConfig = InteractiveConsoleServer.createConsoleConfig("chrome", url);
+        assertEquals("chrome", chromeConfig.browser());
+        final Object chromeCapsObj = chromeConfig.browserCapabilities().asMap().get(ChromeOptions.CAPABILITY);
+        assertTrue(chromeCapsObj instanceof Map<?, ?>, "goog:chromeOptions capability must be a Map");
+        final Object chromeArgs = ((Map<?, ?>) chromeCapsObj).get("args");
+        assertTrue(chromeArgs instanceof List<?> && ((List<?>) chromeArgs).contains("--app=" + url),
+            "Chrome console args must include --app=" + url);
+
+        final SelenideConfig defaultConfig = InteractiveConsoleServer.createConsoleConfig(null, url);
+        assertEquals("chrome", defaultConfig.browser(), "Null browser name must default to chrome");
+    }
+
+    @Test
+    public void testCreateConsoleConfigIsolatesGlobalHoldBrowserOpenAndRemote()
+    {
+        final String origHoldBrowserOpen = System.getProperty("selenide.holdBrowserOpen");
+        final String origRemote = System.getProperty("selenide.remote");
+        try
+        {
+            System.setProperty("selenide.holdBrowserOpen", "true");
+            System.setProperty("selenide.remote", "http://grid.invalid:4444/wd/hub");
+
+            final SelenideConfig config = InteractiveConsoleServer.createConsoleConfig("chrome", "http://localhost:18090");
+            assertFalse(config.holdBrowserOpen(), "Console driver must ignore global selenide.holdBrowserOpen=true");
+            assertNull(config.remote(), "Console driver must ignore global selenide.remote");
+        }
+        finally
+        {
+            restoreSystemProperty("selenide.holdBrowserOpen", origHoldBrowserOpen);
+            restoreSystemProperty("selenide.remote", origRemote);
+        }
+    }
+
+    @Test
+    public void testStopQuitsConsoleDriverEvenWhenHoldBrowserOpenIsEnabled() throws IOException
+    {
+        final String origHoldBrowserOpen = System.getProperty("selenide.holdBrowserOpen");
+        final String origBrowser = Neodymium.getBrowserName();
+        MockWebDriverProvider.reset();
+
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("test-hold-open");
+        final InteractiveConsoleServer server = new InteractiveConsoleServer(engine);
+        try
+        {
+            System.setProperty("selenide.holdBrowserOpen", "true");
+            Neodymium.setBrowserName(MockWebDriverProvider.class.getName());
+
+            server.openBrowser();
+            assertTrue(MockWebDriverProvider.wasCreated(), "openBrowser() must instantiate console WebDriver");
+            assertEquals(server.getLocalUrl(), MockWebDriverProvider.getOpenedUrl(),
+                "openBrowser() must navigate console WebDriver to server local URL");
+
+            server.stop();
+            assertTrue(MockWebDriverProvider.wasQuitCalled(),
+                "stop() must quit the console WebDriver even when selenide.holdBrowserOpen=true");
+        }
+        finally
+        {
+            server.stop();
+            restoreSystemProperty("selenide.holdBrowserOpen", origHoldBrowserOpen);
+            Neodymium.setBrowserName(origBrowser);
+            Neodymium.clearThreadContext();
+            MockWebDriverProvider.reset();
+        }
+    }
+
+    @Test
+    public void testStopForceQuitsDriverEvenIfInjectedWithHoldBrowserOpenTrue() throws Exception
+    {
+        MockWebDriverProvider.reset();
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("test-force-quit");
+        final InteractiveConsoleServer server = new InteractiveConsoleServer(engine);
+        try
+        {
+            final SelenideConfig holdConfig = new SelenideConfig()
+                .browser(MockWebDriverProvider.class.getName())
+                .holdBrowserOpen(true);
+            final SelenideDriver injectedDriver = new SelenideDriver(holdConfig);
+            injectedDriver.open(server.getLocalUrl());
+            assertTrue(MockWebDriverProvider.wasCreated());
+
+            final Field consoleDriverField = InteractiveConsoleServer.class.getDeclaredField("consoleDriver");
+            consoleDriverField.setAccessible(true);
+            consoleDriverField.set(server, injectedDriver);
+
+            server.stop();
+            assertTrue(MockWebDriverProvider.wasQuitCalled(),
+                "stop() must force-quit consoleDriver even if its config had holdBrowserOpen=true");
+        }
+        finally
+        {
+            server.stop();
+            MockWebDriverProvider.reset();
+        }
+    }
+
+    private static void restoreSystemProperty(final String key, final String originalValue)
+    {
+        if (originalValue != null)
+        {
+            System.setProperty(key, originalValue);
+        }
+        else
+        {
+            System.clearProperty(key);
+        }
+    }
+
+    /**
+     * Zero-browser {@link WebDriverProvider} stub used to exercise Selenide's {@code LazyDriver}
+     * and {@code CloseDriverCommand} paths without spawning external browser processes.
+     */
+    public static final class MockWebDriverProvider implements WebDriverProvider
+    {
+        private static final AtomicBoolean CREATED = new AtomicBoolean(false);
+        private static final AtomicBoolean QUIT_CALLED = new AtomicBoolean(false);
+        private static final AtomicReference<String> OPENED_URL = new AtomicReference<>(null);
+
+        public static void reset()
+        {
+            CREATED.set(false);
+            QUIT_CALLED.set(false);
+            OPENED_URL.set(null);
+        }
+
+        public static boolean wasCreated()
+        {
+            return CREATED.get();
+        }
+
+        public static boolean wasQuitCalled()
+        {
+            return QUIT_CALLED.get();
+        }
+
+        public static String getOpenedUrl()
+        {
+            return OPENED_URL.get();
+        }
+
+        @Override
+        public WebDriver createDriver(final Capabilities capabilities)
+        {
+            CREATED.set(true);
+            final WebDriver.Navigation navigation = (WebDriver.Navigation) Proxy.newProxyInstance(
+                WebDriver.Navigation.class.getClassLoader(),
+                new Class<?>[] { WebDriver.Navigation.class },
+                (p, m, args) -> {
+                    if ("to".equals(m.getName()) && args != null && args.length == 1)
+                    {
+                        if (args[0] instanceof String s)
+                        {
+                            OPENED_URL.set(s);
+                        }
+                        else if (args[0] instanceof URL u)
+                        {
+                            OPENED_URL.set(u.toString());
+                        }
+                    }
+                    return null;
+                });
+
+            final WebDriver.Window window = (WebDriver.Window) Proxy.newProxyInstance(
+                WebDriver.Window.class.getClassLoader(),
+                new Class<?>[] { WebDriver.Window.class },
+                (p, m, args) -> null);
+
+            final WebDriver.Timeouts timeouts = (WebDriver.Timeouts) Proxy.newProxyInstance(
+                WebDriver.Timeouts.class.getClassLoader(),
+                new Class<?>[] { WebDriver.Timeouts.class },
+                (p, m, args) -> p);
+
+            final WebDriver.Options options = (WebDriver.Options) Proxy.newProxyInstance(
+                WebDriver.Options.class.getClassLoader(),
+                new Class<?>[] { WebDriver.Options.class },
+                (p, m, args) -> switch (m.getName())
+                {
+                    case "window" -> window;
+                    case "timeouts" -> timeouts;
+                    default -> null;
+                });
+
+            return (WebDriver) Proxy.newProxyInstance(
+                WebDriver.class.getClassLoader(),
+                new Class<?>[] { WebDriver.class },
+                (proxy, m, args) -> switch (m.getName())
+                {
+                    case "equals" -> args != null && args.length == 1 && proxy == args[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "toString" -> "MockConsoleWebDriver@" + Integer.toHexString(System.identityHashCode(proxy));
+                    case "navigate" -> navigation;
+                    case "manage" -> options;
+                    case "get" -> {
+                        if (args != null && args.length == 1 && args[0] instanceof String s)
+                        {
+                            OPENED_URL.set(s);
+                        }
+                        yield null;
+                    }
+                    case "getCurrentUrl" -> OPENED_URL.get();
+                    case "getWindowHandle" -> "mock-window-1";
+                    case "getWindowHandles" -> Collections.singleton("mock-window-1");
+                    case "quit" -> {
+                        QUIT_CALLED.set(true);
+                        yield null;
+                    }
+                    case "close" -> null;
+                    default -> null;
+                });
         }
     }
 }
