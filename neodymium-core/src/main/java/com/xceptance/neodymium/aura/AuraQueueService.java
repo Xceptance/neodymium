@@ -91,6 +91,7 @@ public final class AuraQueueService
     private final AtomicInteger globalFailed = new AtomicInteger(0);
     private final AtomicInteger globalSkipped = new AtomicInteger(0);
     private final AtomicBoolean runningQueue = new AtomicBoolean(false);
+    private final AtomicBoolean registeredAsManagerHost = new AtomicBoolean(false);
     private final AtomicBoolean manuallyStopped = new AtomicBoolean(false);
     private final AtomicBoolean cancelledCurrentTest = new AtomicBoolean(false);
     private final AtomicReference<String> activeFile = new AtomicReference<>("");
@@ -147,6 +148,11 @@ public final class AuraQueueService
     public void setRunsBaseDir(final Path runsBaseDir)
     {
         this.runsBaseDir = runsBaseDir != null ? runsBaseDir.toAbsolutePath().normalize() : null;
+    }
+
+    public void markRegisteredAsManagerHost()
+    {
+        registeredAsManagerHost.set(true);
     }
 
     public Path getRunsBaseDir()
@@ -391,7 +397,10 @@ public final class AuraQueueService
      */
     public void shutdown()
     {
-        InteractiveConsoleEngine.unregisterManagerHost(this.runsBaseDir);
+        if (registeredAsManagerHost.compareAndSet(true, false))
+        {
+            InteractiveConsoleEngine.unregisterManagerHost(this.runsBaseDir);
+        }
         if (!runningQueue.get() && activeProcess.get() == null)
         {
             return;

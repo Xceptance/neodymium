@@ -80,6 +80,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -129,7 +130,7 @@ public class AuraReportDataService
     private final ObjectMapper objectMapper;
 
     private final Map<String, List<TestExecutionDto>> liveRunBuffer = new ConcurrentHashMap<>();
-    private final Map<String, Map<Integer, Path>> liveRunDiskPaths = new ConcurrentHashMap<>();
+    private final Map<String, Map<TestExecutionDto, Path>> liveRunDiskPaths = new ConcurrentHashMap<>();
     private final Map<String, RunReportDto> runReportCache = new ConcurrentHashMap<>();
 
     public AuraReportDataService(
@@ -6214,9 +6215,10 @@ public class AuraReportDataService
             {
                 try
                 {
-                    final int targetIndex = replaced ? replacedIndex : (list.size() - 1);
-                    final Map<Integer, Path> diskPathsForRun = liveRunDiskPaths.computeIfAbsent(runId, k -> new ConcurrentHashMap<>());
-                    final Path previousDiskPath = replaced ? diskPathsForRun.get(targetIndex) : null;
+                    final Map<TestExecutionDto, Path> diskPathsForRun = liveRunDiskPaths.computeIfAbsent(
+                        runId, k -> Collections.synchronizedMap(new IdentityHashMap<>())
+                    );
+                    final Path previousDiskPath = (replaced && previousDto != null) ? diskPathsForRun.get(previousDto) : null;
                     final String execArea = resolveDiskAreaSegment(dto.getAreaName());
                     final String execClass = sanitizeDiskSegment(dto.getTestClass(), "DefaultClass");
                     final String effectiveExecId = resolveDiskExecutionId(
@@ -6229,7 +6231,11 @@ public class AuraReportDataService
                     {
                         Files.deleteIfExists(previousDiskPath);
                     }
-                    diskPathsForRun.put(targetIndex, normalizedWritten);
+                    if (replaced && previousDto != null)
+                    {
+                        diskPathsForRun.remove(previousDto);
+                    }
+                    diskPathsForRun.put(dto, normalizedWritten);
                 }
                 catch (final Exception ioEx)
                 {
@@ -6257,6 +6263,7 @@ public class AuraReportDataService
                     if (createdLiveList && mutatedList.isEmpty())
                     {
                         liveRunBuffer.remove(runId, mutatedList);
+                        liveRunDiskPaths.remove(runId);
                     }
                 }
             }

@@ -1321,5 +1321,37 @@ public class ReportIngestionControllerIntegrationTest
 
         mockMvc.perform(MockMvcRequestBuilders.delete("/api/v1/runs/{runId}", ".."))
             .andExpect(MockMvcResultMatchers.status().isBadRequest());
+
+        // 6. Symlinked class folder escaping run directory returns 404, and ;.pdf matrix param still enforces CSP sandbox
+        final Path outsideSecretDir = Files.createTempDirectory("aura-outside-secret");
+        final Path outsideSecretFile = outsideSecretDir.resolve("secret.txt");
+        Files.writeString(outsideSecretFile, "top-secret", StandardCharsets.UTF_8);
+        try
+        {
+            final Path runStorageDir = tempHome.resolve("storage/runs").resolve(secRunId);
+            Files.createDirectories(runStorageDir);
+            final Path symlinkClassDir = runStorageDir.resolve("SymlinkClass");
+            try
+            {
+                Files.createSymbolicLink(symlinkClassDir, outsideSecretDir);
+                mockMvc.perform(MockMvcRequestBuilders.get("/api/runs/{runId}/SymlinkClass/secret.txt", secRunId))
+                    .andExpect(MockMvcResultMatchers.status().isNotFound());
+            }
+            catch (final IOException | UnsupportedOperationException ignored)
+            {
+            }
+            finally
+            {
+                Files.deleteIfExists(symlinkClassDir);
+            }
+        }
+        finally
+        {
+            Files.deleteIfExists(outsideSecretFile);
+            Files.deleteIfExists(outsideSecretDir);
+        }
+
+        mockMvc.perform(MockMvcRequestBuilders.get("/runs/{runId}/static.html;.pdf", secRunId))
+            .andExpect(MockMvcResultMatchers.header().string("Content-Security-Policy", "sandbox"));
     }
 }

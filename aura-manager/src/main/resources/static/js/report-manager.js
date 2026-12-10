@@ -7248,7 +7248,7 @@ function renderStepsForExecution(activeRow) {
             const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
             const normalizedVideoUrl = videoUrlAttr.replace(/\\/g, '/');
             const encodedVideoPath = normalizedVideoUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
-            const src = (normalizedVideoUrl.startsWith('http') || normalizedVideoUrl.startsWith('/'))
+            const src = (normalizedVideoUrl.startsWith('http://') || normalizedVideoUrl.startsWith('https://') || normalizedVideoUrl.startsWith('/'))
                 ? normalizedVideoUrl
                 : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedVideoPath}${areaQuery}`;
 
@@ -7284,7 +7284,7 @@ function renderStepsForExecution(activeRow) {
             const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
             const normalizedGifUrl = gifUrlAttr.replace(/\\/g, '/');
             const encodedGifPath = normalizedGifUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
-            const gifSrc = (normalizedGifUrl.startsWith('http') || normalizedGifUrl.startsWith('/'))
+            const gifSrc = (normalizedGifUrl.startsWith('http://') || normalizedGifUrl.startsWith('https://') || normalizedGifUrl.startsWith('/'))
                 ? normalizedGifUrl
                 : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedGifPath}${areaQuery}`;
 
@@ -7467,7 +7467,7 @@ function openAttachmentWindow(type, url) {
     }
     if (!filename) return;
 
-    let targetUrl = filename;
+    let targetUrl = filename.replace(/\\/g, '/');
     const isAbsolute = targetUrl.startsWith('/')
         || targetUrl.startsWith('http://')
         || targetUrl.startsWith('https://')
@@ -7483,7 +7483,7 @@ function openAttachmentWindow(type, url) {
         const effectiveTestClass = resolveSimpleTestClassName(activeRow) || 'DefaultClass';
         const areaAttr = resolveExecutionAreaName(activeRow);
         const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
-        const encodedFilename = filename.replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+        const encodedFilename = targetUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
         targetUrl = `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedFilename}${areaQuery}`;
     }
     const win = window.open(targetUrl, '_blank', 'width=1000,height=700,resizable=yes,scrollbars=yes');

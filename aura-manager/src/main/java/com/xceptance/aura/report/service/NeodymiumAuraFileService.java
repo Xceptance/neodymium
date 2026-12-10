@@ -165,10 +165,18 @@ public class NeodymiumAuraFileService
                     }
                     check = check.getParent();
                 }
-                if (check != null && Files.exists(check) && !check.toRealPath().startsWith(realBase))
+                if (check != null)
                 {
-                    LOG.warn("Rejected symlink escape outside data directory: {}", relativePath);
-                    return null;
+                    if (Files.isSymbolicLink(check))
+                    {
+                        LOG.warn("Rejected symbolic link ancestor outside data directory: {}", relativePath);
+                        return null;
+                    }
+                    if (Files.exists(check) && !check.toRealPath().startsWith(realBase))
+                    {
+                        LOG.warn("Rejected symlink escape outside data directory: {}", relativePath);
+                        return null;
+                    }
                 }
             }
             return resolved.toFile();

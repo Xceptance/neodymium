@@ -23,7 +23,6 @@
  */
 package org.neodymium.ai.report.upload;
 
-import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -195,7 +194,7 @@ public final class RemoteResultUploadDispatcher
         final List<String> unreachable = new ArrayList<>();
         for (final EndpointUploadWorker w : workers)
         {
-            final String redacted = redactEndpointUrl(w.getEndpointUrl());
+            final String redacted = w.getDisplayEndpointUrl();
             if (w.getState() == EndpointUploadWorker.EndpointState.TRIPPED)
             {
                 unreachable.add(redacted);
@@ -363,7 +362,7 @@ public final class RemoteResultUploadDispatcher
         {
             final Thread drainThread = new Thread(
                 () -> worker.flushAndShutdown(idleDrainTimeoutMs, maxDrainTimeoutMs),
-                "AuraResultUploader-Drain-" + worker.getEndpointUrl().replaceAll("[^a-zA-Z0-9._-]", "_")
+                "AuraResultUploader-Drain-" + worker.getDisplayEndpointUrl().replaceAll("[^a-zA-Z0-9._-]", "_")
             );
             drainThread.setDaemon(true);
             drainThread.start();
@@ -403,37 +402,6 @@ public final class RemoteResultUploadDispatcher
             {
                 this.shutdownHookThread = null;
             }
-        }
-    }
-
-    private static String redactEndpointUrl(final String rawUrl)
-    {
-        if (rawUrl == null || rawUrl.isBlank())
-        {
-            return "";
-        }
-        try
-        {
-            final URI uri = URI.create(rawUrl.trim());
-            if (uri.getScheme() == null || uri.getHost() == null)
-            {
-                return rawUrl.trim();
-            }
-            final StringBuilder sb = new StringBuilder();
-            sb.append(uri.getScheme()).append("://").append(uri.getHost());
-            if (uri.getPort() > 0)
-            {
-                sb.append(':').append(uri.getPort());
-            }
-            if (uri.getRawPath() != null && !uri.getRawPath().isEmpty())
-            {
-                sb.append(uri.getRawPath());
-            }
-            return sb.toString();
-        }
-        catch (final IllegalArgumentException e)
-        {
-            return rawUrl.trim();
         }
     }
 }

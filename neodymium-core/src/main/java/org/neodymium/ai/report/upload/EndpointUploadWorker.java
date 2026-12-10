@@ -36,6 +36,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -94,6 +95,7 @@ public final class EndpointUploadWorker
     private static final long STREAM_PROGRESS_HEARTBEAT_MS = 250L;
 
     private final String endpointUrl;
+    private final String displayEndpointUrl;
     private final int connectTimeoutMs;
     private final int requestTimeoutMs;
     private final int attachmentTimeoutMs;
@@ -120,6 +122,7 @@ public final class EndpointUploadWorker
     private final Condition progressCondition = progressLock.newCondition();
 
     private volatile Thread workerThread;
+    private boolean httpClientClosed;
 
     public EndpointUploadWorker(
         final String endpointUrl,
@@ -138,35 +141,46 @@ public final class EndpointUploadWorker
         final int queueCapacity)
     {
         this.endpointUrl = endpointUrl.trim().replaceAll("/+$", "");
+        this.displayEndpointUrl = redactEndpointUrl(this.endpointUrl);
         this.connectTimeoutMs = Math.max(500, connectTimeoutMs);
         this.requestTimeoutMs = Math.max(1000, requestTimeoutMs);
         this.attachmentTimeoutMs = Math.max(this.requestTimeoutMs, attachmentTimeoutMs);
         this.queue = new LinkedBlockingQueue<>(Math.max(1, queueCapacity));
     }
 
-    private HttpClient getOrCreateHttpClient()
+    private HttpClient getOrCreateHttpClient() throws InterruptedException
     {
         HttpClient client = this.httpClient;
-        if (client == null)
+        if (client != null)
         {
-            synchronized (this)
-            {
-                client = this.httpClient;
-                if (client == null)
-                {
-                    client = HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofMillis(this.connectTimeoutMs))
-                        .build();
-                    this.httpClient = client;
-                }
-            }
+            return client;
         }
-        return client;
+        synchronized (this)
+        {
+            if (httpClientClosed)
+            {
+                throw new InterruptedException("Upload worker shut down");
+            }
+            client = this.httpClient;
+            if (client == null)
+            {
+                client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofMillis(this.connectTimeoutMs))
+                    .build();
+                this.httpClient = client;
+            }
+            return client;
+        }
     }
 
     public String getEndpointUrl()
     {
         return endpointUrl;
+    }
+
+    public String getDisplayEndpointUrl()
+    {
+        return displayEndpointUrl;
     }
 
     public EndpointState getState()
@@ -228,7 +242,7 @@ public final class EndpointUploadWorker
             {
                 if (queueFullWarned.compareAndSet(false, true))
                 {
-                    LOG.warn("[Aura Upload] Upload queue full for endpoint {} — dropping new tasks (results remain saved locally).", endpointUrl);
+                    LOG.warn("[Aura Upload] Upload queue full for endpoint {} — dropping new tasks (results remain saved locally).", displayEndpointUrl);
                 }
                 return false;
             }
@@ -285,7 +299,7 @@ public final class EndpointUploadWorker
     {
         if (started.compareAndSet(false, true))
         {
-            final Thread t = new Thread(this::runLoop, "AuraResultUploader-" + sanitizeThreadName(endpointUrl));
+            final Thread t = new Thread(this::runLoop, "AuraResultUploader-" + sanitizeThreadName(displayEndpointUrl));
             t.setDaemon(true);
             this.workerThread = t;
             t.start();
@@ -294,7 +308,7 @@ public final class EndpointUploadWorker
 
     private void runLoop()
     {
-        while (!stopping.get() || !queue.isEmpty() || !finishQueue.isEmpty())
+        while (!Thread.currentThread().isInterrupted() && (!stopping.get() || !queue.isEmpty() || !finishQueue.isEmpty()))
         {
             try
             {
@@ -339,7 +353,7 @@ public final class EndpointUploadWorker
             }
             catch (final Throwable t)
             {
-                LOG.warn("[Aura Upload] Unexpected error in upload worker for {}: {}", endpointUrl, t.getMessage());
+                LOG.warn("[Aura Upload] Unexpected error in upload worker for {}: {}", displayEndpointUrl, t.getMessage());
             }
         }
     }
@@ -436,10 +450,14 @@ public final class EndpointUploadWorker
                 handleFailure("HTTP non-2xx response", task);
             }
         }
-        catch (final InterruptedException e)
+        catch (final InterruptedException | ClosedByInterruptException e)
         {
             Thread.currentThread().interrupt();
-            throw e;
+            if (e instanceof InterruptedException ie)
+            {
+                throw ie;
+            }
+            throw new InterruptedException("Upload worker interrupted during file I/O");
         }
         catch (final Exception e)
         {
@@ -459,14 +477,18 @@ public final class EndpointUploadWorker
             final HttpResponse<Void> response = getOrCreateHttpClient().send(request, HttpResponse.BodyHandlers.discarding());
             return response.statusCode() >= 200 && response.statusCode() < 300;
         }
-        catch (final InterruptedException e)
+        catch (final InterruptedException | ClosedByInterruptException e)
         {
             Thread.currentThread().interrupt();
-            throw e;
+            if (e instanceof InterruptedException ie)
+            {
+                throw ie;
+            }
+            throw new InterruptedException("Health probe interrupted");
         }
         catch (final IllegalArgumentException e)
         {
-            LOG.warn("[Aura Upload] Invalid endpoint URL '{}': {}", endpointUrl, e.getMessage());
+            LOG.warn("[Aura Upload] Invalid endpoint URL '{}': {}", displayEndpointUrl, e.getMessage());
             return false;
         }
         catch (final Exception e)
@@ -524,7 +546,7 @@ public final class EndpointUploadWorker
         if (isPayloadRejectedStatus(execStatus))
         {
             LOG.warn("[Aura Upload] [{}] Execution JSON rejected by {} with HTTP {} — skipping without tripping circuit breaker.",
-                task.getTestLabel(), endpointUrl, execStatus);
+                task.getTestLabel(), displayEndpointUrl, execStatus);
             rejectedExecutionCount.incrementAndGet();
             return UploadHttpResult.CLIENT_REJECTED;
         }
@@ -567,11 +589,11 @@ public final class EndpointUploadWorker
         if (rejectedAttachments > 0)
         {
             LOG.warn("[Aura Upload] [{}] Uploaded execution JSON to {}, but {} attachment(s) were rejected (uploaded {} attachment(s)).",
-                task.getTestLabel(), endpointUrl, rejectedAttachments, uploadedAttachments);
+                task.getTestLabel(), displayEndpointUrl, rejectedAttachments, uploadedAttachments);
         }
         else
         {
-            LOG.info("[Aura Upload] [{}] Uploaded results to {}", task.getTestLabel(), endpointUrl);
+            LOG.info("[Aura Upload] [{}] Uploaded results to {}", task.getTestLabel(), displayEndpointUrl);
         }
         return UploadHttpResult.OK;
     }
@@ -713,10 +735,10 @@ public final class EndpointUploadWorker
         }
         if (isPayloadRejectedStatus(status))
         {
-            LOG.warn("[Aura Upload] Attachment '{}' rejected by {} with HTTP {}", relativeFilename, endpointUrl, status);
+            LOG.warn("[Aura Upload] Attachment '{}' rejected by {} with HTTP {}", relativeFilename, displayEndpointUrl, status);
             return UploadHttpResult.CLIENT_REJECTED;
         }
-        LOG.warn("[Aura Upload] Attachment '{}' upload to {} returned HTTP {}", relativeFilename, endpointUrl, status);
+        LOG.warn("[Aura Upload] Attachment '{}' upload to {} returned HTTP {}", relativeFilename, displayEndpointUrl, status);
         return UploadHttpResult.SERVER_ERROR;
     }
 
@@ -791,7 +813,7 @@ public final class EndpointUploadWorker
     {
         private final String attachmentName;
         private long remaining;
-        private boolean closed;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
 
         private FixedLengthInputStream(final InputStream in, final long expectedBytes, final String attachmentName)
         {
@@ -840,11 +862,10 @@ public final class EndpointUploadWorker
         @Override
         public void close() throws IOException
         {
-            if (closed)
+            if (!closed.compareAndSet(false, true))
             {
                 return;
             }
-            closed = true;
             try
             {
                 if (remaining == 0L && super.read() >= 0)
@@ -923,7 +944,7 @@ public final class EndpointUploadWorker
         final HttpResponse<Void> response = getOrCreateHttpClient().send(request, HttpResponse.BodyHandlers.discarding());
         if (response.statusCode() >= 200 && response.statusCode() < 300)
         {
-            LOG.info("[Aura Upload] Finalized run {} on {}", task.getRunId(), endpointUrl);
+            LOG.info("[Aura Upload] Finalized run {} on {}", task.getRunId(), displayEndpointUrl);
             return true;
         }
         return false;
@@ -940,7 +961,7 @@ public final class EndpointUploadWorker
         else
         {
             LOG.warn("[Aura Upload] [{}] Upload to {} failed ({}); will trip on next consecutive failure.",
-                task.getTestLabel(), endpointUrl, reason);
+                task.getTestLabel(), displayEndpointUrl, reason);
         }
     }
 
@@ -979,7 +1000,7 @@ public final class EndpointUploadWorker
         if (tripped)
         {
             LOG.warn("[Aura Upload] Endpoint {} unreachable ({}) — disabling uploads for this run (results saved locally).",
-                endpointUrl, reason);
+                displayEndpointUrl, reason);
         }
     }
 
@@ -1032,13 +1053,13 @@ public final class EndpointUploadWorker
                     if (remainingHard <= 0L || remainingIdle <= 0L)
                     {
                         LOG.warn("[Aura Upload] Drain timeout reached for {} with {} item(s) still pending; exiting cleanly.",
-                            endpointUrl, pendingCount.get());
+                            displayEndpointUrl, pendingCount.get());
                         break;
                     }
 
                     if (now - lastLogMs >= DRAIN_LOG_INTERVAL_MS)
                     {
-                        LOG.info("[Aura Upload] Finalizing uploads to {}: {} item(s) remaining...", endpointUrl, pendingCount.get());
+                        LOG.info("[Aura Upload] Finalizing uploads to {}: {} item(s) remaining...", displayEndpointUrl, pendingCount.get());
                         lastLogMs = now;
                     }
 
@@ -1071,11 +1092,48 @@ public final class EndpointUploadWorker
         }
         finally
         {
-            final HttpClient client = this.httpClient;
+            final HttpClient client;
+            synchronized (this)
+            {
+                httpClientClosed = true;
+                client = this.httpClient;
+                this.httpClient = null;
+            }
             if (client != null)
             {
                 client.shutdownNow();
             }
+        }
+    }
+
+    static String redactEndpointUrl(final String rawUrl)
+    {
+        if (rawUrl == null || rawUrl.isBlank())
+        {
+            return "";
+        }
+        try
+        {
+            final URI uri = URI.create(rawUrl.trim());
+            if (uri.getScheme() == null || uri.getHost() == null)
+            {
+                return rawUrl.trim();
+            }
+            final StringBuilder sb = new StringBuilder();
+            sb.append(uri.getScheme()).append("://").append(uri.getHost());
+            if (uri.getPort() > 0)
+            {
+                sb.append(':').append(uri.getPort());
+            }
+            if (uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+            {
+                sb.append(uri.getRawPath());
+            }
+            return sb.toString();
+        }
+        catch (final IllegalArgumentException e)
+        {
+            return rawUrl.trim();
         }
     }
 

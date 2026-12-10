@@ -149,15 +149,15 @@ public final class RunDirectoryUploader
             return 1;
         }
 
-        final Path runDir = Paths.get(runDirArg.trim());
-        if (!Files.isDirectory(runDir))
-        {
-            LOG.error("Run directory does not exist: {}", runDir.toAbsolutePath());
-            return 1;
-        }
-
         try
         {
+            final Path runDir = Paths.get(runDirArg.trim());
+            if (!Files.isDirectory(runDir))
+            {
+                LOG.error("Run directory does not exist: {}", runDir.toAbsolutePath());
+                return 1;
+            }
+
             final UploadSummary summary = uploadRunDirectoryInternal(runDir, endpoints);
             if (summary.queuedExecutions() == 0)
             {
@@ -176,12 +176,13 @@ public final class RunDirectoryUploader
                 );
                 return 1;
             }
-            LOG.info("[Aura Upload] Uploaded {} execution(s) from {} to {}", summary.deliveredExecutions(), runDir.toAbsolutePath(), endpoints);
+            final List<String> redactedEndpoints = endpoints.stream().map(EndpointUploadWorker::redactEndpointUrl).toList();
+            LOG.info("[Aura Upload] Uploaded {} execution(s) from {} to {}", summary.deliveredExecutions(), runDir.toAbsolutePath(), redactedEndpoints);
             return 0;
         }
-        catch (final IOException e)
+        catch (final IOException | IllegalArgumentException e)
         {
-            LOG.error("Failed to upload run directory {}: {}", runDir.toAbsolutePath(), e.getMessage(), e);
+            LOG.error("Failed to upload run directory {}: {}", runDirArg, e.getMessage(), e);
             return 1;
         }
     }
@@ -391,7 +392,7 @@ public final class RunDirectoryUploader
                 || rejectedAtts > 0
                 || (count > 0 && delivered < count))
             {
-                failedEndpoints.add(worker.getEndpointUrl());
+                failedEndpoints.add(worker.getDisplayEndpointUrl());
             }
         }
         return new UploadSummary(count, maxDelivered, totalRejectedAttachments, List.copyOf(failedEndpoints));
@@ -459,6 +460,7 @@ public final class RunDirectoryUploader
             {
                 continue;
             }
+            final Path normParent = parentDir.toAbsolutePath().normalize();
             final JsonArray atts = obj.getAsJsonArray("attachments");
             for (final JsonElement attEl : atts)
             {
@@ -471,7 +473,11 @@ public final class RunDirectoryUploader
                         {
                             try
                             {
-                                declared.add(parentDir.resolve(relPath.replace('\\', '/')).toAbsolutePath().normalize());
+                                final Path resolved = normParent.resolve(relPath.replace('\\', '/')).normalize();
+                                if (resolved.startsWith(normParent))
+                                {
+                                    declared.add(resolved);
+                                }
                             }
                             catch (final InvalidPathException e)
                             {

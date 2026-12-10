@@ -76,7 +76,10 @@ public class AuraStorageWebMvcConfig implements WebMvcConfigurer
             {
                 response.setHeader("X-Content-Type-Options", "nosniff");
                 final String uri = request.getRequestURI();
-                if (uri == null || !uri.toLowerCase(Locale.ROOT).endsWith(".pdf"))
+                final boolean isPlainPdf = uri != null
+                    && !uri.contains(";")
+                    && uri.toLowerCase(Locale.ROOT).endsWith(".pdf");
+                if (!isPlainPdf)
                 {
                     response.setHeader("Content-Security-Policy", "sandbox");
                 }

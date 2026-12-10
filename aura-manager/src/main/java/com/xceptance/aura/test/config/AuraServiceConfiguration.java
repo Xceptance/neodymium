@@ -103,10 +103,12 @@ public class AuraServiceConfiguration
             queueService.setWorkspaceRoot(properties.resolveWorkspaceRoot().toAbsolutePath().normalize());
             queueService.setRunsBaseDir(resolvedRunsDir);
             InteractiveConsoleEngine.registerManagerHost(resolvedRunsDir);
+            queueService.markRegisteredAsManagerHost();
         }
         else
         {
             InteractiveConsoleEngine.registerManagerHost(null);
+            queueService.markRegisteredAsManagerHost();
         }
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {

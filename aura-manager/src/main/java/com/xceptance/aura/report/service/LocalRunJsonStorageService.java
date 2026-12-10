@@ -518,10 +518,13 @@ public class LocalRunJsonStorageService
         final String jsonContent) throws IOException
     {
         final Path base = getBaseDirPath().toAbsolutePath().normalize();
+        final String safeRunId = sanitizePathSegment(runId, "runId");
+        final Path runRoot = base.resolve(safeRunId);
         final Path targetFile = resolveExecutionJsonPath(runId, areaName, testClass, executionId);
         verifyNoSymlinkEscape(base, targetFile);
+        verifyNoSymlinkEscape(runRoot, targetFile);
         Files.createDirectories(targetFile.getParent());
-        verifyPostCreateContainment(base, targetFile);
+        verifyPostCreateContainment(runRoot, targetFile);
         AtomicFileUtils.writeStringAtomic(targetFile, jsonContent != null ? jsonContent : "{}");
         return targetFile;
     }
@@ -628,8 +631,9 @@ public class LocalRunJsonStorageService
             throw new IllegalArgumentException("Attachment path escapes run directory for runId: " + runId);
         }
         verifyNoSymlinkEscape(base, targetFile);
+        verifyNoSymlinkEscape(runRoot, targetFile);
         Files.createDirectories(targetFile.getParent());
-        verifyPostCreateContainment(base, targetFile);
+        verifyPostCreateContainment(runRoot, targetFile);
         final Path tempFile = Files.createTempFile(targetFile.getParent(), ".aura-att-", ".part");
         try
         {
@@ -701,12 +705,19 @@ public class LocalRunJsonStorageService
             }
             check = check.getParent();
         }
-        if (check != null && Files.exists(check))
+        if (check != null)
         {
-            final Path realAncestor = check.toRealPath();
-            if (!realAncestor.startsWith(realRoot))
+            if (Files.isSymbolicLink(check))
             {
-                throw new IllegalArgumentException("Target path escapes storage root via symbolic link: " + targetFile);
+                throw new IllegalArgumentException("Target path contains symbolic link ancestor: " + targetFile);
+            }
+            if (Files.exists(check))
+            {
+                final Path realAncestor = check.toRealPath();
+                if (!realAncestor.startsWith(realRoot))
+                {
+                    throw new IllegalArgumentException("Target path escapes storage root via symbolic link: " + targetFile);
+                }
             }
         }
     }

@@ -141,6 +141,11 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
             if (Files.exists(runsRoot))
             {
                 final Path realRunsRoot = runsRoot.toRealPath();
+                final Path realRunRoot = Files.exists(runDir) ? runDir.toRealPath() : null;
+                if (realRunRoot != null && !realRunRoot.startsWith(realRunsRoot))
+                {
+                    return null;
+                }
                 Path check = Files.exists(resolved) ? resolved : resolved.getParent();
                 while (check != null && !Files.exists(check, LinkOption.NOFOLLOW_LINKS))
                 {
@@ -150,9 +155,20 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
                     }
                     check = check.getParent();
                 }
-                if (check != null && Files.exists(check) && !check.toRealPath().startsWith(realRunsRoot))
+                if (check != null)
                 {
-                    return null;
+                    if (Files.isSymbolicLink(check))
+                    {
+                        return null;
+                    }
+                    if (Files.exists(check))
+                    {
+                        final Path realCheck = check.toRealPath();
+                        if (!realCheck.startsWith(realRunsRoot) || (realRunRoot != null && !realCheck.startsWith(realRunRoot)))
+                        {
+                            return null;
+                        }
+                    }
                 }
             }
             return resolved;

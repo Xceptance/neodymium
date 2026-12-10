@@ -26,6 +26,9 @@ package com.xceptance.neodymium.ai.console;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpServer;
+import com.xceptance.neodymium.aura.AuraInteractiveService;
+import com.xceptance.neodymium.aura.AuraQueueService;
+import com.xceptance.neodymium.aura.AuraReportingService;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -571,7 +574,17 @@ public class InteractiveConsoleUploadIntegrationTest
 
         InteractiveConsoleEngine.registerManagerHost(hostRunsA);
         InteractiveConsoleEngine.registerManagerHost(hostRunsB);
-        InteractiveConsoleEngine.unregisterManagerHost(hostRunsA);
+        // Unregistered/duplicate AuraQueueService.shutdown() must not pop hostRunsB or hostRunsA
+        final AuraInteractiveService interactiveService = new AuraInteractiveService();
+        final AuraReportingService reportingService = new AuraReportingService();
+        reportingService.setInteractiveService(interactiveService);
+        final AuraQueueService standaloneQueue = new AuraQueueService(reportingService, interactiveService);
+        standaloneQueue.setRunsBaseDir(hostRunsB);
+        standaloneQueue.shutdown();
+        standaloneQueue.shutdown();
+
+        // LIFO unregister of hostRunsB must restore hostRunsA instead of wiping CONFIGURED_RUNS_DIRECTORY to null
+        InteractiveConsoleEngine.unregisterManagerHost(hostRunsB);
 
         final InteractiveConsoleEngine hostEngine = new InteractiveConsoleEngine("run_host_refcount");
         hostEngine.pushState("""
@@ -583,10 +596,18 @@ public class InteractiveConsoleUploadIntegrationTest
             }
             """);
         RemoteResultUploadDispatcher.resetInstanceForTests();
-        Assertions.assertTrue(receivedPaths.isEmpty(), "Host mode must remain active while second host context is still registered");
+        Assertions.assertTrue(receivedPaths.isEmpty(), "Host mode must remain active while first host context is still registered");
+        Assertions.assertTrue(
+            Files.exists(hostRunsA.resolve("run_host_refcount/HostRefCountTest/console-execution-1.json")),
+            "LIFO unregister of second host must restore first host runs directory"
+        );
 
         // 3. Unregistering final host re-enables uploads, and tags.area: ["Default", "Checkout"] resolves "Checkout"
-        InteractiveConsoleEngine.unregisterManagerHost(hostRunsB);
+        final AuraQueueService registeredQueue = new AuraQueueService(reportingService, interactiveService);
+        registeredQueue.setRunsBaseDir(hostRunsA);
+        registeredQueue.markRegisteredAsManagerHost();
+        registeredQueue.shutdown();
+        registeredQueue.shutdown();
         final List<String> attachmentBodies = new CopyOnWriteArrayList<>();
         mockServer.removeContext("/");
         mockServer.createContext("/", exchange -> {

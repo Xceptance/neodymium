@@ -1239,6 +1239,63 @@ public class RemoteResultUploadDispatcherTest
 
             // Missing flag value must fail cleanly instead of swallowing next flag
             Assertions.assertEquals(1, RunDirectoryUploader.runCli(new String[] { "--run-dir", "--endpoints", flatUrl }));
+            // Filesystem root must return exit code 1 cleanly without crashing
+            Assertions.assertEquals(1, RunDirectoryUploader.runCli(new String[] { "--run-dir", "/", "--endpoints", flatUrl }));
+
+            // EndpointUploadWorker display URL & thread name must redact credentials/query tokens
+            final EndpointUploadWorker secretWorker = new EndpointUploadWorker(
+                "https://user:secret@example.org:8443/aura?token=xyz", 1000, 2000, 5000, 10
+            );
+            try
+            {
+                Assertions.assertEquals("https://example.org:8443/aura", secretWorker.getDisplayEndpointUrl());
+            }
+            finally
+            {
+                secretWorker.flushAndShutdown(500, 1000);
+            }
+
+            // Cross-directory ../OtherClass/exec.json attachment reference must NOT drop OtherClass/exec.json
+            final List<String> crossClassExecPaths = new CopyOnWriteArrayList<>();
+            final HttpServer crossClassServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            crossClassServer.createContext("/", exchange -> {
+                final String path = exchange.getRequestURI().getPath();
+                exchange.getRequestBody().readAllBytes();
+                if (path.endsWith("/executions"))
+                {
+                    crossClassExecPaths.add(path);
+                }
+                final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+                exchange.close();
+            });
+            crossClassServer.start();
+            try
+            {
+                final Path crossRun = tempDir.resolve("run-cross-class-att-ref");
+                final Path classA = crossRun.resolve("ClassA");
+                final Path classB = crossRun.resolve("ClassB");
+                Files.createDirectories(classA);
+                Files.createDirectories(classB);
+                Files.writeString(
+                    classA.resolve("console-execution-1.json"),
+                    "{\"id\":\"a1\",\"testClass\":\"ClassA\",\"status\":\"passed\",\"attachments\":[{\"path\":\"../ClassB/console-execution-1.json\"}]}",
+                    StandardCharsets.UTF_8
+                );
+                Files.writeString(
+                    classB.resolve("console-execution-1.json"),
+                    "{\"id\":\"b1\",\"testClass\":\"ClassB\",\"status\":\"passed\"}",
+                    StandardCharsets.UTF_8
+                );
+                final String crossUrl = "http://127.0.0.1:" + crossClassServer.getAddress().getPort();
+                Assertions.assertEquals(0, RunDirectoryUploader.runCli(new String[] { "--run-dir", crossRun.toString(), "--endpoints", crossUrl }));
+                Assertions.assertEquals(2, crossClassExecPaths.size(), "Cross-directory ../ path must not drop sibling ClassB execution JSON");
+            }
+            finally
+            {
+                crossClassServer.stop(0);
+            }
         }
         finally
         {

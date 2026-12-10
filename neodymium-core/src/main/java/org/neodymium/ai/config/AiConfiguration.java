@@ -1630,7 +1630,7 @@ public final class AiConfiguration
         final String explicitLegacySysProp = System.getProperty("neodymium.ai.storageRuns.directory");
         final String explicitCanonicalSysProp = System.getProperty("aura.storage.runs-dir");
         if (explicitCanonicalSysProp != null && !explicitCanonicalSysProp.isBlank()
-            && (explicitLegacySysProp == null || explicitLegacySysProp.isBlank()))
+            && explicitLegacySysProp == null)
         {
             return resolvePlaceholders(explicitCanonicalSysProp.trim());
         }

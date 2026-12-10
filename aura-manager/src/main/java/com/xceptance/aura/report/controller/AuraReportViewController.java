@@ -5416,7 +5416,7 @@ public class AuraReportViewController
                             continue;
                         }
                         matchedExistingAreaDir = true;
-                        final Path matched = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename, allowPackageSuffixScan);
+                        final Path matched = resolveFileInParentByClassCandidates(areaDir, realRunDir, classCandidates, filename, allowPackageSuffixScan);
                         if (matched != null)
                         {
                             return matched;
@@ -5435,7 +5435,7 @@ public class AuraReportViewController
         }
 
         // 2. Flat class folder under runDir (<runId>/<cls>/<filename> or <runId>/pkg.<cls>/<filename>)
-        final Path flatCandidate = resolveFileInParentByClassCandidates(runDir, classCandidates, filename, allowPackageSuffixScan);
+        final Path flatCandidate = resolveFileInParentByClassCandidates(runDir, realRunDir, classCandidates, filename, allowPackageSuffixScan);
         if (flatCandidate != null)
         {
             return flatCandidate;
@@ -5460,7 +5460,7 @@ public class AuraReportViewController
                     {
                         continue;
                     }
-                    final Path areaCandidate = resolveFileInParentByClassCandidates(areaDir, classCandidates, filename, allowPackageSuffixScan);
+                    final Path areaCandidate = resolveFileInParentByClassCandidates(areaDir, realRunDir, classCandidates, filename, allowPackageSuffixScan);
                     if (areaCandidate != null)
                     {
                         return areaCandidate;
@@ -5474,18 +5474,19 @@ public class AuraReportViewController
         }
 
         // 4. Fallback to run-level file (<runId>/<filename>)
-        return resolveSafeRelativePath(runDir, filename);
+        return resolveSafeRelativePath(runDir, realRunDir, filename);
     }
 
     private static Path resolveFileInParentByClassCandidates(
         final Path parentDir,
+        final Path canonicalRoot,
         final Set<String> classCandidates,
         final String filename,
         final boolean allowPackageSuffixScan)
     {
         for (final String cls : classCandidates)
         {
-            final Path exactCandidate = resolveSafeClassFile(parentDir, cls, filename);
+            final Path exactCandidate = resolveSafeClassFile(parentDir, canonicalRoot, cls, filename);
             if (exactCandidate != null)
             {
                 return exactCandidate;
@@ -5499,14 +5500,14 @@ public class AuraReportViewController
 
         try (final Stream<Path> subDirs = Files.list(parentDir))
         {
-            for (final Path subDir : subDirs.filter(Files::isDirectory).sorted().toList())
+            for (final Path subDir : subDirs.filter(p -> !Files.isSymbolicLink(p) && Files.isDirectory(p)).sorted().toList())
             {
                 final String dirName = subDir.getFileName().toString();
                 for (final String cls : classCandidates)
                 {
                     if (dirName.endsWith("." + cls))
                     {
-                        final Path suffixCandidate = resolveSafeRelativePath(subDir, filename);
+                        final Path suffixCandidate = resolveSafeRelativePath(subDir, canonicalRoot, filename);
                         if (suffixCandidate != null)
                         {
                             return suffixCandidate;
@@ -5591,21 +5592,21 @@ public class AuraReportViewController
         return normalized.trim();
     }
 
-    private static Path resolveSafeClassFile(final Path areaDir, final String className, final String filename)
+    private static Path resolveSafeClassFile(final Path areaDir, final Path canonicalRoot, final String className, final String filename)
     {
         if (!isSafeSingleSegment(className))
         {
             return null;
         }
         final Path classDir = areaDir.resolve(className).normalize();
-        if (!classDir.startsWith(areaDir))
+        if (!classDir.startsWith(areaDir) || Files.isSymbolicLink(classDir))
         {
             return null;
         }
-        return resolveSafeRelativePath(classDir, filename);
+        return resolveSafeRelativePath(classDir, canonicalRoot, filename);
     }
 
-    private static Path resolveSafeRelativePath(final Path rootDir, final String relativeFilename)
+    private static Path resolveSafeRelativePath(final Path rootDir, final Path canonicalRoot, final String relativeFilename)
     {
         if (relativeFilename == null || relativeFilename.isBlank()
             || relativeFilename.startsWith("/")
@@ -5618,6 +5619,10 @@ public class AuraReportViewController
         try
         {
             final Path realRoot = rootDir.toRealPath();
+            if (!realRoot.startsWith(canonicalRoot))
+            {
+                return null;
+            }
             final String[] parts = relativeFilename.split("/", -1);
             Path current = rootDir;
             for (final String part : parts)
@@ -5634,7 +5639,7 @@ public class AuraReportViewController
                 return null;
             }
             final Path realResolved = resolved.toRealPath();
-            if (!realResolved.startsWith(realRoot))
+            if (!realResolved.startsWith(realRoot) || !realResolved.startsWith(canonicalRoot))
             {
                 return null;
             }

@@ -50,6 +50,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -131,13 +132,20 @@ public final class InteractiveConsoleEngine {
     private static final Object UPLOAD_DEDUP_LOCK = new Object();
     private static final Pattern INDEXED_EXECUTION_ATTACHMENT_PATTERN = Pattern.compile("^(?:execution|video|playbook)-(\\d+)\\.[^.]+$", Pattern.CASE_INSENSITIVE);
     private static final AtomicReference<Path> CONFIGURED_RUNS_DIRECTORY = new AtomicReference<>();
-    private static final AtomicInteger MANAGER_HOST_COUNT = new AtomicInteger(0);
+    private static final List<Optional<Path>> MANAGER_HOST_STACK = new ArrayList<>();
     private static volatile boolean managerHostMode;
     private static volatile String activeRunFolder = initializeRunFolder();
 
     private static boolean isManagerHostModeActive()
     {
-        return managerHostMode || MANAGER_HOST_COUNT.get() > 0;
+        if (managerHostMode)
+        {
+            return true;
+        }
+        synchronized (MANAGER_HOST_STACK)
+        {
+            return !MANAGER_HOST_STACK.isEmpty();
+        }
     }
 
     /**
@@ -152,38 +160,65 @@ public final class InteractiveConsoleEngine {
     }
 
     /**
-     * Registers an active Aura Manager host context and optional runs directory fallback using reference counting
-     * so concurrent or sequential Spring contexts do not prematurely disable host-mode protection.
+     * Registers an active Aura Manager host context and optional runs directory fallback on a LIFO stack
+     * so concurrent or sequential Spring contexts restore prior host paths cleanly on shutdown.
      *
      * @param runsDir normalized runs base directory, or {@code null}
      */
     public static void registerManagerHost(final Path runsDir)
     {
-        MANAGER_HOST_COUNT.incrementAndGet();
-        if (runsDir != null)
+        final Path normDir = runsDir != null ? runsDir.toAbsolutePath().normalize() : null;
+        synchronized (MANAGER_HOST_STACK)
         {
-            CONFIGURED_RUNS_DIRECTORY.set(runsDir.toAbsolutePath().normalize());
+            MANAGER_HOST_STACK.add(Optional.ofNullable(normDir));
+            if (normDir != null)
+            {
+                CONFIGURED_RUNS_DIRECTORY.set(normDir);
+            }
         }
     }
 
     /**
-     * Unregisters an Aura Manager host context and clears the configured runs directory if it matches {@code expectedDir}.
+     * Unregisters an Aura Manager host context and restores the configured runs directory to the most recent
+     * still-active registered host (or {@code null} when no host contexts remain).
      *
      * @param expectedDir expected directory owned by the caller shutting down, or {@code null}
      */
     public static void unregisterManagerHost(final Path expectedDir)
     {
-        final int remaining = MANAGER_HOST_COUNT.updateAndGet(c -> Math.max(0, c - 1));
-        if (expectedDir == null)
+        final Optional<Path> expectedOpt = Optional.ofNullable(expectedDir != null ? expectedDir.toAbsolutePath().normalize() : null);
+        synchronized (MANAGER_HOST_STACK)
         {
-            if (remaining == 0)
+            int idxToRemove = -1;
+            for (int i = MANAGER_HOST_STACK.size() - 1; i >= 0; i--)
             {
-                CONFIGURED_RUNS_DIRECTORY.set(null);
+                if (MANAGER_HOST_STACK.get(i).equals(expectedOpt))
+                {
+                    idxToRemove = i;
+                    break;
+                }
             }
-            return;
+            if (idxToRemove >= 0)
+            {
+                MANAGER_HOST_STACK.remove(idxToRemove);
+            }
+            else if (!MANAGER_HOST_STACK.isEmpty())
+            {
+                MANAGER_HOST_STACK.remove(MANAGER_HOST_STACK.size() - 1);
+            }
+
+            Path restored = null;
+            for (int i = MANAGER_HOST_STACK.size() - 1; i >= 0; i--)
+            {
+                final Optional<Path> entry = MANAGER_HOST_STACK.get(i);
+                if (entry.isPresent())
+                {
+                    restored = entry.get();
+                    break;
+                }
+            }
+            CONFIGURED_RUNS_DIRECTORY.set(restored);
         }
-        final Path normExpected = expectedDir.toAbsolutePath().normalize();
-        CONFIGURED_RUNS_DIRECTORY.compareAndSet(normExpected, null);
     }
 
     /**
@@ -216,9 +251,9 @@ public final class InteractiveConsoleEngine {
 
     private static String resolveEffectiveAuraStorageRunsDirectory()
     {
-        if (isNonBlank(System.getProperty("neodymium.ai.storageRuns.directory"))
+        if (System.getProperty("neodymium.ai.storageRuns.directory") != null
             || isNonBlank(System.getProperty("aura.storage.runs-dir"))
-            || isNonBlank(System.getProperty("aura.report.storage.runs.base-dir")))
+            || System.getProperty("aura.report.storage.runs.base-dir") != null)
         {
             return AiConfiguration.getInstance().getAuraStorageRunsDirectory();
         }
@@ -1450,8 +1485,11 @@ public final class InteractiveConsoleEngine {
     {
         LAST_UPLOADED_JSON_DIGEST.clear();
         LAST_UPLOADED_ATTACHMENT_SIG.clear();
-        CONFIGURED_RUNS_DIRECTORY.set(null);
-        MANAGER_HOST_COUNT.set(0);
+        synchronized (MANAGER_HOST_STACK)
+        {
+            MANAGER_HOST_STACK.clear();
+            CONFIGURED_RUNS_DIRECTORY.set(null);
+        }
         managerHostMode = false;
     }
 
