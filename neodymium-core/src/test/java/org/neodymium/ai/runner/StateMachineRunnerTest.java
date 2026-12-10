@@ -34,9 +34,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.codeborne.selenide.WebDriverRunner;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.config.Configuration;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -74,11 +81,26 @@ import org.openqa.selenium.WebDriver;
  */
 public class StateMachineRunnerTest
 {
+    private static final List<String> MANAGED_PROPERTIES = List.of(
+        "neodymium.ai.visualRca.enabled",
+        "neodymium.ai.provider",
+        "neodymium.ai.gemini.apiKey",
+        "neodymium.ai.apiKey",
+        "neodymium.ai.global.provider",
+        "neodymium.ai.global.apiKey"
+    );
+
+    private final Map<String, String> savedProperties = new HashMap<>();
     private ExecutionContext outerContext;
 
     @BeforeEach
     public void setUp()
     {
+        this.savedProperties.clear();
+        for (final String key : MANAGED_PROPERTIES)
+        {
+            this.savedProperties.put(key, System.getProperty(key));
+        }
         this.outerContext = new ExecutionContext(new SessionData());
         ExecutionContext.setActiveContext(this.outerContext);
     }
@@ -91,7 +113,17 @@ public class StateMachineRunnerTest
             WebDriverRunner.closeWebDriver();
         }
         ExecutionContext.setActiveContext(null);
-        System.clearProperty("neodymium.ai.visualRca.enabled");
+        for (final Map.Entry<String, String> entry : this.savedProperties.entrySet())
+        {
+            if (entry.getValue() == null)
+            {
+                System.clearProperty(entry.getKey());
+            }
+            else
+            {
+                System.setProperty(entry.getKey(), entry.getValue());
+            }
+        }
         AiConfiguration.resetInstance();
     }
 
@@ -508,6 +540,119 @@ public class StateMachineRunnerTest
             "Sensitive value in activeFormValidationState must be masked");
         assertFalse(sentRequest.userMessage().contains("SuperSecretValidity999!"),
             "Raw sensitive value must never reach VisualRcaPrompt");
+    }
+
+    @Test
+    public void testStateMachineRunnerSkipsVisualRcaByDefaultInReplayStrictWithoutApiKey()
+    {
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        AiConfiguration.resetInstance();
+
+        final LlmRegistry registry = new LlmRegistry();
+        LlmRegistry.bootstrap(registry, AiConfiguration.getInstance(), ExecutionMode.REPLAY_STRICT);
+
+        final MockTargetExecutor mockExecutor = new MockTargetExecutor();
+        final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT, new SessionData(), registry, new ExecutionEventBus(), mockExecutor);
+        final StateMachineRunner runner = new StateMachineRunner(session);
+
+        final ExecutionContext innerContext = session.getExecutionContext();
+        innerContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, mockExecutor);
+        innerContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click #checkout");
+        innerContext.pushStep(ctx -> {
+            throw new ConclusiveFailureException("Selector not found");
+        });
+
+        assertThrows(ConclusiveFailureException.class, runner::run);
+
+        assertFalse(mockExecutor.getCapturedContextLevels().contains(ContextLevel.VISUAL_RICH),
+            "StateMachineRunner must skip VISUAL_RICH capture for Visual RCA by default in REPLAY_STRICT.");
+        assertNull(innerContext.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY),
+            "Visual RCA summary must remain null by default in REPLAY_STRICT.");
+        assertNull(innerContext.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT),
+            "RCA call count must remain null by default in REPLAY_STRICT.");
+        assertTrue(registry.hasPendingBootstrap(),
+            "REPLAY_STRICT failure must not instantiate or trigger lazy LLM bootstrap.");
+    }
+
+    @Test
+    public void testStateMachineRunnerRunsVisualRcaInReplayStrictWhenExplicitlyOptedIn()
+    {
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        mockProvider.addResponse(new LlmResponse("Opted-in Visual RCA diagnosis.", new TokenUsage(12, 8, 20), "mock-model"));
+        final LlmRegistry registry = new LlmRegistry();
+        registry.setDefaultProvider(mockProvider);
+        registry.registerProvider(mockProvider);
+
+        final MockTargetExecutor mockExecutor = new MockTargetExecutor();
+        final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT, new SessionData(), registry, new ExecutionEventBus(), mockExecutor);
+        final StateMachineRunner runner = new StateMachineRunner(session);
+
+        final ExecutionContext innerContext = session.getExecutionContext();
+        innerContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, mockExecutor);
+        innerContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click #checkout");
+        innerContext.pushStep(ctx -> {
+            throw new ConclusiveFailureException("Selector not found");
+        });
+
+        assertThrows(ConclusiveFailureException.class, runner::run);
+
+        assertEquals("Opted-in Visual RCA diagnosis.", innerContext.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
+        assertEquals(1, innerContext.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT));
+    }
+
+    @Test
+    public void testStateMachineRunnerTraceLoggingDoesNotTriggerLazyBootstrap() throws PipelineException
+    {
+        System.clearProperty("neodymium.ai.global.provider");
+        System.clearProperty("neodymium.ai.global.apiKey");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        AiConfiguration.resetInstance();
+
+        final String loggerName = StateMachineRunner.class.getName();
+        final LoggerContext loggerContext = (LoggerContext) LogManager.getContext(false);
+        final Configuration logConfig = loggerContext.getConfiguration();
+        final LoggerConfig priorLoggerConfig = logConfig.getLoggers().get(loggerName);
+        final Level priorExplicitLevel = priorLoggerConfig != null ? priorLoggerConfig.getLevel() : null;
+
+        try
+        {
+            Configurator.setLevel(loggerName, Level.TRACE);
+
+            final LlmRegistry registry = new LlmRegistry();
+            LlmRegistry.bootstrap(registry, AiConfiguration.getInstance(), ExecutionMode.REPLAY_STRICT);
+
+            final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT, new SessionData(), registry, new ExecutionEventBus(), new MockTargetExecutor());
+            final StateMachineRunner runner = new StateMachineRunner(session);
+            session.getExecutionContext().pushStep(ctx -> {
+            });
+
+            runner.run();
+
+            assertTrue(registry.hasPendingBootstrap(),
+                "TRACE startup capability logging must not materialize deferred lazy bootstrap.");
+            assertNull(registry.getDefaultProvider(),
+                "Default provider must remain null when TRACE logging runs on deferred REPLAY_STRICT registry.");
+        }
+        finally
+        {
+            if (priorLoggerConfig != null)
+            {
+                Configurator.setLevel(loggerName, priorExplicitLevel);
+            }
+            else
+            {
+                logConfig.removeLogger(loggerName);
+            }
+            loggerContext.updateLoggers();
+        }
     }
 
     private interface MockJsDriver extends WebDriver, JavascriptExecutor

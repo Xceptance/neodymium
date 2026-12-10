@@ -828,6 +828,23 @@ public final class AiConfiguration
     }
 
     /**
+     * Checks if Visual Root Cause Analysis (RCA) is enabled on step execution failures for the
+     * given {@link ExecutionMode}.
+     * <p>
+     * In {@link ExecutionMode#REPLAY_STRICT}, defaults to {@code false} to uphold the offline,
+     * zero-LLM contract unless explicitly opted into via {@code neodymium.ai.visualRca.enabled=true}.
+     * In all other modes (or when {@code mode} is {@code null}), defaults to {@code true}.
+     *
+     * @param mode the active execution mode, or {@code null} if unknown
+     * @return true if Visual RCA is enabled for the given mode, false otherwise
+     */
+    public boolean isVisualRcaEnabled(final ExecutionMode mode)
+    {
+        final boolean defaultEnabled = mode != ExecutionMode.REPLAY_STRICT;
+        return getBoolean("neodymium.ai.visualRca.enabled", defaultEnabled);
+    }
+
+    /**
      * Checks if the LLM Quality Judge ("second opinion") evaluation step is enabled.
      *
      * @return true if Quality Judge is enabled (default: false), false otherwise
