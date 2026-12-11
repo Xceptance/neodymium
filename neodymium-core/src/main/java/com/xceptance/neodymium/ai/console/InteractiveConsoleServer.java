@@ -41,6 +41,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -99,7 +101,9 @@ public final class InteractiveConsoleServer
 
     private final int port;
 
-    private SelenideDriver consoleDriver;
+    private final AtomicReference<SelenideDriver> consoleDriver = new AtomicReference<>();
+
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     /**
      * Creates and starts the standalone server, binding it to the first free port at or above
@@ -135,23 +139,20 @@ public final class InteractiveConsoleServer
 
     public void openBrowser()
     {
+        if (this.stopped.get())
+        {
+            return;
+        }
+
         final String url = getLocalUrl();
         LOG.info("========================================================================");
         LOG.info("  Interactive Console: {}", url);
         LOG.info("  (Also accessible on your local network via your machine's IP)");
         LOG.info("========================================================================");
 
-        try
+        if (openBrowserViaSelenide(url) || this.stopped.get())
         {
-            final SelenideConfig config = createConsoleConfig(Neodymium.getBrowserName(), url);
-            this.consoleDriver = new SelenideDriver(config);
-            this.consoleDriver.open(url);
             return;
-        }
-        catch (final Exception e)
-        {
-            this.consoleDriver = null;
-            LOG.warn("Could not open browser via Selenide: {}. Falling back to Desktop.", e.getMessage());
         }
         // Fallback if selnide failed.
 
@@ -191,6 +192,47 @@ public final class InteractiveConsoleServer
     }
 
     /**
+     * Launches the standalone interactive console browser via Selenide, ensuring any partially started driver is
+     * closed if navigation fails or if {@link #stop()} was invoked concurrently.
+     *
+     * @param url
+     *            the interactive console URL to open
+     * @return {@code true} if the console browser opened and remained active; {@code false} otherwise
+     */
+    boolean openBrowserViaSelenide(final String url)
+    {
+        if (this.stopped.get())
+        {
+            return false;
+        }
+
+        SelenideDriver candidateDriver = null;
+        try
+        {
+            final SelenideConfig config = createConsoleConfig(Neodymium.getBrowserName(), url);
+            candidateDriver = new SelenideDriver(config);
+            candidateDriver.open(url);
+            final SelenideDriver previous = this.consoleDriver.getAndSet(candidateDriver);
+            if (previous != null && previous != candidateDriver)
+            {
+                closeDriverSafely(previous);
+            }
+            if (this.stopped.get())
+            {
+                closeDriverSafely(this.consoleDriver.getAndSet(null));
+                return false;
+            }
+            return true;
+        }
+        catch (final Exception e)
+        {
+            closeDriverSafely(candidateDriver);
+            LOG.warn("Could not open browser via Selenide: {}. Falling back to Desktop.", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Normalizes a Neodymium browser name to a Selenide-compatible browser identifier for the standalone console.
      *
      * @param rawBrowserName
@@ -214,7 +256,8 @@ public final class InteractiveConsoleServer
 
     /**
      * Builds the Selenide configuration used to launch the standalone interactive console browser window,
-     * isolated from global {@code selenide.holdBrowserOpen} and {@code selenide.remote} settings.
+     * isolated from global {@code selenide.holdBrowserOpen}, {@code selenide.remote}, and
+     * {@code selenide.proxyEnabled} settings.
      *
      * @param rawBrowserName
      *            the configured Neodymium browser name (may be {@code null} or blank)
@@ -230,6 +273,7 @@ public final class InteractiveConsoleServer
         config.headless(false); // force non-headless
         config.holdBrowserOpen(false);
         config.remote(null);
+        config.proxyEnabled(false);
 
         final String lower = browser.toLowerCase(Locale.ROOT);
         if (lower.contains("chrome"))
@@ -252,30 +296,38 @@ public final class InteractiveConsoleServer
      */
     public void stop()
     {
-        final SelenideDriver driver = this.consoleDriver;
-        this.consoleDriver = null;
-        if (driver != null)
+        final boolean firstStop = this.stopped.compareAndSet(false, true);
+        closeDriverSafely(this.consoleDriver.getAndSet(null));
+        if (firstStop)
         {
-            try
+            this.server.stop(0);
+            LOG.info("[InteractiveConsoleServer] Stopped.");
+        }
+    }
+
+    private static void closeDriverSafely(final SelenideDriver driver)
+    {
+        if (driver == null)
+        {
+            return;
+        }
+        try
+        {
+            final WebDriver activeWebDriver = driver.hasWebDriverStarted() ? driver.getWebDriver() : null;
+            driver.close();
+            if (driver.hasWebDriverStarted())
             {
-                final WebDriver activeWebDriver = driver.hasWebDriverStarted() ? driver.getWebDriver() : null;
-                driver.close();
-                if (driver.hasWebDriverStarted())
-                {
-                    driver.getWebDriver().quit();
-                }
-                else if (activeWebDriver != null && driver.config().holdBrowserOpen())
-                {
-                    activeWebDriver.quit();
-                }
+                driver.getWebDriver().quit();
             }
-            catch (final Exception e)
+            else if (activeWebDriver != null && driver.config().holdBrowserOpen())
             {
-                LOG.warn("[InteractiveConsoleServer] Could not close console browser driver: {}", e.getMessage());
+                activeWebDriver.quit();
             }
         }
-        this.server.stop(0);
-        LOG.info("[InteractiveConsoleServer] Stopped.");
+        catch (final Exception e)
+        {
+            LOG.warn("[InteractiveConsoleServer] Could not close console browser driver: {}", e.getMessage());
+        }
     }
 
     /**

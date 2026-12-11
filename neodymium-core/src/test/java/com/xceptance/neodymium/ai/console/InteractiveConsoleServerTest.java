@@ -40,7 +40,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
@@ -958,19 +961,23 @@ public class InteractiveConsoleServerTest
     {
         final String origHoldBrowserOpen = System.getProperty("selenide.holdBrowserOpen");
         final String origRemote = System.getProperty("selenide.remote");
+        final String origProxyEnabled = System.getProperty("selenide.proxyEnabled");
         try
         {
             System.setProperty("selenide.holdBrowserOpen", "true");
             System.setProperty("selenide.remote", "http://grid.invalid:4444/wd/hub");
+            System.setProperty("selenide.proxyEnabled", "true");
 
             final SelenideConfig config = InteractiveConsoleServer.createConsoleConfig("chrome", "http://localhost:18090");
             assertFalse(config.holdBrowserOpen(), "Console driver must ignore global selenide.holdBrowserOpen=true");
             assertNull(config.remote(), "Console driver must ignore global selenide.remote");
+            assertFalse(config.proxyEnabled(), "Console driver must ignore global selenide.proxyEnabled=true");
         }
         finally
         {
             restoreSystemProperty("selenide.holdBrowserOpen", origHoldBrowserOpen);
             restoreSystemProperty("selenide.remote", origRemote);
+            restoreSystemProperty("selenide.proxyEnabled", origProxyEnabled);
         }
     }
 
@@ -1024,7 +1031,9 @@ public class InteractiveConsoleServerTest
 
             final Field consoleDriverField = InteractiveConsoleServer.class.getDeclaredField("consoleDriver");
             consoleDriverField.setAccessible(true);
-            consoleDriverField.set(server, injectedDriver);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<SelenideDriver> consoleDriverRef = (AtomicReference<SelenideDriver>) consoleDriverField.get(server);
+            consoleDriverRef.set(injectedDriver);
 
             server.stop();
             assertTrue(MockWebDriverProvider.wasQuitCalled(),
@@ -1033,6 +1042,90 @@ public class InteractiveConsoleServerTest
         finally
         {
             server.stop();
+            MockWebDriverProvider.reset();
+        }
+    }
+
+    @Test
+    public void testStopConcurrentlyQuitsConsoleDriverExactlyOnce() throws Exception
+    {
+        final String origBrowser = Neodymium.getBrowserName();
+        MockWebDriverProvider.reset();
+
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("test-concurrent-stop");
+        final InteractiveConsoleServer server = new InteractiveConsoleServer(engine);
+        try
+        {
+            Neodymium.setBrowserName(MockWebDriverProvider.class.getName());
+            server.openBrowser();
+            assertTrue(MockWebDriverProvider.wasCreated(), "openBrowser() must instantiate console WebDriver");
+
+            final CountDownLatch ready = new CountDownLatch(2);
+            final CountDownLatch start = new CountDownLatch(1);
+            final Runnable stopTask = () -> {
+                ready.countDown();
+                try
+                {
+                    start.await(5, TimeUnit.SECONDS);
+                }
+                catch (final InterruptedException e)
+                {
+                    Thread.currentThread().interrupt();
+                }
+                server.stop();
+            };
+
+            final Thread t1 = new Thread(stopTask, "ConsoleStop-1");
+            final Thread t2 = new Thread(stopTask, "ConsoleStop-2");
+            t1.start();
+            t2.start();
+            assertTrue(ready.await(5, TimeUnit.SECONDS), "Both stop threads must be ready");
+            start.countDown();
+            t1.join(5000);
+            t2.join(5000);
+
+            assertEquals(1, MockWebDriverProvider.getQuitCount(),
+                "Concurrent stop() calls must quit the console WebDriver exactly once");
+        }
+        finally
+        {
+            server.stop();
+            Neodymium.setBrowserName(origBrowser);
+            Neodymium.clearThreadContext();
+            MockWebDriverProvider.reset();
+        }
+    }
+
+    @Test
+    public void testOpenBrowserViaSelenideQuitsPartiallyStartedDriverOnNavigationFailure() throws Exception
+    {
+        final String origBrowser = Neodymium.getBrowserName();
+        MockWebDriverProvider.reset();
+        MockWebDriverProvider.setFailOnNavigate(true);
+
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("test-partial-open-failure");
+        final InteractiveConsoleServer server = new InteractiveConsoleServer(engine);
+        try
+        {
+            Neodymium.setBrowserName(MockWebDriverProvider.class.getName());
+
+            final boolean opened = server.openBrowserViaSelenide(server.getLocalUrl());
+            assertFalse(opened, "openBrowserViaSelenide() must return false when navigation throws");
+            assertTrue(MockWebDriverProvider.wasCreated(), "WebDriver must have been started before navigation failed");
+            assertEquals(1, MockWebDriverProvider.getQuitCount(),
+                "Partially started console WebDriver must be quit when open(url) fails");
+
+            final Field consoleDriverField = InteractiveConsoleServer.class.getDeclaredField("consoleDriver");
+            consoleDriverField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final AtomicReference<SelenideDriver> consoleDriverRef = (AtomicReference<SelenideDriver>) consoleDriverField.get(server);
+            assertNull(consoleDriverRef.get(), "consoleDriver reference must remain null after failed open");
+        }
+        finally
+        {
+            server.stop();
+            Neodymium.setBrowserName(origBrowser);
+            Neodymium.clearThreadContext();
             MockWebDriverProvider.reset();
         }
     }
@@ -1056,14 +1149,21 @@ public class InteractiveConsoleServerTest
     public static final class MockWebDriverProvider implements WebDriverProvider
     {
         private static final AtomicBoolean CREATED = new AtomicBoolean(false);
-        private static final AtomicBoolean QUIT_CALLED = new AtomicBoolean(false);
+        private static final AtomicInteger QUIT_COUNT = new AtomicInteger(0);
+        private static final AtomicBoolean FAIL_ON_NAVIGATE = new AtomicBoolean(false);
         private static final AtomicReference<String> OPENED_URL = new AtomicReference<>(null);
 
         public static void reset()
         {
             CREATED.set(false);
-            QUIT_CALLED.set(false);
+            QUIT_COUNT.set(0);
+            FAIL_ON_NAVIGATE.set(false);
             OPENED_URL.set(null);
+        }
+
+        public static void setFailOnNavigate(final boolean fail)
+        {
+            FAIL_ON_NAVIGATE.set(fail);
         }
 
         public static boolean wasCreated()
@@ -1073,7 +1173,12 @@ public class InteractiveConsoleServerTest
 
         public static boolean wasQuitCalled()
         {
-            return QUIT_CALLED.get();
+            return QUIT_COUNT.get() > 0;
+        }
+
+        public static int getQuitCount()
+        {
+            return QUIT_COUNT.get();
         }
 
         public static String getOpenedUrl()
@@ -1091,6 +1196,10 @@ public class InteractiveConsoleServerTest
                 (p, m, args) -> {
                     if ("to".equals(m.getName()) && args != null && args.length == 1)
                     {
+                        if (FAIL_ON_NAVIGATE.get())
+                        {
+                            throw new RuntimeException("Simulated navigation failure");
+                        }
                         if (args[0] instanceof String s)
                         {
                             OPENED_URL.set(s);
@@ -1134,6 +1243,10 @@ public class InteractiveConsoleServerTest
                     case "navigate" -> navigation;
                     case "manage" -> options;
                     case "get" -> {
+                        if (FAIL_ON_NAVIGATE.get())
+                        {
+                            throw new RuntimeException("Simulated navigation failure");
+                        }
                         if (args != null && args.length == 1 && args[0] instanceof String s)
                         {
                             OPENED_URL.set(s);
@@ -1144,7 +1257,7 @@ public class InteractiveConsoleServerTest
                     case "getWindowHandle" -> "mock-window-1";
                     case "getWindowHandles" -> Collections.singleton("mock-window-1");
                     case "quit" -> {
-                        QUIT_CALLED.set(true);
+                        QUIT_COUNT.incrementAndGet();
                         yield null;
                     }
                     case "close" -> null;
