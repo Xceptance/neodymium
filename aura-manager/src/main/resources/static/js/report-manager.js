@@ -4346,6 +4346,156 @@ function extractFindingsArray(raw) {
     return [];
 }
 
+function extractWarningsArray(raw) {
+    if (!raw) return [];
+    let arr = [];
+    if (Array.isArray(raw)) {
+        arr = raw;
+    } else if (typeof raw === 'string' && raw.trim().length > 0) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                arr = parsed;
+            }
+        } catch (e) {}
+    }
+    return arr
+        .filter(item => item !== null && item !== undefined && String(item).trim().length > 0)
+        .map(item => String(item).trim());
+}
+
+function resolveVerificationPassed(vr) {
+    if (!vr || typeof vr !== 'object') return false;
+    if (vr.passed !== undefined) return Boolean(vr.passed);
+    if (vr.overallVerdict && vr.overallVerdict.passed !== undefined) return Boolean(vr.overallVerdict.passed);
+    return false;
+}
+
+function shouldShowVerification(vr, isFailed) {
+    return Boolean(vr && typeof vr === 'object' && (!isFailed || !resolveVerificationPassed(vr)));
+}
+
+function collectFailedVerificationSteps(blocksObj) {
+    const failed = [];
+    if (!blocksObj || typeof blocksObj !== 'object') return failed;
+
+    function visitSteps(stepsArr) {
+        if (!Array.isArray(stepsArr)) return;
+        stepsArr.forEach(st => {
+            if (!st || typeof st !== 'object') return;
+            const stStatus = String(st.status || '').toUpperCase();
+            const isFailedStatus = stStatus === 'FAILED' || stStatus === 'FAILED_UNKNOWN' || stStatus === 'FAILED_KNOWN' || st.passed === false;
+            if (shouldShowVerification(st.verificationResult, isFailedStatus) && !resolveVerificationPassed(st.verificationResult)) {
+                const summary = st.verificationResult.overallVerdict && st.verificationResult.overallVerdict.summary
+                    ? String(st.verificationResult.overallVerdict.summary).trim()
+                    : '';
+                failed.push({
+                    instruction: st.instruction ? String(st.instruction).trim() : '',
+                    summary
+                });
+            }
+            const subs = Array.isArray(st.subSteps) ? st.subSteps : (Array.isArray(st.sub_steps) ? st.sub_steps : []);
+            if (subs.length > 0) {
+                visitSteps(subs);
+            }
+        });
+    }
+
+    ['before', 'steps', 'after'].forEach(blockKey => visitSteps(blocksObj[blockKey]));
+    return failed;
+}
+
+function renderExecutionWarningsCard(warnings, failedVerifSteps) {
+    const items = [];
+    const seen = new Set();
+    if (Array.isArray(warnings)) {
+        warnings.forEach(w => {
+            const trimmed = w != null ? String(w).trim() : '';
+            if (trimmed && !seen.has(trimmed)) {
+                seen.add(trimmed);
+                items.push(trimmed);
+            }
+        });
+    }
+    const verifFailures = Array.isArray(failedVerifSteps) ? failedVerifSteps : [];
+    verifFailures.forEach(fv => {
+        const fvInstr = fv.instruction || '';
+        const fvSummary = fv.summary || '';
+        const alreadyCovered = items.some(existing =>
+            (fvSummary && existing.includes(fvSummary)) || (fvInstr && existing.includes(fvInstr))
+        );
+        if (!alreadyCovered) {
+            const fallbackMsg = `[Semantic Verification] ${fvInstr || 'Step'}${fvSummary ? ': ' + fvSummary : ' verification failed'}`;
+            if (!seen.has(fallbackMsg)) {
+                seen.add(fallbackMsg);
+                items.push(fallbackMsg);
+            }
+        }
+    });
+
+    if (items.length === 0) return '';
+    const hasSemanticFailures = verifFailures.length > 0 || items.some(item => item.toLowerCase().includes('semantic verification'));
+    const headerTitle = hasSemanticFailures
+        ? '⚠️ Semantic Verification & Execution Warnings'
+        : '⚠️ Execution Warnings';
+    const listHtml = items.map(msg => `<li>${escapeHtml(msg)}</li>`).join('');
+    return `
+        <div class="execution-warnings-box">
+            <div class="execution-warnings-header">
+                <span>${headerTitle} (${items.length})</span>
+            </div>
+            <ul class="execution-warnings-list">${listHtml}</ul>
+        </div>
+    `;
+}
+
+function renderVerificationResultCard(vr) {
+    if (!vr || typeof vr !== 'object') return '';
+    const vPass = resolveVerificationPassed(vr);
+    const ovSummary = (vr.overallVerdict && vr.overallVerdict.summary) ? String(vr.overallVerdict.summary).trim() : '';
+    const rubrics = vr.rubrics && typeof vr.rubrics === 'object' ? vr.rubrics : null;
+
+    let rubricsHtml = '';
+    if (rubrics) {
+        const rubricItems = [
+            { name: '🎯 Intent Match', data: rubrics.intentMatch },
+            { name: '🖼️ Visual Delta', data: rubrics.visualDelta },
+            { name: '🛡️ Error Check', data: rubrics.absenceOfErrors }
+        ];
+        const cardsHtml = rubricItems
+            .filter(item => item.data && typeof item.data === 'object')
+            .map(item => {
+                const rawScore = item.data.score ? String(item.data.score).trim().toUpperCase() : 'UNKNOWN';
+                const scoreClass = getScoreBadgeClass(rawScore);
+                const analysisText = item.data.analysis ? String(item.data.analysis) : 'No detailed analysis provided.';
+                return `
+                    <div class="verification-rubric-item">
+                        <div class="verification-rubric-header">
+                            <span class="verification-rubric-name">${item.name}</span>
+                            <span class="verification-rubric-score ${scoreClass}">${escapeHtml(rawScore)}</span>
+                        </div>
+                        <div class="verification-rubric-analysis">${escapeHtml(analysisText)}</div>
+                    </div>
+                `;
+            })
+            .join('');
+        if (cardsHtml) {
+            rubricsHtml = `<div class="verification-rubrics-grid">${cardsHtml}</div>`;
+        }
+    }
+
+    return `
+        <div class="verification-result-card">
+            <div class="verification-result-header">
+                <span class="verification-result-title">🔍 Semantic Outcome Verification</span>
+                <span class="badge-status ${vPass ? 'badge-pass' : 'badge-unknown-fail'}" style="font-size: 0.7rem;">${vPass ? 'VERDICT: PASSED' : 'VERDICT: FAILED'}</span>
+            </div>
+            ${ovSummary ? `<div class="verification-result-summary"><strong>Overall Assessment:</strong> ${escapeHtml(ovSummary)}</div>` : ''}
+            ${rubricsHtml}
+        </div>
+    `;
+}
+
 function startLiveStepRefreshTimer(activeRow) {
     stopLiveStepRefreshTimer();
     if (!activeRow) return;
@@ -4443,6 +4593,16 @@ function startLiveStepRefreshTimer(activeRow) {
                     if (execDto.totalTokensCount !== undefined && execDto.totalTokensCount !== null) currentActiveEl.setAttribute('data-total-tokens', execDto.totalTokensCount);
                     if (execDto.llmCallsCount !== undefined && execDto.llmCallsCount !== null) currentActiveEl.setAttribute('data-llm-calls', execDto.llmCallsCount);
                     if (execDto.estimatedCostUsd) currentActiveEl.setAttribute('data-est-cost', execDto.estimatedCostUsd);
+
+                    const liveWarnings = extractWarningsArray(execDto.warnings).length > 0
+                        ? extractWarningsArray(execDto.warnings)
+                        : extractWarningsArray(execDto.warningsJson);
+                    const liveWarningsJson = liveWarnings.length > 0 ? JSON.stringify(liveWarnings) : '';
+                    if ((currentActiveEl.getAttribute('data-warnings') || '') !== liveWarningsJson) {
+                        if (liveWarningsJson) currentActiveEl.setAttribute('data-warnings', liveWarningsJson);
+                        else currentActiveEl.removeAttribute('data-warnings');
+                        changed = true;
+                    }
 
                     const liveLinter = extractFindingsArray(execDto.linterFindings).length > 0
                         ? extractFindingsArray(execDto.linterFindings)
@@ -5858,6 +6018,21 @@ function generateFullTestDiagnosticsMarkdown(execDto, activeRow) {
         } catch (e) {}
     }
 
+    let diagWarnings = extractWarningsArray(dto.warnings);
+    if (diagWarnings.length === 0) {
+        diagWarnings = extractWarningsArray(dto.warningsJson);
+    }
+    if (diagWarnings.length === 0 && row) {
+        diagWarnings = extractWarningsArray(row.getAttribute('data-warnings'));
+    }
+    if (diagWarnings.length > 0) {
+        lines.push('');
+        lines.push('## Execution & Semantic Verification Warnings');
+        diagWarnings.forEach(w => {
+            lines.push(`- ${w}`);
+        });
+    }
+
     if (stepsList.length > 0) {
         lines.push('');
         lines.push('## Step Execution Summary');
@@ -5869,6 +6044,13 @@ function generateFullTestDiagnosticsMarkdown(execDto, activeRow) {
             lines.push(`${stepNum}. [${stepStatus}] ${title}${dur}`);
             if (st.error) {
                 lines.push(`   - Error: ${st.error}`);
+            }
+            if (shouldShowVerification(st.verificationResult, stepStatus.includes('FAIL'))) {
+                const vPass = resolveVerificationPassed(st.verificationResult);
+                const vSummary = st.verificationResult.overallVerdict && st.verificationResult.overallVerdict.summary
+                    ? String(st.verificationResult.overallVerdict.summary).trim()
+                    : '';
+                lines.push(`   - Verification: ${vPass ? 'PASSED' : 'FAILED'}${vSummary ? ' — ' + vSummary : ''}`);
             }
             if (st.action && st.action !== title) {
                 lines.push(`   - Action: ${st.action}`);
@@ -6020,6 +6202,11 @@ function renderStepsForExecution(activeRow) {
         window._currentActiveExecDto = null;
         setCopyDiagnosticsBtnLoading(false);
         stepListEl.innerHTML = '<div style="color: var(--text-muted); font-size: 0.85rem; padding: 0.5rem;">Select a test execution row to view steps.</div>';
+        const warningsContainer = document.getElementById('sidePageWarningsContainer');
+        if (warningsContainer) {
+            warningsContainer.innerHTML = '';
+            warningsContainer.style.display = 'none';
+        }
         const linterContainer = document.getElementById('sidePageLinterFindingsContainer');
         if (linterContainer) {
             linterContainer.innerHTML = '';
@@ -6065,6 +6252,13 @@ function renderStepsForExecution(activeRow) {
             }
             if (sideVideoContainer) {
                 sideVideoContainer.style.display = 'none';
+            }
+
+            // Clear warnings container while loading new test data
+            const warningsContainer = document.getElementById('sidePageWarningsContainer');
+            if (warningsContainer) {
+                warningsContainer.innerHTML = '';
+                warningsContainer.style.display = 'none';
             }
 
             // Hide attachments section while loading new test data
@@ -6119,6 +6313,15 @@ function renderStepsForExecution(activeRow) {
                         if (execDto.totalTokensCount !== undefined && execDto.totalTokensCount !== null) activeRow.setAttribute('data-total-tokens', execDto.totalTokensCount);
                         if (execDto.llmCallsCount !== undefined && execDto.llmCallsCount !== null) activeRow.setAttribute('data-llm-calls', execDto.llmCallsCount);
                         if (execDto.estimatedCostUsd) activeRow.setAttribute('data-est-cost', execDto.estimatedCostUsd);
+
+                        const warningsArray = extractWarningsArray(execDto.warnings).length > 0
+                            ? extractWarningsArray(execDto.warnings)
+                            : extractWarningsArray(execDto.warningsJson);
+                        if (warningsArray.length > 0) {
+                            activeRow.setAttribute('data-warnings', JSON.stringify(warningsArray));
+                        } else {
+                            activeRow.removeAttribute('data-warnings');
+                        }
 
                         const linterArray = extractFindingsArray(execDto.linterFindings).length > 0
                             ? extractFindingsArray(execDto.linterFindings)
@@ -6378,6 +6581,28 @@ function renderStepsForExecution(activeRow) {
             }
         } else {
             errorCard.style.display = 'none';
+        }
+    }
+
+    // Render Execution & Semantic Verification Warnings Box
+    const warningsContainer = document.getElementById('sidePageWarningsContainer');
+    if (warningsContainer) {
+        let warnings = extractWarningsArray(activeRow.getAttribute('data-warnings'));
+        if (warnings.length === 0 && blocksObj && blocksObj.warnings) {
+            warnings = extractWarningsArray(blocksObj.warnings);
+        }
+        if (warnings.length === 0 && activeRow._execDto) {
+            const dtoWarnings = extractWarningsArray(activeRow._execDto.warnings);
+            warnings = dtoWarnings.length > 0 ? dtoWarnings : extractWarningsArray(activeRow._execDto.warningsJson);
+        }
+        const failedVerifSteps = blocksObj ? collectFailedVerificationSteps(blocksObj) : [];
+        const warningsHtml = renderExecutionWarningsCard(warnings, failedVerifSteps);
+        if (warningsHtml) {
+            warningsContainer.innerHTML = warningsHtml;
+            warningsContainer.style.display = 'block';
+        } else {
+            warningsContainer.innerHTML = '';
+            warningsContainer.style.display = 'none';
         }
     }
 
@@ -6813,6 +7038,17 @@ function renderStepsForExecution(activeRow) {
                         : subStatus === 'FAILED' ? 'badge-unknown-fail'
                         : isSubNotRun ? 'badge-not-run' : 'badge-ignored';
                     const subStatusLabel = isSubNotRun ? 'NOT RUN' : subStatus;
+                    const subHasVerif = !isSubNotRun && shouldShowVerification(sub.verificationResult, subStatus === 'FAILED');
+                    const subVerifPass = subHasVerif ? resolveVerificationPassed(sub.verificationResult) : false;
+                    const subVerifSummary = subHasVerif
+                        ? ((sub.verificationResult.overallVerdict && sub.verificationResult.overallVerdict.summary)
+                            ? String(sub.verificationResult.overallVerdict.summary)
+                            : (subVerifPass ? 'Semantic verification passed' : 'Semantic verification failed'))
+                        : '';
+                    const subVerifBadgeHtml = subHasVerif
+                        ? `<span class="badge-status ${subVerifPass ? 'badge-verif-pass' : 'badge-verif-fail'}" style="font-size: 0.65rem; padding: 0.1rem 0.35rem;" title="${escapeHtml(subVerifSummary)}">${subVerifPass ? '🔍 VERIFIED' : '⚠️ VERIF FAILED'}</span>`
+                        : '';
+                    const subVerificationHtml = subHasVerif ? renderVerificationResultCard(sub.verificationResult) : '';
 
                     // Source line info
                     const subSource = sub.sourceFile ? `📄 ${sub.sourceFile}${sub.lineNumber > 0 ? ':L' + sub.lineNumber : ''}` : '';
@@ -6959,6 +7195,7 @@ function renderStepsForExecution(activeRow) {
                                 <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
                                     <span class="sub-step-number">${subNum}</span>
                                     <span class="badge-status ${subBadgeClass}" style="font-size: 0.65rem; padding: 0.1rem 0.35rem;">${subStatusLabel}</span>
+                                    ${subVerifBadgeHtml}
                                     <span class="sub-step-instruction">${escapeHtml(subTitle)}</span>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 0.4rem;">
@@ -6970,6 +7207,7 @@ function renderStepsForExecution(activeRow) {
                             <div class="sub-step-inspector">
                                 ${subSource ? `<div style="font-size: 0.72rem; color: var(--text-muted); font-family: var(--font-mono);">${subSource}</div>` : ''}
                                 ${subErrorHtml}
+                                ${subVerificationHtml}
                                 ${subReasoningHtml}
                                 ${subScreenshotsHtml}
                                 ${subActionsHtml}
@@ -7086,15 +7324,32 @@ function renderStepsForExecution(activeRow) {
                 }
             }
             if (stepInTokens === 0 && stepOutTokens === 0) {
-                stepInTokens = Number(s.standardInputTokens || s.standard_input_tokens || 0) || 0;
-                stepOutTokens = Number(s.standardOutputTokens || s.standard_output_tokens || 0) || 0;
+                stepInTokens = (Number(s.standardInputTokens || s.standard_input_tokens || (s.stats && s.stats.standardInputTokens) || 0) || 0)
+                    + (Number(s.verificationInputTokens || s.verification_input_tokens || (s.stats && s.stats.verificationInputTokens) || 0) || 0);
+                stepOutTokens = (Number(s.standardOutputTokens || s.standard_output_tokens || (s.stats && s.stats.standardOutputTokens) || 0) || 0)
+                    + (Number(s.verificationOutputTokens || s.verification_output_tokens || (s.stats && s.stats.verificationOutputTokens) || 0) || 0);
             }
             const tokensSuffix = (stepInTokens > 0 || stepOutTokens > 0)
                 ? `, ${stepInTokens.toLocaleString('en-US')} in/ ${stepOutTokens.toLocaleString('en-US')} out`
                 : '';
             const hasSsim = s.baselineMatrixPng || s.replayMatrixPng || s.ssimScore != null || s.ssimMinScore != null || s.screenshotHashDim;
+            const hasVerif = !isNotRun && shouldShowVerification(s.verificationResult, isFailed);
+            const verifPass = hasVerif ? resolveVerificationPassed(s.verificationResult) : false;
+            const verifSummary = hasVerif
+                ? ((s.verificationResult.overallVerdict && s.verificationResult.overallVerdict.summary)
+                    ? String(s.verificationResult.overallVerdict.summary)
+                    : (verifPass ? 'Semantic verification passed' : 'Semantic verification failed'))
+                : '';
+            const verifHeaderBadgeHtml = hasVerif
+                ? `<span class="badge-status ${verifPass ? 'badge-verif-pass' : 'badge-verif-fail'}" style="padding: 0.15rem 0.4rem; font-size: 0.7rem;" title="${escapeHtml(verifSummary)}">${verifPass ? '🔍 VERIFIED' : '⚠️ VERIF FAILED'}</span>`
+                : '';
+            const verifChipHtml = hasVerif
+                ? `<span class="step-stat-chip ${verifPass ? 'verif-pass' : 'verif-fail'}" title="${escapeHtml(verifSummary)}" style="display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.72rem; border-radius: 10px; padding: 0.15rem 0.5rem;">${verifPass ? '🔍 Verification: PASSED' : '⚠️ Verification: FAILED'}</span>`
+                : '';
+            const verificationHtml = hasVerif ? renderVerificationResultCard(s.verificationResult) : '';
             const countsSummaryHtml = `
                 <div class="step-exec-stats" style="display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin-top: 0.25rem;">
+                    ${verifChipHtml}
                     <span class="step-stat-chip" style="display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.72rem; color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 0.15rem 0.5rem;"><span class="material-symbols-outlined" style="font-size: 0.8rem; color: #7e22ce;">terminal</span> ${stepActionsCount} action(s)</span>
                     <span class="step-stat-chip" style="display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.72rem; color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 0.15rem 0.5rem;"><span class="material-symbols-outlined" style="font-size: 0.8rem; color: #2563eb;">image</span> ${stepScreenshotsCount} screenshot(s)</span>
                     <span class="step-stat-chip" style="display: inline-flex; align-items: center; gap: 0.25rem; font-size: 0.72rem; color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 0.15rem 0.5rem;"><span class="material-symbols-outlined" style="font-size: 0.8rem; color: #a855f7;">smart_toy</span> ${stepLlmCallsCount} LLM call(s)${tokensSuffix}</span>
@@ -7112,6 +7367,7 @@ function renderStepsForExecution(activeRow) {
                               (isFailed ? '<span class="badge-status badge-unknown-fail" style="padding: 0.15rem 0.4rem; font-size: 0.7rem;">FAILED</span>' :
                               (isNotRun ? '<span class="badge-status badge-not-run" style="padding: 0.15rem 0.4rem; font-size: 0.7rem;">NOT RUN</span>' :
                               '<span class="badge-status badge-ignored" style="padding: 0.15rem 0.4rem; font-size: 0.7rem;">SKIPPED</span>')))}
+                            ${verifHeaderBadgeHtml}
                             ${isNotRun ? '' : `<span class="context-badge ${contextLevelClass(contextLevel)}">${contextLevel}</span>`}
                             <span style="color: var(--text-main); font-weight: 600; margin-left: 0.2rem;">${title}</span>
                         </div>
@@ -7134,9 +7390,12 @@ function renderStepsForExecution(activeRow) {
                     <div class="step-action-inspector" onclick="event.stopPropagation()">
                         <div class="inspector-card">
                             <div class="inspector-header">
-                                <div style="display: flex; justify-content: space-between; align-items: center;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.4rem;">
                                     <span style="font-family: var(--font-mono); font-weight: 800; color: var(--status-fixed); font-size: 0.9rem;">#${stepNum}</span>
-                                    <span class="badge-status ${isHealed ? 'badge-healed' : (isPassed ? 'badge-pass' : (isFailed ? 'badge-unknown-fail' : (isNotRun ? 'badge-not-run' : 'badge-ignored')))}" style="font-size: 0.7rem;">${isHealed ? 'HEALED' : (isPassed ? 'PASSED' : (isFailed ? 'FAILED' : (isNotRun ? 'NOT RUN' : 'SKIPPED')))}</span>
+                                    <div style="display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;">
+                                        ${verifHeaderBadgeHtml}
+                                        <span class="badge-status ${isHealed ? 'badge-healed' : (isPassed ? 'badge-pass' : (isFailed ? 'badge-unknown-fail' : (isNotRun ? 'badge-not-run' : 'badge-ignored')))}" style="font-size: 0.7rem;">${isHealed ? 'HEALED' : (isPassed ? 'PASSED' : (isFailed ? 'FAILED' : (isNotRun ? 'NOT RUN' : 'SKIPPED')))}</span>
+                                    </div>
                                 </div>
                                 <div style="font-size: 0.95rem; font-weight: 700; color: var(--text-main); margin-top: 0.2rem;">${title}</div>
                             </div>
@@ -7154,6 +7413,7 @@ function renderStepsForExecution(activeRow) {
                                     </div>
                                     ${reasoningHtml}
                                     ${errorBoxHtml}
+                                    ${verificationHtml}
                                     ${screenshotHtml}
                                     ${ssimHtml}
                                     ${actionsHtml}

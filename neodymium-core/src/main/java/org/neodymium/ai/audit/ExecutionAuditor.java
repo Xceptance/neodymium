@@ -100,8 +100,7 @@ public final class ExecutionAuditor
         }
 
         // 6. Check for semantic outcome verification warnings recorded during step execution
-        @SuppressWarnings("unchecked")
-        final List<String> warnings = (List<String>) context.getTransientData().get("verificationWarnings");
+        final List<?> warnings = (List<?>) context.getTransientData().get(ExecutionContext.KEY_VERIFICATION_WARNINGS);
         if (warnings != null && !warnings.isEmpty())
         {
             this.auditFindings.add("Verification warnings present (" + warnings.size() + " warning(s)).");

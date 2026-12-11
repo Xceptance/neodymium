@@ -2116,14 +2116,13 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                 ? Math.max(1, System.currentTimeMillis() - startTime)
                 : 0;
 
-            @SuppressWarnings("unchecked")
-            final List<String> warnings = (List<String>) execCtx.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+            final List<String> warnings = StateMachineRunner.collectSessionWarnings(execCtx);
 
             final ExecutionContext prev = ExecutionContext.getActiveContext();
             try
             {
                 ExecutionContext.setActiveContext(execCtx);
-                this.session.getEventBus().dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warnings != null ? warnings : Collections.emptyList()));
+                this.session.getEventBus().dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warnings));
                 StateMachineRunner.logFinalStatsSummary(execCtx, totalDurationMs, overallSuccess, failure);
                 this.session.runPostHooks(overallSuccess);
             }
@@ -2196,7 +2195,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                 try
                 {
                     ExecutionContext.setActiveContext(execCtx);
-                    this.session.getEventBus().dispatch(new SessionFinishedEvent(0, false, Collections.emptyList()));
+                    this.session.getEventBus().dispatch(new SessionFinishedEvent(0, false, StateMachineRunner.collectSessionWarnings(execCtx)));
                 }
                 finally
                 {

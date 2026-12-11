@@ -34,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -55,6 +56,8 @@ import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.playbook.linter.LinterCategory;
 import org.neodymium.ai.playbook.linter.LinterSeverity;
 import org.neodymium.ai.playbook.linter.PlaybookLinterFinding;
+import org.neodymium.ai.prompt.VerificationIssue;
+import org.neodymium.ai.prompt.VerificationResult;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.report.TestExecutionReport.CategoryTokenUsage;
 import org.neodymium.ai.report.TestExecutionReport.ReportActionEntry;
@@ -2807,6 +2810,129 @@ public class InteractiveConsoleEngineTest
         final File alphaDir = new File(customDir.toFile(), "run_method_root_isolation/ClassAlpha");
         assertEquals(2, findExecutionJsonFiles(alphaDir).size(), "Distinct testMethod values must produce distinct execution files");
         assertEquals(3, findExecutionJsonFiles(tempResultsDir).size(), "Flat allure.results.directory must not collide across classes or methods");
+    }
+
+    @Test
+    public void testInteractiveStateBuilderSerializesVerificationResultsStatsAndMergedWarnings() throws Exception
+    {
+        final ExecutionContext context = new ExecutionContext(new SessionData());
+
+        final PlaybookStep passedVerifiedStep = new PlaybookStep("Click add to cart");
+        passedVerifiedStep.setLineNumber(10);
+        passedVerifiedStep.setStatus(PlaybookStepStatus.SUCCESS);
+        final VerificationResult passedVr = new VerificationResult(
+            new VerificationResult.Rubrics(
+                new VerificationResult.RubricItem("Cart button clicked", "PASS"),
+                new VerificationResult.RubricItem("Cart count increased", "PASS"),
+                new VerificationResult.RubricItem("No page error", "PASS")
+            ),
+            new VerificationResult.OverallVerdict(true, "Item added to cart successfully")
+        );
+        passedVerifiedStep.setVerificationResult(passedVr);
+
+        final PlaybookStep softFailedVerifStep = new PlaybookStep("Verify checkout summary");
+        softFailedVerifStep.setLineNumber(11);
+        softFailedVerifStep.setStatus(PlaybookStepStatus.SUCCESS);
+        final VerificationResult softFailedVr = new VerificationResult(
+            new VerificationResult.Rubrics(
+                new VerificationResult.RubricItem("Summary total did not match", "FAIL"),
+                new VerificationResult.RubricItem("Badge updated partially", "PASS"),
+                new VerificationResult.RubricItem("Warning banner visible", "FAIL")
+            ),
+            new VerificationResult.OverallVerdict(false, "Subtotal did not update after discount")
+        );
+        softFailedVerifStep.setVerificationResult(softFailedVr);
+
+        final PlaybookStep stalePassFailedStep = new PlaybookStep("Failing replay step with stale pass");
+        stalePassFailedStep.setLineNumber(12);
+        stalePassFailedStep.setStatus(PlaybookStepStatus.FAILED);
+        stalePassFailedStep.setFailed(true);
+        stalePassFailedStep.setVerificationResult(new VerificationResult(true, "Stale passing verdict"));
+
+        final PlaybookStep hardFailVerifStep = new PlaybookStep("Hard fail verification step");
+        hardFailVerifStep.setLineNumber(13);
+        hardFailVerifStep.setStatus(PlaybookStepStatus.FAILED);
+        hardFailVerifStep.setFailed(true);
+        hardFailVerifStep.setVerificationResult(new VerificationResult(false, "Hard verification failure"));
+
+        final PlaybookStep compositeStep = new PlaybookStep("Composite step");
+        compositeStep.setLineNumber(14);
+        compositeStep.setStatus(PlaybookStepStatus.SUCCESS);
+        final PlaybookStep subStep = new PlaybookStep("Sub-step with verification");
+        subStep.setLineNumber(15);
+        subStep.setStatus(PlaybookStepStatus.SUCCESS);
+        subStep.setParent(compositeStep);
+        subStep.setVerificationResult(passedVr);
+        compositeStep.setSubSteps(List.of(subStep));
+
+        context.getTransientData().put(
+            "playbook.steps",
+            List.of(passedVerifiedStep, softFailedVerifStep, stalePassFailedStep, hardFailVerifStep, compositeStep)
+        );
+
+        final StepStats verifStats = new StepStats("Verify checkout summary", System.currentTimeMillis());
+        verifStats.addStandardCall(100, 20, 10);
+        verifStats.addVerificationCall(250, 45, 30);
+        final Map<PlaybookStep, StepStats> stepStatsMap = new IdentityHashMap<>();
+        stepStatsMap.put(softFailedVerifStep, verifStats);
+        context.getTransientData().put("execution.stepStatsMap", stepStatsMap);
+
+        final VerificationIssue issue = new VerificationIssue(
+            "GuestOrderTest.yaml:11",
+            "Verify checkout summary",
+            "Subtotal did not update after discount",
+            "FAIL", "Summary total did not match",
+            "PASS", "Badge updated partially",
+            "FAIL", "Warning banner visible",
+            null
+        );
+        context.getTransientData().put(ExecutionContext.KEY_EXECUTION_WARNINGS, List.of("YAML hash mismatch warning"));
+        context.getTransientData().put(ExecutionContext.KEY_VERIFICATION_WARNINGS, List.of(issue, "Optional step skipped"));
+
+        final TestExecutionReport report = new TestExecutionReport();
+        report.addWarning("YAML hash mismatch warning");
+
+        final String stateJson = InteractiveStateBuilder.buildStateJson(null, context, "run_verif_serialize", 0, "passed", null, report);
+        final JsonNode root = new ObjectMapper().readTree(stateJson);
+
+        final JsonNode warningsNode = root.path("warnings");
+        assertTrue(warningsNode.isArray());
+        assertEquals(3, warningsNode.size(), "Execution and verification warnings must be merged and deduplicated");
+        assertEquals("YAML hash mismatch warning", warningsNode.get(0).asText());
+        assertTrue(warningsNode.get(1).asText().contains("[Semantic Verification]"));
+        assertTrue(warningsNode.get(1).asText().contains("Subtotal did not update after discount"));
+        assertTrue(warningsNode.get(1).asText().contains("Intent: FAIL"));
+        assertEquals("Optional step skipped", warningsNode.get(2).asText());
+
+        final JsonNode stepsNode = root.path("blocks").path("steps");
+        assertEquals(5, stepsNode.size());
+
+        final JsonNode step0Vr = stepsNode.get(0).path("verificationResult");
+        assertTrue(step0Vr.isObject());
+        assertTrue(step0Vr.path("passed").asBoolean());
+        assertEquals("Item added to cart successfully", step0Vr.path("overallVerdict").path("summary").asText());
+        assertEquals("PASS", step0Vr.path("rubrics").path("intentMatch").path("score").asText());
+
+        final JsonNode step1 = stepsNode.get(1);
+        final JsonNode step1Vr = step1.path("verificationResult");
+        assertTrue(step1Vr.isObject());
+        assertFalse(step1Vr.path("passed").asBoolean());
+        assertEquals("Subtotal did not update after discount", step1Vr.path("overallVerdict").path("summary").asText());
+        assertEquals("FAIL", step1Vr.path("rubrics").path("absenceOfErrors").path("score").asText());
+        assertEquals(1, step1.path("stats").path("verificationCalls").asInt());
+        assertEquals(250, step1.path("stats").path("verificationInputTokens").asLong());
+        assertEquals(45, step1.path("stats").path("verificationOutputTokens").asLong());
+        assertEquals(30, step1.path("stats").path("verificationCachedTokens").asLong());
+
+        assertTrue(stepsNode.get(2).path("verificationResult").isMissingNode(),
+            "Failed step must suppress stale passing verificationResult");
+        assertFalse(stepsNode.get(3).path("verificationResult").isMissingNode(),
+            "Failed step must retain failing verificationResult");
+        assertFalse(stepsNode.get(3).path("verificationResult").path("passed").asBoolean());
+
+        final JsonNode subStepVr = stepsNode.get(4).path("subSteps").get(0).path("verificationResult");
+        assertTrue(subStepVr.isObject(), "Sub-step must serialize its verificationResult");
+        assertTrue(subStepVr.path("passed").asBoolean());
     }
 
     /**

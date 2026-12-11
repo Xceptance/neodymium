@@ -766,6 +766,8 @@
                             th:data-steps-total="${exec.totalStepsCount}"
                             th:data-healed-count="${exec.healedStepsCount}"
                             th:data-failed-count="${exec.failedStepsCount}"
+                            th:data-warnings-count="${exec.warningsCount}"
+                            th:data-verif-failed-count="${exec.verificationFailedStepsCount}"
                             th:data-duration-ms="${exec.durationMs}"
                             th:data-duration-formatted="${exec.durationFormatted}"
                             th:data-start-time="${exec.startTime != null and not #strings.isEmpty(exec.startTime) ? exec.startTime : ((exec.dateFormatted != null ? exec.dateFormatted : '') + ' ' + (exec.timeFormatted != null ? exec.timeFormatted : ''))}"
@@ -830,6 +832,12 @@
                             <td th:attr="data-sort=${exec.totalStepsCount}">
                                 <div class="steps-count" th:text="${exec.totalStepsCount + ' steps'}">12 steps</div>
                                 <div class="steps-sub text-fail" th:if="${exec.failedStepsCount > 0}" th:text="${exec.failedStepsCount + ' failed'}">1 failed</div>
+                                <div class="steps-sub text-verif-warn" th:if="${exec.verificationFailedStepsCount > 0}"
+                                     th:text="${'⚠️ ' + exec.verificationFailedStepsCount + ' verif failed'}"
+                                     title="Semantic verification warnings/failures detected"></div>
+                                <div class="steps-sub text-verif-warn" th:if="${exec.verificationFailedStepsCount == 0 and exec.warningsCount > 0}"
+                                     th:text="${'⚠️ ' + exec.warningsCount + ' warning(s)'}"
+                                     title="Execution warnings detected"></div>
                             </td>
 
                             <td th:attr="data-sort=${exec.durationMs}">
