@@ -35,12 +35,15 @@ import static java.util.logging.Logger.getLogger;
 import java.io.File;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Level;
 import org.apache.commons.io.IOUtils;
@@ -432,10 +435,7 @@ public class BrowserRunnerHelper
                 {
                     options.setBinary(pathToBrowser);
                 }
-                if (config.isHeadless())
-                {
-                    options.addArguments("--headless");
-                }
+                applyHeadlessArgument(options, config, capabilities);
 
                 if (config.isSuppressPasswordLeakageWarning())
                 {
@@ -458,6 +458,7 @@ public class BrowserRunnerHelper
                 {
                     options.addArguments(config.getArguments());
                 }
+                applyContainerSafeHeadlessFlags(options, config, capabilities);
                 applyDesktopHeadlessHoverSettings(options, config, capabilities);
 
                 if (config.getPreferences() != null && !config.getPreferences().isEmpty())
@@ -578,11 +579,13 @@ public class BrowserRunnerHelper
             else if (edgeBrowsers.contains(browserName))
             {
                 final EdgeOptions options = new EdgeOptions().merge(capabilities);
+                applyHeadlessArgument(options, config, capabilities);
 
                 if (config.getArguments() != null && config.getArguments().size() > 0)
                 {
                     options.addArguments(config.getArguments());
                 }
+                applyContainerSafeHeadlessFlags(options, config, capabilities);
                 applyDesktopHeadlessHoverSettings(options, config, capabilities);
 
                 final EdgeBuilder edgeBuilder = createEdgeBuilder(config);
@@ -789,6 +792,169 @@ public class BrowserRunnerHelper
             "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
 
     /**
+     * Chromium CLI flag disabling the OS sandbox in container/CI environments where user namespaces are restricted.
+     */
+    public static final String CHROMIUM_NO_SANDBOX_ARG = "--no-sandbox";
+
+    /**
+     * Chromium CLI flag avoiding {@code /dev/shm} exhaustion in containers with small default shared memory.
+     */
+    public static final String CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG = "--disable-dev-shm-usage";
+
+    private static final Path DOCKER_ENV_MARKER = Path.of("/.dockerenv");
+
+    private static final Path CONTAINER_ENV_MARKER = Path.of("/run/.containerenv");
+
+    /**
+     * Applies {@code --headless} to Chromium options when {@code config.isHeadless()} is enabled
+     * and no {@code --headless*} flag is already configured.
+     *
+     * @param options
+     *            target Chrome or Edge options instance
+     * @param config
+     *            resolved Neodymium browser configuration (may be {@code null})
+     * @param capabilities
+     *            merged capabilities to inspect alongside {@code options} (may be {@code null})
+     */
+    public static void applyHeadlessArgument(
+            final ChromiumOptions<?> options,
+            final BrowserConfiguration config,
+            final MutableCapabilities capabilities)
+    {
+        if (options == null || config == null || !config.isHeadless())
+        {
+            return;
+        }
+        final List<String> allArgs = collectChromiumArgs(config, options, capabilities);
+        if (!hasArgPrefix(allArgs, "--headless"))
+        {
+            options.addArguments("--headless");
+        }
+    }
+
+    /**
+     * Applies container-safe headless Chromium flags ({@link #CHROMIUM_NO_SANDBOX_ARG} and
+     * {@link #CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG}) when running headless Chromium in a Linux CI/container
+     * environment or when explicitly enabled via {@code browserprofile.global.containerSafeHeadless}.
+     *
+     * @param options
+     *            target Chrome or Edge options instance
+     * @param config
+     *            resolved Neodymium browser configuration (may be {@code null})
+     * @param capabilities
+     *            merged capabilities to inspect alongside {@code options} (may be {@code null})
+     */
+    public static void applyContainerSafeHeadlessFlags(
+            final ChromiumOptions<?> options,
+            final BrowserConfiguration config,
+            final MutableCapabilities capabilities)
+    {
+        applyContainerSafeHeadlessFlags(options, config, capabilities,
+                                        resolveContainerSafeHeadlessOverride(config),
+                                        isLinuxOs(),
+                                        isCiOrContainerEnvironment(System.getenv(), DOCKER_ENV_MARKER, CONTAINER_ENV_MARKER));
+    }
+
+    static void applyContainerSafeHeadlessFlags(
+            final ChromiumOptions<?> options,
+            final BrowserConfiguration config,
+            final MutableCapabilities capabilities,
+            final Boolean explicitOverride,
+            final boolean isLinux,
+            final boolean isCiOrContainer)
+    {
+        if (options == null)
+        {
+            return;
+        }
+
+        final List<String> allArgs = collectChromiumArgs(config, options, capabilities);
+        final boolean isHeadless = (config != null && config.isHeadless()) || hasArgPrefix(allArgs, "--headless");
+        if (!isHeadless)
+        {
+            return;
+        }
+
+        final boolean shouldApply = explicitOverride != null
+                ? explicitOverride.booleanValue()
+                : (isLinux && isCiOrContainer);
+        if (!shouldApply)
+        {
+            return;
+        }
+
+        final List<String> addedFlags = new ArrayList<>(2);
+        if (!hasExactArg(allArgs, CHROMIUM_NO_SANDBOX_ARG))
+        {
+            options.addArguments(CHROMIUM_NO_SANDBOX_ARG);
+            addedFlags.add(CHROMIUM_NO_SANDBOX_ARG);
+        }
+        if (!hasExactArg(allArgs, CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG))
+        {
+            options.addArguments(CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG);
+            addedFlags.add(CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG);
+        }
+
+        if (!addedFlags.isEmpty())
+        {
+            LOGGER.debug("Applied container-safe headless Chromium flags: {}", addedFlags);
+        }
+    }
+
+    private static Boolean resolveContainerSafeHeadlessOverride(final BrowserConfiguration config)
+    {
+        return resolveContainerSafeHeadlessOverride(config, System.getProperties());
+    }
+
+    static Boolean resolveContainerSafeHeadlessOverride(final BrowserConfiguration config, final Properties systemProperties)
+    {
+        if (config != null && config.isContainerSafeHeadlessConfigured())
+        {
+            return config.getContainerSafeHeadless();
+        }
+        final String sysProp = systemProperties != null
+                ? systemProperties.getProperty(MultibrowserConfiguration.BROWSER_GLOBAL_CONTAINER_SAFE_HEADLESS)
+                : null;
+        return BrowserConfigurationMapper.parseContainerSafeHeadless(sysProp);
+    }
+
+    private static boolean isLinuxOs()
+    {
+        final String osName = System.getProperty("os.name", "");
+        return osName.toLowerCase(Locale.ROOT).contains("linux");
+    }
+
+    static boolean isCiOrContainerEnvironment(
+            final Map<String, String> env,
+            final Path dockerEnvMarker,
+            final Path containerEnvMarker)
+    {
+        if (env != null)
+        {
+            if (isTruthyEnv(env.get("CI"))
+                    || isTruthyEnv(env.get("GITHUB_ACTIONS"))
+                    || isTruthyEnv(env.get("GITLAB_CI"))
+                    || StringUtils.isNotBlank(env.get("JENKINS_URL"))
+                    || StringUtils.isNotBlank(env.get("KUBERNETES_SERVICE_HOST")))
+            {
+                return true;
+            }
+        }
+        return (dockerEnvMarker != null && Files.exists(dockerEnvMarker))
+                || (containerEnvMarker != null && Files.exists(containerEnvMarker));
+    }
+
+    private static boolean isTruthyEnv(final String value)
+    {
+        if (StringUtils.isBlank(value))
+        {
+            return false;
+        }
+        final String normalized = value.trim().toLowerCase(Locale.ROOT);
+        return !"false".equals(normalized) && !"0".equals(normalized);
+    }
+
+    /**
      * Applies {@link #DESKTOP_HEADLESS_HOVER_BLINK_SETTINGS} to headless desktop Chromium
      * options when mobile emulation is inactive and no explicit {@code --blink-settings}
      * flag is already configured.
@@ -895,6 +1061,19 @@ public class BrowserRunnerHelper
         for (final String arg : args)
         {
             if (arg != null && arg.trim().toLowerCase(Locale.ROOT).startsWith(lowerPrefix))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasExactArg(final List<String> args, final String expected)
+    {
+        final String lowerExpected = expected.toLowerCase(Locale.ROOT);
+        for (final String arg : args)
+        {
+            if (arg != null && arg.trim().toLowerCase(Locale.ROOT).equals(lowerExpected))
             {
                 return true;
             }
