@@ -1647,11 +1647,7 @@ public final class InteractiveConsoleEngine {
             System.getProperty("environment"),
             "Default"
         );
-        final boolean isCi = isNonBlank(System.getenv("CI"))
-            || isNonBlank(System.getenv("JENKINS_URL"))
-            || isNonBlank(System.getenv("GITHUB_ACTIONS"))
-            || isNonBlank(System.getenv("GITLAB_CI"));
-        final String triggerSource = isCi ? "ci" : "local";
+        final String triggerSource = AiConfiguration.getInstance().isCiEnvironment() ? "ci" : "local";
         return new String[] { areaName, batchName, environment, triggerSource };
     }
 
