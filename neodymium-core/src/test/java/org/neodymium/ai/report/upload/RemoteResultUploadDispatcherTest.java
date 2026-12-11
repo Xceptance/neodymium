@@ -1351,6 +1351,80 @@ public class RemoteResultUploadDispatcherTest
         );
     }
 
+    @Test
+    public void testRunDirectoryUploaderIsolatesMultiForkScopedArtifacts() throws Exception
+    {
+        final List<String> receivedExecBodies = new CopyOnWriteArrayList<>();
+        final List<String> receivedAttachmentBodies = new CopyOnWriteArrayList<>();
+        final HttpServer multiForkServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        multiForkServer.createContext("/", exchange -> {
+            final String path = exchange.getRequestURI().getPath();
+            final String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (path.endsWith("/executions"))
+            {
+                receivedExecBodies.add(body);
+            }
+            else if (path.endsWith("/attachments"))
+            {
+                receivedAttachmentBodies.add(body);
+            }
+            final byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        multiForkServer.start();
+        try
+        {
+            final Path runDir = tempDir.resolve("run_multi_fork_upload");
+            final Path classDir = runDir.resolve("CheckoutForkTest");
+            Files.createDirectories(classDir);
+
+            final String token1 = "f1-p1001_aaaa-1-11111111";
+            final String token2 = "f2-p1002_bbbb-1-22222222";
+            Files.writeString(
+                classDir.resolve("console-execution-" + token1 + ".json"),
+                "{\"id\":\"" + token1 + "\",\"testClass\":\"CheckoutForkTest\",\"datasetId\":\"ds1\",\"status\":\"passed\"}",
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(
+                classDir.resolve("console-execution-" + token2 + ".json"),
+                "{\"id\":\"" + token2 + "\",\"testClass\":\"CheckoutForkTest\",\"datasetId\":\"ds2\",\"status\":\"passed\"}",
+                StandardCharsets.UTF_8
+            );
+            Files.writeString(classDir.resolve("execution-" + token1 + ".log"), "fork1-log", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("execution-" + token2 + ".log"), "fork2-log", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("playbook-" + token1 + ".yaml"), "steps: [fork1]", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("playbook-" + token2 + ".yaml"), "steps: [fork2]", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("video-" + token1 + ".mp4"), "fork1-mp4", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("video-" + token2 + ".mp4"), "fork2-mp4", StandardCharsets.UTF_8);
+            // Unindexed legacy files and lock/temp artifacts must not be uploaded for scoped multi-fork tokens
+            Files.writeString(classDir.resolve("execution.log"), "legacy-unindexed-log", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve("playbook.yaml"), "legacy-unindexed-playbook", StandardCharsets.UTF_8);
+            Files.writeString(classDir.resolve(".index.lock"), "", StandardCharsets.UTF_8);
+
+            final String endpoint = "http://127.0.0.1:" + multiForkServer.getAddress().getPort();
+            final int uploaded = RunDirectoryUploader.uploadRunDirectory(runDir, List.of(endpoint));
+            Assertions.assertEquals(2, uploaded, "Both fork execution JSONs must be uploaded");
+            Assertions.assertEquals(2, receivedExecBodies.size());
+            Assertions.assertEquals(6, receivedAttachmentBodies.size(),
+                "Expected exactly 3 scoped attachments per fork (log, playbook, video) and no unindexed/lock files");
+            Assertions.assertFalse(
+                receivedAttachmentBodies.stream().anyMatch(b ->
+                    b.contains("filename=\"execution.log\"")
+                        || b.contains("filename=\"playbook.yaml\"")
+                        || b.contains("filename=\".index.lock\"")),
+                "Scoped multi-fork executions must not upload unindexed legacy files or .index.lock"
+            );
+            Assertions.assertTrue(receivedAttachmentBodies.stream().anyMatch(b -> b.contains("video-" + token1 + ".mp4")));
+            Assertions.assertTrue(receivedAttachmentBodies.stream().anyMatch(b -> b.contains("video-" + token2 + ".mp4")));
+        }
+        finally
+        {
+            multiForkServer.stop(0);
+        }
+    }
+
     private static HttpServer startMockServer(final List<String> receivedPaths, final long delayMs, final int statusCode) throws IOException
     {
         final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

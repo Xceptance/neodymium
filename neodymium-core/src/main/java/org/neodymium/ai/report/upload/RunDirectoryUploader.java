@@ -27,6 +27,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -59,8 +60,14 @@ import org.slf4j.LoggerFactory;
 public final class RunDirectoryUploader
 {
     private static final Logger LOG = LoggerFactory.getLogger(RunDirectoryUploader.class);
-    private static final Pattern CONSOLE_EXEC_FILE_PATTERN = Pattern.compile("^console-execution-(\\d+)\\.json$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern INDEXED_EXEC_ATTACHMENT_PATTERN = Pattern.compile("^(?:execution|video|playbook)-(\\d+)\\.[^.]+$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CONSOLE_EXEC_FILE_PATTERN = Pattern.compile(
+        "^console-execution-(" + InteractiveConsoleEngine.EXECUTION_TOKEN_REGEX + ")\\.json$",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern INDEXED_EXEC_ATTACHMENT_PATTERN = Pattern.compile(
+        "^(?:execution|video|playbook)-(" + InteractiveConsoleEngine.EXECUTION_TOKEN_REGEX + ")\\.[^.]+$",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private RunDirectoryUploader()
     {
@@ -345,7 +352,7 @@ public final class RunDirectoryUploader
                     areaName = resolveAreaFromExecutionJson(execObj);
                 }
                 final String testClass = resolveUploadTestClass(execObj, dirClass);
-                final int executionIndex = extractExecutionIndex(execJson.getFileName().toString());
+                final String executionToken = extractExecutionToken(execJson.getFileName().toString());
                 final String scopeKeyPrefix = (areaName != null ? areaName : "") + "|" + testClass + "|";
 
                 final Path attachmentRootDir = parentDir != null ? parentDir : normRunDir;
@@ -355,7 +362,7 @@ public final class RunDirectoryUploader
                     execJsonSet,
                     seenScopedAttachments,
                     scopeKeyPrefix,
-                    executionIndex
+                    executionToken
                 );
                 dispatcher.enqueueExecution(
                     runId,
@@ -677,50 +684,36 @@ public final class RunDirectoryUploader
         return lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps");
     }
 
-    private static int extractExecutionIndex(final String fileName)
+    private static String extractExecutionToken(final String fileName)
     {
         if (fileName == null)
         {
-            return -1;
+            return null;
         }
         final Matcher matcher = CONSOLE_EXEC_FILE_PATTERN.matcher(fileName.trim());
-        if (matcher.matches())
-        {
-            try
-            {
-                return Integer.parseInt(matcher.group(1));
-            }
-            catch (final NumberFormatException ignored)
-            {
-                return -1;
-            }
-        }
-        return -1;
+        return matcher.matches() ? matcher.group(1) : null;
     }
 
-    private static boolean isAttachmentForExecutionIndex(final String fileName, final int executionIndex)
+    private static boolean isAttachmentForExecutionToken(final String fileName, final String executionToken)
     {
-        if (executionIndex <= 0 || fileName == null)
+        if (fileName == null || ".index.lock".equalsIgnoreCase(fileName) || fileName.endsWith(".tmp"))
+        {
+            return false;
+        }
+        if (executionToken == null || executionToken.isBlank())
         {
             return true;
         }
-        if (executionIndex > 1 && ("execution.log".equalsIgnoreCase(fileName) || "playbook.yaml".equalsIgnoreCase(fileName)))
+        if ("execution.log".equalsIgnoreCase(fileName) || "playbook.yaml".equalsIgnoreCase(fileName))
         {
-            return false;
+            return "1".equals(executionToken);
         }
         final Matcher matcher = INDEXED_EXEC_ATTACHMENT_PATTERN.matcher(fileName);
         if (!matcher.matches())
         {
             return true;
         }
-        try
-        {
-            return Integer.parseInt(matcher.group(1)) == executionIndex;
-        }
-        catch (final NumberFormatException e)
-        {
-            return true;
-        }
+        return matcher.group(1).equalsIgnoreCase(executionToken);
     }
 
     private static List<Path> collectSiblingAttachments(
@@ -729,7 +722,7 @@ public final class RunDirectoryUploader
         final Set<Path> execJsonSet,
         final Set<String> seenScopedAttachments,
         final String scopeKeyPrefix,
-        final int executionIndex) throws IOException
+        final String executionToken) throws IOException
     {
         if (dir == null || !Files.isDirectory(dir))
         {
@@ -737,7 +730,7 @@ public final class RunDirectoryUploader
         }
         final Path normDir = dir.toAbsolutePath().normalize();
         final List<Path> attachments = new ArrayList<>();
-        collectAttachmentsRecursive(normDir, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionIndex, attachments);
+        collectAttachmentsRecursive(normDir, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionToken, attachments);
         return attachments;
     }
 
@@ -747,7 +740,7 @@ public final class RunDirectoryUploader
         final Set<Path> execJsonSet,
         final Set<String> seenScopedAttachments,
         final String scopeKeyPrefix,
-        final int executionIndex,
+        final String executionToken,
         final List<Path> results) throws IOException
     {
         try (final Stream<Path> entries = Files.list(currentDir))
@@ -763,7 +756,7 @@ public final class RunDirectoryUploader
                 {
                     final String fileName = p.getFileName().toString();
                     if (!isSkippedJsonAttachment(normalized, execJsonSet)
-                        && isAttachmentForExecutionIndex(fileName, executionIndex)
+                        && isAttachmentForExecutionToken(fileName, executionToken)
                         && seenScopedAttachments.add(scopeKeyPrefix + normalized))
                     {
                         results.add(p);
@@ -773,7 +766,7 @@ public final class RunDirectoryUploader
                     && !executionParentDirs.contains(normalized)
                     && !containsExecutionDirBelow(normalized, executionParentDirs))
                 {
-                    collectAttachmentsRecursive(normalized, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionIndex, results);
+                    collectAttachmentsRecursive(normalized, executionParentDirs, execJsonSet, seenScopedAttachments, scopeKeyPrefix, executionToken, results);
                 }
             }
         }

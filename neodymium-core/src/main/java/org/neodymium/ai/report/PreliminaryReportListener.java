@@ -25,16 +25,15 @@ package org.neodymium.ai.report;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -43,6 +42,9 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.aeonbits.owner.Accessible;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.SutAttachment;
@@ -70,6 +72,7 @@ import org.neodymium.ai.prompt.VisualRcaResult;
 import org.neodymium.ai.telemetry.MetricsCollector;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolDefinition;
+import org.neodymium.ai.util.AtomicFileUtils;
 import org.neodymium.util.Neodymium;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -87,7 +90,31 @@ public final class PreliminaryReportListener implements ExecutionListener
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(PreliminaryReportListener.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final SimpleDateFormat FILE_TIMESTAMP_FORMAT = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US);
+    private static final DateTimeFormatter FILE_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US);
+    private static final Pattern NUMERIC_PATTERN = Pattern.compile("^\\d+$");
+    private static final Pattern SUREFIRE_JVM_RUN_FORK_PATTERN = Pattern.compile("-jvmRun(\\d+)(?:\\s|$)");
+    private static final AtomicLong REPORT_FILE_SEQUENCE = new AtomicLong(0);
+    private static final String PROCESS_TAG = computeProcessTag();
+
+    private static String computeProcessTag()
+    {
+        final long pid = ProcessHandle.current().pid();
+        final String rawFork = System.getProperty("surefire.forkNumber");
+        if (rawFork != null && NUMERIC_PATTERN.matcher(rawFork.trim()).matches())
+        {
+            return "f" + rawFork.trim() + "-p" + pid;
+        }
+        final String sunJavaCommand = System.getProperty("sun.java.command");
+        if (sunJavaCommand != null && !sunJavaCommand.isBlank())
+        {
+            final Matcher matcher = SUREFIRE_JVM_RUN_FORK_PATTERN.matcher(sunJavaCommand);
+            if (matcher.find())
+            {
+                return "f" + matcher.group(1) + "-p" + pid;
+            }
+        }
+        return "p" + pid;
+    }
 
     private final boolean isCustomOutputDirectory;
     private final Path outputDirectory;
@@ -2530,7 +2557,7 @@ public final class PreliminaryReportListener implements ExecutionListener
                 Files.createDirectories(this.outputDirectory);
             }
 
-            final String baseFileName = (this.lastBaseFileName != null) ? this.lastBaseFileName : computeBaseFileName();
+            final String baseFileName = (this.lastBaseFileName != null) ? this.lastBaseFileName : computeBaseFileName(rootOutputDir);
             this.lastBaseFileName = baseFileName;
 
             for (final DiskReportFormat format : this.formats)
@@ -2540,19 +2567,19 @@ public final class PreliminaryReportListener implements ExecutionListener
                     case HTML -> {
                         final String htmlContent = this.htmlGenerator.generate(this.report);
                         final Path htmlFile = rootOutputDir.resolve(baseFileName + ".html");
-                        Files.writeString(htmlFile, htmlContent, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                        AtomicFileUtils.writeStringAtomic(htmlFile, htmlContent);
                         LOGGER.info("📊 Preliminary HTML report written: {}", htmlFile.toAbsolutePath());
                     }
                     case MARKDOWN -> {
                         final String mdContent = this.markdownGenerator.generate(this.report);
                         final Path mdFile = rootOutputDir.resolve(baseFileName + ".md");
-                        Files.writeString(mdFile, mdContent, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                        AtomicFileUtils.writeStringAtomic(mdFile, mdContent);
                         LOGGER.info("📝 Preliminary Markdown report written: {}", mdFile.toAbsolutePath());
                     }
                     case JSON -> {
                         final String jsonContent = this.jsonGenerator.generate(this.report);
                         final Path jsonFile = rootOutputDir.resolve(baseFileName + ".json");
-                        Files.writeString(jsonFile, jsonContent, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                        AtomicFileUtils.writeStringAtomic(jsonFile, jsonContent);
                         LOGGER.info("💾 Preliminary JSON report written: {}", jsonFile.toAbsolutePath());
                     }
                     case ALL -> {
@@ -2572,7 +2599,7 @@ public final class PreliminaryReportListener implements ExecutionListener
         }
     }
 
-    private String computeBaseFileName()
+    private String computeBaseFileName(final Path targetDir)
     {
         final StringBuilder sb = new StringBuilder();
 
@@ -2596,20 +2623,19 @@ public final class PreliminaryReportListener implements ExecutionListener
         }
 
         final long startTs = this.report.getStartTimeMs() > 0 ? this.report.getStartTimeMs() : System.currentTimeMillis();
-        final String tsStr;
-        synchronized (FILE_TIMESTAMP_FORMAT)
-        {
-            tsStr = FILE_TIMESTAMP_FORMAT.format(new Date(startTs));
-        }
-        sb.append("_").append(tsStr);
+        final String tsStr = FILE_TIMESTAMP_FORMATTER.format(Instant.ofEpochMilli(startTs).atZone(ZoneId.systemDefault()));
+        sb.append("_").append(tsStr)
+            .append("_").append(PROCESS_TAG)
+            .append("_").append(REPORT_FILE_SEQUENCE.incrementAndGet());
 
         final String raw = sb.toString().replaceAll("[^a-zA-Z0-9._-]", "_");
+        final Path checkDir = targetDir != null ? targetDir : this.outputDirectory;
 
         String candidate = raw;
         int counter = 1;
-        while (Files.exists(this.outputDirectory.resolve(candidate + ".html"))
-            || Files.exists(this.outputDirectory.resolve(candidate + ".json"))
-            || Files.exists(this.outputDirectory.resolve(candidate + ".md")))
+        while (Files.exists(checkDir.resolve(candidate + ".html"))
+            || Files.exists(checkDir.resolve(candidate + ".json"))
+            || Files.exists(checkDir.resolve(candidate + ".md")))
         {
             candidate = raw + "_" + counter++;
         }

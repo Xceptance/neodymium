@@ -44,6 +44,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -238,10 +239,17 @@ public class AuraManagerCustomDirectoriesIntegrationTest
                   "runId": "%s"
                 }
                 """.formatted(proxiedRunId));
-            Assertions.assertTrue(
-                Files.exists(expectedRunsDir.resolve(proxiedRunId).resolve("ProxiedCustomHomeTest/console-execution-1.json")),
-                "Proxied pushState must persist execution JSON under custom aura.home/storage/runs"
-            );
+            final Path proxiedClassDir = expectedRunsDir.resolve(proxiedRunId).resolve("ProxiedCustomHomeTest");
+            try (final Stream<Path> files = Files.list(proxiedClassDir))
+            {
+                Assertions.assertTrue(
+                    files.anyMatch(p -> {
+                        final String name = p.getFileName().toString();
+                        return name.startsWith("console-execution-") && name.endsWith(".json");
+                    }),
+                    "Proxied pushState must persist execution JSON under custom aura.home/storage/runs"
+                );
+            }
             if (RemoteResultUploadDispatcher.getInstance().hasConfiguredEndpoints())
             {
                 RemoteResultUploadDispatcher.getInstance().flushAndShutdown();

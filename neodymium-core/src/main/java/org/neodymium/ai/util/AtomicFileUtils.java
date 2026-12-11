@@ -74,7 +74,8 @@ public final class AtomicFileUtils
 
         try
         {
-            Files.writeString(tempFile, content != null ? content : "", StandardCharsets.UTF_8);
+            final byte[] bytes = (content != null ? content : "").getBytes(StandardCharsets.UTF_8);
+            Files.write(tempFile, bytes);
 
             try
             {
@@ -115,5 +116,78 @@ public final class AtomicFileUtils
             return;
         }
         writeStringAtomic(file.toPath(), content);
+    }
+
+    /**
+     * Copies a source file to target path atomically via a sibling temporary file and atomic replace.
+     *
+     * @param source source file path
+     * @param target target file path
+     * @throws IOException if file copy or move fails
+     */
+    public static void copyAtomic(final Path source, final Path target) throws IOException
+    {
+        if (source == null || target == null || !Files.exists(source))
+        {
+            return;
+        }
+        if (source.toAbsolutePath().normalize().equals(target.toAbsolutePath().normalize()))
+        {
+            return;
+        }
+
+        final Path parent = target.getParent();
+        final Path dir = parent != null ? parent : Paths.get(".");
+        if (!Files.exists(dir))
+        {
+            Files.createDirectories(dir);
+        }
+
+        final String prefix = target.getFileName() != null ? target.getFileName().toString() + "_" : "atomic_";
+        final Path tempFile = Files.createTempFile(dir, prefix, ".tmp");
+
+        try
+        {
+            Files.copy(source, tempFile, StandardCopyOption.REPLACE_EXISTING);
+
+            try
+            {
+                Files.move(tempFile, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            }
+            catch (final Exception e)
+            {
+                LOGGER.debug("Atomic copy-move failed for {}, falling back to StandardCopyOption.REPLACE_EXISTING: {}", target, e.getMessage());
+                Files.move(tempFile, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        finally
+        {
+            if (Files.exists(tempFile))
+            {
+                try
+                {
+                    Files.delete(tempFile);
+                }
+                catch (final Exception ignored)
+                {
+                }
+            }
+        }
+    }
+
+    /**
+     * Overload accepting {@link File} objects for atomic copy.
+     *
+     * @param source source file
+     * @param target target file
+     * @throws IOException if file operation fails
+     */
+    public static void copyAtomic(final File source, final File target) throws IOException
+    {
+        if (source == null || target == null)
+        {
+            return;
+        }
+        copyAtomic(source.toPath(), target.toPath());
     }
 }
