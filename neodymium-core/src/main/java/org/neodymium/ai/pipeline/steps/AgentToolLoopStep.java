@@ -53,6 +53,7 @@ import org.neodymium.ai.executor.SutState;
 import org.neodymium.ai.executor.TargetExecutor;
 import org.neodymium.ai.executor.selenide.BrowserSutState;
 import org.neodymium.ai.executor.selenide.HoverStateManager;
+import org.neodymium.ai.executor.selenide.frame.FrameContextManager;
 import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
@@ -99,8 +100,13 @@ import org.openqa.selenium.InvalidElementStateException;
 import org.openqa.selenium.InvalidSelectorException;
 import org.openqa.selenium.JavascriptException;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.NoSuchFrameException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.SessionNotCreatedException;
 import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.TimeoutException;
+import org.openqa.selenium.UnhandledAlertException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
 import org.slf4j.Logger;
@@ -1616,6 +1622,40 @@ public final class AgentToolLoopStep implements PipelineStep
                             activeContextLevel = activeContextLevel.escalate();
                             context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, activeContextLevel);
                             LOGGER.warn("⚠️ Tool syntax error; escalating active context depth to: {}", activeContextLevel);
+                        }
+                    }
+                    catch (final NoSuchFrameException | NoSuchWindowException e)
+                    {
+                        final String safeMsg = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
+                        if (hasFatalSessionCause(e))
+                        {
+                            LOGGER.error("💀 Stop Criterion 6 triggered: Fatal environment failure: {}", safeMsg);
+                            throw new ConclusiveFailureException("Fatal environment failure: " + safeMsg, e);
+                        }
+
+                        if (e instanceof NoSuchWindowException)
+                        {
+                            if (WebDriverRunner.hasWebDriverStarted() && !recoverOpenWindow(WebDriverRunner.getWebDriver()))
+                            {
+                                LOGGER.error("💀 Stop Criterion 6 triggered: Fatal environment failure (no remaining open browser windows): {}", safeMsg);
+                                throw new ConclusiveFailureException("Fatal environment failure: " + safeMsg, e);
+                            }
+                            LOGGER.warn("Tool window/tab error in '{}': {}", effectiveCall.toolName(), safeMsg);
+                            toolExecResult = ToolResult.error(effectiveCall.callId(),
+                                    "Window/tab error: " + safeMsg + ". The target window or tab is no longer available; re-inspect the active page state before retrying.");
+                        }
+                        else
+                        {
+                            LOGGER.warn("Tool frame error in '{}': {}", effectiveCall.toolName(), safeMsg);
+                            toolExecResult = ToolResult.error(effectiveCall.callId(),
+                                    "Frame error: " + safeMsg + ". Ensure frameSelector targets an actual <iframe> or <frame> element (not a wrapper container like <div> or <span>), or omit frameSelector if the element is in the main document.");
+                        }
+
+                        if (activeContextLevel.escalate() != null)
+                        {
+                            activeContextLevel = activeContextLevel.escalate();
+                            context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, activeContextLevel);
+                            LOGGER.warn("⚠️ Tool frame/window error; escalating active context depth to: {}", activeContextLevel);
                         }
                     }
                     catch (final WebDriverException e)
@@ -4650,6 +4690,88 @@ public final class AgentToolLoopStep implements PipelineStep
         }
         final String name = stripNamespacePrefix(toolName.trim()).toLowerCase();
         return name.startsWith("assert") || name.startsWith("browser_assert");
+    }
+
+    /**
+     * Checks whether the given throwable or any cause in its chain indicates a terminated or uncreated WebDriver session.
+     *
+     * @param throwable the throwable to inspect
+     * @return {@code true} if a fatal session exception is present in the cause chain
+     */
+    private static boolean hasFatalSessionCause(final Throwable throwable)
+    {
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth++ < 16)
+        {
+            if (current instanceof NoSuchSessionException || current instanceof SessionNotCreatedException)
+            {
+                return true;
+            }
+            final Throwable cause = current.getCause();
+            if (cause == current)
+            {
+                break;
+            }
+            current = cause;
+        }
+        return false;
+    }
+
+    /**
+     * Attempts to recover from a {@link NoSuchWindowException} by switching the active driver to the first still-open
+     * browser window and resetting tracked frame state.
+     *
+     * @param driver the active WebDriver instance
+     * @return {@code true} if the driver switched to an open window, {@code false} if no open windows remain or the session is dead
+     */
+    static boolean recoverOpenWindow(final WebDriver driver)
+    {
+        if (driver == null)
+        {
+            return false;
+        }
+        final Set<String> handles;
+        try
+        {
+            handles = driver.getWindowHandles();
+        }
+        catch (final Exception e)
+        {
+            LOGGER.debug("Failed to inspect open window handles during NoSuchWindowException recovery: {}", e.getMessage());
+            return false;
+        }
+        if (handles == null || handles.isEmpty())
+        {
+            return false;
+        }
+        for (final String handle : handles)
+        {
+            try
+            {
+                driver.switchTo().window(handle);
+                try
+                {
+                    driver.switchTo().defaultContent();
+                }
+                catch (final UnhandledAlertException ignored)
+                {
+                    // Best effort: target window may have an open alert dialog
+                }
+                FrameContextManager.resetActiveFramePath();
+                HoverStateManager.clear();
+                return true;
+            }
+            catch (final NoSuchSessionException | SessionNotCreatedException e)
+            {
+                return false;
+            }
+            catch (final Exception ignored)
+            {
+                // Window handle may have closed concurrently; try next handle
+            }
+        }
+        return false;
     }
 
     private static boolean isElementNotFoundFailure(final Throwable t)

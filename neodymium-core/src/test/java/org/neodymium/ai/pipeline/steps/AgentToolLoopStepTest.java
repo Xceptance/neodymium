@@ -79,14 +79,21 @@ import org.neodymium.ai.tool.ToolContext;
 import org.neodymium.ai.tool.ToolDefinition;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
+import org.neodymium.ai.executor.selenide.frame.FrameContextManager;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import org.neodymium.ai.tool.guard.QualityJudgeToolInterceptor;
+import org.openqa.selenium.NoSuchFrameException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.UnhandledAlertException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.WebElement;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -7738,5 +7745,320 @@ public class AgentToolLoopStepTest
         Assertions.assertEquals(2, totalLlmCalls.get(), "Entire capture+scroll -> dynamic assert_count flow must complete in 2 LLM calls total");
         Assertions.assertEquals("${storedPreviousCount}", capturedCompareVar.get(),
                 "compareToVariable must arrive unexpanded at assert_count rather than being resolved to '12'");
+    }
+
+    @Test
+    public void testNoSuchFrameExceptionIsRecoverableAndEscalatesContextLevel() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        final AtomicInteger callCount = new AtomicInteger(0);
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("frame_fill", "Fills input in frame", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (callCount.incrementAndGet() == 1)
+                {
+                    throw new NoSuchFrameException("Failed to switch to frame hierarchy 'span[data-cse=\"encryptedCardNumber\"] >>> iframe': no such frame");
+                }
+                return ToolResult.success(call.callId(), "Filled card number inside iframe");
+            }
+        });
+
+        final ContextLevel initialLevel = ContextLevel.MINIMAL;
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, initialLevel);
+
+        final AtomicReference<String> observedToolError = new AtomicReference<>();
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int currentTurn = turn.incrementAndGet();
+            if (currentTurn == 1)
+            {
+                return new LlmResponse("Trying frame fill with wrapper span", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c1", "frame_fill", MAPPER.createObjectNode())));
+            }
+            if (currentTurn == 2)
+            {
+                req.messages().stream()
+                        .filter(m -> m.content() != null && m.content().contains("Frame error:"))
+                        .map(m -> m.content())
+                        .findFirst()
+                        .ifPresent(observedToolError::set);
+                return new LlmResponse("Retrying with valid iframe selector", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("c2", "frame_fill", MAPPER.createObjectNode()),
+                                new ToolCall("c3", "complete_step", MAPPER.createObjectNode().put("summary", "Recovered after frame error"))
+                        ));
+            }
+            return new LlmResponse("Done", new TokenUsage(5, 5, 10), "mock",
+                    List.of(new ToolCall("c4", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+
+        Assertions.assertEquals(2, callCount.get(), "Agent must retry tool after recoverable NoSuchFrameException");
+        Assertions.assertNotNull(observedToolError.get(), "Recoverable frame error hint must be fed back to the LLM");
+        Assertions.assertTrue(observedToolError.get().contains("<iframe>"),
+                "Error message must guide LLM to target <iframe>/<frame> elements, got: " + observedToolError.get());
+        Assertions.assertEquals(initialLevel.escalate(),
+                this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL),
+                "Active context level must escalate on NoSuchFrameException");
+    }
+
+    @Test
+    public void testNoSuchWindowExceptionIsRecoverableAndEscalatesContextLevel() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        final AtomicInteger callCount = new AtomicInteger(0);
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("popup_click", "Clicks element in popup", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (callCount.incrementAndGet() == 1)
+                {
+                    throw new NoSuchWindowException("no such window: target window already closed");
+                }
+                return ToolResult.success(call.callId(), "Clicked on main window");
+            }
+        });
+
+        final ContextLevel initialLevel = ContextLevel.MINIMAL;
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, initialLevel);
+
+        final AtomicReference<String> observedToolError = new AtomicReference<>();
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int currentTurn = turn.incrementAndGet();
+            if (currentTurn == 1)
+            {
+                return new LlmResponse("Clicking popup button", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("w1", "popup_click", MAPPER.createObjectNode())));
+            }
+            req.messages().stream()
+                    .filter(m -> m.content() != null && m.content().contains("Window/tab error:"))
+                    .map(m -> m.content())
+                    .findFirst()
+                    .ifPresent(observedToolError::set);
+            return new LlmResponse("Continuing on active window", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("w2", "popup_click", MAPPER.createObjectNode()),
+                            new ToolCall("w3", "complete_step", MAPPER.createObjectNode().put("summary", "Recovered after closed popup"))
+                    ));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+
+        Assertions.assertEquals(2, callCount.get(), "Agent must retry after recoverable NoSuchWindowException");
+        Assertions.assertNotNull(observedToolError.get(), "Recoverable window/tab error hint must be fed back to the LLM");
+        Assertions.assertTrue(observedToolError.get().contains("no longer available"),
+                "Error message must explain closed window/tab state, got: " + observedToolError.get());
+        Assertions.assertEquals(initialLevel.escalate(),
+                this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL),
+                "Active context level must escalate on NoSuchWindowException");
+    }
+
+    @Test
+    public void testNoSuchFrameExceptionWithFatalSessionCauseTriggersStopCriterion6()
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("dead_session_frame", "Throws wrapped dead session", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                throw new NoSuchFrameException("Failed to switch to frame", new NoSuchSessionException("Session ID is null"));
+            }
+        });
+
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+                new LlmResponse("Trying frame action", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("d1", "dead_session_frame", MAPPER.createObjectNode())));
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        final ConclusiveFailureException thrown = Assertions.assertThrows(ConclusiveFailureException.class, () -> step.execute(this.context));
+        Assertions.assertTrue(thrown.getMessage().contains("Fatal environment failure"));
+    }
+
+    @Test
+    public void testRecoverOpenWindowHandlesEmptyDeadSessionAndFallbackRace()
+    {
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(null));
+
+        // 1. Empty handles -> fatal (false)
+        final WebDriver emptyDriver = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) -> "getWindowHandles".equals(method.getName()) ? Set.of() : null);
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(emptyDriver));
+
+        // 2. Dead session -> fatal (false)
+        final WebDriver deadDriver = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        throw new NoSuchSessionException("Browser session closed");
+                    }
+                    return null;
+                });
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(deadDriver));
+
+        // 3. First handle closes concurrently, second handle succeeds even when defaultContent throws UnhandledAlertException
+        final List<String> switchedHandles = new ArrayList<>();
+        final WebDriver[] fallbackRef = new WebDriver[1];
+        final WebDriver.TargetLocator locator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.TargetLocator.class},
+                (proxy, method, args) ->
+                {
+                    if ("window".equals(method.getName()))
+                    {
+                        final String handle = String.valueOf(args[0]);
+                        if ("stale-popup".equals(handle))
+                        {
+                            throw new NoSuchWindowException("Popup closed mid-switch");
+                        }
+                        switchedHandles.add(handle);
+                        return fallbackRef[0];
+                    }
+                    if ("defaultContent".equals(method.getName()))
+                    {
+                        throw new UnhandledAlertException("Alert open on main window");
+                    }
+                    return null;
+                });
+        final Set<String> orderedHandles = new LinkedHashSet<>(List.of("stale-popup", "main-window"));
+        fallbackRef[0] = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        return orderedHandles;
+                    }
+                    if ("switchTo".equals(method.getName()))
+                    {
+                        return locator;
+                    }
+                    return null;
+                });
+
+        FrameContextManager.setActiveFramePath("#old-frame");
+        try
+        {
+            Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(fallbackRef[0]));
+            Assertions.assertEquals(List.of("main-window"), switchedHandles);
+            Assertions.assertNull(FrameContextManager.getActiveFramePath(), "Active frame path must be cleared after window recovery");
+        }
+        finally
+        {
+            FrameContextManager.resetActiveFramePath();
+        }
+
+        // 4. Dead session thrown from defaultContent() must return false (Stop Criterion 6)
+        final WebDriver[] deadDefaultRef = new WebDriver[1];
+        final WebDriver.TargetLocator deadDefaultLocator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.TargetLocator.class},
+                (proxy, method, args) ->
+                {
+                    if ("window".equals(method.getName()))
+                    {
+                        return deadDefaultRef[0];
+                    }
+                    if ("defaultContent".equals(method.getName()))
+                    {
+                        throw new NoSuchSessionException("Session died during defaultContent");
+                    }
+                    return null;
+                });
+        deadDefaultRef[0] = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        return Set.of("main-window");
+                    }
+                    if ("switchTo".equals(method.getName()))
+                    {
+                        return deadDefaultLocator;
+                    }
+                    return null;
+                });
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(deadDefaultRef[0]));
+
+        // 5. Window closing during defaultContent() must advance to the next open handle
+        final List<String> retrySwitchedHandles = new ArrayList<>();
+        final AtomicReference<String> activeHandle = new AtomicReference<>();
+        final WebDriver[] closingDefaultRef = new WebDriver[1];
+        final WebDriver.TargetLocator closingDefaultLocator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.TargetLocator.class},
+                (proxy, method, args) ->
+                {
+                    if ("window".equals(method.getName()))
+                    {
+                        final String handle = String.valueOf(args[0]);
+                        activeHandle.set(handle);
+                        retrySwitchedHandles.add(handle);
+                        return closingDefaultRef[0];
+                    }
+                    if ("defaultContent".equals(method.getName()))
+                    {
+                        if ("closing-tab".equals(activeHandle.get()))
+                        {
+                            throw new NoSuchWindowException("Tab closed right before defaultContent");
+                        }
+                        return closingDefaultRef[0];
+                    }
+                    return null;
+                });
+        final Set<String> retryHandles = new LinkedHashSet<>(List.of("closing-tab", "surviving-main"));
+        closingDefaultRef[0] = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        return retryHandles;
+                    }
+                    if ("switchTo".equals(method.getName()))
+                    {
+                        return closingDefaultLocator;
+                    }
+                    return null;
+                });
+        Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(closingDefaultRef[0]));
+        Assertions.assertEquals(List.of("closing-tab", "surviving-main"), retrySwitchedHandles);
     }
 }
