@@ -38,15 +38,24 @@ import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import com.xceptance.neodymium.aura.dto.RunRequest;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.ui.ConcurrentModel;
 import org.springframework.ui.Model;
+import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.servlet.HandlerMapping;
 
 /**
  * Unit test verifying AuraGlobalModelAdvice controller advice model attribute population.
@@ -145,7 +154,8 @@ public final class AuraGlobalModelAdviceTest
         runningRun.setPassedCount(6);
         runningRun.setFailedUnknownCount(2);
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(runningRun));
+        Mockito.when(mockRunRepo.findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(
+            "IN_PROGRESS", PageRequest.of(0, 20))).thenReturn(List.of(runningRun));
 
         final AuraGlobalModelAdvice externalAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -182,7 +192,8 @@ public final class AuraGlobalModelAdviceTest
         completedRun.setPassedCount(4);
         completedRun.setFailedKnownCount(1);
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(completedRun));
+        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc(PageRequest.of(0, 5)))
+            .thenReturn(List.of(completedRun));
 
         final AuraGlobalModelAdvice externalAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -218,7 +229,8 @@ public final class AuraGlobalModelAdviceTest
         runningRun.setTotalTests(3);
         runningRun.setRunningCount(1);
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(runningRun));
+        Mockito.when(mockRunRepo.findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(
+            "IN_PROGRESS", PageRequest.of(0, 20))).thenReturn(List.of(runningRun));
 
         final AuraGlobalModelAdvice externalAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -268,7 +280,8 @@ public final class AuraGlobalModelAdviceTest
         final TestRunTagEntity suiteTag = new TestRunTagEntity("run_suite_tag_test", "Suite", "CheckoutRegression");
         runningRun.setTags(List.of(suiteTag));
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(runningRun));
+        Mockito.when(mockRunRepo.findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(
+            "IN_PROGRESS", PageRequest.of(0, 20))).thenReturn(List.of(runningRun));
 
         final AuraGlobalModelAdvice externalAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -307,7 +320,8 @@ public final class AuraGlobalModelAdviceTest
         runningRun.setRunningCount(1);
         runningRun.setPassedCount(2);
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(runningRun));
+        Mockito.when(mockRunRepo.findByIdAndIsDeletedFalse("run_queue_realtime_sync"))
+            .thenReturn(Optional.of(runningRun));
 
         final AuraGlobalModelAdvice externalAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -332,7 +346,6 @@ public final class AuraGlobalModelAdviceTest
 
         Mockito.when(mockSettingService.getExecutionIdentityDimensions()).thenReturn(List.of("browser"));
         Mockito.when(mockSettingService.getUniquenessDimensions()).thenReturn(List.of("browser"));
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of());
 
         Mockito.when(mockDataService.getAllTagKeys()).thenReturn(List.of("batch", "browser", "locale", "environment", "suite", "project"));
         Mockito.when(mockDataService.getCandidateCustomTags()).thenReturn(Map.of(
@@ -416,7 +429,8 @@ public final class AuraGlobalModelAdviceTest
         runWithNullCounts.setFailedKnownCount(null);
         runWithNullCounts.setFailedUnknownCount(null);
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(runWithNullCounts));
+        Mockito.when(mockRunRepo.findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(
+            "IN_PROGRESS", PageRequest.of(0, 20))).thenReturn(List.of(runWithNullCounts));
 
         final AuraGlobalModelAdvice advice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -443,7 +457,8 @@ public final class AuraGlobalModelAdviceTest
         completedRun.setPassedCount(2);
         completedRun.setPassedAiCount(1);
 
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(completedRun));
+        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc(PageRequest.of(0, 5)))
+            .thenReturn(List.of(completedRun));
 
         final AuraGlobalModelAdvice advice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, null);
         final Model model = new ConcurrentModel();
@@ -475,7 +490,8 @@ public final class AuraGlobalModelAdviceTest
         stoppedRun.setStatus("IN_PROGRESS");
         stoppedRun.setTotalTests(2);
         stoppedRun.setRunningCount(1);
-        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc()).thenReturn(List.of(stoppedRun));
+        Mockito.when(mockRunRepo.findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(
+            "IN_PROGRESS", PageRequest.of(0, 20))).thenReturn(List.of(stoppedRun));
 
         final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
         Mockito.when(mockDataService.isRunCurrentlyActiveOnDisk("run_stopped_999")).thenReturn(true);
@@ -487,5 +503,158 @@ public final class AuraGlobalModelAdviceTest
         Assertions.assertEquals(Boolean.FALSE, model.getAttribute("running"),
             "Manually stopped run must not be shown as running even while executor winds down or after currentRunId clears");
         Assertions.assertEquals("finished", model.getAttribute("activeRunStatus"));
+    }
+
+    @Test
+    public final void testAddGlobalAttributesDoesNotLoadUnboundedRunHistoryOrHydrateAllRunTags()
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        Mockito.when(mockQueueService.isRunningQueue()).thenReturn(false);
+        Mockito.when(mockQueueService.getCurrentRunId()).thenReturn("");
+
+        final List<TestRunEntity> history = new ArrayList<>();
+        for (int i = 0; i < 20; i++)
+        {
+            final TestRunEntity run = new TestRunEntity();
+            run.setId("run_" + i);
+            run.setBatchName("Batch_" + i);
+            run.setStatus("COMPLETED");
+            run.setTotalTests(4);
+            run.setPassedCount(4);
+            run.setIsDeleted(false);
+            run.setStartTimeMs(1_700_000_020_000L - (i * 1_000L));
+            history.add(run);
+        }
+
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+        Mockito.when(mockRunRepo.findByIsDeletedFalseOrderByStartTimeMsDesc(PageRequest.of(0, 5)))
+            .thenReturn(history.subList(0, 5));
+
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+        final Model model = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(model);
+
+        @SuppressWarnings("unchecked")
+        final ArgumentCaptor<List<TestRunEntity>> captor = ArgumentCaptor.forClass(List.class);
+        Assertions.assertAll(
+            () -> Assertions.assertEquals(Boolean.TRUE, model.getAttribute("hasRunContext")),
+            () -> Assertions.assertEquals("run_0", model.getAttribute("activeRunId")),
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findByIsDeletedFalseOrderByStartTimeMsDesc(),
+            () -> {
+                Mockito.verify(mockDataService, Mockito.times(1)).populateRunTags(captor.capture());
+                Assertions.assertEquals(1, captor.getValue().size(),
+                    "Expected populateRunTags to hydrate exactly 1 winning run, but hydrated " + captor.getValue().size());
+                Assertions.assertEquals("run_0", captor.getValue().get(0).getId());
+            });
+    }
+
+    @Test
+    public final void testAddGlobalAttributesDoesNotDuplicateCandidateCustomTagQueries()
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        Mockito.when(mockQueueService.isRunningQueue()).thenReturn(false);
+        Mockito.when(mockQueueService.getCurrentRunId()).thenReturn("");
+
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+        Mockito.when(mockDataService.getAllTagKeys()).thenReturn(List.of("Suite"));
+        Mockito.when(mockDataService.getCandidateCustomTags()).thenReturn(Map.of("Suite", List.of("Smoke")));
+
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+        modelAdvice.addGlobalAttributes(new ConcurrentModel());
+
+        Mockito.verify(mockDataService, Mockito.atMostOnce()).getCandidateCustomTags();
+        Mockito.verify(mockDataService, Mockito.atMostOnce()).getAllKnownTagMap();
+    }
+
+    @Test
+    public final void testAddGlobalAttributesSkipsDirectResponseVoidHandler() throws Exception
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+
+        final DummyVoidHandlers dummyHandlers = new DummyVoidHandlers();
+        final Method writeDirectMethod = DummyVoidHandlers.class.getMethod("writeDirect", HttpServletResponse.class);
+        final HandlerMethod directHandler = new HandlerMethod(dummyHandlers, writeDirectMethod);
+        final HttpServletRequest directRequest = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(directRequest.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE)).thenReturn(directHandler);
+
+        final Model directModel = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(null, directRequest, directModel);
+
+        Assertions.assertTrue(directModel.asMap().isEmpty(),
+            "Expected empty model for direct-response void handler, got " + directModel.asMap());
+        Mockito.verifyNoInteractions(mockRunRepo, mockDataService);
+
+        final Method defaultViewMethod = DummyVoidHandlers.class.getMethod("defaultView");
+        final HandlerMethod viewHandler = new HandlerMethod(dummyHandlers, defaultViewMethod);
+        final HttpServletRequest viewRequest = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(viewRequest.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE)).thenReturn(viewHandler);
+
+        final Model viewModel = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(null, viewRequest, viewModel);
+
+        Assertions.assertTrue(viewModel.containsAttribute("hasRunContext"),
+            "Expected default-view void handler without servlet response/stream parameter not to be skipped");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public final void testAddGlobalAttributesSkipsRedundantDistinctRunQueriesWhenKnownTagMapPresent()
+    {
+        final AuraQueueService mockQueueService = Mockito.mock(AuraQueueService.class);
+        Mockito.when(mockQueueService.isRunningQueue()).thenReturn(false);
+        Mockito.when(mockQueueService.getCurrentRunId()).thenReturn("");
+
+        final TestRunRepository mockRunRepo = Mockito.mock(TestRunRepository.class);
+        Mockito.when(mockRunRepo.findDistinctAreasCsvByIsDeletedFalse()).thenReturn(List.of("Checkout"));
+
+        final AuraReportDataService mockDataService = Mockito.mock(AuraReportDataService.class);
+        Mockito.when(mockDataService.getAllKnownTagMap()).thenReturn(Map.of(
+            "browser", List.of("Firefox"),
+            "location", List.of("de_DE"),
+            "environment", List.of("prod"),
+            "area", List.of("Cart")
+        ));
+
+        final AuraGlobalModelAdvice modelAdvice = new AuraGlobalModelAdvice(mockQueueService, null, mockRunRepo, mockDataService);
+        final Model model = new ConcurrentModel();
+        modelAdvice.addGlobalAttributes(model);
+
+        final List<String> candidateBrowsers = (List<String>) model.getAttribute("candidateBrowsers");
+        final List<String> candidateLocales = (List<String>) model.getAttribute("candidateLocales");
+        final List<String> candidateEnvs = (List<String>) model.getAttribute("candidateEnvs");
+        final List<String> candidateAreas = (List<String>) model.getAttribute("candidateAreas");
+
+        Assertions.assertAll(
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findDistinctBrowsersCsvByIsDeletedFalse(),
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findDistinctLocalesCsvByIsDeletedFalse(),
+            () -> Mockito.verify(mockRunRepo, Mockito.never()).findDistinctEnvironmentsByIsDeletedFalse(),
+            () -> Mockito.verify(mockRunRepo, Mockito.times(1)).findDistinctAreasCsvByIsDeletedFalse(),
+            () -> Assertions.assertNotNull(candidateBrowsers),
+            () -> Assertions.assertTrue(candidateBrowsers.contains("Firefox")),
+            () -> Assertions.assertNotNull(candidateLocales),
+            () -> Assertions.assertTrue(candidateLocales.contains("de_DE")),
+            () -> Assertions.assertNotNull(candidateEnvs),
+            () -> Assertions.assertTrue(candidateEnvs.contains("prod")),
+            () -> Assertions.assertNotNull(candidateAreas),
+            () -> Assertions.assertTrue(candidateAreas.contains("Cart")),
+            () -> Assertions.assertTrue(candidateAreas.contains("Checkout")));
+    }
+
+    private static final class DummyVoidHandlers
+    {
+        public void writeDirect(final HttpServletResponse response)
+        {
+        }
+
+        public void defaultView()
+        {
+        }
     }
 }

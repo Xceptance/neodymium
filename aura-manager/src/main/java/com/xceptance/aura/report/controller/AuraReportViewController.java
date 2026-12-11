@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.controller;
 
+import com.xceptance.aura.config.AuraGlobalModelAdvice;
 import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.AreaRunPointDto;
@@ -102,6 +103,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -206,13 +208,31 @@ public class AuraReportViewController
             dashboardSettingService, new WidgetAggregationService(), null);
     }
 
-    @ModelAttribute("allKnownTagMap")
+    /**
+     * Populates {@code allKnownTagMap} and {@code allKnownTags} model attributes for HTML view requests
+     * while skipping non-view handlers (such as {@link #serveRunFile} and {@code @ResponseBody} endpoints)
+     * and avoiding duplicate {@link AuraReportDataService#getAllKnownTagMap()} queries.
+     *
+     * @param request current HTTP servlet request
+     * @param model Spring MVC model
+     */
+    @ModelAttribute
+    public void populateKnownTagAttributes(final HttpServletRequest request, final Model model)
+    {
+        if (model == null || AuraGlobalModelAdvice.isNonViewRequest(request) || dataService == null)
+        {
+            return;
+        }
+        final Map<String, List<String>> tagMap = dataService.getAllKnownTagMap();
+        model.addAttribute("allKnownTagMap", tagMap);
+        model.addAttribute("allKnownTags", AuraReportDataService.flattenKnownTagMap(tagMap));
+    }
+
     public Map<String, List<String>> populateAllKnownTagMap()
     {
         return dataService.getAllKnownTagMap();
     }
 
-    @ModelAttribute("allKnownTags")
     public List<String> populateAllKnownTags()
     {
         return dataService.getAllKnownTagsList();

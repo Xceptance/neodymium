@@ -28,6 +28,8 @@ import java.util.List;
 import java.util.Optional;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 /**
@@ -44,7 +46,56 @@ public interface TestRunRepository extends JpaRepository<TestRunEntity, String>
 
     List<TestRunEntity> findByIsDeletedFalseOrderByStartTimeMsDesc(Pageable pageable);
 
+    List<TestRunEntity> findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(String status, Pageable pageable);
+
     long countByIsDeletedFalse();
 
     Optional<TestRunEntity> findByIdAndIsDeletedFalse(String id);
+
+    @Query("SELECT DISTINCT r.browsersCsv FROM TestRunEntity r WHERE r.isDeleted = false AND r.browsersCsv IS NOT NULL AND TRIM(r.browsersCsv) <> ''")
+    List<String> findDistinctBrowsersCsvByIsDeletedFalse();
+
+    @Query("SELECT DISTINCT r.localesCsv FROM TestRunEntity r WHERE r.isDeleted = false AND r.localesCsv IS NOT NULL AND TRIM(r.localesCsv) <> ''")
+    List<String> findDistinctLocalesCsvByIsDeletedFalse();
+
+    @Query("SELECT DISTINCT r.environment FROM TestRunEntity r WHERE r.isDeleted = false AND r.environment IS NOT NULL AND TRIM(r.environment) <> ''")
+    List<String> findDistinctEnvironmentsByIsDeletedFalse();
+
+    @Query("SELECT DISTINCT r.areasCsv FROM TestRunEntity r WHERE r.isDeleted = false AND r.areasCsv IS NOT NULL AND TRIM(r.areasCsv) <> ''")
+    List<String> findDistinctAreasCsvByIsDeletedFalse();
+
+    @Query("SELECT DISTINCT r.batchName FROM TestRunEntity r WHERE r.isDeleted = false AND r.batchName IS NOT NULL AND TRIM(r.batchName) <> ''")
+    List<String> findDistinctBatchNamesByIsDeletedFalse();
+
+    /**
+     * Queries non-deleted test runs filtered by optional SQL LIKE patterns for status, effective batch/suite,
+     * and free-text search, ordered newest first and bounded by {@code pageable}.
+     *
+     * @param statusPattern escaped lowercase LIKE pattern for status, or {@code null}
+     * @param batchPattern escaped lowercase LIKE pattern for raw or tag-derived batch/suite, or {@code null}
+     * @param searchPattern escaped lowercase LIKE pattern for keyword search, or {@code null}
+     * @param pageable pagination slice
+     * @return bounded list of matching runs
+     */
+    @Query("SELECT r FROM TestRunEntity r " + TestRunRepositoryQueries.FILTERED_ACTIVE_RUNS_WHERE + " ORDER BY r.startTimeMs DESC")
+    List<TestRunEntity> findFilteredActiveRuns(
+        @Param("statusPattern") String statusPattern,
+        @Param("batchPattern") String batchPattern,
+        @Param("searchPattern") String searchPattern,
+        Pageable pageable);
+
+    /**
+     * Counts non-deleted test runs matching optional SQL LIKE patterns for status, effective batch/suite,
+     * and free-text search.
+     *
+     * @param statusPattern escaped lowercase LIKE pattern for status, or {@code null}
+     * @param batchPattern escaped lowercase LIKE pattern for raw or tag-derived batch/suite, or {@code null}
+     * @param searchPattern escaped lowercase LIKE pattern for keyword search, or {@code null}
+     * @return total count of matching runs
+     */
+    @Query("SELECT COUNT(r) FROM TestRunEntity r " + TestRunRepositoryQueries.FILTERED_ACTIVE_RUNS_WHERE)
+    long countFilteredActiveRuns(
+        @Param("statusPattern") String statusPattern,
+        @Param("batchPattern") String batchPattern,
+        @Param("searchPattern") String searchPattern);
 }

@@ -283,6 +283,20 @@ public class AuraAnalyticsToolService
             populateTagsIfAvailable(matchingRuns);
             totalMatching = Math.max(matchingRuns.size(), runRepository.countByIsDeletedFalse());
         }
+        else if (runRepository != null)
+        {
+            // Push filters and pagination down to SQL and hydrate tags only for the returned slice
+            final String statusPattern = toContainsLikePattern(normStatus);
+            final String batchPattern = toContainsLikePattern(normBatch);
+            final String searchPattern = toContainsLikePattern(normSearch);
+            final List<TestRunEntity> fetched = runRepository.findFilteredActiveRuns(
+                statusPattern, batchPattern, searchPattern, PageRequest.of(0, effectiveLimit));
+            matchingRuns = fetched != null ? fetched.stream().filter(Objects::nonNull).toList() : Collections.emptyList();
+            populateTagsIfAvailable(matchingRuns);
+            totalMatching = (matchingRuns.size() < effectiveLimit)
+                ? matchingRuns.size()
+                : Math.max(matchingRuns.size(), runRepository.countFilteredActiveRuns(statusPattern, batchPattern, searchPattern));
+        }
         else
         {
             final List<TestRunEntity> allRuns = loadAllRuns();
@@ -622,13 +636,10 @@ public class AuraAnalyticsToolService
 
     private List<TestRunEntity> loadAllRuns()
     {
-        if (runRepository != null)
-        {
-            return runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc();
-        }
         if (dataService != null)
         {
-            return dataService.getAllRuns();
+            final List<TestRunEntity> allRuns = dataService.getAllRuns();
+            return allRuns != null ? allRuns : Collections.emptyList();
         }
         return Collections.emptyList();
     }
@@ -659,9 +670,11 @@ public class AuraAnalyticsToolService
         }
         if (normSearch != null)
         {
+            final String effectiveBatch = AuraReportDataService.resolveEffectiveBatchName(run.getBatchName(), run.getTags());
             final String haystack = String.join(" ",
                 safeLower(run.getId()),
                 safeLower(run.getBatchName()),
+                safeLower(effectiveBatch),
                 safeLower(run.getEnvironment()),
                 safeLower(run.getBrowsersCsv()),
                 safeLower(run.getLocalesCsv()),
@@ -733,6 +746,19 @@ public class AuraAnalyticsToolService
             return null;
         }
         return value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String toContainsLikePattern(final String normalizedFilter)
+    {
+        if (normalizedFilter == null)
+        {
+            return null;
+        }
+        final String escaped = normalizedFilter
+            .replace("!", "!!")
+            .replace("%", "!%")
+            .replace("_", "!_");
+        return "%" + escaped + "%";
     }
 
     private static String safeLower(final String value)
