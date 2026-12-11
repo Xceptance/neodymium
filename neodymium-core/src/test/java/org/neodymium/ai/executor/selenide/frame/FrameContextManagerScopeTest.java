@@ -34,7 +34,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openqa.selenium.By;
 import org.openqa.selenium.NoSuchFrameException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.SessionNotCreatedException;
+import org.openqa.selenium.UnhandledAlertException;
 import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.WebElement;
 
 import com.codeborne.selenide.Configuration;
@@ -333,5 +338,38 @@ public class FrameContextManagerScopeTest
         final WebDriver driver = simpleDriver();
         final WebElement frame = element("f", Map.of("src", "https://example.com/checkout/frame1.html?v=1"));
         Assertions.assertEquals("iframe[src*='frame1.html']", FrameContextManager.describeFrame(driver, frame));
+    }
+
+    @Test
+    public void testEnterPropagatesNonFrameWebDriverExceptionsDirectly()
+    {
+        final List<RuntimeException> exceptions = List.of(
+                new NoSuchSessionException("Session terminated"),
+                new SessionNotCreatedException("Session not created"),
+                new NoSuchWindowException("Target window already closed"),
+                new UnhandledAlertException("Unexpected alert open"),
+                new WebDriverException("chrome not reachable"));
+
+        for (final RuntimeException failure : exceptions)
+        {
+            final WebDriver failingDriver = (WebDriver) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] {WebDriver.class}, (proxy, method, args) ->
+                    {
+                        if ("switchTo".equals(method.getName()))
+                        {
+                            throw failure;
+                        }
+                        return null;
+                    });
+
+            FrameContextManager.setActiveFramePath("#prev");
+            final RuntimeException thrown = Assertions.assertThrows(
+                    failure.getClass(),
+                    () -> FrameContextManager.enter(failingDriver, "#target"),
+                    "Expected " + failure.getClass().getSimpleName() + " to propagate directly without being wrapped in NoSuchFrameException");
+            Assertions.assertSame(failure, thrown);
+            Assertions.assertNull(FrameContextManager.getActiveFramePath(),
+                    "Active frame path must be cleared when " + failure.getClass().getSimpleName() + " propagates");
+        }
     }
 }
