@@ -7283,6 +7283,460 @@ public class AgentToolLoopStepTest
         Assertions.assertEquals(failedInspectPayload, conversation.get(3).content(),
                 "Failed inspect ERROR message must NOT be rewritten to pruned SUCCESS");
     }
+
+    @Test
+    public void testStorePrefixBatchWithSingleActionExecutesInSingleTurn() throws Exception
+    {
+        final List<String> executedOrder = new ArrayList<>();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores value or count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("store:" + call.arguments().path("mode").asText());
+                return ToolResult.success(call.callId(), "{\"status\":\"success\",\"variableName\":\"storedPreviousCount\",\"storedValue\":\"12\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls page", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("scroll:" + call.arguments().path("direction").asText());
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Capture visible product card count and scroll down");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION,
+                "Capture the current number of visible product cards in 'storedPreviousCount', then scroll to the bottom.");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Capturing card count then scrolling", new TokenUsage(100, 20, 120), "mock",
+                        List.of(
+                                new ToolCall("call-1", "store", MAPPER.createObjectNode()
+                                        .put("variableName", "storedPreviousCount")
+                                        .put("selector", ".product-card")
+                                        .put("mode", "count")),
+                                new ToolCall("call-2", "scroll", MAPPER.createObjectNode()
+                                        .put("direction", "bottom")),
+                                new ToolCall("call-3", "complete_step", MAPPER.createObjectNode()
+                                        .put("summary", "Captured count and scrolled"))
+                        ));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(1, turn.get(), "store + single action + complete_step must finish in 1 LLM turn");
+        Assertions.assertEquals(List.of("store:count", "scroll:bottom"), executedOrder);
+        Assertions.assertEquals(2, playbookStep.getToolCalls().size());
+        Assertions.assertEquals("store", playbookStep.getToolCalls().get(0).toolName());
+        Assertions.assertEquals("scroll", playbookStep.getToolCalls().get(1).toolName());
+        Assertions.assertEquals(2, playbookStep.getActions().size());
+    }
+
+    @Test
+    public void testStorePrefixBatchAbortsRemainingCallsOnStoreError() throws Exception
+    {
+        final List<String> executedOrder = new ArrayList<>();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        final AtomicBoolean failStore = new AtomicBoolean(true);
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores value or count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (failStore.getAndSet(false))
+                {
+                    return ToolResult.error(call.callId(), "{\"status\":\"ERROR\",\"error\":\"Selector empty\"}");
+                }
+                executedOrder.add("store");
+                return ToolResult.success(call.callId(), "{\"status\":\"success\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls page", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("scroll");
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Capture count and scroll");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Capture count and scroll");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Attempt store + scroll", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("call-1", "store", MAPPER.createObjectNode()
+                                        .put("variableName", "cnt")
+                                        .put("selector", ".bad")
+                                        .put("mode", "count")),
+                                new ToolCall("call-2", "scroll", MAPPER.createObjectNode()
+                                        .put("direction", "bottom")),
+                                new ToolCall("call-3", "complete_step", MAPPER.createObjectNode()
+                                        .put("summary", "Should be skipped on error"))
+                        ));
+            }
+            if (t == 2)
+            {
+                // Verify skipped tool message was recorded and retry cleanly
+                final String lastContent = req.messages().get(req.messages().size() - 1).content();
+                Assertions.assertTrue(lastContent.contains("SKIPPED"), "Expected SKIPPED tool result for aborted scroll: " + lastContent);
+                return new LlmResponse("Retry store + scroll", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("call-4", "store", MAPPER.createObjectNode()
+                                        .put("variableName", "cnt")
+                                        .put("selector", ".good")
+                                        .put("mode", "count")),
+                                new ToolCall("call-5", "scroll", MAPPER.createObjectNode()
+                                        .put("direction", "bottom")),
+                                new ToolCall("call-6", "complete_step", MAPPER.createObjectNode()
+                                        .put("summary", "Recovered and completed"))
+                        ));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(2, turn.get());
+        Assertions.assertEquals(List.of("store", "scroll"), executedOrder, "Scroll from turn 1 must be aborted when leading store fails");
+    }
+
+    @Test
+    public void testStorePrefixFollowedByMultipleNonBatchableActionsIsNotCohesiveBatch() throws Exception
+    {
+        final List<String> executedOrder = new ArrayList<>();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores value", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("store");
+                return ToolResult.success(call.callId(), "{\"status\":\"success\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("scroll");
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("click", "Clicks", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("click");
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Store, scroll, then click");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Store count, scroll, and click button");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                // [store, scroll, click] has 2 non-batchable trailing actions -> must NOT run as a batch
+                return new LlmResponse("Proposing store + scroll + click", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("call-1", "store", MAPPER.createObjectNode().put("variableName", "v").put("value", "1")),
+                                new ToolCall("call-2", "scroll", MAPPER.createObjectNode().put("direction", "bottom")),
+                                new ToolCall("call-3", "click", MAPPER.createObjectNode().put("selector", "#load-more"))
+                        ));
+            }
+            if (t == 2)
+            {
+                Assertions.assertEquals(List.of("store"), executedOrder, "Only leading store should execute on Turn 1");
+                return new LlmResponse("Now completing", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("call-4", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(2, turn.get());
+        Assertions.assertEquals(List.of("store"), executedOrder);
+    }
+
+    @Test
+    public void testTwoTurnStoreCountThenCompareToVariableFlow() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        final ExecutionContext flowCtx = new ExecutionContext(sessionData);
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        final AtomicInteger liveCardCount = new AtomicInteger(12);
+        final AtomicReference<String> capturedCompareVar = new AtomicReference<>();
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                final String varName = call.arguments().path("variableName").asText();
+                final String countStr = String.valueOf(liveCardCount.get());
+                sessionData.putDynamic(varName, countStr, false);
+                return ToolResult.success(call.callId(), "{\"status\":\"success\",\"variableName\":\"" + varName + "\",\"storedValue\":\"" + countStr + "\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                liveCardCount.set(24);
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_count", "Asserts count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                final String varRef = call.arguments().path("compareToVariable").asText();
+                capturedCompareVar.set(varRef);
+                final String bareName = varRef.startsWith("${") && varRef.endsWith("}")
+                        ? varRef.substring(2, varRef.length() - 1)
+                        : varRef;
+                final int baseline = Integer.parseInt(String.valueOf(sessionData.get(bareName)));
+                Assertions.assertTrue(liveCardCount.get() > baseline);
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\",\"matched\":true}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        // Step 1: capture count and scroll in 1 LLM call
+        final PlaybookStep step1 = new PlaybookStep("Capture the current number of visible product cards in 'storedPreviousCount', then scroll to the bottom.");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step1);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, step1.getInstruction());
+
+        final AtomicInteger totalLlmCalls = new AtomicInteger(0);
+        final AgentLoopLlmCaller step1Caller = (req, ctx) ->
+        {
+            totalLlmCalls.incrementAndGet();
+            return new LlmResponse("Capturing pre-scroll count and scrolling", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("s1-store", "store", MAPPER.createObjectNode()
+                                    .put("variableName", "storedPreviousCount")
+                                    .put("selector", ".product-card")
+                                    .put("mode", "count")),
+                            new ToolCall("s1-scroll", "scroll", MAPPER.createObjectNode().put("direction", "bottom")),
+                            new ToolCall("s1-done", "complete_step", MAPPER.createObjectNode().put("summary", "Scrolled"))
+                    ));
+        };
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), step1Caller, 10).execute(flowCtx);
+        Assertions.assertEquals("12", sessionData.get("storedPreviousCount"));
+
+        // Step 2: verify > ${storedPreviousCount} in 1 LLM call (with raw template hint + unexpanded compareToVariable)
+        final PlaybookStep step2 = new PlaybookStep("Verify that more than ${storedPreviousCount} visible product cards are displayed in the grid.");
+        step2.setRawInstruction("Verify that more than ${storedPreviousCount} visible product cards are displayed in the grid.");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step2);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify that more than 12 visible product cards are displayed in the grid.");
+        flowCtx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", "Verify that more than 12 visible product cards are displayed in the grid.");
+
+        final AgentLoopLlmCaller step2Caller = (req, ctx) ->
+        {
+            totalLlmCalls.incrementAndGet();
+            final String userMsg = req.messages().get(req.messages().size() - 1).content();
+            Assertions.assertTrue(userMsg.contains("Current step references session variable(s): ${storedPreviousCount}"),
+                    "Expected prompt hint for template-referenced storedPreviousCount, got:\n" + userMsg);
+            Assertions.assertTrue(userMsg.contains("compareToVariable"), userMsg);
+
+            return new LlmResponse("Asserting dynamic count > storedPreviousCount", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("s2-assert", "assert_count", MAPPER.createObjectNode()
+                                    .put("selector", ".product-card")
+                                    .put("operator", "GT")
+                                    .put("compareToVariable", "${storedPreviousCount}")),
+                            new ToolCall("s2-done", "complete_step", MAPPER.createObjectNode().put("summary", "Verified count increased"))
+                    ));
+        };
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), step2Caller, 10).execute(flowCtx);
+
+        Assertions.assertEquals(2, totalLlmCalls.get(), "Entire capture+scroll -> dynamic assert_count flow must complete in 2 LLM calls total");
+        Assertions.assertEquals("${storedPreviousCount}", capturedCompareVar.get(),
+                "compareToVariable must arrive unexpanded at assert_count rather than being resolved to '12'");
+    }
 }
-
-

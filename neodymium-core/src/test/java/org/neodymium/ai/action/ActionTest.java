@@ -605,4 +605,70 @@ public class ActionTest
         assertTrue(generatedCall.arguments().hasNonNull("fields"));
         assertEquals(2, generatedCall.arguments().path("fields").size());
     }
+
+    @Test
+    public void testAssertCountGtLtNotEqualsAndCompareToVariableRoundTrip()
+    {
+        // 1. GT with static integer (fromToolCall + synthesized toToolCall)
+        final ObjectNode gtArgs = this.mapper.createObjectNode();
+        gtArgs.put("selector", ".product-card");
+        gtArgs.put("count", 12);
+        gtArgs.put("operator", "GT");
+        final Action gtAction = Action.fromToolCall(new ToolCall("call-gt", "assert_count", gtArgs));
+        assertEquals("ASSERT_COUNT", gtAction.getType());
+        assertEquals(".product-card", gtAction.getTarget());
+        assertEquals(">12", gtAction.getValue());
+        final ToolCall gtSynthesized = new Action("ASSERT_COUNT", ".product-card", List.of(gtAction.getValue()), "Assert count", "Verify >12", false).toToolCall();
+        assertEquals("assert_count", gtSynthesized.toolName());
+        assertEquals("GT", gtSynthesized.arguments().path("operator").asText());
+        assertEquals(12, gtSynthesized.arguments().path("count").asInt());
+
+        // 2. LT with static integer (fromToolCall + synthesized toToolCall)
+        final ObjectNode ltArgs = this.mapper.createObjectNode();
+        ltArgs.put("selector", ".alert");
+        ltArgs.put("count", 5);
+        ltArgs.put("operator", "LT");
+        final Action ltAction = Action.fromToolCall(new ToolCall("call-lt", "browser_assert_count", ltArgs));
+        assertEquals("ASSERT_COUNT", ltAction.getType());
+        assertEquals("<5", ltAction.getValue());
+        final ToolCall ltSynthesized = new Action("ASSERT_COUNT", ".alert", List.of(ltAction.getValue()), "Assert count", "Verify <5", false).toToolCall();
+        assertEquals("LT", ltSynthesized.arguments().path("operator").asText());
+        assertEquals(5, ltSynthesized.arguments().path("count").asInt());
+
+        // 3. NOT_EQUALS synthesized toToolCall
+        final Action neqAction = new Action("ASSERT_COUNT", ".item", List.of("!=3"), "Assert count", "Verify not 3", false);
+        final ToolCall neqRoundTrip = neqAction.toToolCall();
+        assertEquals("NOT_EQUALS", neqRoundTrip.arguments().path("operator").asText());
+        assertEquals(3, neqRoundTrip.arguments().path("count").asInt());
+
+        // 4. GT with compareToVariable (normalized to ${var} and synthesized back toToolCall)
+        final ObjectNode gtVarArgs = this.mapper.createObjectNode();
+        gtVarArgs.put("selector", ".product-card");
+        gtVarArgs.put("operator", "GT");
+        gtVarArgs.put("compareToVariable", "storedPreviousCount");
+        final Action gtVarAction = Action.fromToolCall(new ToolCall("call-gt-var", "assert_count", gtVarArgs));
+        assertEquals(">${storedPreviousCount}", gtVarAction.getValue());
+        final ToolCall gtVarSynthesized = new Action("ASSERT_COUNT", ".product-card", List.of(gtVarAction.getValue()), "Assert count", "Verify > stored", false).toToolCall();
+        assertEquals("GT", gtVarSynthesized.arguments().path("operator").asText());
+        assertEquals("storedPreviousCount", gtVarSynthesized.arguments().path("compareToVariable").asText());
+        assertFalse(gtVarSynthesized.arguments().has("count"));
+
+        // 5. LT with bracketed/dollar compareToVariable
+        final ObjectNode ltVarArgs = this.mapper.createObjectNode();
+        ltVarArgs.put("selector", ".row");
+        ltVarArgs.put("operator", "LT");
+        ltVarArgs.put("compareToVariable", "${initialRows}");
+        final Action ltVarAction = Action.fromToolCall(new ToolCall("call-lt-var", "assert_count", ltVarArgs));
+        assertEquals("<${initialRows}", ltVarAction.getValue());
+        final ToolCall ltVarSynthesized = new Action("ASSERT_COUNT", ".row", List.of(ltVarAction.getValue()), "Assert count", "Verify < initialRows", false).toToolCall();
+        assertEquals("LT", ltVarSynthesized.arguments().path("operator").asText());
+        assertEquals("initialRows", ltVarSynthesized.arguments().path("compareToVariable").asText());
+
+        final ObjectNode dollarVarArgs = this.mapper.createObjectNode();
+        dollarVarArgs.put("selector", ".row");
+        dollarVarArgs.put("operator", "MIN");
+        dollarVarArgs.put("compareToVariable", "$minRows");
+        final Action dollarVarAction = Action.fromToolCall(new ToolCall("call-dollar-var", "assert_count", dollarVarArgs));
+        assertEquals(">=${minRows}", dollarVarAction.getValue());
+    }
 }

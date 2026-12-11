@@ -48,11 +48,13 @@ import org.neodymium.ai.executor.selenide.plugins.FillFormAction.FormFieldEntry;
 import org.neodymium.ai.executor.selenide.plugins.IncludeAction;
 import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.ContextLevel;
+import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.monitor.ConsoleLogEntry;
 import org.neodymium.ai.monitor.ConsoleLogMonitor;
 import org.neodymium.ai.monitor.NetworkFailure;
 import org.neodymium.ai.monitor.NetworkTrafficMonitor;
 import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.util.AiAssertions;
 import org.neodymium.ai.util.DomQuiescenceWatcher;
 import org.neodymium.ai.util.ScreenshotHasher;
@@ -3431,23 +3433,33 @@ public final class BrowserToolProvider
         schema.put("type", "object");
         final ObjectNode props = schema.putObject("properties");
         props.putObject("selector").put("type", "string").put("description", "CSS or XPath selector targeting the elements to count");
-        props.putObject("count").put("type", "integer").put("description", "Expected count of matching elements");
+        props.putObject("count").put("type", "integer").put("description", "Expected count of matching elements (required unless 'compareToVariable' is provided)");
+        props.putObject("compareToVariable").put("type", "string").put(
+                "description",
+                "Name of a session variable holding an integer count to compare against (e.g. 'storedPreviousCount' or '${storedPreviousCount}'). "
+                        + "Resolved dynamically at runtime; takes precedence over 'count' when provided.");
         final ArrayNode operatorEnum = props.putObject("operator")
                 .put("type", "string")
-                .put("description", "Comparison operator ('EXACT', 'MIN', 'MAX', default: 'EXACT')")
+                .put("description", "Comparison operator ('EXACT', 'MIN' (>=), 'MAX' (<=), 'GT' (>), 'LT' (<), 'NOT_EQUALS' (!=), default: 'EXACT')")
                 .putArray("enum");
         operatorEnum.add("EXACT");
         operatorEnum.add("MIN");
         operatorEnum.add("MAX");
+        operatorEnum.add("GT");
+        operatorEnum.add("LT");
         operatorEnum.add("NOT_EQUALS");
         props.putObject("visibleOnly").put("type", "boolean").put("description", "Whether to count only visible elements (default: true)");
         props.putObject("negated").put("type", "boolean").put("description", "Whether to assert that count does not equal the expected value (default: false)");
 
         final ArrayNode req = schema.putArray("required");
         req.add("selector");
-        req.add("count");
 
-        final ToolDefinition def = new ToolDefinition("assert_count", "Asserts that the count of elements matching a selector satisfies expected criteria (exact, min, max, or not equals)", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "assert_count",
+                "Asserts that the count of elements matching a selector satisfies expected criteria "
+                        + "(EXACT, MIN (>=), MAX (<=), GT (>), LT (<), or NOT_EQUALS (!=)), "
+                        + "against either a static 'count' or a dynamic session variable via 'compareToVariable'",
+                schema);
         return new AiTool()
         {
             @Override
@@ -3466,15 +3478,110 @@ public final class BrowserToolProvider
                 }
 
                 final JsonNode args = call.arguments();
+                final boolean hasCompareToVariable = args.hasNonNull("compareToVariable")
+                        && !args.path("compareToVariable").asText().isBlank();
                 final boolean hasCount = args.hasNonNull("count");
                 final boolean hasExpected = hasCount || args.hasNonNull("expectedCount");
                 final boolean hasMin = args.hasNonNull("minCount");
                 final boolean hasMax = args.hasNonNull("maxCount");
 
-                if (!hasExpected && !hasMin && !hasMax)
+                if (!hasCompareToVariable && !hasExpected && !hasMin && !hasMax)
                 {
-                    return ToolResult.error(call.callId(), errorNode("A count constraint ('count', 'expectedCount', 'minCount', or 'maxCount') must be specified for assert_count.").toString());
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("A count constraint ('count', 'compareToVariable', 'expectedCount', 'minCount', or 'maxCount') must be specified for assert_count.").toString());
                 }
+
+                final String rawOperator = args.hasNonNull("operator") ? args.path("operator").asText("") : "";
+                final String operator = normalizeCountOperator(rawOperator);
+                if (operator == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Unsupported operator '" + rawOperator + "' for assert_count. Supported operators: EXACT, MIN, MAX, GT, LT, NOT_EQUALS.").toString());
+                }
+
+                final Integer primaryTargetCount;
+                final String compareVarName;
+                if (hasCompareToVariable)
+                {
+                    compareVarName = extractVariableName(args.path("compareToVariable").asText());
+                    if (compareVarName.isEmpty())
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("'compareToVariable' must specify a non-empty variable name for assert_count.").toString());
+                    }
+                    final SessionData sessionData = resolveSessionData(context);
+                    if (sessionData == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("No active ExecutionContext or SessionData found to resolve compareToVariable '" + compareVarName + "'.").toString());
+                    }
+                    final SessionData.DataEntry entry = sessionData.getEntry(compareVarName);
+                    final Object resolvedVal = sessionData.get(compareVarName);
+                    if (resolvedVal == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Session variable '" + compareVarName + "' referenced by 'compareToVariable' was not found in SessionData.").toString());
+                    }
+                    primaryTargetCount = parseSessionCountValue(resolvedVal);
+                    if (primaryTargetCount == null)
+                    {
+                        final boolean isSensitive = entry != null && entry.sensitive();
+                        final String safeVal = isSensitive ? "[REDACTED]" : String.valueOf(resolvedVal);
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Session variable '" + compareVarName + "' has non-integer value '" + safeVal
+                                        + "' and cannot be used with 'compareToVariable' in assert_count.").toString());
+                    }
+                }
+                else if (hasCount)
+                {
+                    compareVarName = null;
+                    primaryTargetCount = parseStrictIntegerNode(args.path("count"));
+                    if (primaryTargetCount == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Invalid integer value for 'count' in assert_count: '" + args.path("count").asText() + "'.").toString());
+                    }
+                }
+                else if (hasExpected)
+                {
+                    compareVarName = null;
+                    primaryTargetCount = parseStrictIntegerNode(args.path("expectedCount"));
+                    if (primaryTargetCount == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Invalid integer value for 'expectedCount' in assert_count: '" + args.path("expectedCount").asText() + "'.").toString());
+                    }
+                }
+                else
+                {
+                    compareVarName = null;
+                    primaryTargetCount = null;
+                }
+
+                final Integer parsedMin = hasMin ? parseStrictIntegerNode(args.path("minCount")) : null;
+                if (!hasCompareToVariable && !hasCount && hasMin && parsedMin == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Invalid integer value for 'minCount' in assert_count: '" + args.path("minCount").asText() + "'.").toString());
+                }
+                final Integer parsedMax = hasMax ? parseStrictIntegerNode(args.path("maxCount")) : null;
+                if (!hasCompareToVariable && !hasCount && hasMax && parsedMax == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Invalid integer value for 'maxCount' in assert_count: '" + args.path("maxCount").asText() + "'.").toString());
+                }
+                final Integer minCountVal = (!hasCompareToVariable && !hasCount) ? parsedMin : null;
+                final Integer maxCountVal = (!hasCompareToVariable && !hasCount) ? parsedMax : null;
 
                 if (!WebDriverRunner.hasWebDriverStarted())
                 {
@@ -3484,8 +3591,7 @@ public final class BrowserToolProvider
                 final boolean visibleOnly = !args.has("visibleOnly") || args.path("visibleOnly").asBoolean(true);
                 final boolean negated = args.path("negated").asBoolean(false)
                         || args.path("not").asBoolean(false);
-                final String operator = args.path("operator").asText("EXACT").toUpperCase(Locale.ROOT);
-                final boolean isNotEquals = "NOT_EQUALS".equals(operator) || "NOT_EQUAL".equals(operator) || "NEQ".equals(operator) || negated;
+                final boolean isNotEquals = "NOT_EQUALS".equals(operator) || negated;
 
                 final long timeoutMs = Math.max(0L, Configuration.timeout);
                 final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
@@ -3505,11 +3611,10 @@ public final class BrowserToolProvider
 
                         final String failureMessage = evaluateCountFailure(
                                 selector,
-                                args,
-                                hasCount,
-                                hasExpected,
-                                hasMin,
-                                hasMax,
+                                primaryTargetCount,
+                                compareVarName,
+                                minCountVal,
+                                maxCountVal,
                                 operator,
                                 isNotEquals,
                                 snapshot.actualCount(),
@@ -3578,18 +3683,24 @@ public final class BrowserToolProvider
                 res.put("actualCount", lastSnapshot.actualCount());
                 res.put("totalInDom", lastSnapshot.totalElements());
                 res.put("visibleOnly", visibleOnly);
+                res.put("operator", operator);
                 res.put("negated", negated);
-                if (hasExpected)
+                if (compareVarName != null)
                 {
-                    res.put("expectedCount", args.path("expectedCount").asInt());
+                    res.put("compareToVariable", compareVarName);
+                    res.put("resolvedBaselineCount", primaryTargetCount);
                 }
-                if (hasMin)
+                if (primaryTargetCount != null)
                 {
-                    res.put("minCount", args.path("minCount").asInt());
+                    res.put("expectedCount", primaryTargetCount);
                 }
-                if (hasMax)
+                if (parsedMin != null)
                 {
-                    res.put("maxCount", args.path("maxCount").asInt());
+                    res.put("minCount", parsedMin);
+                }
+                if (parsedMax != null)
+                {
+                    res.put("maxCount", parsedMax);
                 }
                 res.put("matched", true);
                 return ToolResult.success(call.callId(), res.toString());
@@ -3720,91 +3831,254 @@ public final class BrowserToolProvider
     }
 
     /**
+     * Resolves {@link SessionData} from the active {@link ExecutionContext} or fallback variables on {@link ToolContext}.
+     *
+     * @param context optional tool context carrying execution context, session data, or session references
+     * @return the resolved {@link SessionData}, or {@code null} if unavailable
+     */
+    private static SessionData resolveSessionData(final ToolContext context)
+    {
+        final ExecutionContext activeCtx = ExecutionContext.getActiveContext();
+        if (activeCtx != null && activeCtx.getSessionData() != null)
+        {
+            return activeCtx.getSessionData();
+        }
+        if (context != null)
+        {
+            final ExecutionContext ctxFromTool = context.getVariable("neodymium.executionContext", ExecutionContext.class).orElse(null);
+            if (ctxFromTool != null && ctxFromTool.getSessionData() != null)
+            {
+                return ctxFromTool.getSessionData();
+            }
+            final SessionData directSessionData = context.getVariable("neodymium.sessionData", SessionData.class).orElse(null);
+            if (directSessionData != null)
+            {
+                return directSessionData;
+            }
+            final AiSession session = context.getVariable("neodymium.session", AiSession.class).orElse(null);
+            if (session != null && session.getSessionData() != null)
+            {
+                return session.getSessionData();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Normalizes raw {@code assert_count} operator strings and common symbolic or textual aliases
+     * into canonical operator tokens ({@code EXACT}, {@code MIN}, {@code MAX}, {@code GT}, {@code LT}, {@code NOT_EQUALS}).
+     *
+     * @param rawOperator raw operator value from tool arguments (may be null or blank)
+     * @return canonical operator string, or {@code null} if the operator is unrecognized
+     */
+    private static String normalizeCountOperator(final String rawOperator)
+    {
+        if (rawOperator == null || rawOperator.isBlank())
+        {
+            return "EXACT";
+        }
+        final String normalized = rawOperator.trim().toUpperCase(Locale.ROOT);
+        return switch (normalized)
+        {
+            case "EXACT", "EQUALS", "EQUAL", "EQ", "==", "=" -> "EXACT";
+            case "MIN", ">=", "GTE", "AT_LEAST", "GREATER_THAN_OR_EQUAL" -> "MIN";
+            case "MAX", "<=", "LTE", "AT_MOST", "LESS_THAN_OR_EQUAL" -> "MAX";
+            case "GT", ">", "GREATER_THAN", "MORE_THAN" -> "GT";
+            case "LT", "<", "LESS_THAN", "FEWER_THAN" -> "LT";
+            case "NOT_EQUALS", "NOT_EQUAL", "NEQ", "!=", "NOT" -> "NOT_EQUALS";
+            default -> null;
+        };
+    }
+
+    /**
+     * Extracts a bare variable name from either raw names ({@code storedPreviousCount}) or
+     * placeholder syntax ({@code ${storedPreviousCount}} / {@code $storedPreviousCount}).
+     *
+     * @param rawRef raw variable reference string
+     * @return trimmed variable name, or empty string if null
+     */
+    private static String extractVariableName(final String rawRef)
+    {
+        if (rawRef == null)
+        {
+            return "";
+        }
+        final String trimmed = rawRef.trim();
+        if (trimmed.startsWith("${") && trimmed.endsWith("}") && trimmed.length() >= 3)
+        {
+            return trimmed.substring(2, trimmed.length() - 1).trim();
+        }
+        if (trimmed.startsWith("$") && !trimmed.startsWith("${") && trimmed.length() > 1)
+        {
+            return trimmed.substring(1).trim();
+        }
+        return trimmed;
+    }
+
+    /**
+     * Strictly parses an integer from a JSON argument node without coercing invalid values to zero.
+     *
+     * @param node JSON argument node
+     * @return parsed {@link Integer}, or {@code null} if missing, non-integral, or unparseable
+     */
+    private static Integer parseStrictIntegerNode(final JsonNode node)
+    {
+        if (node == null || node.isNull() || node.isMissingNode())
+        {
+            return null;
+        }
+        if (node.isIntegralNumber() && node.canConvertToInt())
+        {
+            return node.intValue();
+        }
+        if (node.isTextual())
+        {
+            final String text = node.asText().trim();
+            if (text.isEmpty())
+            {
+                return null;
+            }
+            try
+            {
+                return Integer.parseInt(text);
+            }
+            catch (final NumberFormatException e)
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Parses a session variable value into an integer baseline count.
+     *
+     * @param rawVal raw object retrieved from {@link SessionData}
+     * @return parsed {@link Integer}, or {@code null} if null or non-integer
+     */
+    private static Integer parseSessionCountValue(final Object rawVal)
+    {
+        if (rawVal == null)
+        {
+            return null;
+        }
+        if (rawVal instanceof final Integer i)
+        {
+            return i;
+        }
+        if (rawVal instanceof final Long l)
+        {
+            return (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) ? l.intValue() : null;
+        }
+        if (rawVal instanceof final Short s)
+        {
+            return s.intValue();
+        }
+        if (rawVal instanceof final Byte b)
+        {
+            return b.intValue();
+        }
+        final String text = String.valueOf(rawVal).trim();
+        if (text.isEmpty())
+        {
+            return null;
+        }
+        try
+        {
+            return Integer.parseInt(text);
+        }
+        catch (final NumberFormatException e)
+        {
+            return null;
+        }
+    }
+
+    /**
      * Evaluates {@code assert_count} constraints against a counted snapshot and returns a diagnostic failure
      * message if any constraint fails, or {@code null} when satisfied.
      *
-     * @param selector      target selector
-     * @param args          tool arguments node
-     * @param hasCount      whether {@code count} is specified
-     * @param hasExpected   whether {@code count} or {@code expectedCount} is specified
-     * @param hasMin        whether {@code minCount} is specified
-     * @param hasMax        whether {@code maxCount} is specified
-     * @param operator      normalized comparison operator
-     * @param isNotEquals   whether negated / not-equals comparison applies
-     * @param actualCount   effective observed element count
-     * @param totalElements total matched elements in DOM
-     * @param timeoutMs     configured polling timeout in milliseconds
+     * @param selector           target selector
+     * @param primaryTargetCount resolved integer count target (from {@code compareToVariable}, {@code count}, or {@code expectedCount}), or {@code null}
+     * @param compareVarName     variable name if {@code compareToVariable} was used, or {@code null}
+     * @param minCountVal        legacy {@code minCount} constraint when no primary count/variable applies, or {@code null}
+     * @param maxCountVal        legacy {@code maxCount} constraint when no primary count/variable applies, or {@code null}
+     * @param operator           normalized comparison operator
+     * @param isNotEquals        whether negated / not-equals comparison applies
+     * @param actualCount        effective observed element count
+     * @param totalElements      total matched elements in DOM
+     * @param timeoutMs          configured polling timeout in milliseconds
      * @return failure message string, or {@code null} if the assertion holds
      */
     private static String evaluateCountFailure(
             final String selector,
-            final JsonNode args,
-            final boolean hasCount,
-            final boolean hasExpected,
-            final boolean hasMin,
-            final boolean hasMax,
+            final Integer primaryTargetCount,
+            final String compareVarName,
+            final Integer minCountVal,
+            final Integer maxCountVal,
             final String operator,
             final boolean isNotEquals,
             final int actualCount,
             final int totalElements,
             final long timeoutMs)
     {
+        final String varSuffix = compareVarName != null ? " (from variable '" + compareVarName + "')" : "";
         if (isNotEquals)
         {
-            final int targetCount = hasCount ? args.path("count").asInt() : (hasExpected ? args.path("expectedCount").asInt() : 0);
+            final int targetCount = primaryTargetCount != null ? primaryTargetCount : 0;
             if (actualCount == targetCount)
             {
-                return formatCountFailure(selector, "count to not equal " + targetCount, actualCount, totalElements, timeoutMs);
+                return formatCountFailure(selector, "count to not equal " + targetCount + varSuffix, actualCount, totalElements, timeoutMs);
             }
         }
-        else if (hasCount && "MIN".equals(operator))
+        else if (primaryTargetCount != null)
         {
-            final int min = args.path("count").asInt();
-            if (actualCount < min)
+            switch (operator)
             {
-                return formatCountFailure(selector, "at least " + min + " elements", actualCount, totalElements, timeoutMs);
-            }
-        }
-        else if (hasCount && "MAX".equals(operator))
-        {
-            final int max = args.path("count").asInt();
-            if (actualCount > max)
-            {
-                return formatCountFailure(selector, "at most " + max + " elements", actualCount, totalElements, timeoutMs);
-            }
-        }
-        else if (hasCount)
-        {
-            final int expected = args.path("count").asInt();
-            if (actualCount != expected)
-            {
-                return formatCountFailure(selector, "exactly " + expected + " elements", actualCount, totalElements, timeoutMs);
-            }
-        }
-        else if (hasExpected)
-        {
-            final int expected = args.path("expectedCount").asInt();
-            if (actualCount != expected)
-            {
-                return formatCountFailure(selector, "exactly " + expected + " elements", actualCount, totalElements, timeoutMs);
+                case "GT" ->
+                {
+                    if (actualCount <= primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "more than " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                case "LT" ->
+                {
+                    if (actualCount >= primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "fewer than " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                case "MIN" ->
+                {
+                    if (actualCount < primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "at least " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                case "MAX" ->
+                {
+                    if (actualCount > primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "at most " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                default ->
+                {
+                    if (actualCount != primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "exactly " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
             }
         }
 
-        if (!hasCount && hasMin)
+        if (minCountVal != null && actualCount < minCountVal)
         {
-            final int min = args.path("minCount").asInt();
-            if (actualCount < min)
-            {
-                return formatCountFailure(selector, "at least " + min + " elements", actualCount, totalElements, timeoutMs);
-            }
+            return formatCountFailure(selector, "at least " + minCountVal + " elements", actualCount, totalElements, timeoutMs);
         }
-        if (!hasCount && hasMax)
+        if (maxCountVal != null && actualCount > maxCountVal)
         {
-            final int max = args.path("maxCount").asInt();
-            if (actualCount > max)
-            {
-                return formatCountFailure(selector, "at most " + max + " elements", actualCount, totalElements, timeoutMs);
-            }
+            return formatCountFailure(selector, "at most " + maxCountVal + " elements", actualCount, totalElements, timeoutMs);
         }
         return null;
     }
@@ -6294,13 +6568,23 @@ public final class BrowserToolProvider
         schema.put("type", "object");
         final ObjectNode props = schema.putObject("properties");
         props.putObject("variableName").put("type", "string").put("description", "Name of the variable to store the value in session data");
-        props.putObject("selector").put("type", "string").put("description", "CSS, XPath, or text locator of the element to capture text from");
+        props.putObject("selector").put("type", "string").put("description", "CSS, XPath, or text locator of the element(s) to capture text or element count from");
         props.putObject("value").put("type", "string").put("description", "Literal value to store directly instead of reading element text");
+        final ArrayNode modeEnum = props.putObject("mode")
+                .put("type", "string")
+                .put("description", "Capture mode: 'text' (default, captures text/value of a single element) or 'count' (captures the number of elements matching 'selector')")
+                .putArray("enum");
+        modeEnum.add("text");
+        modeEnum.add("count");
+        props.putObject("visibleOnly").put("type", "boolean").put("description", "When mode is 'count', whether to count only visible elements (default: true)");
         props.putObject("adjust").put("type", "boolean").put("description", "Whether to normalize price/currency/numeric formatting (default: false)");
         final ArrayNode req = schema.putArray("required");
         req.add("variableName");
 
-        final ToolDefinition def = new ToolDefinition("store", "Captures text from a DOM element or stores a specified value into an execution session variable for later use", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "store",
+                "Captures text or matched element count from DOM elements, or stores a literal value into an execution session variable for later use",
+                schema);
         return new AiTool()
         {
             @Override
@@ -6352,10 +6636,66 @@ public final class BrowserToolProvider
                     return ToolResult.error(call.callId(), errorNode("store requires a non-empty 'variableName'").toString());
                 }
 
+                final String rawMode = args.hasNonNull("mode") ? args.path("mode").asText("").trim().toLowerCase(Locale.ROOT) : "text";
+                final String mode = rawMode.isEmpty() ? "text" : rawMode;
+                if (!"text".equals(mode) && !"count".equals(mode))
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Unsupported store mode '" + rawMode + "'. Supported modes: 'text', 'count'.").toString());
+                }
+
                 final boolean adjust = args.path("adjust").asBoolean(false);
                 final String valueToStore;
+                CountSnapshot countSnapshot = null;
+                boolean visibleOnly = true;
+                String countSelector = null;
 
-                if (args.hasNonNull("value") && !args.path("value").asText().isBlank() && !valueUsedAsVarName)
+                if ("count".equals(mode))
+                {
+                    countSelector = resolveSelector(args);
+                    if (countSelector == null || countSelector.isBlank())
+                    {
+                        return ToolResult.error(call.callId(), errorNode("store with mode='count' requires a non-empty 'selector'").toString());
+                    }
+                    if (!WebDriverRunner.hasWebDriverStarted())
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("No active browser window found to count elements for '" + countSelector + "'").toString());
+                    }
+
+                    visibleOnly = !args.has("visibleOnly") || args.path("visibleOnly").asBoolean(true);
+                    final int maxAttempts = 3;
+                    for (int attempt = 1; attempt <= maxAttempts; attempt++)
+                    {
+                        try
+                        {
+                            countSnapshot = evaluateElementCount(countSelector, visibleOnly);
+                            break;
+                        }
+                        catch (final Exception e)
+                        {
+                            if (isFatalSessionException(e) || isInvalidSelectorException(e) || !isStaleException(e) || attempt == maxAttempts)
+                            {
+                                return ToolResult.error(
+                                        call.callId(),
+                                        errorNode("Failed to count elements for '" + countSelector + "': " + e.getMessage()).toString());
+                            }
+                            LOGGER.debug("Transient stale element while counting '{}' in store (attempt {}/{}): {}. Retrying.",
+                                    countSelector, attempt, maxAttempts, e.getMessage());
+                            Selenide.sleep(ASSERT_COUNT_STALE_RETRY_MS);
+                        }
+                    }
+                    if (countSnapshot == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Failed to count elements for '" + countSelector + "': unable to obtain count snapshot").toString());
+                    }
+                    valueToStore = String.valueOf(countSnapshot.actualCount());
+                }
+                else if (args.hasNonNull("value") && !args.path("value").asText().isBlank() && !valueUsedAsVarName)
                 {
                     final String literalVal = args.path("value").asText();
                     valueToStore = adjust ? AiAssertions.normalizeNumericOrPrice(literalVal) : literalVal;
@@ -6390,16 +6730,12 @@ public final class BrowserToolProvider
                     }
                 }
 
-                ExecutionContext execCtx = ExecutionContext.getActiveContext();
-                if (execCtx == null && context != null)
+                final SessionData sessionData = resolveSessionData(context);
+                if (sessionData != null)
                 {
-                    execCtx = context.getVariable("neodymium.executionContext", ExecutionContext.class).orElse(null);
-                }
-
-                if (execCtx != null && execCtx.getSessionData() != null)
-                {
-                    final boolean isSensitive = variableName.toLowerCase().contains("password") || variableName.toLowerCase().contains("secret");
-                    execCtx.getSessionData().putDynamic(variableName, valueToStore, isSensitive);
+                    final boolean isSensitive = variableName.toLowerCase(Locale.ROOT).contains("password")
+                            || variableName.toLowerCase(Locale.ROOT).contains("secret");
+                    sessionData.putDynamic(variableName, valueToStore, isSensitive);
                 }
                 else
                 {
@@ -6410,7 +6746,18 @@ public final class BrowserToolProvider
                 resultNode.put("status", "success");
                 resultNode.put("variableName", variableName);
                 resultNode.put("storedValue", valueToStore);
-                resultNode.put("message", "Stored variable '" + variableName + "' = \"" + valueToStore + "\"");
+                if ("count".equals(mode) && countSnapshot != null)
+                {
+                    resultNode.put("mode", "count");
+                    resultNode.put("actualCount", countSnapshot.actualCount());
+                    resultNode.put("totalInDom", countSnapshot.totalElements());
+                    resultNode.put("visibleOnly", visibleOnly);
+                    resultNode.put("message", "Stored element count for '" + countSelector + "' in variable '" + variableName + "' = \"" + valueToStore + "\"");
+                }
+                else
+                {
+                    resultNode.put("message", "Stored variable '" + variableName + "' = \"" + valueToStore + "\"");
+                }
                 return ToolResult.success(call.callId(), resultNode.toString());
             }
         };

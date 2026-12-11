@@ -969,14 +969,14 @@ public class BrowserToolsTest
 
         Assertions.assertTrue(props.has("selector"));
         Assertions.assertTrue(props.has("count"));
+        Assertions.assertTrue(props.has("compareToVariable"));
         Assertions.assertTrue(props.has("operator"));
         Assertions.assertTrue(props.has("visibleOnly"));
 
         final JsonNode req = tool.getDefinition().parametersSchema().path("required");
         Assertions.assertTrue(req.isArray());
-        Assertions.assertEquals(2, req.size());
+        Assertions.assertEquals(1, req.size());
         Assertions.assertEquals("selector", req.get(0).asText());
-        Assertions.assertEquals("count", req.get(1).asText());
     }
 
     @Test
@@ -1589,19 +1589,33 @@ public class BrowserToolsTest
         Assertions.assertTrue(hasNotEditable, "assert_element_state schema must include 'not_editable'");
         Assertions.assertTrue(hasNotReadonly, "assert_element_state schema must include 'not_readonly'");
 
-        // Verify assert_count includes NOT_EQUALS
-        final JsonNode opEnum = this.registry.getTool("assert_count").get().getDefinition().parametersSchema()
-                .get("properties").get("operator").get("enum");
+        // Verify assert_count includes GT, LT, NOT_EQUALS, and compareToVariable
+        final JsonNode assertCountProps = this.registry.getTool("assert_count").get().getDefinition().parametersSchema()
+                .get("properties");
+        final JsonNode opEnum = assertCountProps.get("operator").get("enum");
         boolean hasNotEquals = false;
+        boolean hasGt = false;
+        boolean hasLt = false;
         for (final JsonNode op : opEnum)
         {
-            if ("NOT_EQUALS".equals(op.asText()))
+            final String text = op.asText();
+            if ("NOT_EQUALS".equals(text))
             {
                 hasNotEquals = true;
-                break;
+            }
+            else if ("GT".equals(text))
+            {
+                hasGt = true;
+            }
+            else if ("LT".equals(text))
+            {
+                hasLt = true;
             }
         }
         Assertions.assertTrue(hasNotEquals, "assert_count schema must include 'NOT_EQUALS'");
+        Assertions.assertTrue(hasGt, "assert_count schema must include 'GT'");
+        Assertions.assertTrue(hasLt, "assert_count schema must include 'LT'");
+        Assertions.assertTrue(assertCountProps.has("compareToVariable"), "assert_count schema must include 'compareToVariable'");
     }
 
     @Test
