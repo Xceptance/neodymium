@@ -725,4 +725,154 @@ public final class SessionDataTest
             }
         }
     }
+
+    @Test
+    public void testIsSensitiveKeyDistinguishesSecretsFromTuningAndPolicyKeys()
+    {
+        // True sensitive keys
+        assertTrue(SessionData.isSensitiveKey("neodymium.basicauth.password"));
+        assertTrue(SessionData.isSensitiveKey("neodymium.basicAuth.password"));
+        assertTrue(SessionData.isSensitiveKey("neodymium.proxy.socket.password"));
+        assertTrue(SessionData.isSensitiveKey("neodymium.localproxy.certificate.password"));
+        assertTrue(SessionData.isSensitiveKey("neodymium.ai.apiKey"));
+        assertTrue(SessionData.isSensitiveKey("neodymium.ai.gemini.apiKey"));
+        assertTrue(SessionData.isSensitiveKey("neodymium.ai.apiKey.mockTest"));
+        assertTrue(SessionData.isSensitiveKey("xtc.api.key"));
+        assertTrue(SessionData.isSensitiveKey("xtc.api.secret"));
+        assertTrue(SessionData.isSensitiveKey("authToken"));
+        assertTrue(SessionData.isSensitiveKey("credentials.password.primary"));
+        assertTrue(SessionData.isSensitiveKey("private_key"));
+        assertTrue(SessionData.isSensitiveKey("sensitiveField"));
+        assertTrue(SessionData.isSensitiveKey("secretAccount"));
+        assertTrue(SessionData.isSensitiveKey("password.account"));
+        assertTrue(SessionData.isSensitiveKey("privateAccount"));
+        assertTrue(SessionData.isSensitiveKey("passwordDiscount"));
+
+        // Non-secret config/tuning/policy keys that must NOT false-positive
+        assertFalse(SessionData.isSensitiveKey(null));
+        assertFalse(SessionData.isSensitiveKey("   "));
+        assertFalse(SessionData.isSensitiveKey("neodymium.basicauth.username"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.dataUtils.password.uppercaseCharAmount"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.dataUtils.password.specialChars"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.testData.password.digitAmount"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.ai.maxOutputTokens"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.ai.step.maxTokens"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.ai.tokenBudget.input"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.ai.tokenBudgetInput"));
+        assertFalse(SessionData.isSensitiveKey("neodymium.proxy.bypassForHosts"));
+        assertFalse(SessionData.isSensitiveKey("passwordMinLength"));
+        assertFalse(SessionData.isSensitiveKey("tokenTimeout"));
+        assertFalse(SessionData.isSensitiveKey("tokenCount"));
+        assertFalse(SessionData.isSensitiveKey("TOKEN_COUNT"));
+        assertFalse(SessionData.isSensitiveKey("maskPasswordEnabled"));
+
+        // Property entry value guards (blank, boolean flags, and unresolved ${...} placeholders)
+        assertFalse(SessionData.isSensitivePropertyEntry("neodymium.ai.gemini.apiKey", "   "));
+        assertFalse(SessionData.isSensitivePropertyEntry("usePrivateBrowsing", "true"));
+        assertFalse(SessionData.isSensitivePropertyEntry("maskPassword", "FALSE"));
+        assertFalse(SessionData.isSensitivePropertyEntry("neodymium.ai.apiKey", "${GEMINI_API_KEY}"));
+        assertTrue(SessionData.isSensitivePropertyEntry("neodymium.basicauth.password", "S3cr3t!"));
+    }
+
+    @Test
+    public void testSensitiveSystemAndNeodymiumConfigPropertiesMarkedSensitiveAndCollected()
+    {
+        final String sysSecretKey = "neodymium.test.custom.authToken";
+        final String blankSecretKey = "neodymium.test.blank.apiKey";
+        final String boolSecretKey = "neodymium.test.usePrivateMode";
+        final String shortAmbientKey = "neodymium.test.short.secret";
+        final String prevSysSecret = System.getProperty(sysSecretKey);
+        final String prevBlank = System.getProperty(blankSecretKey);
+        final String prevBool = System.getProperty(boolSecretKey);
+        final String prevShort = System.getProperty(shortAmbientKey);
+
+        Neodymium.clearThreadContext();
+        try
+        {
+            // Initialize Neodymium.configuration() before setting dynamic -D system properties so OWNER
+            // does not snapshot sysSecretKey into its static config map.
+            Neodymium.configuration().setProperty("neodymium.basicauth.password", "CfgBasicPass-7766");
+            System.setProperty(sysSecretKey, "SysToken-9988");
+            System.setProperty(blankSecretKey, "   ");
+            System.setProperty(boolSecretKey, "true");
+            System.setProperty(shortAmbientKey, "12");
+
+            final SessionData session = new SessionData();
+
+            // Fallback getEntry() must classify sensitive keys as sensitive=true
+            final SessionData.DataEntry sysEntry = session.getEntry(sysSecretKey);
+            assertNotNull(sysEntry);
+            assertEquals("SysToken-9988", sysEntry.value());
+            assertTrue(sysEntry.sensitive(), "Sensitive system property must have sensitive=true");
+
+            final SessionData.DataEntry cfgEntry = session.getEntry("neodymium.basicauth.password");
+            assertNotNull(cfgEntry);
+            assertEquals("CfgBasicPass-7766", cfgEntry.value());
+            assertTrue(cfgEntry.sensitive(), "Sensitive Neodymium config property must have sensitive=true");
+
+            // resolveNonSensitiveVariables() must keep sensitive config/sys placeholders unexpanded
+            assertEquals(
+                "Auth ${neodymium.basicauth.password} / ${" + sysSecretKey + "}",
+                session.resolveNonSensitiveVariables("Auth ${neodymium.basicauth.password} / ${" + sysSecretKey + "}")
+            );
+
+            // getRawSensitiveData() must include valid secrets and exclude blank/boolean/short-unreferenced properties
+            final Map<String, String> rawSensitive = session.getRawSensitiveData();
+            assertEquals("SysToken-9988", rawSensitive.get(sysSecretKey));
+            assertEquals("CfgBasicPass-7766", rawSensitive.get("neodymium.basicauth.password"));
+            assertFalse(rawSensitive.containsKey(blankSecretKey), "Blank property must not enter sensitive map");
+            assertFalse(rawSensitive.containsKey(boolSecretKey), "Boolean flag property must not enter sensitive map");
+            assertFalse(rawSensitive.containsKey(shortAmbientKey), "Short unreferenced ambient property must not enter sensitive map");
+            assertFalse(rawSensitive.containsKey("neodymium.dataUtils.password.uppercaseCharAmount"), "Password generator policy must not enter sensitive map");
+
+            // Clearing a system property must immediately reflect in getRawSensitiveData() (no stale cached value)
+            System.clearProperty(sysSecretKey);
+            assertFalse(session.getRawSensitiveData().containsKey(sysSecretKey));
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+            restoreSystemProperty(sysSecretKey, prevSysSecret);
+            restoreSystemProperty(blankSecretKey, prevBlank);
+            restoreSystemProperty(boolSecretKey, prevBool);
+            restoreSystemProperty(shortAmbientKey, prevShort);
+        }
+    }
+
+    @Test
+    public void testExplicitStaticSensitiveVariableTakesPrecedenceOverAmbientConfigWithSameValue()
+    {
+        Neodymium.clearThreadContext();
+        try
+        {
+            Neodymium.configuration().setProperty("neodymium.basicauth.password", "SharedSecret-4455");
+
+            final Map<String, SessionData.DataEntry> staticMap = new HashMap<>();
+            staticMap.put("storefrontPassword", new SessionData.DataEntry("${neodymium.basicauth.password}", true));
+            final SessionData session = new SessionData(staticMap);
+
+            final Map<String, String> rawSensitive = session.getRawSensitiveData();
+            assertEquals("SharedSecret-4455", rawSensitive.get("storefrontPassword"));
+            assertFalse(
+                rawSensitive.containsKey("neodymium.basicauth.password"),
+                "Ambient config key must not duplicate or hijack an explicit static variable sharing the same secret value"
+            );
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+        }
+    }
+
+    private static void restoreSystemProperty(final String key, final String previousValue)
+    {
+        if (previousValue == null)
+        {
+            System.clearProperty(key);
+        }
+        else
+        {
+            System.setProperty(key, previousValue);
+        }
+    }
 }

@@ -80,6 +80,12 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             cleanStateText = LlmSanitizerHelper.maskSensitiveValues(cleanStateText, sensitiveMap);
         }
 
+        // Defense-in-depth for inline URL credentials (scheme://user:password@host):
+        // - Trusted user prompts get reversible [MASKED_URL_PASSWORD_N] tokens so navigate(...) execution succeeds.
+        // - Untrusted SUT DOM state gets one-way [REDACTED] redaction so DOM cannot inject unmask entries.
+        cleanPrompt = LlmSanitizerHelper.maskPromptUrlCredentials(cleanPrompt, maskToVariableMap);
+        cleanStateText = LlmSanitizerHelper.redactUrlCredentials(cleanStateText);
+
         return new SanitizedPayload(cleanPrompt, cleanStateText, maskToVariableMap);
     }
 }

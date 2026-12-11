@@ -49,6 +49,7 @@ import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.tool.ToolCall;
+import org.neodymium.util.Neodymium;
 
 /**
  * Dedicated unit tests for {@link LlmSanitizerHelper}.
@@ -527,6 +528,300 @@ public class LlmSanitizerHelperTest
             "Using [MASKED_VAR_apiSecret] with publicVal",
             LlmSanitizerHelper.maskSensitiveForDisplay("Using SuperSecret123! with publicVal", sensitiveSession)
         );
+        assertEquals(
+            "Opening https://demoUser:[REDACTED]@staging.example.com/home",
+            LlmSanitizerHelper.maskSensitiveForDisplay("Opening https://demoUser:InlineSecret42@staging.example.com/home", null)
+        );
+    }
+
+    @Test
+    public void testSanitizeAndUnmaskSensitiveConfigAndSystemPropertiesEndToEnd()
+    {
+        final String sysKey = "neodymium.test.helper.bearerToken";
+        final String prevSys = System.getProperty(sysKey);
+        Neodymium.clearThreadContext();
+        try
+        {
+            Neodymium.configuration().setProperty("neodymium.basicauth.password", "BasicAuthPass!23");
+            System.setProperty(sysKey, "BearerTok-556677");
+
+            final SessionData sessionData = new SessionData();
+            final ExecutionContext ctx = new ExecutionContext(sessionData);
+            ExecutionContext.setActiveContext(ctx);
+
+            final String resolvedPrompt = sessionData.resolveAvailableVariables(
+                "Navigate to https://dev.example.com/en/home with basic auth username 'demo' and password '${neodymium.basicauth.password}' and header '${" + sysKey + "}'."
+            );
+            final LlmRequest rawRequest = new LlmRequest("sys", resolvedPrompt, List.of(), null, 0.0, 30);
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(rawRequest);
+            final LlmRequest sanitizedRequest = LlmSanitizerHelper.toSanitizedRequest(rawRequest, payload);
+
+            assertFalse(sanitizedRequest.userMessage().contains("BasicAuthPass!23"));
+            assertFalse(sanitizedRequest.userMessage().contains("BearerTok-556677"));
+            assertTrue(sanitizedRequest.userMessage().contains("[MASKED_VAR_neodymium.basicauth.password]"));
+            assertTrue(sanitizedRequest.userMessage().contains("[MASKED_VAR_" + sysKey + "]"));
+
+            // Simulate LLM echoing masked token in navigate(...) tool call arguments
+            final ObjectMapper mapper = new ObjectMapper();
+            final ObjectNode navArgs = mapper.createObjectNode();
+            navArgs.put("url", "https://dev.example.com/en/home");
+            navArgs.put("username", "demo");
+            navArgs.put("password", "[MASKED_VAR_neodymium.basicauth.password]");
+            final ToolCall maskedCall = new ToolCall("call-nav-1", "navigate", navArgs);
+
+            final LlmResponse rawResponse = new LlmResponse("Navigating", null, "mock-model", List.of(maskedCall), null);
+            final LlmResponse unmasked = LlmSanitizerHelper.unmaskResponse(rawResponse, payload.maskToVariableMap());
+
+            assertEquals(1, unmasked.toolCalls().size());
+            assertEquals(
+                "${neodymium.basicauth.password}",
+                unmasked.toolCalls().get(0).arguments().path("password").asText(),
+                "Unmasked navigate tool call must restore ${neodymium.basicauth.password} placeholder"
+            );
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+            if (prevSys == null)
+            {
+                System.clearProperty(sysKey);
+            }
+            else
+            {
+                System.setProperty(sysKey, prevSys);
+            }
+        }
+    }
+
+    @Test
+    public void testMultiTurnInlineUrlCredentialsStayMaskedAcrossTurnsAndUnmaskForExecution()
+    {
+        final SessionData sessionData = new SessionData();
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ExecutionContext.setActiveContext(ctx);
+
+        final ObjectMapper mapper = new ObjectMapper();
+
+        // Turn 1: prompt contains hardcoded inline URL credential where username, password, and path share "demo"
+        final ChatMessage turn1User = ChatMessage.user("Open https://demo:demo@staging.example.com/demo");
+        final LlmRequest turn1Req = new LlmRequest(
+            List.of(ChatMessage.system("sys"), turn1User),
+            List.of(),
+            List.of(),
+            ResponseSchema.TEXT,
+            0.0,
+            30,
+            null
+        );
+
+        final SanitizedPayload turn1Payload = LlmSanitizerHelper.sanitizeRequest(turn1Req);
+        final LlmRequest turn1Sanitized = LlmSanitizerHelper.toSanitizedRequest(turn1Req, turn1Payload);
+
+        assertEquals(
+            "Open https://demo:[MASKED_URL_PASSWORD_1]@staging.example.com/demo",
+            turn1Sanitized.userMessage()
+        );
+
+        // LLM responds with navigate(username, password="[MASKED_URL_PASSWORD_1]") and mentions token in content/thinking:
+        // ToolCall arguments must unmask locally for execution, while content & thinking must stay masked.
+        final ObjectNode navArgs = mapper.createObjectNode();
+        navArgs.put("url", "https://staging.example.com/demo");
+        navArgs.put("username", "demo");
+        navArgs.put("password", "[MASKED_URL_PASSWORD_1]");
+        final LlmResponse turn1Resp = new LlmResponse(
+            "Navigating with [MASKED_URL_PASSWORD_1]",
+            null,
+            "mock-model",
+            List.of(new ToolCall("c1", "navigate", navArgs)),
+            "Thought using [MASKED_URL_PASSWORD_1]"
+        );
+        final LlmResponse turn1Unmasked = LlmSanitizerHelper.unmaskResponse(turn1Resp, turn1Payload.maskToVariableMap());
+        final ToolCall executedNavCall = turn1Unmasked.toolCalls().get(0);
+        assertEquals("demo", executedNavCall.arguments().path("password").asText());
+        assertEquals("Navigating with [MASKED_URL_PASSWORD_1]", turn1Unmasked.content());
+        assertEquals("Thought using [MASKED_URL_PASSWORD_1]", turn1Unmasked.thinking());
+
+        // Turn 2: conversation now holds unmasked assistant ToolCall + tool result + new USER message
+        final ObjectNode fillArgs = mapper.createObjectNode();
+        fillArgs.put("selector", "#pass");
+        fillArgs.put("text", "demo");
+        final LlmRequest turn2Req = new LlmRequest(
+            List.of(
+                ChatMessage.system("sys demo"),
+                turn1User,
+                ChatMessage.assistant("Navigating", List.of(executedNavCall, new ToolCall("c2", "fill", fillArgs))),
+                ChatMessage.tool("c1", "navigate", "{\"status\":\"SUCCESS\",\"url\":\"https://staging.example.com/demo\"}"),
+                ChatMessage.user("Continue verification on demo page")
+            ),
+            List.of(),
+            List.of(),
+            ResponseSchema.TEXT,
+            0.0,
+            30,
+            null
+        );
+
+        final SanitizedPayload turn2Payload = LlmSanitizerHelper.sanitizeRequest(turn2Req);
+        final LlmRequest turn2Sanitized = LlmSanitizerHelper.toSanitizedRequest(turn2Req, turn2Payload);
+
+        // System prompt, username, URL path, and follow-up text containing "demo" must NOT be corrupted
+        assertEquals("sys demo", turn2Sanitized.messages().get(0).content());
+        assertEquals(
+            "Open https://demo:[MASKED_URL_PASSWORD_1]@staging.example.com/demo",
+            turn2Sanitized.messages().get(1).content()
+        );
+        // navigate.password and fill.text must stay masked on Turn 2 while navigate.username stays "demo"
+        assertEquals("demo", turn2Sanitized.messages().get(2).toolCalls().get(0).arguments().path("username").asText());
+        assertEquals(
+            "[MASKED_URL_PASSWORD_1]",
+            turn2Sanitized.messages().get(2).toolCalls().get(0).arguments().path("password").asText()
+        );
+        assertEquals(
+            "[MASKED_URL_PASSWORD_1]",
+            turn2Sanitized.messages().get(2).toolCalls().get(1).arguments().path("text").asText()
+        );
+        assertEquals("Continue verification on demo page", turn2Sanitized.messages().get(4).content());
+        assertEquals("demo", turn2Payload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
+    }
+
+    @Test
+    public void testRedactUrlCredentialsInAttachmentsAndFalsePositiveGuards()
+    {
+        // False-positive guards: ports with @ in path, IPv6 literals, mailto, already-masked, and placeholders
+        assertEquals(
+            "http://localhost:8080/api/users/me@example.com",
+            LlmSanitizerHelper.redactUrlCredentials("http://localhost:8080/api/users/me@example.com")
+        );
+        assertEquals(
+            "http://[::1]:8080/api/me@example.com",
+            LlmSanitizerHelper.redactUrlCredentials("http://[::1]:8080/api/me@example.com")
+        );
+        assertEquals(
+            "mailto:user:pass@example.com",
+            LlmSanitizerHelper.redactUrlCredentials("mailto:user:pass@example.com")
+        );
+        assertEquals(
+            "https://user:[MASKED_VAR_neodymium.basicauth.password]@host.com",
+            LlmSanitizerHelper.redactUrlCredentials("https://user:[MASKED_VAR_neodymium.basicauth.password]@host.com")
+        );
+        assertEquals(
+            "https://user:${neodymium.basicauth.password}@host.com",
+            LlmSanitizerHelper.redactUrlCredentials("https://user:${neodymium.basicauth.password}@host.com")
+        );
+
+        // Composite bypass attempts containing ${ or [MASKED_ with raw secret text must still be redacted
+        assertEquals(
+            "https://user:[REDACTED]@host.com",
+            LlmSanitizerHelper.redactUrlCredentials("https://user:myPass${123@host.com")
+        );
+        assertEquals(
+            "https://user:[REDACTED]@host.com",
+            LlmSanitizerHelper.redactUrlCredentials("https://user:[MASKED_VAR_a]RawSecret[MASKED_VAR_b]@host.com")
+        );
+
+        // Public maskJsonOrTextContent must redact inline URL credentials even when sensitiveMap is empty
+        final String jsonWithUrlCred = "{\"url\":\"https://apiUser:RawJsonPass@api.example.com/v1\"}";
+        assertEquals(
+            "{\"url\":\"https://apiUser:[REDACTED]@api.example.com/v1\"}",
+            LlmSanitizerHelper.maskJsonOrTextContent(jsonWithUrlCred, Map.of())
+        );
+
+        // Text attachments must be redacted even when SessionData has zero sensitive variables
+        final SessionData emptySession = new SessionData();
+        ExecutionContext.setActiveContext(new ExecutionContext(emptySession));
+
+        final String rawLog = "Request failed for https://svcUser:TopSecretLogPass@internal.example.com/api";
+        final String encoded = Base64.getEncoder().encodeToString(rawLog.getBytes(StandardCharsets.UTF_8));
+        final SutAttachment att = new SutAttachment("text/plain", "console.log", encoded);
+
+        final LlmRequest request = new LlmRequest("sys", "Inspect log", List.of(att), null, 0.0, 30);
+        final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+        final LlmRequest sanitized = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+        final String decoded = new String(
+            Base64.getDecoder().decode(sanitized.attachments().get(0).base64Data()),
+            StandardCharsets.UTF_8
+        );
+        assertEquals("Request failed for https://svcUser:[REDACTED]@internal.example.com/api", decoded);
+    }
+
+    @Test
+    public void testMultiTurnUrlPasswordIndicesStayMonotonicAndHandleEmbeddedSecretsAndMaskedUsernames()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secretUser", "hiddenAdmin", true);
+        sessionData.putDynamic("partSecret", "CorePart", true);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+
+        // 1. Chronological multi-turn token stability + masked username + embedded secret substring in URL password
+        final ChatMessage turn1User = ChatMessage.user("Open https://hiddenAdmin:passA@first.example.com");
+        final ChatMessage turn2User = ChatMessage.user("Then open https://user2:preCorePartPost@second.example.com");
+        final LlmRequest multiTurnReq = new LlmRequest(
+            List.of(
+                ChatMessage.system("sys"),
+                turn1User,
+                ChatMessage.assistant("Opening [MASKED_URL_PASSWORD_1]"),
+                turn2User
+            ),
+            List.of(),
+            List.of(),
+            ResponseSchema.TEXT,
+            0.0,
+            30,
+            null
+        );
+
+        final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(multiTurnReq);
+        final LlmRequest sanitized = LlmSanitizerHelper.toSanitizedRequest(multiTurnReq, payload);
+
+        // Turn 1 keeps [MASKED_URL_PASSWORD_1] even when username is already [MASKED_VAR_secretUser]
+        assertEquals(
+            "Open https://[MASKED_VAR_secretUser]:[MASKED_URL_PASSWORD_1]@first.example.com",
+            sanitized.messages().get(1).content()
+        );
+        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1)
+        assertEquals(
+            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com",
+            sanitized.userMessage()
+        );
+        assertEquals("passA", payload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
+
+        // 2. Unmasking [MASKED_URL_PASSWORD_2] must also expand the embedded [MASKED_VAR_partSecret] -> ${partSecret}
+        final ObjectMapper mapper = new ObjectMapper();
+        final ObjectNode navArgs = mapper.createObjectNode();
+        navArgs.put("url", "https://second.example.com");
+        navArgs.put("username", "user2");
+        navArgs.put("password", "[MASKED_URL_PASSWORD_2]");
+        final LlmResponse resp = new LlmResponse(
+            "Navigating",
+            null,
+            "mock-model",
+            List.of(new ToolCall("c-embed", "navigate", navArgs)),
+            null
+        );
+        final LlmResponse unmasked = LlmSanitizerHelper.unmaskResponse(resp, payload.maskToVariableMap());
+        assertEquals("pre${partSecret}Post", unmasked.toolCalls().get(0).arguments().path("password").asText());
+
+        // 3. Null ExecutionContext + null userMessage must still redact URL credentials in text attachments
+        ExecutionContext.setActiveContext(null);
+        final String attRaw = "Error calling https://noCtxUser:NoCtxSecret@host.example.com";
+        final String attB64 = Base64.getEncoder().encodeToString(attRaw.getBytes(StandardCharsets.UTF_8));
+        final LlmRequest noUserReq = new LlmRequest(
+            "sys",
+            null,
+            List.of(new SutAttachment("text/plain", "err.log", attB64)),
+            null,
+            0.0,
+            30
+        );
+        final SanitizedPayload noCtxPayload = LlmSanitizerHelper.sanitizeRequest(noUserReq);
+        final LlmRequest noCtxSanitized = LlmSanitizerHelper.toSanitizedRequest(noUserReq, noCtxPayload);
+        final String attDecoded = new String(
+            Base64.getDecoder().decode(noCtxSanitized.attachments().get(0).base64Data()),
+            StandardCharsets.UTF_8
+        );
+        assertEquals("Error calling https://noCtxUser:[REDACTED]@host.example.com", attDecoded);
     }
 }
 
