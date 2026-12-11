@@ -1045,8 +1045,8 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                     try
                     {
                         final InteractiveConsoleServer consoleServer = new InteractiveConsoleServer(consoleEngine);
-                        consoleServer.openBrowser();
                         executionContext.getTransientData().put("interactiveConsoleServer", consoleServer);
+                        consoleServer.openBrowser();
                     }
                     catch (final Exception e)
                     {
@@ -1911,16 +1911,6 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                             }
                         }
                     }
-                    if (execCtx != null && execCtx.getTransientData().get("interactiveConsoleServer") instanceof InteractiveConsoleServer consoleServer)
-                    {
-                        try
-                        {
-                            consoleServer.stop();
-                        }
-                        catch (final Exception ignored)
-                        {
-                        }
-                    }
                     try
                     {
                         this.session.close();
@@ -1945,6 +1935,18 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             }
             finally
             {
+                if (this.session != null && this.session.getExecutionContext() != null
+                    && this.session.getExecutionContext().getTransientData().remove("interactiveConsoleServer") instanceof InteractiveConsoleServer consoleServer)
+                {
+                    try
+                    {
+                        consoleServer.stop();
+                    }
+                    catch (final Exception e)
+                    {
+                        LOGGER.warn("⚠️ Failed to stop standalone InteractiveConsoleServer in afterEach: {}", e.getMessage());
+                    }
+                }
                 // Never leak the tracked iframe context into the next test running on this (pooled) thread
                 if (WebDriverRunner.hasWebDriverStarted() && FrameContextManager.getActiveFramePath() != null)
                 {
