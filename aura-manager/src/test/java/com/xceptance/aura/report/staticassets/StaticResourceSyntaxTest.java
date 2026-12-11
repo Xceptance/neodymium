@@ -426,8 +426,8 @@ public final class StaticResourceSyntaxTest
         Assertions.assertTrue(Files.exists(indexPath), "index.html must exist: " + indexPath.toAbsolutePath());
         final String indexContent = Files.readString(indexPath, StandardCharsets.UTF_8);
         Assertions.assertTrue(
-            indexContent.contains("report-manager.js?v=1.1.10"),
-            "index.html must reference report-manager.js with cache buster ?v=1.1.10"
+            indexContent.contains("report-manager.js?v=1.1.11"),
+            "index.html must reference report-manager.js with cache buster ?v=1.1.11"
         );
         Assertions.assertTrue(
             indexContent.contains("dashboard-styles.css?v=1.2.10"),
@@ -438,8 +438,8 @@ public final class StaticResourceSyntaxTest
             "index.html must reference dashboard-chat.js with cache buster ?v=1.2.9"
         );
         Assertions.assertTrue(
-            indexContent.contains("report-manager.css?v=1.1.16"),
-            "index.html must reference report-manager.css with cache buster ?v=1.1.16"
+            indexContent.contains("report-manager.css?v=1.1.17"),
+            "index.html must reference report-manager.css with cache buster ?v=1.1.17"
         );
 
         if (!isNodeAvailable())
@@ -6023,6 +6023,210 @@ public final class StaticResourceSyntaxTest
             "#editorParseErrorBanner must use editor-parse-error-banner class");
         Assertions.assertTrue(editorTemplate.contains("class=\"editor-parse-error-message\" th:text=\"${parseErrorMessage}\""),
             "parseErrorMessage block must use editor-parse-error-message class");
+    }
+
+    /**
+     * Verifies that {@code report-manager.js}, {@code report-manager.css}, and
+     * {@code side-panel-step-list.html} render semantic outcome verification badges, multi-rubric
+     * cards, sub-step verification badges, execution warnings banner &amp; clearing, diagnostics
+     * markdown output, HTML escaping for XSS payloads, and suppress stale passing verification
+     * results on failed steps.
+     */
+    @Test
+    public void testSemanticVerificationBadgesRubricsWarningsAndEscapingInReportManagerJs() throws Exception
+    {
+        final Path jsPath = Paths.get("src/main/resources/static/js/report-manager.js");
+        final Path cssPath = Paths.get("src/main/resources/static/css/report-manager.css");
+        final Path sidePanelPath = Paths.get("src/main/resources/templates/fragments/side-panel-step-list.html");
+        Assertions.assertTrue(Files.exists(jsPath), "report-manager.js must exist: " + jsPath.toAbsolutePath());
+        Assertions.assertTrue(Files.exists(cssPath), "report-manager.css must exist: " + cssPath.toAbsolutePath());
+        Assertions.assertTrue(Files.exists(sidePanelPath), "side-panel-step-list.html must exist: " + sidePanelPath.toAbsolutePath());
+
+        final String cssContent = Files.readString(cssPath, StandardCharsets.UTF_8);
+        final String sidePanelHtml = Files.readString(sidePanelPath, StandardCharsets.UTF_8);
+
+        Assertions.assertTrue(sidePanelHtml.contains("id=\"sidePageWarningsContainer\""),
+            "side-panel-step-list.html must include #sidePageWarningsContainer");
+        Assertions.assertTrue(cssContent.contains(".badge-verif-pass"),
+            "report-manager.css must style .badge-verif-pass");
+        Assertions.assertTrue(cssContent.contains(".badge-verif-fail"),
+            "report-manager.css must style .badge-verif-fail");
+        Assertions.assertTrue(cssContent.contains(".execution-warnings-box"),
+            "report-manager.css must style .execution-warnings-box");
+        Assertions.assertTrue(cssContent.contains(".verification-result-card"),
+            "report-manager.css must style .verification-result-card");
+
+        if (!isNodeAvailable())
+        {
+            return;
+        }
+
+        final String verifNodeTestScript =
+            "const fs = require('fs');\n" +
+            "const vm = require('vm');\n" +
+            "const assert = require('assert');\n" +
+            "const code = fs.readFileSync('" + jsPath.toAbsolutePath().toString().replace("\\", "/") + "', 'utf8');\n" +
+            "const blocksPayload = {\n" +
+            "    steps: [\n" +
+            "        {\n" +
+            "            instruction: 'Login and verify dashboard',\n" +
+            "            status: 'passed',\n" +
+            "            duration: 1200,\n" +
+            "            verificationResult: {\n" +
+            "                passed: true,\n" +
+            "                overallVerdict: { passed: true, summary: 'Login page displayed properly' },\n" +
+            "                rubrics: {\n" +
+            "                    intentMatch: { score: 'PASS', analysis: 'Matched user intent' },\n" +
+            "                    visualDelta: { score: 'PASS', analysis: 'Expected change visible' },\n" +
+            "                    absenceOfErrors: { score: 'PASS', analysis: 'No visual errors' }\n" +
+            "                }\n" +
+            "            }\n" +
+            "        },\n" +
+            "        {\n" +
+            "            instruction: 'Verify order total in advisory mode',\n" +
+            "            status: 'passed',\n" +
+            "            duration: 900,\n" +
+            "            verificationResult: {\n" +
+            "                passed: false,\n" +
+            "                overallVerdict: { passed: false, summary: '<script>alert(1)</script>Total mismatch' },\n" +
+            "                rubrics: {\n" +
+            "                    intentMatch: { score: 'FAIL', analysis: '<img src=x onerror=alert(2)>Expected $10.00' },\n" +
+            "                    visualDelta: { score: 'PASS', analysis: 'Layout changed' },\n" +
+            "                    absenceOfErrors: { score: 'WARN', analysis: 'Minor warning banner' }\n" +
+            "                }\n" +
+            "            }\n" +
+            "        },\n" +
+            "        {\n" +
+            "            instruction: 'Failed step with stale recording verification',\n" +
+            "            status: 'failed',\n" +
+            "            failureReason: 'Element missing during replay',\n" +
+            "            verificationResult: {\n" +
+            "                passed: true,\n" +
+            "                overallVerdict: { passed: true, summary: 'Stale recording verdict' }\n" +
+            "            }\n" +
+            "        },\n" +
+            "        {\n" +
+            "            instruction: 'Failed step with genuine verification failure',\n" +
+            "            status: 'failed',\n" +
+            "            failureReason: 'Semantic verification failed',\n" +
+            "            verificationResult: {\n" +
+            "                passed: false,\n" +
+            "                overallVerdict: { passed: false, summary: 'Checkout error alert appeared' },\n" +
+            "                rubrics: {\n" +
+            "                    absenceOfErrors: { score: 'FAIL', analysis: '500 alert banner' }\n" +
+            "                }\n" +
+            "            }\n" +
+            "        },\n" +
+            "        {\n" +
+            "            instruction: 'Composite flow step',\n" +
+            "            status: 'passed',\n" +
+            "            duration: 500,\n" +
+            "            subSteps: [\n" +
+            "                {\n" +
+            "                    instruction: 'Verified sub-step',\n" +
+            "                    status: 'passed',\n" +
+            "                    duration: 250,\n" +
+            "                    verificationResult: {\n" +
+            "                        passed: true,\n" +
+            "                        overallVerdict: { passed: true, summary: 'Sub-step verified' },\n" +
+            "                        rubrics: {\n" +
+            "                            intentMatch: { score: 'PASS', analysis: 'Sub ok' }\n" +
+            "                        }\n" +
+            "                    }\n" +
+            "                }\n" +
+            "            ]\n" +
+            "        }\n" +
+            "    ]\n" +
+            "};\n" +
+            "const warningsList = ['<script>alert(3)</script>Step 2 mismatch'];\n" +
+            "const sampleRow = {\n" +
+            "    id: 'row_verif_behavior',\n" +
+            "    querySelector: () => null,\n" +
+            "    getAttribute: (name) => {\n" +
+            "        if (name === 'data-blocks') return JSON.stringify(blocksPayload);\n" +
+            "        if (name === 'data-warnings') return JSON.stringify(warningsList);\n" +
+            "        if (name === 'data-status') return 'FAILED';\n" +
+            "        if (name === 'data-mode') return 'AI';\n" +
+            "        if (name === 'data-execution-mode') return 'AI_DRIVEN';\n" +
+            "        if (name === 'data-test-class') return 'com.xceptance.ShopTest';\n" +
+            "        if (name === 'data-test-method') return 'checkout';\n" +
+            "        if (name === 'data-duration-ms') return '2600';\n" +
+            "        return '';\n" +
+            "    },\n" +
+            "    hasAttribute: (name) => name === 'data-steps-fetched',\n" +
+            "    setAttribute: () => {},\n" +
+            "    removeAttribute: () => {}\n" +
+            "};\n" +
+            "const sideList = { innerHTML: '', querySelector: () => null };\n" +
+            "const sideWarnings = { innerHTML: '', style: { display: 'none' } };\n" +
+            "const sandbox = {\n" +
+            "    console,\n" +
+            "    window: {},\n" +
+            "    document: {\n" +
+            "        readyState: 'complete',\n" +
+            "        getElementById: (id) => {\n" +
+            "            if (id === 'sidePageStepList') return sideList;\n" +
+            "            if (id === 'sidePageWarningsContainer') return sideWarnings;\n" +
+            "            return null;\n" +
+            "        },\n" +
+            "        querySelectorAll: () => [],\n" +
+            "        querySelector: () => null,\n" +
+            "        addEventListener: () => {},\n" +
+            "        body: { addEventListener: () => {}, contains: () => true }\n" +
+            "    }\n" +
+            "};\n" +
+            "sandbox.window = sandbox;\n" +
+            "vm.runInNewContext(code, sandbox);\n" +
+            "sandbox.renderStepsForExecution(sampleRow);\n" +
+            "assert.strictEqual(sideWarnings.style.display, 'block', 'Warnings container must become visible');\n" +
+            "assert(sideWarnings.innerHTML.includes('execution-warnings-box'), 'Warnings banner must render execution-warnings-box');\n" +
+            "assert(sideWarnings.innerHTML.includes('Semantic Verification & Execution Warnings'), 'Banner header must indicate semantic verification warnings');\n" +
+            "assert(sideWarnings.innerHTML.includes('&lt;script&gt;alert(3)&lt;/script&gt;'), 'Warning HTML must be escaped');\n" +
+            "assert(!sideWarnings.innerHTML.includes('<script>alert(3)'), 'Unescaped script tag in warnings must never be rendered');\n" +
+            "const html = sideList.innerHTML;\n" +
+            "const startOfCard = (id) => {\n" +
+            "    const idIdx = html.indexOf('id=\"' + id + '\"');\n" +
+            "    assert(idIdx >= 0, 'Missing card ' + id);\n" +
+            "    const startIdx = html.lastIndexOf('<div class=\"step-item', idIdx);\n" +
+            "    assert(startIdx >= 0, 'Missing step-item wrapper for ' + id);\n" +
+            "    return startIdx;\n" +
+            "};\n" +
+            "const s0 = startOfCard('stepCard_core_0');\n" +
+            "const s1 = startOfCard('stepCard_core_1');\n" +
+            "const s2 = startOfCard('stepCard_core_2');\n" +
+            "const s3 = startOfCard('stepCard_core_3');\n" +
+            "const s4 = startOfCard('stepCard_core_4');\n" +
+            "const card0 = html.slice(s0, s1);\n" +
+            "const card1 = html.slice(s1, s2);\n" +
+            "const card2 = html.slice(s2, s3);\n" +
+            "const card3 = html.slice(s3, s4);\n" +
+            "const card4 = html.slice(s4);\n" +
+            "assert(card0.includes('badge-verif-pass') && card0.includes('🔍 VERIFIED'), 'Step 0 must show VERIFIED badge');\n" +
+            "assert(card0.includes('Verification: PASSED'), 'Step 0 must show passed verification footer chip');\n" +
+            "assert(card0.includes('🔍 Semantic Outcome Verification') && card0.includes('VERDICT: PASSED'), 'Step 0 must render Overview verification card');\n" +
+            "assert(card0.includes('🎯 Intent Match') && card0.includes('🖼️ Visual Delta') && card0.includes('🛡️ Error Check'), 'Step 0 must render all 3 rubric cards');\n" +
+            "assert(card1.includes('badge-verif-fail') && card1.includes('⚠️ VERIF FAILED'), 'Step 1 (advisory PASSED) must show VERIF FAILED badge');\n" +
+            "assert(card1.includes('Verification: FAILED') && card1.includes('VERDICT: FAILED'), 'Step 1 must show failed verification chip and card verdict');\n" +
+            "assert(card1.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'Step 1 must escape XSS in overall summary');\n" +
+            "assert(card1.includes('&lt;img src=x onerror=alert(2)&gt;'), 'Step 1 must escape XSS in rubric analysis');\n" +
+            "assert(!card1.includes('<script>alert(1)') && !card1.includes('<img src=x onerror='), 'Step 1 must not allow unescaped HTML injection');\n" +
+            "assert(!card2.includes('VERIFIED') && !card2.includes('VERIF FAILED') && !card2.includes('Semantic Outcome Verification'),\n" +
+            "    'Step 2 (failed step with stale passing verificationResult) must suppress verification UI');\n" +
+            "assert(card3.includes('badge-verif-fail') && card3.includes('⚠️ VERIF FAILED'), 'Step 3 (failed step with genuine failing verification) must show VERIF FAILED badge');\n" +
+            "assert(card3.includes('Verification: FAILED') && card3.includes('Checkout error alert appeared') && card3.includes('500 alert banner'),\n" +
+            "    'Step 3 must show genuine failing verification card');\n" +
+            "assert(card4.includes('🔍 VERIFIED') && card4.includes('Sub-step verified'), 'Step 4 composite sub-step must render VERIFIED badge and card');\n" +
+            "const md = sandbox.generateFullTestDiagnosticsMarkdown({ status: 'FAILED', warnings: warningsList }, sampleRow);\n" +
+            "assert(md.includes('## Execution & Semantic Verification Warnings'), 'Diagnostics markdown must include warnings section');\n" +
+            "assert(md.includes('Step 2 mismatch'), 'Diagnostics markdown must include warning line');\n" +
+            "assert(md.includes('Verification: PASSED — Login page displayed properly'), 'Diagnostics markdown must include passed verification verdict');\n" +
+            "assert(md.includes('Verification: FAILED — Checkout error alert appeared'), 'Diagnostics markdown must include failed verification verdict');\n" +
+            "assert(!md.includes('Stale recording verdict'), 'Diagnostics markdown must suppress stale passing verdict on failed step');\n" +
+            "sandbox.renderStepsForExecution(null);\n" +
+            "assert.strictEqual(sideWarnings.innerHTML, '', 'Clearing row selection must clear warnings container');\n" +
+            "assert.strictEqual(sideWarnings.style.display, 'none', 'Clearing row selection must hide warnings container');\n";
+
+        runNodeScript(verifNodeTestScript, "Semantic verification behavioral rendering test failed");
     }
 }
 

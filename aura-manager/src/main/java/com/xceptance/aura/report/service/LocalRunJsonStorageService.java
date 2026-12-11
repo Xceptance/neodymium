@@ -30,6 +30,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.RunReportDto;
+import com.xceptance.aura.report.dto.TestExecutionDto;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -1647,6 +1648,9 @@ public class LocalRunJsonStorageService
                     metricObj.put("failedStepsCount", extractStepsFailed(objNode));
                     metricObj.put("healedStepsCount", healedSteps);
                     metricObj.put("healed", isHealed);
+                    metricObj.put("verifiedStepsCount", extractStepsVerified(objNode));
+                    metricObj.put("verificationFailedStepsCount", extractStepsVerificationFailed(objNode));
+                    metricObj.put("warningsCount", extractWarningsCount(objNode));
                     metricObj.put("llmCallsCount", extractLlmCalls(objNode));
                     metricObj.put("llmTotalTokens", extractLlmTokens(objNode));
                     metricObj.put("inputTokensCount", extractInputTokens(objNode));
@@ -1978,6 +1982,38 @@ public class LocalRunJsonStorageService
         }
         final String status = node.path("status").asText("");
         return (node.path("healed").asBoolean(false) || "healed".equalsIgnoreCase(status)) ? 1 : 0;
+    }
+
+    private int extractStepsVerified(final JsonNode node)
+    {
+        if (node.has("verifiedStepsCount") && node.path("verifiedStepsCount").isInt())
+        {
+            return node.path("verifiedStepsCount").asInt();
+        }
+        return TestExecutionDto.countVerificationResults(node.path("blocks"))[0];
+    }
+
+    private int extractStepsVerificationFailed(final JsonNode node)
+    {
+        if (node.has("verificationFailedStepsCount") && node.path("verificationFailedStepsCount").isInt())
+        {
+            return node.path("verificationFailedStepsCount").asInt();
+        }
+        return TestExecutionDto.countVerificationResults(node.path("blocks"))[1];
+    }
+
+    private int extractWarningsCount(final JsonNode node)
+    {
+        if (node.has("warningsCount") && node.path("warningsCount").isInt())
+        {
+            return node.path("warningsCount").asInt();
+        }
+        final JsonNode warningsNode = node.path("warnings");
+        if (warningsNode.isArray())
+        {
+            return warningsNode.size();
+        }
+        return 0;
     }
 
     private int extractLlmCalls(final JsonNode node)

@@ -56,6 +56,7 @@ import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
+import org.neodymium.ai.event.structural.SessionFinishedEvent;
 import org.neodymium.ai.executor.MockTargetExecutor;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.PlaybookStep;
@@ -66,6 +67,7 @@ import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
 import org.neodymium.ai.pipeline.steps.ExecuteActionsStep;
+import org.neodymium.ai.prompt.VerificationIssue;
 import org.neodymium.ai.session.AiSession;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.NoAlertPresentException;
@@ -653,6 +655,49 @@ public class StateMachineRunnerTest
             }
             loggerContext.updateLoggers();
         }
+    }
+
+    @Test
+    public void testCollectSessionWarningsMergesAndDispatchesInSessionFinishedEvent() throws Exception
+    {
+        final ExecutionEventBus bus = new ExecutionEventBus();
+        final List<SessionFinishedEvent> finishedEvents = new ArrayList<>();
+        bus.registerListener(event -> {
+            if (event instanceof SessionFinishedEvent sfe)
+            {
+                finishedEvents.add(sfe);
+            }
+        });
+
+        final AiSession session = AiSession.mock(ExecutionMode.LLM_ONLY, new SessionData(), new LlmRegistry(), bus, new MockTargetExecutor());
+        final ExecutionContext context = session.getExecutionContext();
+
+        final VerificationIssue issue = new VerificationIssue(
+            "GuestOrderTest.yaml:42",
+            "Verify shipping form",
+            "Expected fee did not render",
+            "FAIL", "Shipping fee absent",
+            "PASS", "DOM changed",
+            "PASS", "No error",
+            null
+        );
+        context.getTransientData().put(ExecutionContext.KEY_EXECUTION_WARNINGS, List.of("Execution warning A", "Execution warning A"));
+        context.getTransientData().put(ExecutionContext.KEY_VERIFICATION_WARNINGS, List.of(issue, "Optional step warning B"));
+
+        final StateMachineRunner runner = new StateMachineRunner(session);
+        context.pushStep(ctx -> {
+        });
+        runner.run();
+
+        assertEquals(1, finishedEvents.size());
+        final List<String> warnings = finishedEvents.get(0).getWarnings();
+        assertEquals(3, warnings.size(), "SessionFinishedEvent must carry deduplicated execution and formatted verification warnings");
+        assertEquals("Execution warning A", warnings.get(0));
+        assertEquals(
+            "[Semantic Verification] Step GuestOrderTest.yaml:42 (\"Verify shipping form\"): Expected fee did not render [Intent: FAIL, Visual: PASS, Error Check: PASS]",
+            warnings.get(1)
+        );
+        assertEquals("Optional step warning B", warnings.get(2));
     }
 
     private interface MockJsDriver extends WebDriver, JavascriptExecutor

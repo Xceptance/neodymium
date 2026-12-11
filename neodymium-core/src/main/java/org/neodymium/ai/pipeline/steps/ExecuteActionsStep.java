@@ -681,7 +681,7 @@ public final class ExecuteActionsStep
                     {
                         @SuppressWarnings("unchecked")
                         final List<String> warnings = (List<String>) c.getTransientData()
-                            .computeIfAbsent("verificationWarnings", k -> new ArrayList<String>());
+                            .computeIfAbsent(ExecutionContext.KEY_VERIFICATION_WARNINGS, k -> new ArrayList<String>());
                         warnings.add(msg);
                     }
                 }

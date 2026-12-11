@@ -56,6 +56,7 @@ import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
 import org.neodymium.ai.pipeline.VerificationFailureException;
 import org.neodymium.ai.pipeline.StepStats;
+import org.neodymium.ai.prompt.LlmSanitizerHelper;
 import org.neodymium.ai.prompt.VerificationIssue;
 import org.neodymium.ai.prompt.VerificationPrompt;
 import org.neodymium.ai.prompt.VerificationResult;
@@ -544,14 +545,13 @@ public final class VerifyOutcomeStep implements PipelineStep
                 if (!result.passed())
                 {
                     @SuppressWarnings("unchecked")
-                    final List<Object> warnings = (List<Object>) context.getTransientData().computeIfAbsent("verificationWarnings", k -> new ArrayList<Object>());
+                    final List<Object> warnings = (List<Object>) context.getTransientData().computeIfAbsent(ExecutionContext.KEY_VERIFICATION_WARNINGS, k -> new ArrayList<Object>());
                     
                     final String stepLoc = step != null ? String.format("%s:%d", step.getSourceFile(), step.getLineNumber()) : "Unknown Location";
-                    final String rawInstr = step != null ? step.getInstruction() : "";
-                    final String instruction = (context.getSessionData() != null)
-                        ? context.getSessionData().resolveAvailableVariables(rawInstr)
-                        : rawInstr;
-                    final String summary = result.getOverallVerdict() != null ? result.getOverallVerdict().summary() : "";
+                    final String instruction = resolveSafeInstruction(step, context);
+                    final String summary = LlmSanitizerHelper.maskSensitiveForDisplay(
+                        result.getOverallVerdict() != null ? result.getOverallVerdict().summary() : "",
+                        context.getSessionData());
 
                     String intentScore = "FAIL";
                     String intentAnalysis = "";
@@ -615,13 +615,11 @@ public final class VerifyOutcomeStep implements PipelineStep
             {
                 // Soft-handle parsing errors without failing the whole test pipeline
                 @SuppressWarnings("unchecked")
-                final List<Object> warnings = (List<Object>) context.getTransientData().computeIfAbsent("verificationWarnings", k -> new ArrayList<Object>());
-                final String rawInstr = step != null ? step.getInstruction() : "";
-                final String resolvedInstr = (context.getSessionData() != null)
-                    ? context.getSessionData().resolveAvailableVariables(rawInstr)
-                    : rawInstr;
+                final List<Object> warnings = (List<Object>) context.getTransientData().computeIfAbsent(ExecutionContext.KEY_VERIFICATION_WARNINGS, k -> new ArrayList<Object>());
+                final String resolvedInstr = resolveSafeInstruction(step, context);
                 final String stepStr = step != null ? String.format("%s:%d (%s)", step.getSourceFile(), step.getLineNumber(), resolvedInstr) : "Unknown Step";
-                warnings.add(String.format("Step: %s. Parse error: %s", stepStr, e.getMessage()));
+                final String safeErr = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
+                warnings.add(String.format("Step: %s. Parse error: %s", stepStr, safeErr));
                 LOGGER.warn("   ⚠️ Semantic outcome verification response parsing FAILED for step: {}", stepStr, e);
             }
 
@@ -719,13 +717,11 @@ public final class VerifyOutcomeStep implements PipelineStep
         {
             // Catch unexpected runtime errors during verification and record as verification warnings
             @SuppressWarnings("unchecked")
-            final List<String> warnings = (List<String>) context.getTransientData().computeIfAbsent("verificationWarnings", k -> new ArrayList<String>());
-            final String rawInstr = step != null ? step.getInstruction() : "";
-            final String resolvedInstr = (context.getSessionData() != null)
-                ? context.getSessionData().resolveAvailableVariables(rawInstr)
-                : rawInstr;
+            final List<Object> warnings = (List<Object>) context.getTransientData().computeIfAbsent(ExecutionContext.KEY_VERIFICATION_WARNINGS, k -> new ArrayList<Object>());
+            final String resolvedInstr = resolveSafeInstruction(step, context);
             final String stepStr = step != null ? String.format("%s:%d (%s)", step.getSourceFile(), step.getLineNumber(), resolvedInstr) : "Unknown Step";
-            warnings.add(String.format("Step: %s. Execution error: %s", stepStr, e.getMessage()));
+            final String safeErr = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
+            warnings.add(String.format("Step: %s. Execution error: %s", stepStr, safeErr));
             LOGGER.warn("   ⚠️ Semantic outcome verification execution FAILED for step: {}", stepStr, e);
             if (step != null)
             {
@@ -750,6 +746,25 @@ public final class VerifyOutcomeStep implements PipelineStep
             context.getTransientData().remove(ExecutionContext.KEY_POST_ACTION_STATE);
             context.getTransientData().remove(ExecutionContext.KEY_PRE_ACTION_STATE);
         }
+    }
+
+    /**
+     * Resolves non-sensitive variables in a step instruction and masks any remaining sensitive
+     * values before recording into diagnostic warnings or logs.
+     *
+     * @param step the playbook step, or {@code null}
+     * @param context the execution context carrying session data
+     * @return safe, masked step instruction text
+     */
+    private static String resolveSafeInstruction(final PlaybookStep step, final ExecutionContext context)
+    {
+        final String rawInstr = step != null && step.getInstruction() != null ? step.getInstruction() : "";
+        if (context == null || context.getSessionData() == null)
+        {
+            return LlmSanitizerHelper.maskSensitiveForDisplay(rawInstr, null);
+        }
+        final String resolved = context.getSessionData().resolveAvailableNonSensitiveVariables(rawInstr);
+        return LlmSanitizerHelper.maskSensitiveForDisplay(resolved, context.getSessionData());
     }
 
     /**

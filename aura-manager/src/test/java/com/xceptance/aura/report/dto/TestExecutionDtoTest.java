@@ -839,5 +839,121 @@ public final class TestExecutionDtoTest
                 "Expected threadName to serialize consistently");
         }
     }
+
+    /**
+     * Verifies deserialization of execution warnings and semantic verification results (including
+     * nested sub-steps and stale passing verification suppression on failed steps), as well as
+     * count retention when {@code setBlocks(null)} trims large execution payloads.
+     */
+    @Test
+    public void testSemanticVerificationCountsWarningsAndRetainsAfterBlocksNull() throws Exception
+    {
+        final String json = """
+            {
+                "id": "exec-verif-1",
+                "testClass": "com.xceptance.test.CheckoutTest",
+                "status": "passed",
+                "warnings": [
+                    "Step 1: Verify cart — Mismatch",
+                    "   ",
+                    null
+                ],
+                "blocks": {
+                    "before": [
+                        {
+                            "instruction": "Open shop",
+                            "status": "passed",
+                            "verificationResult": {
+                                "passed": true,
+                                "overallVerdict": { "passed": true, "summary": "Setup ok" }
+                            }
+                        }
+                    ],
+                    "steps": [
+                        {
+                            "instruction": "Verify cart",
+                            "status": "passed",
+                            "verificationResult": {
+                                "passed": false,
+                                "overallVerdict": { "passed": false, "summary": "Mismatch" }
+                            }
+                        },
+                        {
+                            "instruction": "Failed step with stale pass",
+                            "status": "failed",
+                            "verificationResult": {
+                                "passed": true
+                            }
+                        },
+                        {
+                            "instruction": "Composite step",
+                            "status": "passed",
+                            "subSteps": [
+                                {
+                                    "instruction": "Sub 1",
+                                    "status": "passed",
+                                    "verificationResult": { "passed": true }
+                                },
+                                {
+                                    "instruction": "Sub 2",
+                                    "status": "healed",
+                                    "verificationResult": { "passed": false }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+            """;
+
+        final TestExecutionDto dto = this.objectMapper.readValue(json, TestExecutionDto.class);
+        Assertions.assertEquals(2, dto.getVerifiedStepsCount());
+        Assertions.assertEquals(2, dto.getVerificationFailedStepsCount());
+        Assertions.assertEquals(List.of("Step 1: Verify cart — Mismatch"), dto.getWarnings());
+        Assertions.assertEquals(1, dto.getWarningsCount());
+
+        final JsonNode warningsJsonNode = this.objectMapper.readTree(dto.getWarningsJson());
+        Assertions.assertTrue(warningsJsonNode.isArray());
+        Assertions.assertEquals(1, warningsJsonNode.size());
+        Assertions.assertEquals("Step 1: Verify cart — Mismatch", warningsJsonNode.get(0).asText());
+
+        dto.setBlocks(null);
+        Assertions.assertEquals(2, dto.getVerifiedStepsCount(),
+            "Cached verifiedStepsCount must survive setBlocks(null)");
+        Assertions.assertEquals(2, dto.getVerificationFailedStepsCount(),
+            "Cached verificationFailedStepsCount must survive setBlocks(null)");
+
+        final JsonNode serialized = this.objectMapper.readTree(this.objectMapper.writeValueAsString(dto));
+        Assertions.assertEquals(2, serialized.path("verifiedStepsCount").asInt());
+        Assertions.assertEquals(2, serialized.path("verificationFailedStepsCount").asInt());
+        Assertions.assertEquals(1, serialized.path("warningsCount").asInt());
+        Assertions.assertEquals("Step 1: Verify cart — Mismatch", serialized.path("warnings").get(0).asText());
+    }
+
+    /**
+     * Verifies compact {@code run.json} deserialization preserves cached semantic verification and
+     * warning counts when {@code blocks} is omitted.
+     */
+    @Test
+    public void testCompactRunJsonVerificationAndWarningCountsWithoutBlocks() throws Exception
+    {
+        final String compactJson = """
+            {
+                "id": "exec-compact-verif",
+                "testClass": "com.xceptance.test.CompactTest",
+                "status": "passed-clean",
+                "verifiedStepsCount": 4,
+                "verificationFailedStepsCount": 2,
+                "warningsCount": 3
+            }
+            """;
+
+        final TestExecutionDto dto = this.objectMapper.readValue(compactJson, TestExecutionDto.class);
+        Assertions.assertEquals(4, dto.getVerifiedStepsCount());
+        Assertions.assertEquals(2, dto.getVerificationFailedStepsCount());
+        Assertions.assertEquals(3, dto.getWarningsCount());
+        Assertions.assertTrue(dto.getWarnings().isEmpty());
+        Assertions.assertEquals("", dto.getWarningsJson());
+    }
 }
 
