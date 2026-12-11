@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,7 +62,14 @@ public final class LlmSanitizerHelper
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(LlmSanitizerHelper.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final Pattern MASKED_TOKEN_PATTERN = Pattern.compile("\\[MASKED_VAR_[^\\]]+\\]");
+    private static final Pattern MASKED_TOKEN_PATTERN = Pattern.compile("\\[MASKED_(?:VAR|URL_PASSWORD)_[^\\]]+\\]");
+    private static final String URL_PASSWORD_MASK_PREFIX = "[MASKED_URL_PASSWORD_";
+    private static final Pattern ALREADY_MASKED_URL_PASSWORD_PATTERN = Pattern.compile(
+        "^(?:(?:\\$\\{[^}]+\\})+|\\[MASKED_(?:VAR|URL_PASSWORD)_[^\\]]+\\]|\\[REDACTED\\])$"
+    );
+    private static final Pattern URL_CREDENTIALS_PATTERN = Pattern.compile(
+        "(?i)\\b([a-z][a-z0-9+.-]*://)(\\[MASKED_VAR_[^\\]]+\\]|[^/\\s?#:@\"'<>\\\\\\[\\]\\x00-\\x1f\\x7f]+):([^/\\s?#@\"'<>\\\\\\x00-\\x1f\\x7f]+)@"
+    );
 
     private LlmSanitizerHelper()
     {
@@ -84,12 +92,57 @@ public final class LlmSanitizerHelper
         if (ctx == null || ctx.getSessionData() == null)
         {
             LOGGER.warn("⚠️ [Security Warning] Outbound LLM request dispatched without active ExecutionContext bound to thread. Secret masking skipped.");
-            return new SanitizedPayload(request.userMessage(), null, Map.of());
+            return new SanitizedPayload(redactUrlCredentials(request.userMessage()), null, Map.of());
         }
 
         final SutState lastState = (SutState) ctx.getTransientData().get(ExecutionContext.KEY_LAST_STATE);
         final ContextSanitizer sanitizer = new DefaultContextSanitizer();
-        return sanitizer.sanitize(request.userMessage(), lastState, ctx.getSessionData());
+        final SanitizedPayload basePayload = sanitizer.sanitize(request.userMessage(), lastState, ctx.getSessionData());
+
+        if (request.messages() == null || request.messages().isEmpty())
+        {
+            return basePayload;
+        }
+
+        boolean hasEarlierDistinctUserMessage = false;
+        for (final ChatMessage msg : request.messages())
+        {
+            if (msg.role() == Role.USER && msg.content() != null && !msg.content().equals(request.userMessage()))
+            {
+                hasEarlierDistinctUserMessage = true;
+                break;
+            }
+        }
+        if (!hasEarlierDistinctUserMessage)
+        {
+            return basePayload;
+        }
+
+        // Assign reversible [MASKED_URL_PASSWORD_N] indices strictly in chronological Role.USER order
+        // so earlier turns' tokens remain monotonic and never collide when a later user turn adds another URL credential.
+        final Map<String, String> chronologicalMaskMap = new LinkedHashMap<>();
+        for (final Map.Entry<String, String> entry : basePayload.maskToVariableMap().entrySet())
+        {
+            if (entry.getKey() != null && !entry.getKey().startsWith(URL_PASSWORD_MASK_PREFIX))
+            {
+                chronologicalMaskMap.put(entry.getKey(), entry.getValue());
+            }
+        }
+        final Map<String, String> sensitiveMap = ctx.getSessionData().getRawSensitiveData();
+        String sanitizedLatestUserPrompt = basePayload.sanitizedPrompt();
+        for (final ChatMessage msg : request.messages())
+        {
+            if (msg.role() == Role.USER && msg.content() != null)
+            {
+                final String varMasked = maskSensitiveValues(msg.content(), sensitiveMap);
+                final String urlMasked = maskPromptUrlCredentials(varMasked, chronologicalMaskMap);
+                if (msg.content().equals(request.userMessage()))
+                {
+                    sanitizedLatestUserPrompt = urlMasked;
+                }
+            }
+        }
+        return new SanitizedPayload(sanitizedLatestUserPrompt, basePayload.sanitizedStateText(), chronologicalMaskMap);
     }
 
     /**
@@ -102,7 +155,13 @@ public final class LlmSanitizerHelper
      */
     public static LlmRequest toSanitizedRequest(final LlmRequest original, final SanitizedPayload payload)
     {
-        if (original == null || payload == null || payload.sanitizedPrompt() == null)
+        if (original == null || payload == null)
+        {
+            return original;
+        }
+        if (payload.sanitizedPrompt() == null
+            && (original.messages() == null || original.messages().isEmpty())
+            && (original.attachments() == null || original.attachments().isEmpty()))
         {
             return original;
         }
@@ -111,46 +170,10 @@ public final class LlmSanitizerHelper
         final Map<String, String> sensitiveMap = (ctx != null && ctx.getSessionData() != null)
             ? ctx.getSessionData().getRawSensitiveData()
             : Map.of();
-        final MaskingContext maskingContext = !sensitiveMap.isEmpty() ? createMaskingContext(sensitiveMap) : null;
+        final MaskingContext maskingContext = createMaskingContext(sensitiveMap);
+        final Map<String, String> urlPasswordToToken = extractUrlPasswordToTokenMap(payload.maskToVariableMap());
 
-        List<SutAttachment> sanitizedAttachments = original.attachments();
-        if (sanitizedAttachments != null && !sanitizedAttachments.isEmpty() && payload.maskToVariableMap() != null && !payload.maskToVariableMap().isEmpty())
-        {
-            final List<SutAttachment> updated = new ArrayList<>();
-            for (final SutAttachment att : sanitizedAttachments)
-            {
-                if (att.base64Data() != null && att.mediaType() != null && !att.mediaType().startsWith("image/"))
-                {
-                    try
-                    {
-                        String decoded = new String(Base64.getDecoder().decode(att.base64Data()), StandardCharsets.UTF_8);
-                        if (maskingContext != null)
-                        {
-                            decoded = maskingContext.mask(decoded);
-                        }
-                        else
-                        {
-                            for (final Map.Entry<String, String> entry : payload.maskToVariableMap().entrySet())
-                            {
-                                decoded = decoded.replace(entry.getValue(), entry.getKey());
-                            }
-                        }
-                        final String encoded = Base64.getEncoder().encodeToString(decoded.getBytes(StandardCharsets.UTF_8));
-                        updated.add(new SutAttachment(att.mediaType(), att.filePath(), encoded));
-                    }
-                    catch (final Exception e)
-                    {
-                        updated.add(att);
-                    }
-                }
-                else
-                {
-                    updated.add(att);
-                }
-            }
-            sanitizedAttachments = updated;
-        }
-
+        final List<SutAttachment> sanitizedAttachments = sanitizeAttachments(original.attachments(), maskingContext, urlPasswordToToken);
         final List<SutAttachment> wireAttachments = WireImageOptimizer.optimize(sanitizedAttachments);
 
         final List<ChatMessage> updatedMessages;
@@ -159,22 +182,24 @@ public final class LlmSanitizerHelper
             updatedMessages = new ArrayList<>();
             for (final ChatMessage msg : original.messages())
             {
-                final List<SutAttachment> optimizedMsgAtts = (msg.attachments() != null && !msg.attachments().isEmpty())
-                    ? WireImageOptimizer.optimize(msg.attachments())
-                    : msg.attachments();
+                final List<SutAttachment> sanitizedMsgAtts = sanitizeAttachments(msg.attachments(), maskingContext, urlPasswordToToken);
+                final List<SutAttachment> optimizedMsgAtts = (sanitizedMsgAtts != null && !sanitizedMsgAtts.isEmpty())
+                    ? WireImageOptimizer.optimize(sanitizedMsgAtts)
+                    : sanitizedMsgAtts;
 
                 String sanitizedContent = msg.content();
-                if (msg.role() == Role.USER && sanitizedContent != null && sanitizedContent.equals(original.userMessage()))
+                if (msg.role() == Role.USER && sanitizedContent != null && sanitizedContent.equals(original.userMessage())
+                    && payload.sanitizedPrompt() != null)
                 {
                     sanitizedContent = payload.sanitizedPrompt();
                 }
-                else if (sanitizedContent != null && maskingContext != null)
+                else if (sanitizedContent != null)
                 {
-                    sanitizedContent = maskJsonOrTextContent(sanitizedContent, maskingContext);
+                    sanitizedContent = maskJsonOrTextContent(sanitizedContent, maskingContext, urlPasswordToToken);
                 }
 
                 List<ToolCall> sanitizedToolCalls = msg.toolCalls();
-                if (sanitizedToolCalls != null && !sanitizedToolCalls.isEmpty() && maskingContext != null)
+                if (sanitizedToolCalls != null && !sanitizedToolCalls.isEmpty())
                 {
                     List<ToolCall> updatedCalls = null;
                     for (int i = 0; i < sanitizedToolCalls.size(); i++)
@@ -183,7 +208,7 @@ public final class LlmSanitizerHelper
                         if (tc.arguments() != null && tc.arguments().isObject())
                         {
                             final ObjectNode argsCopy = ((ObjectNode) tc.arguments()).deepCopy();
-                            final boolean changed = maskObjectNode(argsCopy, maskingContext);
+                            final boolean changed = maskObjectNode(argsCopy, maskingContext, urlPasswordToToken, true);
                             if (changed)
                             {
                                 if (updatedCalls == null)
@@ -249,12 +274,17 @@ public final class LlmSanitizerHelper
             return response;
         }
 
+        // Restore only [MASKED_VAR_*] -> ${var} in free-text content/thinking; keep [MASKED_URL_PASSWORD_N]
+        // masked outside ToolCall arguments so raw hardcoded URL passwords never leak into logs, thoughts, or reports.
         String content = response.content();
         if (content != null)
         {
             for (final Map.Entry<String, String> entry : maskMap.entrySet())
             {
-                content = content.replace(entry.getKey(), entry.getValue());
+                if (entry.getKey() != null && !entry.getKey().startsWith(URL_PASSWORD_MASK_PREFIX))
+                {
+                    content = content.replace(entry.getKey(), entry.getValue());
+                }
             }
         }
 
@@ -266,20 +296,9 @@ public final class LlmSanitizerHelper
             {
                 if (tc.arguments() != null)
                 {
-                    String argsStr = tc.arguments().toString();
-                    for (final Map.Entry<String, String> entry : maskMap.entrySet())
-                    {
-                        argsStr = argsStr.replace(entry.getKey(), entry.getValue());
-                    }
-                    try
-                    {
-                        final JsonNode unmaskedNode = MAPPER.readTree(argsStr);
-                        unmaskedToolCalls.add(new ToolCall(tc.callId(), tc.toolName(), unmaskedNode));
-                    }
-                    catch (final Exception e)
-                    {
-                        unmaskedToolCalls.add(tc);
-                    }
+                    final JsonNode argsCopy = tc.arguments().deepCopy();
+                    final JsonNode unmaskedNode = unmaskJsonNode(argsCopy, maskMap);
+                    unmaskedToolCalls.add(new ToolCall(tc.callId(), tc.toolName(), unmaskedNode));
                 }
                 else
                 {
@@ -297,7 +316,10 @@ public final class LlmSanitizerHelper
         {
             for (final Map.Entry<String, String> entry : maskMap.entrySet())
             {
-                thinking = thinking.replace(entry.getKey(), entry.getValue());
+                if (entry.getKey() != null && !entry.getKey().startsWith(URL_PASSWORD_MASK_PREFIX))
+                {
+                    thinking = thinking.replace(entry.getKey(), entry.getValue());
+                }
             }
         }
 
@@ -333,25 +355,313 @@ public final class LlmSanitizerHelper
     }
 
     /**
-     * Masks raw sensitive session variable values in human-facing log, warning, and exception strings
-     * using {@link #maskSensitiveValues(String, Map)}.
+     * Masks raw sensitive session variable values and redacts inline URL userinfo passwords
+     * in human-facing log, warning, and exception strings.
      *
      * @param content the text to mask
      * @param sessionData active session data carrying sensitive keys, or {@code null}
-     * @return the masked text, or the original text if {@code content} or {@code sessionData} is null/empty or has no sensitive entries
+     * @return the masked text, or the original text if {@code content} is null/empty
      */
     public static String maskSensitiveForDisplay(final String content, final SessionData sessionData)
     {
-        if (content == null || content.isEmpty() || sessionData == null)
+        if (content == null || content.isEmpty())
         {
             return content;
         }
-        final Map<String, String> sensitiveMap = sessionData.getRawSensitiveData();
-        if (sensitiveMap == null || sensitiveMap.isEmpty())
+        String result = content;
+        if (sessionData != null)
+        {
+            final Map<String, String> sensitiveMap = sessionData.getRawSensitiveData();
+            if (sensitiveMap != null && !sensitiveMap.isEmpty())
+            {
+                result = maskSensitiveValues(result, sensitiveMap);
+            }
+        }
+        return redactUrlCredentials(result);
+    }
+
+    /**
+     * Redacts inline URL credentials ({@code scheme://user:password@host}) by replacing the password segment
+     * with {@code [REDACTED]}, while preserving passwords that are already masked ({@code [MASKED_...]},
+     * {@code [REDACTED]}) or unexpanded variable placeholders ({@code ${...}}).
+     *
+     * @param content the text content to scan
+     * @return content with unmasked inline URL passwords redacted
+     */
+    public static String redactUrlCredentials(final String content)
+    {
+        return redactUrlCredentials(content, null);
+    }
+
+    private static String redactUrlCredentials(final String content, final Map<String, String> urlPasswordToToken)
+    {
+        if (content == null || content.isEmpty() || !content.contains("://") || !content.contains("@"))
         {
             return content;
         }
-        return maskSensitiveValues(content, sensitiveMap);
+
+        final Matcher matcher = URL_CREDENTIALS_PATTERN.matcher(content);
+        if (!matcher.find())
+        {
+            return content;
+        }
+
+        matcher.reset();
+        final StringBuilder sb = new StringBuilder(content.length());
+        while (matcher.find())
+        {
+            final String scheme = matcher.group(1);
+            final String username = matcher.group(2);
+            final String password = matcher.group(3);
+            if (isAlreadyMaskedUrlPassword(password))
+            {
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group(0)));
+            }
+            else
+            {
+                final String replacementToken = (urlPasswordToToken != null)
+                    ? urlPasswordToToken.getOrDefault(password, "[REDACTED]")
+                    : "[REDACTED]";
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(scheme + username + ":" + replacementToken + "@"));
+            }
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    /**
+     * Masks inline URL credentials ({@code scheme://user:password@host}) in trusted user prompt text using
+     * reversible indexed tokens ({@code [MASKED_URL_PASSWORD_1]}, etc.) recorded in {@code maskToValueMap},
+     * while preserving already-masked tokens and {@code ${...}} placeholders.
+     *
+     * @param content the trusted user prompt text to scan
+     * @param maskToValueMap mutable reverse mapping receiving {@code [MASKED_URL_PASSWORD_N] -> rawPassword}
+     * @return prompt text with unmasked inline URL passwords replaced by reversible tokens
+     */
+    public static String maskPromptUrlCredentials(final String content, final Map<String, String> maskToValueMap)
+    {
+        if (content == null || content.isEmpty() || maskToValueMap == null || !content.contains("://") || !content.contains("@"))
+        {
+            return content;
+        }
+
+        final Matcher matcher = URL_CREDENTIALS_PATTERN.matcher(content);
+        if (!matcher.find())
+        {
+            return content;
+        }
+
+        final Map<String, String> passwordToToken = new HashMap<>();
+        int nextIndex = 1;
+        for (final Map.Entry<String, String> entry : maskToValueMap.entrySet())
+        {
+            final String key = entry.getKey();
+            if (key != null && key.startsWith(URL_PASSWORD_MASK_PREFIX) && key.endsWith("]"))
+            {
+                passwordToToken.put(entry.getValue(), key);
+                final String numPart = key.substring(URL_PASSWORD_MASK_PREFIX.length(), key.length() - 1);
+                try
+                {
+                    final int idx = Integer.parseInt(numPart);
+                    if (idx >= nextIndex)
+                    {
+                        nextIndex = idx + 1;
+                    }
+                }
+                catch (final NumberFormatException ignored)
+                {
+                }
+            }
+        }
+
+        matcher.reset();
+        final StringBuilder sb = new StringBuilder(content.length());
+        while (matcher.find())
+        {
+            final String scheme = matcher.group(1);
+            final String username = matcher.group(2);
+            final String password = matcher.group(3);
+            if (isAlreadyMaskedUrlPassword(password))
+            {
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group(0)));
+            }
+            else
+            {
+                String token = passwordToToken.get(password);
+                if (token == null)
+                {
+                    token = URL_PASSWORD_MASK_PREFIX + nextIndex++ + "]";
+                    passwordToToken.put(password, token);
+                    maskToValueMap.put(token, password);
+                }
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(scheme + username + ":" + token + "@"));
+            }
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static boolean isAlreadyMaskedUrlPassword(final String password)
+    {
+        return password != null && ALREADY_MASKED_URL_PASSWORD_PATTERN.matcher(password).matches();
+    }
+
+    private static Map<String, String> extractUrlPasswordToTokenMap(final Map<String, String> maskToValueMap)
+    {
+        if (maskToValueMap == null || maskToValueMap.isEmpty())
+        {
+            return Map.of();
+        }
+        Map<String, String> result = null;
+        for (final Map.Entry<String, String> entry : maskToValueMap.entrySet())
+        {
+            final String token = entry.getKey();
+            final String rawPass = entry.getValue();
+            if (token != null && token.startsWith(URL_PASSWORD_MASK_PREFIX) && token.endsWith("]")
+                && rawPass != null && !rawPass.isEmpty())
+            {
+                if (result == null)
+                {
+                    result = new HashMap<>();
+                }
+                result.putIfAbsent(rawPass, token);
+            }
+        }
+        return result != null ? result : Map.of();
+    }
+
+    private static List<SutAttachment> sanitizeAttachments(
+        final List<SutAttachment> attachments,
+        final MaskingContext maskingContext,
+        final Map<String, String> urlPasswordToToken)
+    {
+        if (attachments == null || attachments.isEmpty())
+        {
+            return attachments;
+        }
+
+        List<SutAttachment> updated = null;
+        for (int i = 0; i < attachments.size(); i++)
+        {
+            final SutAttachment att = attachments.get(i);
+            if (att.base64Data() != null && att.mediaType() != null && !att.mediaType().startsWith("image/"))
+            {
+                try
+                {
+                    final String decoded = new String(Base64.getDecoder().decode(att.base64Data()), StandardCharsets.UTF_8);
+                    final String sanitized = applyTextMasking(decoded, maskingContext, urlPasswordToToken);
+                    if (!sanitized.equals(decoded))
+                    {
+                        if (updated == null)
+                        {
+                            updated = new ArrayList<>(attachments);
+                        }
+                        final String encoded = Base64.getEncoder().encodeToString(sanitized.getBytes(StandardCharsets.UTF_8));
+                        updated.set(i, new SutAttachment(att.mediaType(), att.filePath(), encoded));
+                    }
+                }
+                catch (final Exception ignored)
+                {
+                    // Preserve original attachment if decoding fails
+                }
+            }
+        }
+        return updated != null ? updated : attachments;
+    }
+
+    private static String applyTextMasking(
+        final String content,
+        final MaskingContext maskingContext,
+        final Map<String, String> urlPasswordToToken)
+    {
+        if (content == null || content.isEmpty())
+        {
+            return content;
+        }
+        final String masked = maskingContext != null ? maskingContext.mask(content) : content;
+        return redactUrlCredentials(masked, urlPasswordToToken);
+    }
+
+    private static JsonNode unmaskJsonNode(final JsonNode node, final Map<String, String> maskMap)
+    {
+        if (node == null)
+        {
+            return null;
+        }
+        if (node.isObject())
+        {
+            final ObjectNode obj = (ObjectNode) node;
+            final List<String> fieldNames = new ArrayList<>();
+            final Iterator<String> it = obj.fieldNames();
+            while (it.hasNext())
+            {
+                fieldNames.add(it.next());
+            }
+            for (final String key : fieldNames)
+            {
+                final JsonNode child = obj.get(key);
+                if (child.isTextual())
+                {
+                    final String original = child.asText();
+                    final String unmasked = replaceAllMaskTokens(original, maskMap);
+                    if (!unmasked.equals(original))
+                    {
+                        obj.put(key, unmasked);
+                    }
+                }
+                else if (child.isObject() || child.isArray())
+                {
+                    unmaskJsonNode(child, maskMap);
+                }
+            }
+            return obj;
+        }
+        if (node.isArray())
+        {
+            final ArrayNode arr = (ArrayNode) node;
+            for (int i = 0; i < arr.size(); i++)
+            {
+                final JsonNode element = arr.get(i);
+                if (element.isTextual())
+                {
+                    final String original = element.asText();
+                    final String unmasked = replaceAllMaskTokens(original, maskMap);
+                    if (!unmasked.equals(original))
+                    {
+                        arr.set(i, arr.textNode(unmasked));
+                    }
+                }
+                else if (element.isObject() || element.isArray())
+                {
+                    unmaskJsonNode(element, maskMap);
+                }
+            }
+            return arr;
+        }
+        return node;
+    }
+
+    private static String replaceAllMaskTokens(final String input, final Map<String, String> maskMap)
+    {
+        String result = input;
+        // Pass 1: expand [MASKED_URL_PASSWORD_*] tokens first in case a hardcoded URL password contained an
+        // inner [MASKED_VAR_*] substring that needs to be unmasked in Pass 2.
+        for (final Map.Entry<String, String> entry : maskMap.entrySet())
+        {
+            if (entry.getKey() != null && entry.getKey().startsWith(URL_PASSWORD_MASK_PREFIX))
+            {
+                result = result.replace(entry.getKey(), entry.getValue());
+            }
+        }
+        // Pass 2: expand remaining [MASKED_VAR_*] -> ${var} tokens.
+        for (final Map.Entry<String, String> entry : maskMap.entrySet())
+        {
+            if (entry.getKey() != null && !entry.getKey().startsWith(URL_PASSWORD_MASK_PREFIX))
+            {
+                result = result.replace(entry.getKey(), entry.getValue());
+            }
+        }
+        return result;
     }
 
     /**
@@ -468,6 +778,7 @@ public final class LlmSanitizerHelper
      * If the content is valid JSON (object or array), values inside JSON string literals are masked
      * while preserving JSON syntax without corrupting boolean, numeric, or structural literals.
      * Non-JSON or malformed content falls back to pattern-based text masking.
+     * Inline URL credentials are also redacted even when {@code sensitiveMap} is empty.
      *
      * @param content the raw string or JSON payload
      * @param sensitiveMap map of variable names to secret values
@@ -475,18 +786,23 @@ public final class LlmSanitizerHelper
      */
     public static String maskJsonOrTextContent(final String content, final Map<String, String> sensitiveMap)
     {
-        if (content == null || content.isBlank() || sensitiveMap == null || sensitiveMap.isEmpty())
+        if (content == null || content.isBlank())
         {
             return content;
         }
 
-        final MaskingContext maskingContext = createMaskingContext(sensitiveMap);
-        return maskJsonOrTextContent(content, maskingContext);
+        final MaskingContext maskingContext = (sensitiveMap != null && !sensitiveMap.isEmpty())
+            ? createMaskingContext(sensitiveMap)
+            : null;
+        return maskJsonOrTextContent(content, maskingContext, null);
     }
 
-    private static String maskJsonOrTextContent(final String content, final MaskingContext maskingContext)
+    private static String maskJsonOrTextContent(
+        final String content,
+        final MaskingContext maskingContext,
+        final Map<String, String> urlPasswordToToken)
     {
-        if (content == null || content.isBlank() || maskingContext == null)
+        if (content == null || content.isBlank())
         {
             return content;
         }
@@ -498,11 +814,11 @@ public final class LlmSanitizerHelper
             final String trimmedLeading = leadingPart.trim();
             if ((trimmedLeading.startsWith("{") && trimmedLeading.endsWith("}")) || (trimmedLeading.startsWith("[") && trimmedLeading.endsWith("]")))
             {
-                final String maskedLeading = maskJsonString(leadingPart, maskingContext);
+                final String maskedLeading = maskJsonString(leadingPart, maskingContext, urlPasswordToToken);
                 if (maskedLeading != null)
                 {
                     final String trailingPart = content.substring(sepIndex + 2);
-                    return maskedLeading + "\n\n" + maskingContext.mask(trailingPart);
+                    return maskedLeading + "\n\n" + applyTextMasking(trailingPart, maskingContext, urlPasswordToToken);
                 }
             }
             sepIndex = content.lastIndexOf("\n\n", sepIndex - 1);
@@ -511,17 +827,20 @@ public final class LlmSanitizerHelper
         final String trimmed = content.trim();
         if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))
         {
-            final String masked = maskJsonString(content, maskingContext);
+            final String masked = maskJsonString(content, maskingContext, urlPasswordToToken);
             if (masked != null)
             {
                 return masked;
             }
         }
 
-        return maskingContext.mask(content);
+        return applyTextMasking(content, maskingContext, urlPasswordToToken);
     }
 
-    private static String maskJsonString(final String jsonContent, final MaskingContext maskingContext)
+    private static String maskJsonString(
+        final String jsonContent,
+        final MaskingContext maskingContext,
+        final Map<String, String> urlPasswordToToken)
     {
         try
         {
@@ -531,13 +850,13 @@ public final class LlmSanitizerHelper
             if (tree.isObject())
             {
                 final ObjectNode obj = (ObjectNode) tree;
-                final boolean modified = maskObjectNode(obj, maskingContext);
+                final boolean modified = maskObjectNode(obj, maskingContext, urlPasswordToToken, false);
                 return modified ? MAPPER.writeValueAsString(obj) : jsonContent;
             }
             else if (tree.isArray())
             {
                 final ArrayNode arr = (ArrayNode) tree;
-                final boolean modified = maskArrayNode(arr, maskingContext);
+                final boolean modified = maskArrayNode(arr, maskingContext, urlPasswordToToken, false);
                 return modified ? MAPPER.writeValueAsString(arr) : jsonContent;
             }
         }
@@ -548,7 +867,11 @@ public final class LlmSanitizerHelper
         return null;
     }
 
-    private static boolean maskObjectNode(final ObjectNode objectNode, final MaskingContext context)
+    private static boolean maskObjectNode(
+        final ObjectNode objectNode,
+        final MaskingContext context,
+        final Map<String, String> urlPasswordToToken,
+        final boolean maskToolInputFields)
     {
         boolean changed = false;
         final List<String> fieldNames = new ArrayList<>();
@@ -564,7 +887,17 @@ public final class LlmSanitizerHelper
             if (child.isTextual())
             {
                 final String original = child.asText();
-                final String masked = context.mask(original);
+                String masked = applyTextMasking(original, context, urlPasswordToToken);
+                if (urlPasswordToToken != null && !urlPasswordToToken.isEmpty()
+                    && (SessionData.isSensitiveKey(key)
+                        || (maskToolInputFields && ("text".equals(key) || "value".equals(key)))))
+                {
+                    final String urlPassToken = urlPasswordToToken.get(masked);
+                    if (urlPassToken != null)
+                    {
+                        masked = urlPassToken;
+                    }
+                }
                 if (!masked.equals(original))
                 {
                     objectNode.put(key, masked);
@@ -573,14 +906,14 @@ public final class LlmSanitizerHelper
             }
             else if (child.isObject())
             {
-                if (maskObjectNode((ObjectNode) child, context))
+                if (maskObjectNode((ObjectNode) child, context, urlPasswordToToken, maskToolInputFields))
                 {
                     changed = true;
                 }
             }
             else if (child.isArray())
             {
-                if (maskArrayNode((ArrayNode) child, context))
+                if (maskArrayNode((ArrayNode) child, context, urlPasswordToToken, maskToolInputFields))
                 {
                     changed = true;
                 }
@@ -589,7 +922,11 @@ public final class LlmSanitizerHelper
         return changed;
     }
 
-    private static boolean maskArrayNode(final ArrayNode arrayNode, final MaskingContext context)
+    private static boolean maskArrayNode(
+        final ArrayNode arrayNode,
+        final MaskingContext context,
+        final Map<String, String> urlPasswordToToken,
+        final boolean maskToolInputFields)
     {
         boolean changed = false;
         for (int i = 0; i < arrayNode.size(); i++)
@@ -598,7 +935,7 @@ public final class LlmSanitizerHelper
             if (element.isTextual())
             {
                 final String original = element.asText();
-                final String masked = context.mask(original);
+                final String masked = applyTextMasking(original, context, urlPasswordToToken);
                 if (!masked.equals(original))
                 {
                     arrayNode.set(i, arrayNode.textNode(masked));
@@ -607,14 +944,14 @@ public final class LlmSanitizerHelper
             }
             else if (element.isObject())
             {
-                if (maskObjectNode((ObjectNode) element, context))
+                if (maskObjectNode((ObjectNode) element, context, urlPasswordToToken, maskToolInputFields))
                 {
                     changed = true;
                 }
             }
             else if (element.isArray())
             {
-                if (maskArrayNode((ArrayNode) element, context))
+                if (maskArrayNode((ArrayNode) element, context, urlPasswordToToken, maskToolInputFields))
                 {
                     changed = true;
                 }
