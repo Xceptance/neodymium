@@ -35,6 +35,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +54,10 @@ import org.neodymium.ai.report.upload.RemoteResultUploadDispatcher;
  */
 public class InteractiveConsoleUploadIntegrationTest
 {
+    private static final Pattern SCOPED_VIDEO_PART_PATTERN = Pattern.compile(
+        "filename=\"video-(?:f\\d+-)?p\\d+(?:_[0-9a-f]{4})?-\\d+-[0-9a-f]{8}\\.mp4\""
+    );
+
     @TempDir
     Path tempDir;
 
@@ -160,7 +166,10 @@ public class InteractiveConsoleUploadIntegrationTest
         Assertions.assertTrue(startBodies.getFirst().contains("QA"));
         Assertions.assertEquals(2, executionPaths.size(), "Expected 1 initial terminal upload + 1 post-video update");
         Assertions.assertTrue(
-            attachmentBodies.stream().anyMatch(b -> b.contains("video-1.mp4") && b.contains("name=\"areaName\"\r\n\r\nCheckout_Cart"))
+            attachmentBodies.stream().anyMatch(b ->
+                SCOPED_VIDEO_PART_PATTERN.matcher(b).find()
+                && b.contains("mp4-video-content")
+                && b.contains("name=\"areaName\"\r\n\r\nCheckout_Cart"))
         );
     }
 
@@ -222,7 +231,7 @@ public class InteractiveConsoleUploadIntegrationTest
 
         Assertions.assertEquals(2, executionPaths.size(), "Execution + post-video update must upload even when aura.report.storage.runs.base-dir is empty");
         Assertions.assertTrue(
-            attachmentBodies.stream().anyMatch(b -> b.contains("video-1.mp4") && b.contains("mp4-mirror-off-content"))
+            attachmentBodies.stream().anyMatch(b -> SCOPED_VIDEO_PART_PATTERN.matcher(b).find() && b.contains("mp4-mirror-off-content"))
         );
     }
 
@@ -289,7 +298,7 @@ public class InteractiveConsoleUploadIntegrationTest
         Assertions.assertEquals(2, executionPaths.size(), "Execution + post-video update must fall back to structuredDir when runs base-dir is unwritable");
         Assertions.assertTrue(
             attachmentBodies.stream().anyMatch(b ->
-                b.contains("video-1.mp4")
+                SCOPED_VIDEO_PART_PATTERN.matcher(b).find()
                 && b.contains("mp4-yaml-fallback-content")
                 && b.contains("name=\"testClass\"\r\n\r\ntests_checkout_guest.yaml")),
             "YAML attachment upload must use sanitized testClass matching execution storage instead of Aura_*_Test"
@@ -510,14 +519,16 @@ public class InteractiveConsoleUploadIntegrationTest
             """.formatted(multiLiveRunId));
         RemoteResultUploadDispatcher.resetInstanceForTests();
 
-        Assertions.assertTrue(
-            Files.exists(canonicalRunsDir.resolve(multiLiveRunId).resolve("SharedRunnerTest/console-execution-2.json")),
-            "-Daura.storage.runs-dir must direct InteractiveConsoleEngine writes cleanly"
+        final Path sharedRunnerDir = canonicalRunsDir.resolve(multiLiveRunId).resolve("SharedRunnerTest");
+        Assertions.assertEquals(
+            2,
+            countExecutionJsonFiles(sharedRunnerDir),
+            "-Daura.storage.runs-dir must direct InteractiveConsoleEngine writes cleanly for both executions"
         );
         Assertions.assertFalse(
             attachmentBodies.stream().anyMatch(b ->
                 b.contains("name=\"areaName\"\r\n\r\nBilling")
-                && (b.contains("filename=\"execution.log\"") || b.contains("filename=\"playbook.yaml\""))),
+                && (b.contains("filename=\"execution.log\"") || b.contains("filename=\"playbook.yaml\"") || b.contains("filename=\"playbook-"))),
             "Execution 2 in Billing must never inherit Execution 1's unindexed execution.log or playbook.yaml"
         );
     }
@@ -601,7 +612,7 @@ public class InteractiveConsoleUploadIntegrationTest
         RemoteResultUploadDispatcher.resetInstanceForTests();
         Assertions.assertTrue(receivedPaths.isEmpty(), "Host mode must remain active while first host context is still registered");
         Assertions.assertTrue(
-            Files.exists(hostRunsA.resolve("run_host_refcount/HostRefCountTest/console-execution-1.json")),
+            countExecutionJsonFiles(hostRunsA.resolve("run_host_refcount/HostRefCountTest")) == 1,
             "LIFO unregister of second host must restore first host runs directory"
         );
 
@@ -681,9 +692,24 @@ public class InteractiveConsoleUploadIntegrationTest
             "Mismatched unregisterManagerHost must not evict an active sibling host context"
         );
         Assertions.assertTrue(
-            Files.exists(hostRunsA.resolve("run_mismatch_still_hosted/MismatchUnregisterTest/console-execution-1.json")),
+            countExecutionJsonFiles(hostRunsA.resolve("run_mismatch_still_hosted/MismatchUnregisterTest")) == 1,
             "Active host runs directory must remain intact after mismatched unregisterManagerHost"
         );
         InteractiveConsoleEngine.unregisterManagerHost(hostRunsA);
+    }
+
+    private static long countExecutionJsonFiles(final Path dir) throws Exception
+    {
+        if (!Files.isDirectory(dir))
+        {
+            return 0L;
+        }
+        try (final Stream<Path> files = Files.list(dir))
+        {
+            return files.filter(p -> {
+                final String name = p.getFileName().toString();
+                return name.startsWith("console-execution-") && name.endsWith(".json");
+            }).count();
+        }
     }
 }

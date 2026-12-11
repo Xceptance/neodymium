@@ -37,12 +37,19 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -3933,5 +3940,164 @@ public class PreliminaryReportListenerTest
         assertEquals("CLICK", subEntry1.getActions().get(0).getType(), "Sub-step 1 must receive healed1 (CLICK), not misaligned healed0 (FILL)");
         assertEquals("#newSubmit", subEntry1.getActions().get(0).getResolvedTarget());
         assertEquals("#oldSubmit", subEntry1.getActions().get(0).getExpectedTarget());
+    }
+
+    @Test
+    @DisplayName("Verify concurrent multi-thread report flushes preserve every report file and index entry without races")
+    public void testConcurrentMultiThreadFlushPreservesAllReportFilesAndIndexEntries() throws Exception
+    {
+        final Path reportDir = this.tempFolder.resolve("concurrent-thread-reports");
+        final int threadCount = 16;
+        final long fixedTimestamp = 1765370000000L;
+        final ExecutorService pool = Executors.newFixedThreadPool(threadCount);
+        try
+        {
+            final List<Callable<String>> tasks = new ArrayList<>();
+            for (int i = 0; i < threadCount; i++)
+            {
+                final int idx = i;
+                tasks.add(() -> {
+                    final PreliminaryReportListener listener = new PreliminaryReportListener(
+                        reportDir,
+                        EnumSet.of(DiskReportFormat.HTML, DiskReportFormat.JSON),
+                        true
+                    );
+                    listener.getReport().setTestClass("org.neodymium.ai.ConcurrentThreadTest");
+                    listener.getReport().setTestMethod("verifyCheckout");
+                    listener.getReport().setDatasetId("ds-" + idx);
+                    listener.getReport().setStartTimeMs(fixedTimestamp);
+                    listener.getReport().setDurationMs(100L + idx);
+                    final ExecutionEventBus bus = new ExecutionEventBus();
+                    bus.registerListener(listener);
+                    final PlaybookStep step = new PlaybookStep("Step " + idx);
+                    bus.dispatch(new StepStartedEvent(step, 0));
+                    bus.dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
+                    bus.dispatch(new SessionFinishedEvent(100L + idx, true));
+                    return listener.getLastBaseFileName();
+                });
+            }
+
+            final List<Future<String>> futures = pool.invokeAll(tasks);
+            final Set<String> generatedBases = new HashSet<>();
+            for (final Future<String> f : futures)
+            {
+                final String base = f.get(15, TimeUnit.SECONDS);
+                assertNotNull(base);
+                assertTrue(generatedBases.add(base), "Each concurrent report flush must receive a unique base filename: " + base);
+                assertTrue(Files.exists(reportDir.resolve(base + ".html")));
+                assertTrue(Files.exists(reportDir.resolve(base + ".json")));
+            }
+            assertEquals(threadCount, generatedBases.size());
+
+            final JsonNode indexData = new ObjectMapper().readTree(Files.readString(reportDir.resolve("index-data.json")));
+            assertEquals(threadCount, indexData.size(), "index-data.json must retain all concurrent thread entries");
+            final String indexHtml = Files.readString(reportDir.resolve("index.html"));
+            for (final String base : generatedBases)
+            {
+                assertTrue(indexHtml.contains("href=\"" + base + ".html\""), "index.html missing link for " + base);
+            }
+        }
+        finally
+        {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Verify concurrent multi-JVM processes updating index.html and index-data.json preserve all entries")
+    public void testConcurrentMultiJvmReportIndexUpdatesPreserveAllEntries() throws Exception
+    {
+        final Path reportDir = this.tempFolder.resolve("concurrent-jvm-reports");
+        final int processCount = 4;
+        final int reportsPerProcess = 4;
+        final long fixedTimestamp = 1765370000000L;
+
+        final String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        final String classpath = System.getProperty("java.class.path");
+
+        final List<Process> processes = new ArrayList<>();
+        try
+        {
+            for (int pIdx = 0; pIdx < processCount; pIdx++)
+            {
+                final Process proc = new ProcessBuilder(
+                    javaBin,
+                    "-cp", classpath,
+                    "-Dsurefire.forkNumber=" + (pIdx + 1),
+                    MultiJvmReportWorker.class.getName(),
+                    reportDir.toString(),
+                    String.valueOf(fixedTimestamp),
+                    String.valueOf(pIdx),
+                    String.valueOf(reportsPerProcess)
+                ).redirectErrorStream(true).start();
+                processes.add(proc);
+            }
+
+            for (int pIdx = 0; pIdx < processes.size(); pIdx++)
+            {
+                final Process proc = processes.get(pIdx);
+                assertTrue(proc.waitFor(30, TimeUnit.SECONDS), "Child JVM " + pIdx + " timed out");
+                final String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertEquals(0, proc.exitValue(), "Child JVM " + pIdx + " failed: " + output);
+            }
+        }
+        finally
+        {
+            for (final Process proc : processes)
+            {
+                proc.destroyForcibly();
+            }
+        }
+
+        final int expectedTotal = processCount * reportsPerProcess;
+        final JsonNode indexData = new ObjectMapper().readTree(Files.readString(reportDir.resolve("index-data.json")));
+        assertEquals(expectedTotal, indexData.size(), "All multi-JVM report entries must be preserved in index-data.json");
+
+        final String indexHtml = Files.readString(reportDir.resolve("index.html"));
+        assertTrue(indexHtml.contains("All (" + expectedTotal + ")"), "index.html must show total execution count " + expectedTotal);
+        final Set<String> indexedBases = new HashSet<>();
+        for (final JsonNode entry : indexData)
+        {
+            final String base = entry.path("baseFileName").asText();
+            assertTrue(indexedBases.add(base), "Duplicate baseFileName in index-data.json: " + base);
+            assertTrue(Files.exists(reportDir.resolve(base + ".html")));
+            assertTrue(Files.exists(reportDir.resolve(base + ".json")));
+            assertTrue(indexHtml.contains("href=\"" + base + ".html\""), "index.html missing link for " + base);
+        }
+        assertEquals(expectedTotal, indexedBases.size());
+    }
+
+    /**
+     * Standalone child JVM entrypoint used by {@link #testConcurrentMultiJvmReportIndexUpdatesPreserveAllEntries}.
+     */
+    public static final class MultiJvmReportWorker
+    {
+        public static void main(final String[] args)
+        {
+            final Path reportDir = Path.of(args[0]);
+            final long startTs = Long.parseLong(args[1]);
+            final int workerIdx = Integer.parseInt(args[2]);
+            final int count = Integer.parseInt(args[3]);
+
+            for (int i = 0; i < count; i++)
+            {
+                final PreliminaryReportListener listener = new PreliminaryReportListener(
+                    reportDir,
+                    EnumSet.of(DiskReportFormat.HTML, DiskReportFormat.JSON),
+                    true
+                );
+                listener.getReport().setTestClass("org.neodymium.ai.MultiJvmIndexTest");
+                listener.getReport().setTestMethod("runCase");
+                listener.getReport().setDatasetId("worker" + workerIdx + "_case" + i);
+                listener.getReport().setStartTimeMs(startTs + i);
+                listener.getReport().setDurationMs(150L + i);
+                final ExecutionEventBus bus = new ExecutionEventBus();
+                bus.registerListener(listener);
+                final PlaybookStep step = new PlaybookStep("Worker " + workerIdx + " step " + i);
+                bus.dispatch(new StepStartedEvent(step, 0));
+                bus.dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
+                bus.dispatch(new SessionFinishedEvent(150L + i, true));
+            }
+        }
     }
 }

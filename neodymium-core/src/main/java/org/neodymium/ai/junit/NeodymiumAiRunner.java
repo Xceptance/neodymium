@@ -1018,8 +1018,10 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
 
             if (isInteractive || isManagerActive || isConsoleExecutionLogsEnabled)
             {
-                final String fallbackRunId = config.getProperty("neodymium.runId", InteractiveConsoleEngine.getRunFolder());
-                final String runId = config.getProperty("neodymium.managerRunId", fallbackRunId);
+                final String explicitRunId = InteractiveConsoleEngine.resolveExplicitRunFolder(
+                    key -> config.getProperty(key, "")
+                );
+                final String runId = explicitRunId != null ? explicitRunId : InteractiveConsoleEngine.getRunFolder();
                 final InteractiveConsoleEngine consoleEngine = new InteractiveConsoleEngine(runId);
                 activeConsoleEngine = consoleEngine;
                 final ExtensionContext rootContext = context.getRoot();

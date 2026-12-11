@@ -1687,7 +1687,9 @@ public final class AuraQueueService
                 }
             }
 
-            for (int k = 1; k <= targetCount; k++)
+            final int existingCount = existingExecs != null ? existingExecs.length : 0;
+            final int missingCount = Math.max(0, targetCount - existingCount);
+            for (int k = 1, created = 0; created < missingCount; k++)
             {
                 final File execJson = new File(classDir, "console-execution-" + k + ".json");
                 if (!execJson.exists())
@@ -1711,10 +1713,12 @@ public final class AuraQueueService
                     try
                     {
                         AtomicFileUtils.writeStringAtomic(execJson.toPath(), fallbackJson);
+                        created++;
                     }
                     catch (final Exception e)
                     {
                         LOGGER.warn("[Aura Server] Could not write fallback execution snapshot to {}: {}", baseDir.getPath(), e.getMessage());
+                        break;
                     }
                 }
             }

@@ -30,12 +30,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -73,6 +78,10 @@ import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine.ActionResult;
  */
 public class InteractiveConsoleEngineTest
 {
+    private static final Pattern SCOPED_EXEC_JSON_PATTERN = Pattern.compile(
+        "^console-execution-((?:f\\d+-)?p\\d+(?:_[0-9a-f]{4})?-\\d+-[0-9a-f]{8})\\.json$"
+    );
+
     @TempDir
     public File tempResultsDir;
 
@@ -152,8 +161,51 @@ public class InteractiveConsoleEngineTest
         }
 
         System.clearProperty("neodymium.ai.consoleExecutionLogs.captureGlobalLog");
+        InteractiveConsoleEngine.setProcessTagForTests(null);
         Neodymium.clearAttachments();
         AiConfiguration.resetInstance();
+    }
+
+    private static List<File> findExecutionJsonFiles(final File dir)
+    {
+        if (dir == null || !dir.isDirectory())
+        {
+            return List.of();
+        }
+        final File[] files = dir.listFiles((d, name) -> name.startsWith("console-execution-") && name.endsWith(".json"));
+        if (files == null || files.length == 0)
+        {
+            return List.of();
+        }
+        return Arrays.stream(files)
+            .sorted((a, b) -> a.getName().compareTo(b.getName()))
+            .toList();
+    }
+
+    private static File findSingleExecutionJson(final File dir)
+    {
+        final List<File> files = findExecutionJsonFiles(dir);
+        assertEquals(1, files.size(), "Expected exactly 1 execution JSON in " + dir + ", found " + files);
+        return files.getFirst();
+    }
+
+    private static String extractExecutionToken(final File jsonFile)
+    {
+        final Matcher matcher = SCOPED_EXEC_JSON_PATTERN.matcher(jsonFile.getName());
+        assertTrue(matcher.matches(), "Execution JSON filename must match scoped token format: " + jsonFile.getName());
+        return matcher.group(1);
+    }
+
+    private static File findExecutionJsonContaining(final File dir, final String needle) throws IOException
+    {
+        for (final File file : findExecutionJsonFiles(dir))
+        {
+            if (Files.readString(file.toPath()).contains(needle))
+            {
+                return file;
+            }
+        }
+        throw new AssertionError("No execution JSON in " + dir + " contained: " + needle);
     }
 
     @Test
@@ -167,8 +219,8 @@ public class InteractiveConsoleEngineTest
 
         engine.pushState(jsonPayload);
 
-        final File expectedLogFile = new File(tempResultsDir, "console-execution-1.json");
-        assertTrue(expectedLogFile.exists(), "console-execution-1.json should be created");
+        final File expectedLogFile = findSingleExecutionJson(tempResultsDir);
+        extractExecutionToken(expectedLogFile);
 
         final String content = Files.readString(expectedLogFile.toPath());
         assertTrue(content.contains("UnitTestCase1"), "Log content should contain test name");
@@ -186,8 +238,7 @@ public class InteractiveConsoleEngineTest
 
         engine.pushState(jsonPayload);
 
-        final File expectedLogFile = new File(tempResultsDir, "console-execution-1.json");
-        assertFalse(expectedLogFile.exists(), "console-execution-1.json should NOT be created when logging is disabled");
+        assertTrue(findExecutionJsonFiles(tempResultsDir).isEmpty(), "No execution JSON should be created when logging is disabled");
     }
 
     @Test
@@ -203,8 +254,8 @@ public class InteractiveConsoleEngineTest
         engine.pushState(jsonPayload);
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
-        final File expectedLogFile = new File(customDir.toFile(), runFolder + "/CustomDirTestCase/console-execution-1.json");
-        assertTrue(expectedLogFile.exists(), "console-execution-1.json should be created in custom configured run_ directory");
+        final File expectedLogFile = findSingleExecutionJson(new File(customDir.toFile(), runFolder + "/CustomDirTestCase"));
+        assertTrue(expectedLogFile.exists(), "Execution JSON should be created in custom configured run_ directory");
     }
 
     @Test
@@ -218,11 +269,11 @@ public class InteractiveConsoleEngineTest
         engine.pushState("{\"testName\":\"AlphaTest · ds1\",\"status\":\"passed\"}");
         engine.pushState("{\"testName\":\"AlphaTest · ds2\",\"status\":\"passed\"}");
 
-        final File log1 = new File(tempResultsDir, "console-execution-1.json");
-        final File log2 = new File(tempResultsDir, "console-execution-2.json");
-
-        assertTrue(log1.exists(), "console-execution-1.json should exist for ds1");
-        assertTrue(log2.exists(), "console-execution-2.json should exist for ds2");
+        assertEquals(2, findExecutionJsonFiles(tempResultsDir).size(), "Both ds1 and ds2 execution JSONs must exist");
+        final File log1 = findExecutionJsonContaining(tempResultsDir, "ds1");
+        final File log2 = findExecutionJsonContaining(tempResultsDir, "ds2");
+        assertTrue(extractExecutionToken(log1).contains("-1-"), "ds1 should get execution index 1");
+        assertTrue(extractExecutionToken(log2).contains("-2-"), "ds2 should get execution index 2");
 
         final String content1 = Files.readString(log1.toPath());
         final String content2 = Files.readString(log2.toPath());
@@ -243,11 +294,9 @@ public class InteractiveConsoleEngineTest
         final InteractiveConsoleEngine engineDataset2 = new InteractiveConsoleEngine("run-ds2");
         engineDataset2.pushState("{\"testName\":\"WikipediaSearchTest · dataset_2\",\"status\":\"failed\"}");
 
-        final File log1 = new File(tempResultsDir, "console-execution-1.json");
-        final File log2 = new File(tempResultsDir, "console-execution-2.json");
-
-        assertTrue(log1.exists(), "console-execution-1.json should exist for Dataset 1");
-        assertTrue(log2.exists(), "console-execution-2.json should exist for Dataset 2");
+        assertEquals(2, findExecutionJsonFiles(tempResultsDir).size(), "Both dataset execution JSONs must exist");
+        final File log1 = findExecutionJsonContaining(tempResultsDir, "dataset_1");
+        final File log2 = findExecutionJsonContaining(tempResultsDir, "dataset_2");
 
         final String content1 = Files.readString(log1.toPath());
         final String content2 = Files.readString(log2.toPath());
@@ -508,11 +557,11 @@ public class InteractiveConsoleEngineTest
         engine.pushState("{\"testName\":\"BetaTestClass · ds1\",\"testFile\":\"com.xceptance.BetaTestClass#execute\",\"status\":\"passed\",\"steps\":[]}");
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
-        final File alphaLog = new File(customDir.toFile(), runFolder + "/AlphaTestClass/console-execution-1.json");
-        final File betaLog = new File(customDir.toFile(), runFolder + "/BetaTestClass/console-execution-1.json");
+        final File alphaLog = findSingleExecutionJson(new File(customDir.toFile(), runFolder + "/AlphaTestClass"));
+        final File betaLog = findSingleExecutionJson(new File(customDir.toFile(), runFolder + "/BetaTestClass"));
 
-        assertTrue(alphaLog.exists(), "AlphaTestClass should start execution indexing at 1 (console-execution-1.json)");
-        assertTrue(betaLog.exists(), "BetaTestClass should independently start execution indexing at 1 (console-execution-1.json)");
+        assertTrue(extractExecutionToken(alphaLog).contains("-1-"), "AlphaTestClass should start execution indexing at 1");
+        assertTrue(extractExecutionToken(betaLog).contains("-1-"), "BetaTestClass should independently start execution indexing at 1");
     }
 
     @Test
@@ -532,13 +581,15 @@ public class InteractiveConsoleEngineTest
         InteractiveConsoleEngine.attachVideoToLatestExecutionLog(dummyVideo, "VideoTestClass");
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
-        final File targetVideo = new File(customDir.toFile(), runFolder + "/VideoTestClass/video-1.mp4");
-        final File updatedJson = new File(customDir.toFile(), runFolder + "/VideoTestClass/console-execution-1.json");
+        final File testDir = new File(customDir.toFile(), runFolder + "/VideoTestClass");
+        final File updatedJson = findSingleExecutionJson(testDir);
+        final String token = extractExecutionToken(updatedJson);
+        final String expectedVideoName = "video-" + token + ".mp4";
+        final File targetVideo = new File(testDir, expectedVideoName);
 
-        assertTrue(targetVideo.exists(), "Video file should be copied to run storage folder as video-1.mp4");
-        assertTrue(updatedJson.exists(), "console-execution-1.json should exist");
+        assertTrue(targetVideo.exists(), "Video file should be copied to run storage folder as " + expectedVideoName);
         final String jsonContent = Files.readString(updatedJson.toPath());
-        assertTrue(jsonContent.contains("\"videoUrl\":\"video-1.mp4\""), "JSON should contain videoUrl attribute");
+        assertTrue(jsonContent.contains("\"videoUrl\":\"" + expectedVideoName + "\""), "JSON should contain videoUrl attribute");
     }
 
     @Test
@@ -619,12 +670,14 @@ public class InteractiveConsoleEngineTest
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
         final File testDir = new File(customDir.toFile(), runFolder + "/MultiTestClass");
-        final File video1 = new File(testDir, "video-1.mp4");
-        final File json1 = new File(testDir, "console-execution-1.json");
+        final File json1 = findSingleExecutionJson(testDir);
+        final String token1 = extractExecutionToken(json1);
+        final String video1Name = "video-" + token1 + ".mp4";
+        final File video1 = new File(testDir, video1Name);
 
-        assertTrue(video1.exists(), "video-1.mp4 should exist for dataset 1");
-        assertEquals("dummy-mp4-data-1", Files.readString(video1.toPath()), "video-1.mp4 content should match dataset 1");
-        assertTrue(Files.readString(json1.toPath()).contains("\"videoUrl\":\"video-1.mp4\""), "json1 should link video-1.mp4");
+        assertTrue(video1.exists(), video1Name + " should exist for dataset 1");
+        assertEquals("dummy-mp4-data-1", Files.readString(video1.toPath()), "video1 content should match dataset 1");
+        assertTrue(Files.readString(json1.toPath()).contains("\"videoUrl\":\"" + video1Name + "\""), "json1 should link " + video1Name);
 
         // Second test execution
         engine.pushState("{\"testName\":\"MultiTestClass · ds2\",\"testFile\":\"com.xceptance.MultiTestClass#execute\",\"datasetId\":\"ds2\",\"status\":\"passed\",\"steps\":[],\"attachments\":[]}");
@@ -634,17 +687,20 @@ public class InteractiveConsoleEngineTest
 
         InteractiveConsoleEngine.attachVideoToLatestExecutionLog(dummyVideo2, "MultiTestClass");
 
-        final File video2 = new File(testDir, "video-2.mp4");
-        final File json2 = new File(testDir, "console-execution-2.json");
+        assertEquals(2, findExecutionJsonFiles(testDir).size(), "Both dataset execution JSONs must exist");
+        final File json2 = findExecutionJsonContaining(testDir, "ds2");
+        final String token2 = extractExecutionToken(json2);
+        final String video2Name = "video-" + token2 + ".mp4";
+        final File video2 = new File(testDir, video2Name);
 
-        assertTrue(video2.exists(), "video-2.mp4 should exist for dataset 2");
-        assertEquals("dummy-mp4-data-2", Files.readString(video2.toPath()), "video-2.mp4 content should match dataset 2");
-        assertTrue(Files.readString(json2.toPath()).contains("\"videoUrl\":\"video-2.mp4\""), "json2 should link video-2.mp4");
+        assertTrue(video2.exists(), video2Name + " should exist for dataset 2");
+        assertEquals("dummy-mp4-data-2", Files.readString(video2.toPath()), "video2 content should match dataset 2");
+        assertTrue(Files.readString(json2.toPath()).contains("\"videoUrl\":\"" + video2Name + "\""), "json2 should link " + video2Name);
 
         // Verify dataset 1 was not overwritten
-        assertTrue(video1.exists(), "video-1.mp4 should still exist");
-        assertEquals("dummy-mp4-data-1", Files.readString(video1.toPath()), "video-1.mp4 should not be overwritten by dataset 2");
-        assertTrue(Files.readString(json1.toPath()).contains("\"videoUrl\":\"video-1.mp4\""), "json1 should still link video-1.mp4");
+        assertTrue(video1.exists(), video1Name + " should still exist");
+        assertEquals("dummy-mp4-data-1", Files.readString(video1.toPath()), "video1 should not be overwritten by dataset 2");
+        assertTrue(Files.readString(json1.toPath()).contains("\"videoUrl\":\"" + video1Name + "\""), "json1 should still link " + video1Name);
     }
 
     @Test
@@ -662,11 +718,13 @@ public class InteractiveConsoleEngineTest
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
         final File testClassFolder = new File(customDir.toFile(), runFolder + "/PlaybookTestClass");
+        final File execJson = findSingleExecutionJson(testClassFolder);
+        final String token = extractExecutionToken(execJson);
         final File playbookYaml = new File(testClassFolder, "playbook.yaml");
-        final File playbookIndexedYaml = new File(testClassFolder, "playbook-1.yaml");
+        final File playbookIndexedYaml = new File(testClassFolder, "playbook-" + token + ".yaml");
 
         assertTrue(playbookYaml.exists(), "playbook.yaml should exist in structured run directory");
-        assertTrue(playbookIndexedYaml.exists(), "playbook-1.yaml should exist in structured run directory");
+        assertTrue(playbookIndexedYaml.exists(), "playbook-" + token + ".yaml should exist in structured run directory");
         assertEquals(yamlContent, Files.readString(playbookYaml.toPath()));
         assertEquals(yamlContent, Files.readString(playbookIndexedYaml.toPath()));
     }
@@ -713,9 +771,9 @@ public class InteractiveConsoleEngineTest
         assertEquals("colA,colB\nval1,val2", Files.readString(auraCsv.toPath()));
         assertEquals("{\"status\":\"success\"}", Files.readString(auraJson.toPath()));
 
-        // Verify console-execution-1.json has attachments registered
-        final File auraExecutionJson = new File(auraClassDir, "console-execution-1.json");
-        assertTrue(auraExecutionJson.exists(), "Aura console-execution-1.json must exist");
+        // Verify scoped console execution JSON has attachments registered
+        final File auraExecutionJson = findSingleExecutionJson(auraClassDir);
+        assertTrue(auraExecutionJson.exists(), "Aura execution JSON must exist");
         final JsonNode root = new ObjectMapper().readTree(auraExecutionJson);
         assertTrue(root.has("attachments"), "State JSON must contain attachments array");
         final JsonNode attachmentsNode = root.get("attachments");
@@ -981,8 +1039,8 @@ public class InteractiveConsoleEngineTest
             final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("run_test_disk");
             engine.pushState(stateJson);
 
-            final File logFile = new File(tempResultsDir, "console-execution-1.json");
-            assertTrue(logFile.exists(), "console-execution-1.json should exist on disk");
+            final File logFile = findSingleExecutionJson(tempResultsDir);
+            assertTrue(logFile.exists(), "Execution JSON should exist on disk");
 
             final String loggedJson = Files.readString(logFile.toPath());
             final JsonNode loggedRoot = new ObjectMapper().readTree(loggedJson);
@@ -1042,8 +1100,8 @@ public class InteractiveConsoleEngineTest
         final String stateJson = InteractiveStateBuilder.buildStateJson(null, context, runId, 1, "running", null, null);
         engine.pushState(stateJson);
 
-        final File logFile = new File(tempResultsDir, "console-execution-1.json");
-        assertTrue(logFile.exists(), "console-execution-1.json should exist on disk");
+        final File logFile = findSingleExecutionJson(tempResultsDir);
+        assertTrue(logFile.exists(), "Execution JSON should exist on disk");
 
         final String loggedJson = Files.readString(logFile.toPath());
         final JsonNode loggedRoot = new ObjectMapper().readTree(loggedJson);
@@ -1103,8 +1161,8 @@ public class InteractiveConsoleEngineTest
         final String stateJson = InteractiveStateBuilder.buildStateJson(null, context, runId, 1, "failed", null, report);
         engine.pushState(stateJson);
 
-        final File logFile = new File(tempResultsDir, "console-execution-1.json");
-        assertTrue(logFile.exists(), "console-execution-1.json should exist on disk");
+        final File logFile = findSingleExecutionJson(tempResultsDir);
+        assertTrue(logFile.exists(), "Execution JSON should exist on disk");
 
         final String loggedJson = Files.readString(logFile.toPath());
         final JsonNode loggedRoot = new ObjectMapper().readTree(loggedJson);
@@ -1180,8 +1238,8 @@ public class InteractiveConsoleEngineTest
         final String stateJson = InteractiveStateBuilder.buildStateJson(null, context, runId, 1, "passed", null, report);
         engine.pushState(stateJson);
 
-        final File logFile = new File(tempResultsDir, "console-execution-1.json");
-        assertTrue(logFile.exists(), "console-execution-1.json should exist on disk");
+        final File logFile = findSingleExecutionJson(tempResultsDir);
+        assertTrue(logFile.exists(), "Execution JSON should exist on disk");
 
         final String loggedJson = Files.readString(logFile.toPath());
         final JsonNode loggedRoot = new ObjectMapper().readTree(loggedJson);
@@ -1608,7 +1666,7 @@ public class InteractiveConsoleEngineTest
             "No phantom timestamped run folder should be created under storage-runs");
 
         // Verify structured execution log file exists in the expected directory
-        final File logFile = new File(expectedRunDir, "WikipediaTest/console-execution-1.json");
+        final File logFile = findSingleExecutionJson(new File(expectedRunDir, "WikipediaTest"));
         assertTrue(logFile.exists(), "Execution log must be saved in expected target run directory");
     }
 
@@ -1634,12 +1692,12 @@ public class InteractiveConsoleEngineTest
         final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("run_tag_test");
         engine.pushState(stateJson);
 
-        final File logFile = new File(tempResultsDir, "console-execution-1.json");
-        assertTrue(logFile.exists(), "console-execution-1.json should exist on disk");
+        final File logFile = findSingleExecutionJson(tempResultsDir);
+        assertTrue(logFile.exists(), "Execution JSON should exist on disk");
 
         final String loggedContent = Files.readString(logFile.toPath());
         final JsonNode loggedRoot = new ObjectMapper().readTree(loggedContent);
-        assertTrue(loggedRoot.has("tags"), "console-execution-1.json must contain tags property");
+        assertTrue(loggedRoot.has("tags"), "Execution JSON must contain tags property");
         assertEquals("val1", loggedRoot.path("tags").path("tag1").get(0).asText());
     }
 
@@ -1665,8 +1723,8 @@ public class InteractiveConsoleEngineTest
         final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("run_area_test");
         engine.pushState(stateJson);
 
-        final File logFile = new File(tempResultsDir, "console-execution-1.json");
-        assertTrue(logFile.exists(), "console-execution-1.json should exist on disk");
+        final File logFile = findSingleExecutionJson(tempResultsDir);
+        assertTrue(logFile.exists(), "Execution JSON should exist on disk");
 
         final String loggedContent = Files.readString(logFile.toPath());
         final JsonNode loggedRoot = new ObjectMapper().readTree(loggedContent);
@@ -1828,20 +1886,24 @@ public class InteractiveConsoleEngineTest
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
         final File testDir = new File(customDir.toFile(), runFolder + "/MyDatasetTest");
+        assertEquals(2, findExecutionJsonFiles(testDir).size(), "Both dataset execution JSONs must exist");
+        final File json1 = findExecutionJsonContaining(testDir, "ds1");
+        final File json2 = findExecutionJsonContaining(testDir, "ds2");
+        final String token1 = extractExecutionToken(json1);
+        final String token2 = extractExecutionToken(json2);
 
-        final File log1 = new File(testDir, "execution-1.log");
-        final File log2 = new File(testDir, "execution-2.log");
+        final File log1 = new File(testDir, "execution-" + token1 + ".log");
+        final File log2 = new File(testDir, "execution-" + token2 + ".log");
         final File defaultLog = new File(testDir, "execution.log");
 
-        assertTrue(log1.exists(), "execution-1.log must exist for dataset 1");
-        assertTrue(log2.exists(), "execution-2.log must exist for dataset 2");
+        assertTrue(log1.exists(), "Scoped log must exist for dataset 1");
+        assertTrue(log2.exists(), "Scoped log must exist for dataset 2");
         assertTrue(defaultLog.exists(), "default execution.log must exist");
 
         assertEquals("Execution log for Dataset 1", Files.readString(log1.toPath()));
         assertEquals("Execution log for Dataset 2", Files.readString(log2.toPath()));
 
-        // Verify that console-execution-2.json points to execution-2.log
-        final File json2 = new File(testDir, "console-execution-2.json");
+        // Verify that dataset 2 JSON points to its own scoped execution log
         assertTrue(json2.exists());
         final JsonNode root = new ObjectMapper().readTree(json2);
         assertTrue(root.has("attachments"));
@@ -1851,7 +1913,7 @@ public class InteractiveConsoleEngineTest
         {
             if ("execution.log".equals(att.path("name").asText()))
             {
-                assertEquals("execution-2.log", att.path("path").asText(), "Dataset 2 must reference its own indexed execution-2.log");
+                assertEquals("execution-" + token2 + ".log", att.path("path").asText(), "Dataset 2 must reference its own scoped execution log");
                 foundLog2 = true;
             }
         }
@@ -1903,20 +1965,24 @@ public class InteractiveConsoleEngineTest
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
         final File testDir = new File(customDir.toFile(), runFolder + "/MyDatasetPlaybookTest");
+        assertEquals(2, findExecutionJsonFiles(testDir).size(), "Both dataset execution JSONs must exist");
+        final File json1 = findExecutionJsonContaining(testDir, "ds1");
+        final File json2 = findExecutionJsonContaining(testDir, "ds2");
+        final String token1 = extractExecutionToken(json1);
+        final String token2 = extractExecutionToken(json2);
 
-        final File pb1 = new File(testDir, "playbook-1.yaml");
-        final File pb2 = new File(testDir, "playbook-2.yaml");
+        final File pb1 = new File(testDir, "playbook-" + token1 + ".yaml");
+        final File pb2 = new File(testDir, "playbook-" + token2 + ".yaml");
         final File defaultPb = new File(testDir, "playbook.yaml");
 
-        assertTrue(pb1.exists(), "playbook-1.yaml must exist for dataset 1");
-        assertTrue(pb2.exists(), "playbook-2.yaml must exist for dataset 2");
+        assertTrue(pb1.exists(), "Scoped playbook must exist for dataset 1");
+        assertTrue(pb2.exists(), "Scoped playbook must exist for dataset 2");
         assertTrue(defaultPb.exists(), "default playbook.yaml must exist");
 
         assertEquals("playbook: version 1", Files.readString(pb1.toPath()));
         assertEquals("playbook: version 2", Files.readString(pb2.toPath()));
 
-        // Verify that console-execution-2.json points to playbook-2.yaml
-        final File json2 = new File(testDir, "console-execution-2.json");
+        // Verify that dataset 2 JSON points to its own scoped playbook
         assertTrue(json2.exists());
         final JsonNode root = new ObjectMapper().readTree(json2);
         assertTrue(root.has("attachments"));
@@ -1926,7 +1992,7 @@ public class InteractiveConsoleEngineTest
         {
             if ("playbook.yaml".equals(att.path("name").asText()))
             {
-                assertEquals("playbook-2.yaml", att.path("path").asText(), "Dataset 2 must reference its own indexed playbook-2.yaml");
+                assertEquals("playbook-" + token2 + ".yaml", att.path("path").asText(), "Dataset 2 must reference its own scoped playbook");
                 foundPb2 = true;
             }
         }
@@ -1951,7 +2017,7 @@ public class InteractiveConsoleEngineTest
         engine.reconcileTestOutcome(false, new RuntimeException("Post-test failure"));
 
         final String runFolder = InteractiveConsoleEngine.getRunFolder();
-        final File json1 = new File(customDir.toFile(), runFolder + "/ReconcileAttTest/console-execution-1.json");
+        final File json1 = findSingleExecutionJson(new File(customDir.toFile(), runFolder + "/ReconcileAttTest"));
         assertTrue(json1.exists());
         final JsonNode root = new ObjectMapper().readTree(json1);
         final JsonNode attNode = root.get("attachments");
@@ -2132,9 +2198,9 @@ public class InteractiveConsoleEngineTest
         final List<Path> roots = List.of(logsDir, reportsDir, storageDir);
         for (final Path root : roots)
         {
-            final Path runOneFile = root.resolve("run_20261124_100001/WikipediaSearchTest/console-execution-1.json");
-            final Path runTwoFile = root.resolve("run_20261124_100002/WikipediaSearchTest/console-execution-1.json");
-            final Path runThreeFile = root.resolve("run_20261124_100003/WikipediaSearchTest/console-execution-1.json");
+            final Path runOneFile = findSingleExecutionJson(root.resolve("run_20261124_100001/WikipediaSearchTest").toFile()).toPath();
+            final Path runTwoFile = findSingleExecutionJson(root.resolve("run_20261124_100002/WikipediaSearchTest").toFile()).toPath();
+            final Path runThreeFile = findSingleExecutionJson(root.resolve("run_20261124_100003/WikipediaSearchTest").toFile()).toPath();
             assertTrue(Files.exists(runOneFile), "First run execution JSON must exist under " + root);
             assertTrue(Files.exists(runTwoFile), "Second run execution JSON must exist under " + root);
             assertTrue(Files.exists(runThreeFile), "Third run execution JSON must exist under " + root);
@@ -2174,8 +2240,9 @@ public class InteractiveConsoleEngineTest
             final String test1Passed = "{\"runId\":\"" + runId + "\",\"testName\":\"MultiDatasetTest · ds1\",\"testFile\":\"com.xceptance.MultiDatasetTest#execute\",\"datasetId\":\"ds1\",\"status\":\"passed\",\"steps\":[]}";
             engine1.pushState(test1Passed);
 
-            final File exec1File = new File(customDir.toFile(), runId + "/MultiDatasetTest/console-execution-1.json");
-            assertTrue(exec1File.exists(), "console-execution-1.json should exist");
+            final File multiClassDir = new File(customDir.toFile(), runId + "/MultiDatasetTest");
+            final File exec1File = findSingleExecutionJson(multiClassDir);
+            assertTrue(exec1File.exists(), "Execution 1 JSON should exist");
             final JsonNode exec1Node = new ObjectMapper().readTree(exec1File);
             assertEquals("passed", exec1Node.path("status").asText());
             assertTrue(exec1Node.path("runActive").asBoolean(false), "runActive must remain true after Test 1 completes during active JUnit run");
@@ -2187,8 +2254,9 @@ public class InteractiveConsoleEngineTest
             final String test2Passed = "{\"runId\":\"" + runId + "\",\"testName\":\"MultiDatasetTest · ds2\",\"testFile\":\"com.xceptance.MultiDatasetTest#execute\",\"datasetId\":\"ds2\",\"status\":\"passed\",\"steps\":[]}";
             engine2.pushState(test2Passed);
 
-            final File exec2File = new File(customDir.toFile(), runId + "/MultiDatasetTest/console-execution-2.json");
-            assertTrue(exec2File.exists(), "console-execution-2.json should exist");
+            assertEquals(2, findExecutionJsonFiles(multiClassDir).size(), "Both dataset execution JSONs must exist");
+            final File exec2File = findExecutionJsonContaining(multiClassDir, "ds2");
+            assertTrue(exec2File.exists(), "Execution 2 JSON should exist");
             final JsonNode exec2Node = new ObjectMapper().readTree(exec2File);
             assertEquals("passed", exec2Node.path("status").asText());
             assertTrue(exec2Node.path("runActive").asBoolean(false), "runActive must remain true until JUnit run finishes");
@@ -2197,7 +2265,7 @@ public class InteractiveConsoleEngineTest
             assertFalse(InteractiveConsoleEngine.isJUnitRunActive(runId), "Run should no longer be marked active after markRunFinished");
 
             final JsonNode finishedExec2Node = new ObjectMapper().readTree(exec2File);
-            assertTrue(finishedExec2Node.has("runActive"), "console-execution-2.json must contain runActive flag");
+            assertTrue(finishedExec2Node.has("runActive"), "Execution 2 JSON must contain runActive flag");
             assertFalse(finishedExec2Node.get("runActive").asBoolean(true), "runActive must become false once markRunFinished runs");
         }
         finally
@@ -2223,8 +2291,8 @@ public class InteractiveConsoleEngineTest
             final String explicitInactivePayload = "{\"runId\":\"" + runId + "\",\"testName\":\"ExplicitInactiveTest\",\"testFile\":\"com.xceptance.ExplicitInactiveTest#run\",\"status\":\"skipped\",\"runActive\":false,\"steps\":[]}";
             engine.pushState(explicitInactivePayload);
 
-            final File exec1File = new File(customDir.toFile(), runId + "/ExplicitInactiveTest/console-execution-1.json");
-            assertTrue(exec1File.exists(), "console-execution-1.json should exist");
+            final File exec1File = findSingleExecutionJson(new File(customDir.toFile(), runId + "/ExplicitInactiveTest"));
+            assertTrue(exec1File.exists(), "Execution JSON should exist");
             final JsonNode exec1Node = new ObjectMapper().readTree(exec1File);
             assertEquals("skipped", exec1Node.path("status").asText());
             assertTrue(exec1Node.has("runActive"), "runActive property should be present");
@@ -2371,12 +2439,14 @@ public class InteractiveConsoleEngineTest
             + "}";
         engine.pushState(withExplicitRunId);
 
-        assertTrue(Files.exists(logsDir.resolve(activeRunFolder + "/ConsistentIndexTest/console-execution-1.json")),
-            "Non-primitive runId must fall back safely and write console-execution-1.json");
-        assertTrue(Files.exists(logsDir.resolve(activeRunFolder + "/ConsistentIndexTest/console-execution-2.json")),
-            "Payload without runId must increment within runFolder namespace to console-execution-2.json");
-        assertTrue(Files.exists(logsDir.resolve(activeRunFolder + "/ConsistentIndexTest/console-execution-3.json")),
-            "Payload with matching runId must share runFolder index namespace and write console-execution-3.json");
+        final File consistentDir = logsDir.resolve(activeRunFolder + "/ConsistentIndexTest").toFile();
+        assertEquals(3, findExecutionJsonFiles(consistentDir).size(), "All three consistent-index executions must exist");
+        assertTrue(extractExecutionToken(findExecutionJsonContaining(consistentDir, "ds0")).contains("-1-"),
+            "Non-primitive runId must fall back safely and get index 1");
+        assertTrue(extractExecutionToken(findExecutionJsonContaining(consistentDir, "ds1")).contains("-2-"),
+            "Payload without runId must increment within runFolder namespace to index 2");
+        assertTrue(extractExecutionToken(findExecutionJsonContaining(consistentDir, "ds2")).contains("-3-"),
+            "Payload with matching runId must share runFolder index namespace and get index 3");
     }
 
     @Test
@@ -2400,6 +2470,374 @@ public class InteractiveConsoleEngineTest
         final JsonObject fallbackRoot = JsonParser.parseString(fallbackJson).getAsJsonObject();
         assertEquals(Thread.currentThread().getName(), fallbackRoot.get("threadName").getAsString(),
             "When context is null, threadName should fall back to current thread name");
+    }
+
+    @Test
+    public void testResolveRunFolderUsesCiEnvironmentAndFallbackPrecedence()
+    {
+        final Map<String, String> props = new LinkedHashMap<>();
+        final Map<String, String> env = new LinkedHashMap<>();
+
+        // 1. Local timestamp fallback when neither properties nor CI env vars exist
+        assertEquals(
+            "run_20261210_120000",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 2. Maven session defaultRunId takes priority over timestamp fallback, but ignores uninterpolated placeholders
+        props.put("neodymium.defaultRunId", "run_${maven.build.timestamp}");
+        assertEquals(
+            "run_20261210_120000",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+        props.put("neodymium.defaultRunId", "run_20261210_120500");
+        assertEquals(
+            "run_20261210_120500",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 3. BUILD_NUMBER overrides neodymium.defaultRunId
+        env.put("BUILD_NUMBER", "42");
+        assertEquals(
+            "run_build_42",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 4. CI_PIPELINE_ID overrides BUILD_NUMBER
+        env.put("CI_PIPELINE_ID", "98765");
+        assertEquals(
+            "run_gl_98765",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 5. GITHUB_RUN_ID alone and with GITHUB_RUN_ATTEMPT overrides CI_PIPELINE_ID
+        env.put("GITHUB_RUN_ID", "123456");
+        assertEquals(
+            "run_gh_123456",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+        env.put("GITHUB_RUN_ATTEMPT", "2");
+        assertEquals(
+            "run_gh_123456_2",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 6. Explicit property precedence: neodymium.runId > neodymium.managerRunId > aura.runId > CI env vars
+        props.put("aura.runId", "aura-explicit-1");
+        assertEquals(
+            "run_aura-explicit-1",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+        props.put("neodymium.managerRunId", "manager-explicit-2");
+        assertEquals(
+            "run_manager-explicit-2",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+        props.put("neodymium.runId", "explicit-override-3");
+        assertEquals(
+            "run_explicit-override-3",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 7. Blank, punctuation-only, or uninterpolated explicit properties fall through cleanly
+        props.put("neodymium.runId", "   ");
+        props.put("neodymium.managerRunId", "...");
+        props.put("aura.runId", "${neodymium.runId}");
+        assertEquals(
+            "run_gh_123456_2",
+            InteractiveConsoleEngine.resolveRunFolder(props::get, env::get, () -> "run_20261210_120000")
+        );
+
+        // 8. Overly long CI run IDs are capped at <= 80 chars and remain deterministic
+        env.put("GITHUB_RUN_ID", "very-long-github-run-identifier-segment-" + "x".repeat(80));
+        final String capped1 = InteractiveConsoleEngine.resolveRunFolder(Map.<String, String>of()::get, env::get, () -> "run_fallback");
+        final String capped2 = InteractiveConsoleEngine.resolveRunFolder(Map.<String, String>of()::get, env::get, () -> "run_fallback");
+        assertTrue(capped1.length() <= 80, "Derived run ID must fit TestRunEntity id column (<= 80): " + capped1.length());
+        assertTrue(capped1.startsWith("run_gh_"), "Capped run ID must preserve run_gh_ prefix: " + capped1);
+        assertEquals(capped1, capped2, "Capped CI run ID must be deterministic across forks");
+
+        // 9. getRunFolder/normalizeRunFolder do not recurse when neodymium.runId contains only punctuation
+        final String origRunId = System.getProperty("neodymium.runId");
+        try
+        {
+            InteractiveConsoleEngine.setRunFolder("run_safe_anchor");
+            System.setProperty("neodymium.runId", "...");
+            assertEquals("run_safe_anchor", InteractiveConsoleEngine.getRunFolder());
+            assertEquals("run_safe_anchor", InteractiveConsoleEngine.normalizeRunFolder("///"));
+        }
+        finally
+        {
+            if (origRunId != null)
+            {
+                System.setProperty("neodymium.runId", origRunId);
+            }
+            else
+            {
+                System.clearProperty("neodymium.runId");
+            }
+        }
+    }
+
+    @Test
+    public void testResolveRunFolderAndForkNumberAutoDetectSurefireSession()
+    {
+        final String cmd1 = "/repo/target/surefire/surefirebooter-20261210141444024_6.jar "
+            + "/repo/target/surefire 2026-12-10T14-14-39_893-jvmRun1 surefire-20261210141444024_4tmp";
+        final String cmd2 = "/repo/target/surefire/surefirebooter-20261210141447111_8.jar "
+            + "/repo/target/surefire 2026-12-10T14-14-39_893-jvmRun2 surefire-20261210141447111_9tmp";
+
+        final Map<String, String> fork1Props = new LinkedHashMap<>();
+        fork1Props.put("sun.java.command", cmd1);
+        final Map<String, String> fork2Props = new LinkedHashMap<>();
+        fork2Props.put("sun.java.command", cmd2);
+        final Map<String, String> emptyEnv = Map.of();
+
+        // 1. Forks lacking neodymium.runId, CI env vars, and neodymium.defaultRunId share the Surefire session timestamp
+        assertEquals(
+            "run_20261210_141439",
+            InteractiveConsoleEngine.resolveRunFolder(fork1Props::get, emptyEnv::get, () -> "run_20261210_999999")
+        );
+        assertEquals(
+            "run_20261210_141439",
+            InteractiveConsoleEngine.resolveRunFolder(fork2Props::get, emptyEnv::get, () -> "run_20261210_888888")
+        );
+
+        // 2. neodymium.defaultRunId, CI env vars, and explicit neodymium.runId take precedence over Surefire session timestamp
+        fork1Props.put("neodymium.defaultRunId", "run_default_999");
+        assertEquals(
+            "run_default_999",
+            InteractiveConsoleEngine.resolveRunFolder(fork1Props::get, emptyEnv::get, () -> "run_fallback")
+        );
+
+        final Map<String, String> ciEnv = Map.of("GITHUB_RUN_ID", "777888");
+        assertEquals(
+            "run_gh_777888",
+            InteractiveConsoleEngine.resolveRunFolder(fork1Props::get, ciEnv::get, () -> "run_fallback")
+        );
+
+        fork1Props.put("neodymium.runId", "explicit_override_42");
+        assertEquals(
+            "run_explicit_override_42",
+            InteractiveConsoleEngine.resolveRunFolder(fork1Props::get, ciEnv::get, () -> "run_fallback")
+        );
+
+        // 3. Fork number extraction falls back to -jvmRunN when surefire.forkNumber is unset
+        assertEquals("1", InteractiveConsoleEngine.extractSurefireForkNumber(null, cmd1));
+        assertEquals("2", InteractiveConsoleEngine.extractSurefireForkNumber(null, cmd2));
+        assertEquals("3", InteractiveConsoleEngine.extractSurefireForkNumber("3", cmd1));
+
+        // 4. resolveExplicitRunFolder honors precedence and ignores blank/punctuation/placeholder values
+        final Map<String, String> explicitProps = new LinkedHashMap<>();
+        explicitProps.put("aura.runId", "aura_only");
+        assertEquals("run_aura_only", InteractiveConsoleEngine.resolveExplicitRunFolder(explicitProps::get));
+        explicitProps.put("neodymium.managerRunId", "mgr_first");
+        assertEquals("run_mgr_first", InteractiveConsoleEngine.resolveExplicitRunFolder(explicitProps::get));
+        explicitProps.put("neodymium.runId", "cli_wins");
+        assertEquals("run_cli_wins", InteractiveConsoleEngine.resolveExplicitRunFolder(explicitProps::get));
+
+        explicitProps.put("neodymium.runId", "   ");
+        explicitProps.put("neodymium.managerRunId", "...");
+        explicitProps.put("aura.runId", "${neodymium.runId}");
+        assertNull(InteractiveConsoleEngine.resolveExplicitRunFolder(explicitProps::get));
+    }
+
+    @Test
+    public void testSimulatedMultiForkWritesCollisionFreeArtifactsAndAttachesOwnVideo(@TempDir final Path customDir) throws IOException
+    {
+        System.setProperty("neodymium.ai.consoleExecutionLogs", "true");
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", customDir.toAbsolutePath().toString());
+        AiConfiguration.resetInstance();
+
+        final String sharedRunId = "run_shared_sim_forks";
+        final ObjectMapper mapper = new ObjectMapper();
+        try
+        {
+            // Simulated Fork 1
+            InteractiveConsoleEngine.setProcessTagForTests("f1-p1001_aaaa");
+            InteractiveConsoleEngine.resetExecutionIndexes();
+            final InteractiveConsoleEngine fork1 = new InteractiveConsoleEngine(sharedRunId);
+            fork1.setExecutionLogContent("fork1-log");
+            fork1.pushState(
+                "{\"runId\":\"" + sharedRunId + "\",\"testClass\":\"com.xceptance.SharedForkTest\","
+                    + "\"testName\":\"SharedForkTest :: ds1\",\"datasetId\":\"ds1\",\"status\":\"passed\","
+                    + "\"playbookContent\":\"steps: [fork1]\",\"steps\":[]}"
+            );
+            final File videoSrc1 = new File(tempResultsDir, "fork1-rec.mp4");
+            Files.writeString(videoSrc1.toPath(), "fork1-video-bytes");
+            InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoSrc1, "SharedForkTest");
+
+            // Simulated Fork 2 running concurrently on the same test class with different dataset
+            InteractiveConsoleEngine.setProcessTagForTests("f2-p1002_bbbb");
+            InteractiveConsoleEngine.resetExecutionIndexes();
+            final InteractiveConsoleEngine fork2 = new InteractiveConsoleEngine(sharedRunId);
+            fork2.setExecutionLogContent("fork2-log");
+            fork2.pushState(
+                "{\"runId\":\"" + sharedRunId + "\",\"testClass\":\"com.xceptance.SharedForkTest\","
+                    + "\"testName\":\"SharedForkTest :: ds2\",\"datasetId\":\"ds2\",\"status\":\"passed\","
+                    + "\"playbookContent\":\"steps: [fork2]\",\"steps\":[]}"
+            );
+            final File videoSrc2 = new File(tempResultsDir, "fork2-rec.mp4");
+            Files.writeString(videoSrc2.toPath(), "fork2-video-bytes");
+            InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoSrc2, "SharedForkTest");
+
+            final File classDir = new File(customDir.toFile(), sharedRunId + "/SharedForkTest");
+            final List<File> jsonFiles = findExecutionJsonFiles(classDir);
+            assertEquals(2, jsonFiles.size(), "Both forks must preserve their own console-execution JSON files");
+
+            final File json1 = findExecutionJsonContaining(classDir, "ds1");
+            final File json2 = findExecutionJsonContaining(classDir, "ds2");
+            final String token1 = extractExecutionToken(json1);
+            final String token2 = extractExecutionToken(json2);
+            assertTrue(token1.startsWith("f1-p1001_aaaa-1-"), "Fork 1 token mismatch: " + token1);
+            assertTrue(token2.startsWith("f2-p1002_bbbb-1-"), "Fork 2 token mismatch: " + token2);
+
+            assertEquals("fork1-log", Files.readString(new File(classDir, "execution-" + token1 + ".log").toPath()));
+            assertEquals("fork2-log", Files.readString(new File(classDir, "execution-" + token2 + ".log").toPath()));
+            assertEquals("steps: [fork1]", Files.readString(new File(classDir, "playbook-" + token1 + ".yaml").toPath()));
+            assertEquals("steps: [fork2]", Files.readString(new File(classDir, "playbook-" + token2 + ".yaml").toPath()));
+            assertEquals("fork1-video-bytes", Files.readString(new File(classDir, "video-" + token1 + ".mp4").toPath()));
+            assertEquals("fork2-video-bytes", Files.readString(new File(classDir, "video-" + token2 + ".mp4").toPath()));
+
+            final JsonNode node1 = mapper.readTree(json1);
+            final JsonNode node2 = mapper.readTree(json2);
+            assertEquals("video-" + token1 + ".mp4", node1.path("videoUrl").asText());
+            assertEquals("video-" + token2 + ".mp4", node2.path("videoUrl").asText());
+        }
+        finally
+        {
+            InteractiveConsoleEngine.setProcessTagForTests(null);
+        }
+    }
+
+    @Test
+    public void testRealMultiJvmForksWriteCollisionFreeArtifacts(@TempDir final Path sharedRoot) throws Exception
+    {
+        final String runId = "run_real_fork_test";
+        final Path allureDir = sharedRoot.resolve("allure");
+        final Path logsDir = sharedRoot.resolve("console-logs");
+        final Path reportsDir = sharedRoot.resolve("ai-reports");
+        final Path runsDir = sharedRoot.resolve("storage-runs");
+
+        final String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        final String classpath = System.getProperty("java.class.path");
+
+        final Process p1 = new ProcessBuilder(
+            javaBin,
+            "-cp", classpath,
+            "-Dneodymium.runId=" + runId,
+            "-Dsurefire.forkNumber=1",
+            "-Dallure.results.directory=" + allureDir,
+            "-Dneodymium.ai.consoleExecutionLogs=true",
+            "-Dneodymium.ai.consoleExecutionLogs.directory=" + logsDir,
+            "-Dneodymium.ai.report.disk.directory=" + reportsDir,
+            "-Dneodymium.ai.storageRuns.directory=" + runsDir,
+            MultiForkArtifactWorker.class.getName(),
+            runId,
+            "ds1"
+        ).redirectErrorStream(true).start();
+
+        final Process p2 = new ProcessBuilder(
+            javaBin,
+            "-cp", classpath,
+            "-Dneodymium.runId=" + runId,
+            "-Dsurefire.forkNumber=2",
+            "-Dallure.results.directory=" + allureDir,
+            "-Dneodymium.ai.consoleExecutionLogs=true",
+            "-Dneodymium.ai.consoleExecutionLogs.directory=" + logsDir,
+            "-Dneodymium.ai.report.disk.directory=" + reportsDir,
+            "-Dneodymium.ai.storageRuns.directory=" + runsDir,
+            MultiForkArtifactWorker.class.getName(),
+            runId,
+            "ds2"
+        ).redirectErrorStream(true).start();
+
+        try
+        {
+            assertTrue(p1.waitFor(30, TimeUnit.SECONDS), "Fork 1 child JVM timed out");
+            assertTrue(p2.waitFor(30, TimeUnit.SECONDS), "Fork 2 child JVM timed out");
+            final String out1 = new String(p1.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            final String out2 = new String(p2.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, p1.exitValue(), "Fork 1 failed: " + out1);
+            assertEquals(0, p2.exitValue(), "Fork 2 failed: " + out2);
+        }
+        finally
+        {
+            p1.destroyForcibly();
+            p2.destroyForcibly();
+        }
+
+        final ObjectMapper mapper = new ObjectMapper();
+        for (final Path root : List.of(logsDir, reportsDir, runsDir))
+        {
+            final File classDir = root.resolve(runId).resolve("RealMultiForkTest").toFile();
+            assertEquals(2, findExecutionJsonFiles(classDir).size(), "Both child JVM forks must coexist in " + classDir);
+
+            final File json1 = findExecutionJsonContaining(classDir, "ds1");
+            final File json2 = findExecutionJsonContaining(classDir, "ds2");
+            final String token1 = extractExecutionToken(json1);
+            final String token2 = extractExecutionToken(json2);
+            assertTrue(token1.startsWith("f1-p"), "Fork 1 token must start with f1-p: " + token1);
+            assertTrue(token2.startsWith("f2-p"), "Fork 2 token must start with f2-p: " + token2);
+
+            assertEquals("worker-log-ds1", Files.readString(new File(classDir, "execution-" + token1 + ".log").toPath()));
+            assertEquals("worker-log-ds2", Files.readString(new File(classDir, "execution-" + token2 + ".log").toPath()));
+            assertEquals("steps: [ds1]", Files.readString(new File(classDir, "playbook-" + token1 + ".yaml").toPath()));
+            assertEquals("steps: [ds2]", Files.readString(new File(classDir, "playbook-" + token2 + ".yaml").toPath()));
+            assertEquals("video-bytes-ds1", Files.readString(new File(classDir, "video-" + token1 + ".mp4").toPath()));
+            assertEquals("video-bytes-ds2", Files.readString(new File(classDir, "video-" + token2 + ".mp4").toPath()));
+
+            assertEquals("video-" + token1 + ".mp4", mapper.readTree(json1).path("videoUrl").asText());
+            assertEquals("video-" + token2 + ".mp4", mapper.readTree(json2).path("videoUrl").asText());
+        }
+        assertEquals(2, findExecutionJsonFiles(allureDir.toFile()).size(), "Flat allure dir must retain both fork executions");
+    }
+
+    @Test
+    public void testExtractExecutionKeyDistinguishesTestMethodAndRootDirDoesNotCollideAcrossClasses(@TempDir final Path customDir) throws IOException
+    {
+        System.setProperty("neodymium.ai.consoleExecutionLogs", "true");
+        System.setProperty("neodymium.ai.consoleExecutionLogs.directory", customDir.toAbsolutePath().toString());
+        AiConfiguration.resetInstance();
+
+        final InteractiveConsoleEngine engine = new InteractiveConsoleEngine("run_method_root_isolation");
+        engine.pushState("{\"testClass\":\"com.xceptance.ClassAlpha\",\"testMethod\":\"methodOne\",\"status\":\"passed\",\"steps\":[]}");
+        engine.pushState("{\"testClass\":\"com.xceptance.ClassAlpha\",\"testMethod\":\"methodTwo\",\"status\":\"passed\",\"steps\":[]}");
+        engine.pushState("{\"testClass\":\"com.xceptance.ClassBeta\",\"testMethod\":\"methodOne\",\"status\":\"passed\",\"steps\":[]}");
+
+        final File alphaDir = new File(customDir.toFile(), "run_method_root_isolation/ClassAlpha");
+        assertEquals(2, findExecutionJsonFiles(alphaDir).size(), "Distinct testMethod values must produce distinct execution files");
+        assertEquals(3, findExecutionJsonFiles(tempResultsDir).size(), "Flat allure.results.directory must not collide across classes or methods");
+    }
+
+    /**
+     * Standalone child JVM entrypoint used by {@link #testRealMultiJvmForksWriteCollisionFreeArtifacts}.
+     */
+    public static final class MultiForkArtifactWorker
+    {
+        public static void main(final String[] args) throws IOException
+        {
+            final String runId = args[0];
+            final String datasetId = args[1];
+            final InteractiveConsoleEngine engine = new InteractiveConsoleEngine(runId);
+            engine.setExecutionLogContent("worker-log-" + datasetId);
+            engine.pushState(
+                "{\"runId\":\"" + runId + "\",\"testClass\":\"com.xceptance.RealMultiForkTest\","
+                    + "\"testName\":\"RealMultiForkTest :: " + datasetId + "\","
+                    + "\"testFile\":\"com.xceptance.RealMultiForkTest#execute\","
+                    + "\"datasetId\":\"" + datasetId + "\",\"status\":\"passed\","
+                    + "\"playbookContent\":\"steps: [" + datasetId + "]\",\"steps\":[]}"
+            );
+            final Path videoTemp = Files.createTempFile("worker-video-" + datasetId + "-", ".mp4");
+            try
+            {
+                Files.writeString(videoTemp, "video-bytes-" + datasetId);
+                InteractiveConsoleEngine.attachVideoToLatestExecutionLog(videoTemp.toFile(), "RealMultiForkTest");
+            }
+            finally
+            {
+                Files.deleteIfExists(videoTemp);
+            }
+        }
     }
 }
 

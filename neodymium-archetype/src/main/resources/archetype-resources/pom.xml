@@ -15,6 +15,7 @@
 	<properties>
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<maven.compiler.release>21</maven.compiler.release>
+		<maven.build.timestamp.format>yyyyMMdd_HHmmss</maven.build.timestamp.format>
 		<neodymium.version>${neodymiumVersion}</neodymium.version>
 		<surefire.version>3.5.2</surefire.version>
 	</properties>
@@ -40,6 +41,8 @@
 					</includes>
 					<systemPropertyVariables>
 						<selenide.reports>${d}{project.build.directory}/selenide-results</selenide.reports>
+						<neodymium.defaultRunId>run_${d}{maven.build.timestamp}</neodymium.defaultRunId>
+						<surefire.forkNumber>${d}{surefire.forkNumber}</surefire.forkNumber>
 					</systemPropertyVariables>
 				</configuration>
 			</plugin>
