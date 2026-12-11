@@ -37,23 +37,32 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.neodymium.ai.config.AiConfiguration;
 import org.yaml.snakeyaml.Yaml;
 
+import com.codeborne.selenide.SelenideConfig;
+import com.codeborne.selenide.SelenideDriver;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.neodymium.util.Neodymium;
+import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.chrome.ChromeOptions;
+import org.openqa.selenium.edge.EdgeOptions;
 
 /**
  * Lightweight standalone HTTP server for the Interactive Console.
@@ -92,7 +101,9 @@ public final class InteractiveConsoleServer
 
     private final int port;
 
-    private com.codeborne.selenide.SelenideDriver consoleDriver;
+    private final AtomicReference<SelenideDriver> consoleDriver = new AtomicReference<>();
+
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
 
     /**
      * Creates and starts the standalone server, binding it to the first free port at or above
@@ -128,35 +139,20 @@ public final class InteractiveConsoleServer
 
     public void openBrowser()
     {
+        if (this.stopped.get())
+        {
+            return;
+        }
+
         final String url = getLocalUrl();
         LOG.info("========================================================================");
         LOG.info("  Interactive Console: {}", url);
         LOG.info("  (Also accessible on your local network via your machine's IP)");
         LOG.info("========================================================================");
 
-        try
+        if (openBrowserViaSelenide(url) || this.stopped.get())
         {
-            final com.codeborne.selenide.SelenideConfig config = new com.codeborne.selenide.SelenideConfig();
-            String browser = Neodymium.getBrowserName();
-            if (browser == null || browser.isEmpty())
-            {
-                browser = "chrome";
-            }
-            config.browser(browser);
-            config.headless(false); // force non-headless
-            if (browser.toLowerCase().contains("chrome"))
-            {
-                final org.openqa.selenium.chrome.ChromeOptions options = new org.openqa.selenium.chrome.ChromeOptions();
-                options.addArguments("--app=" + url);
-                config.browserCapabilities(options);
-            }
-            this.consoleDriver = new com.codeborne.selenide.SelenideDriver(config);
-            this.consoleDriver.open(url);
             return;
-        }
-        catch (final Exception e)
-        {
-            LOG.warn("Could not open browser via Selenide: {}. Falling back to Desktop.", e.getMessage());
         }
         // Fallback if selnide failed.
 
@@ -196,28 +192,142 @@ public final class InteractiveConsoleServer
     }
 
     /**
+     * Launches the standalone interactive console browser via Selenide, ensuring any partially started driver is
+     * closed if navigation fails or if {@link #stop()} was invoked concurrently.
+     *
+     * @param url
+     *            the interactive console URL to open
+     * @return {@code true} if the console browser opened and remained active; {@code false} otherwise
+     */
+    boolean openBrowserViaSelenide(final String url)
+    {
+        if (this.stopped.get())
+        {
+            return false;
+        }
+
+        SelenideDriver candidateDriver = null;
+        try
+        {
+            final SelenideConfig config = createConsoleConfig(Neodymium.getBrowserName(), url);
+            candidateDriver = new SelenideDriver(config);
+            candidateDriver.open(url);
+            final SelenideDriver previous = this.consoleDriver.getAndSet(candidateDriver);
+            if (previous != null && previous != candidateDriver)
+            {
+                closeDriverSafely(previous);
+            }
+            if (this.stopped.get())
+            {
+                closeDriverSafely(this.consoleDriver.getAndSet(null));
+                return false;
+            }
+            return true;
+        }
+        catch (final Exception e)
+        {
+            closeDriverSafely(candidateDriver);
+            LOG.warn("Could not open browser via Selenide: {}. Falling back to Desktop.", e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Normalizes a Neodymium browser name to a Selenide-compatible browser identifier for the standalone console.
+     *
+     * @param rawBrowserName
+     *            the configured Neodymium browser name (may be {@code null} or blank)
+     * @return the normalized Selenide browser identifier (defaults to {@code "chrome"})
+     */
+    static String normalizeConsoleBrowserName(final String rawBrowserName)
+    {
+        if (rawBrowserName == null || rawBrowserName.trim().isEmpty())
+        {
+            return "chrome";
+        }
+        final String trimmed = rawBrowserName.trim();
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if ("microsoftedge".equals(lower) || "msedge".equals(lower))
+        {
+            return "edge";
+        }
+        return trimmed;
+    }
+
+    /**
+     * Builds the Selenide configuration used to launch the standalone interactive console browser window,
+     * isolated from global {@code selenide.holdBrowserOpen}, {@code selenide.remote}, and
+     * {@code selenide.proxyEnabled} settings.
+     *
+     * @param rawBrowserName
+     *            the configured Neodymium browser name (may be {@code null} or blank)
+     * @param url
+     *            the interactive console URL to open
+     * @return the configured {@link SelenideConfig}
+     */
+    static SelenideConfig createConsoleConfig(final String rawBrowserName, final String url)
+    {
+        final SelenideConfig config = new SelenideConfig();
+        final String browser = normalizeConsoleBrowserName(rawBrowserName);
+        config.browser(browser);
+        config.headless(false); // force non-headless
+        config.holdBrowserOpen(false);
+        config.remote(null);
+        config.proxyEnabled(false);
+
+        final String lower = browser.toLowerCase(Locale.ROOT);
+        if (lower.contains("chrome"))
+        {
+            final ChromeOptions options = new ChromeOptions();
+            options.addArguments("--app=" + url);
+            config.browserCapabilities(options);
+        }
+        else if ("edge".equals(lower))
+        {
+            final EdgeOptions options = new EdgeOptions();
+            options.addArguments("--app=" + url);
+            config.browserCapabilities(options);
+        }
+        return config;
+    }
+
+    /**
      * Stops the HTTP server gracefully and closes the interactive console browser if running.
      */
     public void stop()
     {
-        if (this.consoleDriver != null)
+        final boolean firstStop = this.stopped.compareAndSet(false, true);
+        closeDriverSafely(this.consoleDriver.getAndSet(null));
+        if (firstStop)
         {
-            try
-            {
-                this.consoleDriver.close();
-                if (this.consoleDriver.hasWebDriverStarted())
-                {
-                    this.consoleDriver.getWebDriver().quit();
-                }
-            }
-            catch (final Exception e)
-            {
-                LOG.warn("[InteractiveConsoleServer] Could not close console browser driver: {}", e.getMessage());
-            }
-            this.consoleDriver = null;
+            this.server.stop(0);
+            LOG.info("[InteractiveConsoleServer] Stopped.");
         }
-        this.server.stop(0);
-        LOG.info("[InteractiveConsoleServer] Stopped.");
+    }
+
+    private static void closeDriverSafely(final SelenideDriver driver)
+    {
+        if (driver == null)
+        {
+            return;
+        }
+        try
+        {
+            final WebDriver activeWebDriver = driver.hasWebDriverStarted() ? driver.getWebDriver() : null;
+            driver.close();
+            if (driver.hasWebDriverStarted())
+            {
+                driver.getWebDriver().quit();
+            }
+            else if (activeWebDriver != null && driver.config().holdBrowserOpen())
+            {
+                activeWebDriver.quit();
+            }
+        }
+        catch (final Exception e)
+        {
+            LOG.warn("[InteractiveConsoleServer] Could not close console browser driver: {}", e.getMessage());
+        }
     }
 
     /**
@@ -254,7 +364,7 @@ public final class InteractiveConsoleServer
      * @throws IOException
      *             if all 100 candidate ports are occupied
      */
-    private static HttpServer createServer(final InteractiveConsoleEngine engine) throws IOException
+    private HttpServer createServer(final InteractiveConsoleEngine engine) throws IOException
     {
         HttpServer httpServer = null;
         int port = DEFAULT_START_PORT;
@@ -281,7 +391,7 @@ public final class InteractiveConsoleServer
         httpServer.createContext("/api/console/events", engine.createSseHandler());
         httpServer.createContext("/api/console/action", engine.createActionHandler());
         httpServer.createContext("/api/console/screenshot", new ScreenshotFileHandler());
-        httpServer.createContext("/api/stop", new StopHandler());
+        httpServer.createContext("/api/stop", new StopHandler(this::stop));
 
         // Serve the HTML template and static assets at the root
         httpServer.createContext("/", new StaticResourceHandler());
@@ -334,8 +444,15 @@ public final class InteractiveConsoleServer
     /**
      * Stop handler that terminates the local execution process.
      */
-    private static final class StopHandler implements com.sun.net.httpserver.HttpHandler
+    private static final class StopHandler implements HttpHandler
     {
+        private final Runnable stopAction;
+
+        StopHandler(final Runnable stopAction)
+        {
+            this.stopAction = stopAction;
+        }
+
         @Override
         public void handle(final HttpExchange exchange) throws IOException
         {
@@ -366,6 +483,17 @@ public final class InteractiveConsoleServer
                     catch (final InterruptedException e)
                     {
                         Thread.currentThread().interrupt();
+                    }
+                    if (this.stopAction != null)
+                    {
+                        try
+                        {
+                            this.stopAction.run();
+                        }
+                        catch (final Exception e)
+                        {
+                            LOG.warn("[InteractiveConsoleServer] Failed to stop server cleanly on /api/stop: {}", e.getMessage());
+                        }
                     }
                     System.exit(0);
                 }).start();

@@ -75,6 +75,10 @@ public class MultibrowserConfiguration
 
     private static final String BROWSER_GLOBAL_RESOLUTION = BROWSER_PROFILE_PREFIX + "global.browserResolution";
 
+    private static final String BROWSER_GLOBAL_ARGUMENTS = BROWSER_PROFILE_PREFIX + "global.arguments";
+
+    public static final String BROWSER_GLOBAL_CONTAINER_SAFE_HEADLESS = BROWSER_PROFILE_PREFIX + "global.containerSafeHeadless";
+
     public static final String DEFAULT_BROWSER_ID = "Default";
 
     private Map<String, TestEnvironment> testEnvironments;
@@ -87,11 +91,16 @@ public class MultibrowserConfiguration
 
     protected MultibrowserConfiguration(final String temporaryConfigFile)
     {
+        this(temporaryConfigFile, null);
+    }
+
+    MultibrowserConfiguration(final String temporaryConfigFile, final Properties systemPropertiesOverride)
+    {
         // setting up the test environment
         testEnvironmentProperties = new Properties();
         loadPropertiesFromFile(DEFAULT_TEST_ENVIRONMENT_FILE, testEnvironmentProperties);
         loadPropertiesFromFile(DEVELOPMENT_TEST_ENVIRONMENT_FILE, testEnvironmentProperties);
-        loadSystemProperties(testEnvironmentProperties, TEST_ENVIRONMENT_PREFIX, null);
+        loadSystemProperties(testEnvironmentProperties, TEST_ENVIRONMENT_PREFIX, null, systemPropertiesOverride);
         parseTestEnvironments();
 
         // setting up the browser profiles
@@ -111,7 +120,7 @@ public class MultibrowserConfiguration
         browserProfileProperties.put("browserprofile." + DEFAULT_BROWSER_ID + ".arguments", "-ignore-certificate-errors");
 
         // overlay JVM system properties (e.g. -Dbrowserprofile.global.headless=true)
-        loadSystemProperties(browserProfileProperties, BROWSER_PROFILE_PREFIX, TEST_ENVIRONMENT_PREFIX);
+        loadSystemProperties(browserProfileProperties, BROWSER_PROFILE_PREFIX, TEST_ENVIRONMENT_PREFIX, systemPropertiesOverride);
 
         parseBrowserProfiles();
     }
@@ -137,24 +146,26 @@ public class MultibrowserConfiguration
 
         BrowserConfigurationMapper mapper = new BrowserConfigurationMapper();
 
-        String globalHeadless = browserProfileProperties.getProperty(BROWSER_GLOBAL_HEADLESS);
-        String globalAcceptInsecureCertificates = browserProfileProperties.getProperty(BROWSER_GLOBAL_ACCEPT_INSECURE_CERTIFICATES);
-        String globalPageLoadStrategy = browserProfileProperties.getProperty(BROWSER_GLOBAL_PAGE_LOAD_STRATEGY);
-        String globalBrowserResolution = browserProfileProperties.getProperty(BROWSER_GLOBAL_RESOLUTION);
+        final String globalHeadless = browserProfileProperties.getProperty(BROWSER_GLOBAL_HEADLESS);
+        final String globalAcceptInsecureCertificates = browserProfileProperties.getProperty(BROWSER_GLOBAL_ACCEPT_INSECURE_CERTIFICATES);
+        final String globalPageLoadStrategy = browserProfileProperties.getProperty(BROWSER_GLOBAL_PAGE_LOAD_STRATEGY);
+        final String globalBrowserResolution = browserProfileProperties.getProperty(BROWSER_GLOBAL_RESOLUTION);
+        final String globalArguments = browserProfileProperties.getProperty(BROWSER_GLOBAL_ARGUMENTS);
+        final String globalContainerSafeHeadless = browserProfileProperties.getProperty(BROWSER_GLOBAL_CONTAINER_SAFE_HEADLESS);
 
-        for (String browserProfile : browserProfileKeys)
+        for (final String browserProfile : browserProfileKeys)
         {
-            Set<String> subkeysForPrefix = getSubkeysForProfile(browserProfileProperties, BROWSER_PROFILE_PREFIX + browserProfile + ".");
-            Map<String, String> browserProfileConfiguration = new HashMap<>();
+            final Set<String> subkeysForPrefix = getSubkeysForProfile(browserProfileProperties, BROWSER_PROFILE_PREFIX + browserProfile + ".");
+            final Map<String, String> browserProfileConfiguration = new HashMap<>();
             browserProfileConfiguration.put("browserTag", browserProfile);
-            for (String subkey : subkeysForPrefix)
+            for (final String subkey : subkeysForPrefix)
             {
-                String value = (String) browserProfileProperties.get(BROWSER_PROFILE_PREFIX + browserProfile + "." + subkey);
+                final String value = (String) browserProfileProperties.get(BROWSER_PROFILE_PREFIX + browserProfile + "." + subkey);
                 browserProfileConfiguration.put(subkey, value);
             }
             browserProfiles.put(browserProfile,
                                 mapper.map(browserProfileConfiguration, globalHeadless, globalAcceptInsecureCertificates, globalPageLoadStrategy,
-                                           globalBrowserResolution));
+                                           globalBrowserResolution, globalArguments, globalContainerSafeHeadless));
         }
     }
 
@@ -318,12 +329,15 @@ public class MultibrowserConfiguration
      *            the key prefix to filter system properties
      * @param excludePrefix
      *            an optional prefix to exclude (e.g. test environments when parsing profiles), or null
+     * @param systemPropertiesOverride
+     *            optional properties source used instead of {@link System#getProperties()} (for isolated tests), or null
      */
-    private static void loadSystemProperties(final Properties properties, final String prefix, final String excludePrefix)
+    private static void loadSystemProperties(final Properties properties, final String prefix, final String excludePrefix,
+                                             final Properties systemPropertiesOverride)
     {
         try
         {
-            final Properties systemProperties = System.getProperties();
+            final Properties systemProperties = systemPropertiesOverride != null ? systemPropertiesOverride : System.getProperties();
             for (final String propertyName : systemProperties.stringPropertyNames())
             {
                 if (propertyName.startsWith(prefix) && (excludePrefix == null || !propertyName.startsWith(excludePrefix)))

@@ -6579,8 +6579,26 @@ function renderStepsForExecution(activeRow) {
                 if (rawSrc.startsWith('data:') || rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) {
                     return rawSrc;
                 }
-                if (rawSrc.includes('/') && (rawSrc.endsWith('.png') || rawSrc.endsWith('.jpg') || rawSrc.endsWith('.jpeg') || rawSrc.endsWith('.webp'))) {
-                    return rawSrc.startsWith('/') ? rawSrc : `/storage/${rawSrc}`;
+                const normalizedSrc = rawSrc.replace(/\\/g, '/');
+                if (normalizedSrc.startsWith('//')) {
+                    return '';
+                }
+                if (normalizedSrc.startsWith('/')) {
+                    return normalizedSrc;
+                }
+                const lowerSrc = normalizedSrc.toLowerCase();
+                if (lowerSrc.endsWith('.png') || lowerSrc.endsWith('.jpg') || lowerSrc.endsWith('.jpeg') || lowerSrc.endsWith('.webp')) {
+                    const stepRunId = (typeof resolveActiveRunId === 'function' ? resolveActiveRunId(null, activeRow) : '')
+                        || (activeRow && activeRow.getAttribute('data-run-id'))
+                        || (typeof activeRunId !== 'undefined' ? activeRunId : '');
+                    if (stepRunId && stepRunId !== '#RUN_ID') {
+                        const stepClass = resolveSimpleTestClassName(activeRow) || 'DefaultClass';
+                        const stepArea = resolveExecutionAreaName(activeRow);
+                        const stepAreaQuery = stepArea ? `?area=${encodeURIComponent(stepArea)}` : '';
+                        const encodedStepPath = normalizedSrc.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+                        return `/api/runs/${encodeURIComponent(stepRunId)}/${encodeURIComponent(stepClass)}/${encodedStepPath}${stepAreaQuery}`;
+                    }
+                    return `/storage/${normalizedSrc}`;
                 }
                 const mime = mediaType || 'image/jpeg';
                 return `data:${mime};base64,${rawSrc}`;
@@ -7215,7 +7233,7 @@ function renderStepsForExecution(activeRow) {
     if ((hasVideo || hasGif) && videoContainer) {
         videoContainer.style.display = 'block';
         const runId = activeRow.getAttribute('data-run-id') || (typeof activeRunId !== 'undefined' ? activeRunId : '');
-        const testClass = resolveSimpleTestClassName(activeRow);
+        const effectiveTestClass = resolveSimpleTestClassName(activeRow) || 'DefaultClass';
 
         const existingNotice = videoContainer.querySelector('.side-panel-video-error-notice');
         if (existingNotice) {
@@ -7229,9 +7247,14 @@ function renderStepsForExecution(activeRow) {
             }
             videoPlayer.style.display = 'block';
 
-            const src = (videoUrlAttr.startsWith('http') || videoUrlAttr.startsWith('/'))
-                ? videoUrlAttr
-                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodeURIComponent(videoUrlAttr)}`;
+            const areaAttr = resolveExecutionAreaName(activeRow);
+            const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
+            const normalizedVideoUrl = videoUrlAttr.replace(/\\/g, '/');
+            const safeVideoUrl = normalizedVideoUrl.startsWith('//') ? normalizedVideoUrl.replace(/^\/+/, '') : normalizedVideoUrl;
+            const encodedVideoPath = safeVideoUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const src = (safeVideoUrl.startsWith('http://') || safeVideoUrl.startsWith('https://') || safeVideoUrl.startsWith('/'))
+                ? safeVideoUrl
+                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedVideoPath}${areaQuery}`;
 
             videoPlayer.onerror = function() {
                 console.warn('[Report] Video playback error for:', src);
@@ -7261,9 +7284,14 @@ function renderStepsForExecution(activeRow) {
             }
             gifPlayer.style.display = 'block';
 
-            const gifSrc = (gifUrlAttr.startsWith('http') || gifUrlAttr.startsWith('/'))
-                ? gifUrlAttr
-                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodeURIComponent(gifUrlAttr)}`;
+            const areaAttr = resolveExecutionAreaName(activeRow);
+            const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
+            const normalizedGifUrl = gifUrlAttr.replace(/\\/g, '/');
+            const safeGifUrl = normalizedGifUrl.startsWith('//') ? normalizedGifUrl.replace(/^\/+/, '') : normalizedGifUrl;
+            const encodedGifPath = safeGifUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+            const gifSrc = (safeGifUrl.startsWith('http://') || safeGifUrl.startsWith('https://') || safeGifUrl.startsWith('/'))
+                ? safeGifUrl
+                : `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedGifPath}${areaQuery}`;
 
             if (gifPlayer.getAttribute('src') !== gifSrc) {
                 gifPlayer.src = gifSrc;
@@ -7404,18 +7432,33 @@ function renderStepsForExecution(activeRow) {
     }
 }
 
+function resolveExecutionAreaName(element) {
+    if (!element) return '';
+    const dtoArea = (element._execDto && typeof element._execDto.areaName === 'string') ? element._execDto.areaName.trim() : '';
+    if (dtoArea) return dtoArea;
+    return (element.getAttribute('data-area') || element.closest('[data-area]')?.getAttribute('data-area') || '').trim();
+}
+
 function resolveSimpleTestClassName(element) {
     if (!element) return '';
-    let name = element.getAttribute('data-test-class') || element.getAttribute('data-test-name') || element.getAttribute('data-class-name') || '';
+    let name = (element._execDto && element._execDto.testClass && element._execDto.testClass.trim())
+        || element.getAttribute('data-test-class')
+        || element.getAttribute('data-test-name')
+        || element.getAttribute('data-class-name')
+        || '';
     if (!name || typeof name !== 'string') return '';
     name = name.trim();
     if (name.includes('#')) {
-        name = name.substring(0, name.indexOf('#'));
+        name = name.substring(0, name.indexOf('#')).trim();
     }
-    if (name.includes('.') && !name.endsWith('.')) {
-        name = name.substring(name.lastIndexOf('.') + 1);
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.yaml') || lower.endsWith('.yml') || lower.endsWith('.steps')) {
+        return name.replace(/\.\./g, '_').replace(/[/\\:]/g, '_').replace(/^\.+/, '') || 'DefaultClass';
     }
-    return name.trim();
+    if (name.includes('/') || name.includes('\\') || name.includes(':')) {
+        return name.replace(/\.\./g, '_').replace(/[/\\:]/g, '_').replace(/^\.+/, '') || 'DefaultClass';
+    }
+    return name;
 }
 
 function openAttachmentWindow(type, url) {
@@ -7429,7 +7472,8 @@ function openAttachmentWindow(type, url) {
     }
     if (!filename) return;
 
-    let targetUrl = filename;
+    let targetUrl = filename.replace(/\\/g, '/');
+    if (targetUrl.startsWith('//')) return;
     const isAbsolute = targetUrl.startsWith('/')
         || targetUrl.startsWith('http://')
         || targetUrl.startsWith('https://')
@@ -7442,8 +7486,11 @@ function openAttachmentWindow(type, url) {
             : ((activeRow ? activeRow.getAttribute('data-run-id') : '') || (typeof activeRunId !== 'undefined' ? activeRunId : ''));
         if (!runId || runId === '#RUN_ID') return;
 
-        const testClass = resolveSimpleTestClassName(activeRow);
-        targetUrl = `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(testClass)}/${encodeURIComponent(filename)}`;
+        const effectiveTestClass = resolveSimpleTestClassName(activeRow) || 'DefaultClass';
+        const areaAttr = resolveExecutionAreaName(activeRow);
+        const areaQuery = areaAttr ? `?area=${encodeURIComponent(areaAttr)}` : '';
+        const encodedFilename = targetUrl.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+        targetUrl = `/api/runs/${encodeURIComponent(runId)}/${encodeURIComponent(effectiveTestClass)}/${encodedFilename}${areaQuery}`;
     }
     const win = window.open(targetUrl, '_blank', 'width=1000,height=700,resizable=yes,scrollbars=yes');
     if (!win || win.closed || typeof win.closed === 'undefined') {

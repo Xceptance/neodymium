@@ -27,6 +27,7 @@ import com.codeborne.selenide.Condition;
 import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.ex.ElementNotFound;
 import com.codeborne.selenide.impl.Alias;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.JsonObject;
@@ -7081,6 +7082,209 @@ public class AgentToolLoopStepTest
     }
 
     @Test
+    public void testPruneExpiredDomPreservesConsecutiveUnmutatedInspectOutputs()
+    {
+        final String bigHtml1 = "<div>" + "a".repeat(2500) + "</div>";
+        final String bigHtml2 = "<div>" + "b".repeat(2500) + "</div>";
+        final String inspectContent1 = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#panel-1\",\"tagName\":\"div\",\"outerHTML\":\"" + bigHtml1 + "\"}";
+        final String inspectContent2 = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#panel-2\",\"tagName\":\"div\",\"outerHTML\":\"" + bigHtml2 + "\"}";
+
+        final List<ChatMessage> conversation = new ArrayList<>();
+        conversation.add(ChatMessage.system("System prompt"));
+        conversation.add(ChatMessage.user("Inspect panels"));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-1", "inspect", MAPPER.createObjectNode().put("selector", "#panel-1")))));
+        conversation.add(ChatMessage.tool("c-1", "inspect", inspectContent1));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-2", "inspect", MAPPER.createObjectNode().put("selector", "#panel-2")))));
+        conversation.add(ChatMessage.tool("c-2", "inspect", inspectContent2));
+        // A FAILED click after inspect must NOT prune prior inspect outputs
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-3", "click", MAPPER.createObjectNode().put("selector", "#missing")))));
+        conversation.add(ChatMessage.tool("c-3", "click", "Tool failed with error: Element not found"));
+
+        AgentToolLoopStep.pruneExpiredDomFromConversation(conversation);
+
+        Assertions.assertEquals(inspectContent1, conversation.get(3).content(),
+                "Consecutive inspect output before failed mutation must remain intact");
+        Assertions.assertEquals(inspectContent2, conversation.get(5).content(),
+                "Second inspect output before failed mutation must remain intact");
+    }
+
+    @Test
+    public void testPruneExpiredDomPrunesOversizedInspectAfterSuccessfulMutation() throws Exception
+    {
+        final String hugeOuterHtml = "<div class='pdp'>" + "x".repeat(10_000) + "</div>";
+        final ObjectNode inspectResponse = MAPPER.createObjectNode();
+        inspectResponse.put("status", "SUCCESS");
+        inspectResponse.put("action", "inspect");
+        inspectResponse.put("selector", "[data-testid='cockpit-xpdp']");
+        inspectResponse.put("tagName", "div");
+        inspectResponse.put("outerHTML", hugeOuterHtml);
+        inspectResponse.put("text", "Product details");
+        final String largeInspectPayload = inspectResponse.toString();
+
+        final ObjectNode inspectSchema = MAPPER.createObjectNode();
+        inspectSchema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("inspect", "Inspects DOM element", inspectSchema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), largeInspectPayload);
+            }
+        });
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("click", "Clicks element", inspectSchema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\",\"action\":\"click\"}");
+            }
+        });
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", inspectSchema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click 'Was gehört dazu?'");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("", new TokenUsage(100, 20, 120), "mock",
+                        List.of(new ToolCall("call-insp", "inspect",
+                                MAPPER.createObjectNode().put("selector", "[data-testid='cockpit-xpdp']"))));
+            }
+            if (t == 2)
+            {
+                // Right after inspect (no mutation yet), Turn 2 MUST see the full inspect output
+                final ChatMessage inspectMsg = req.messages().stream()
+                        .filter(m -> m.role() == Role.TOOL && "call-insp".equals(m.toolCallId()))
+                        .findFirst()
+                        .orElseThrow();
+                Assertions.assertTrue(inspectMsg.content().contains("x".repeat(10_000)),
+                        "Turn 2 must see full unpruned inspect output before any mutation");
+                return new LlmResponse("", new TokenUsage(120, 20, 140), "mock",
+                        List.of(new ToolCall("call-clk", "click",
+                                MAPPER.createObjectNode().put("selector", "[data-testid='whats-included']"))));
+            }
+            if (t == 3)
+            {
+                // After successful click mutation, Turn 1 inspect output MUST be pruned to a JSON stub
+                final ChatMessage inspectMsg = req.messages().stream()
+                        .filter(m -> m.role() == Role.TOOL && "call-insp".equals(m.toolCallId()))
+                        .findFirst()
+                        .orElseThrow();
+                Assertions.assertEquals("inspect", inspectMsg.toolName());
+                Assertions.assertFalse(inspectMsg.content().contains("x".repeat(100)),
+                        "Post-mutation inspect output must be pruned: " + inspectMsg.content());
+                final JsonNode prunedJson = MAPPER.readTree(inspectMsg.content());
+                Assertions.assertTrue(prunedJson.isObject());
+                Assertions.assertTrue(prunedJson.path("pruned").asBoolean());
+                Assertions.assertEquals("[data-testid='cockpit-xpdp']", prunedJson.path("selector").asText());
+                Assertions.assertTrue(prunedJson.path("note").asText().contains(
+                        "[Previous inspect(\"[data-testid='cockpit-xpdp']\") output pruned after page mutation]"));
+
+                return new LlmResponse("Done", new TokenUsage(50, 10, 60), "mock",
+                        List.of(new ToolCall("call-done", "complete_step",
+                                MAPPER.createObjectNode().put("summary", "Clicked button"))));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 30);
+        step.execute(this.context);
+
+        Assertions.assertEquals("Clicked button", this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+        Assertions.assertEquals(3, turn.get());
+    }
+
+    @Test
+    public void testPruneExpiredDomSameBatchClickThenInspectPrunesOnlyPreMutationInspect() throws Exception
+    {
+        final String oldPayload = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#old\",\"tagName\":\"div\",\"outerHTML\":\"<div>"
+                + "o".repeat(5_000) + "</div>\"}";
+        final String newPayload = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#new-panel\",\"tagName\":\"div\",\"outerHTML\":\"<div>"
+                + "n".repeat(5_000) + "</div>\"}";
+
+        final List<ChatMessage> conversation = new ArrayList<>();
+        conversation.add(ChatMessage.system("System prompt"));
+        conversation.add(ChatMessage.user("Switch tab and inspect"));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-old", "inspect", MAPPER.createObjectNode().put("selector", "#old")))));
+        conversation.add(ChatMessage.tool("c-old", "inspect", oldPayload));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-click", "click", MAPPER.createObjectNode().put("selector", "#tab-2")),
+                new ToolCall("c-new", "inspect", MAPPER.createObjectNode().put("selector", "#new-panel")))));
+        conversation.add(ChatMessage.tool("c-click", "click", "{\"status\":\"SUCCESS\",\"action\":\"click\"}"));
+        conversation.add(ChatMessage.tool("c-new", "inspect", newPayload));
+
+        AgentToolLoopStep.pruneExpiredDomFromConversation(conversation);
+
+        final JsonNode prunedOld = MAPPER.readTree(conversation.get(3).content());
+        Assertions.assertTrue(prunedOld.path("pruned").asBoolean(), "Pre-mutation inspect(#old) must be pruned");
+        Assertions.assertEquals("#old", prunedOld.path("selector").asText());
+
+        Assertions.assertEquals(newPayload, conversation.get(6).content(),
+                "Post-mutation inspect(#new-panel) in the same batch must NOT be pruned");
+    }
+
+    @Test
+    public void testPruneExpiredDomPreservesFailedInspectMessageBeforeMutation()
+    {
+        final String failedInspectPayload = "{\"status\":\"ERROR\",\"action\":\"inspect\",\"selector\":\"#broken\",\"error\":\""
+                + "e".repeat(800) + "\"}";
+
+        final List<ChatMessage> conversation = new ArrayList<>();
+        conversation.add(ChatMessage.system("System prompt"));
+        conversation.add(ChatMessage.user("Inspect and click"));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-fail-insp", "inspect", MAPPER.createObjectNode().put("selector", "#broken")))));
+        conversation.add(ChatMessage.tool("c-fail-insp", "inspect", failedInspectPayload));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-click", "click", MAPPER.createObjectNode().put("selector", "#ok")))));
+        conversation.add(ChatMessage.tool("c-click", "click", "{\"status\":\"SUCCESS\",\"action\":\"click\"}"));
+
+        AgentToolLoopStep.pruneExpiredDomFromConversation(conversation);
+
+        Assertions.assertEquals(failedInspectPayload, conversation.get(3).content(),
+                "Failed inspect ERROR message must NOT be rewritten to pruned SUCCESS");
+    }
+
+    @Test
     public void testStorePrefixBatchWithSingleActionExecutesInSingleTurn() throws Exception
     {
         final List<String> executedOrder = new ArrayList<>();
@@ -7536,5 +7740,3 @@ public class AgentToolLoopStepTest
                 "compareToVariable must arrive unexpanded at assert_count rather than being resolved to '12'");
     }
 }
-
-

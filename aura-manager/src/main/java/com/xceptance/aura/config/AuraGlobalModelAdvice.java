@@ -34,18 +34,32 @@ import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import com.xceptance.neodymium.aura.dto.RunRequest;
+import jakarta.servlet.ServletResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.OutputStream;
+import java.io.Writer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpEntity;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ModelAttribute;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.ResponseBody;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.servlet.HandlerMapping;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 /**
  * Controller advice providing global model attributes for active run context, chat sessions,
@@ -57,6 +71,9 @@ import org.springframework.web.bind.annotation.RequestHeader;
 @ControllerAdvice(basePackages = "com.xceptance.aura")
 public class AuraGlobalModelAdvice
 {
+    private static final int ACTIVE_IN_PROGRESS_QUERY_LIMIT = 20;
+    private static final int RECENT_RUNS_QUERY_LIMIT = 5;
+
     private final AuraQueueService queueService;
     private final ReportDashboardSettingService dashboardSettingService;
     private final TestRunRepository runRepository;
@@ -129,8 +146,13 @@ public class AuraGlobalModelAdvice
     @ModelAttribute
     public void addGlobalAttributes(
         @RequestHeader(value = "HX-Request", required = false) final String hxRequest,
+        final HttpServletRequest request,
         final Model model)
     {
+        if (isNonViewRequest(request))
+        {
+            return;
+        }
         if (model != null)
         {
             final boolean isHxRequest = hxRequest != null && !hxRequest.isBlank();
@@ -154,132 +176,9 @@ public class AuraGlobalModelAdvice
             model.addAttribute("apiKeyWarningIgnored", settingsService.isApiKeyWarningIgnored());
             model.addAttribute("projectId", settingsService.getProjectId());
         }
-        if (model != null && !model.containsAttribute("candidateBrowsers"))
+        if (model != null && !"true".equalsIgnoreCase(hxRequest) && !model.containsAttribute("candidateBrowsers"))
         {
-            final Set<String> bSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            final Set<String> lSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            final Set<String> eSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            final Set<String> aSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            final List<String> availableIdentityTags = new ArrayList<>();
-
-            if (runRepository != null)
-            {
-                final List<TestRunEntity> allRuns = runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc();
-                for (final TestRunEntity r : allRuns)
-                {
-                    if (r.getBrowsersCsv() != null && !r.getBrowsersCsv().isBlank())
-                    {
-                        Arrays.stream(r.getBrowsersCsv().split(",")).map(String::trim).filter(s -> !s.isEmpty()).forEach(bSet::add);
-                    }
-                    if (r.getLocalesCsv() != null && !r.getLocalesCsv().isBlank())
-                    {
-                        Arrays.stream(r.getLocalesCsv().split(","))
-                            .map(String::trim)
-                            .filter(AuraReportDataService::isRealLocale)
-                            .forEach(lSet::add);
-                    }
-                    if (r.getEnvironment() != null && AuraReportDataService.isRealEnvironment(r.getEnvironment()))
-                    {
-                        eSet.add(r.getEnvironment().trim());
-                    }
-                    if (dataService != null)
-                    {
-                        dataService.getRunAreas(r).forEach(a -> {
-                            if (AuraReportDataService.isRealArea(a))
-                            {
-                                aSet.add(AuraReportDataService.normalizeArea(a));
-                            }
-                        });
-                    }
-                }
-            }
-            if (dataService != null)
-            {
-                final Map<String, List<String>> allKnown = dataService.getAllKnownTagMap();
-                if (allKnown.containsKey("browser"))
-                {
-                    bSet.addAll(allKnown.get("browser"));
-                }
-                if (allKnown.containsKey("location"))
-                {
-                    allKnown.get("location").forEach(loc -> {
-                        if (AuraReportDataService.isRealLocale(loc))
-                        {
-                            lSet.add(loc.trim());
-                        }
-                    });
-                }
-                if (allKnown.containsKey("environment"))
-                {
-                    allKnown.get("environment").forEach(env -> {
-                        if (AuraReportDataService.isRealEnvironment(env))
-                        {
-                            eSet.add(env.trim());
-                        }
-                    });
-                }
-                if (allKnown.containsKey("area"))
-                {
-                    allKnown.get("area").forEach(a -> {
-                        if (AuraReportDataService.isRealArea(a))
-                        {
-                            aSet.add(AuraReportDataService.normalizeArea(a));
-                        }
-                    });
-                }
-            }
-            if (bSet.isEmpty())
-            {
-                bSet.add("Chrome");
-            }
-            final List<String> candidateLocales = new ArrayList<>(lSet);
-            final List<String> candidateEnvs = new ArrayList<>(eSet);
-            final List<String> candidateAreas = new ArrayList<>();
-            for (final String a : aSet)
-            {
-                if (AuraReportDataService.isRealArea(a))
-                {
-                    candidateAreas.add(a);
-                }
-            }
-
-            if (dataService != null)
-            {
-                final List<String> rawKeys = new ArrayList<>(dataService.getAllTagKeys());
-                final Map<String, List<String>> customMap = dataService.getCandidateCustomTags();
-                if (customMap != null)
-                {
-                    rawKeys.addAll(customMap.keySet());
-                }
-                for (final String key : rawKeys)
-                {
-                    final String trimmedKey = (key != null) ? key.trim() : "";
-                    if (!trimmedKey.isBlank()
-                        && !"batch".equalsIgnoreCase(trimmedKey) && !"batchname".equalsIgnoreCase(trimmedKey)
-                        && !"browser".equalsIgnoreCase(trimmedKey)
-                        && !"locale".equalsIgnoreCase(trimmedKey) && !"location".equalsIgnoreCase(trimmedKey)
-                        && !"environment".equalsIgnoreCase(trimmedKey) && !"env".equalsIgnoreCase(trimmedKey)
-                        && availableIdentityTags.stream().noneMatch(existing -> existing.equalsIgnoreCase(trimmedKey)))
-                    {
-                        final String displayKey = (trimmedKey.length() > 1 && Character.isLowerCase(trimmedKey.charAt(0)))
-                            ? Character.toUpperCase(trimmedKey.charAt(0)) + trimmedKey.substring(1)
-                            : trimmedKey;
-                        availableIdentityTags.add(displayKey);
-                    }
-                }
-            }
-            availableIdentityTags.sort(String.CASE_INSENSITIVE_ORDER);
-
-            final Map<String, List<String>> candidateCustomTags = (dataService != null)
-                ? dataService.getCandidateCustomTags()
-                : Collections.emptyMap();
-
-            model.addAttribute("candidateBrowsers", new ArrayList<>(bSet));
-            model.addAttribute("candidateLocales", candidateLocales);
-            model.addAttribute("candidateEnvs", candidateEnvs);
-            model.addAttribute("candidateAreas", candidateAreas);
-            model.addAttribute("availableIdentityTags", availableIdentityTags);
-            model.addAttribute("candidateCustomTags", candidateCustomTags);
+            populateCandidateFilterAttributes(model);
         }
         if (model != null)
         {
@@ -321,45 +220,93 @@ public class AuraGlobalModelAdvice
                 }
             }
 
-            final List<TestRunEntity> allRuns = runRepository != null
-                ? runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc()
-                : (dataService != null ? dataService.getAllRuns() : Collections.emptyList());
-            if (dataService != null && !allRuns.isEmpty())
-            {
-                dataService.populateRunTags(allRuns);
-            }
-
             final String queueRunId = activeRunId;
             TestRunEntity activeEntity = null;
-            if (queueRunId != null && !queueRunId.isBlank())
+            TestRunEntity latestRun = null;
+            if (runRepository != null)
             {
-                activeEntity = allRuns.stream()
-                    .filter(r -> queueRunId.equals(r.getId()))
-                    .findFirst()
-                    .orElse(null);
+                if (queueRunId != null && !queueRunId.isBlank())
+                {
+                    activeEntity = runRepository.findByIdAndIsDeletedFalse(queueRunId).orElse(null);
+                }
+                List<TestRunEntity> inProgressRuns = Collections.emptyList();
+                if (activeEntity == null)
+                {
+                    inProgressRuns = safeList(runRepository.findByStatusIgnoreCaseAndIsDeletedFalseOrderByStartTimeMsDesc(
+                        "IN_PROGRESS", PageRequest.of(0, ACTIVE_IN_PROGRESS_QUERY_LIMIT)));
+                    activeEntity = inProgressRuns.stream()
+                        .filter(r -> dataService == null || dataService.isRunCurrentlyActiveOnDisk(r.getId()))
+                        .findFirst()
+                        .orElse(null);
+                }
+                List<TestRunEntity> recentRuns = Collections.emptyList();
+                if (activeEntity == null)
+                {
+                    recentRuns = safeList(runRepository.findByIsDeletedFalseOrderByStartTimeMsDesc(
+                        PageRequest.of(0, RECENT_RUNS_QUERY_LIMIT)));
+                    if (dataService != null)
+                    {
+                        activeEntity = recentRuns.stream()
+                            .filter(r -> !"CANCELLED".equalsIgnoreCase(r.getStatus()) && dataService.isRunCurrentlyActiveOnDisk(r.getId()))
+                            .findFirst()
+                            .orElse(null);
+                    }
+                }
+                if (activeEntity == null && (isQueueRunning || dataService == null))
+                {
+                    activeEntity = inProgressRuns.stream().findFirst().orElse(null);
+                }
+                if (activeEntity == null && !running && !recentRuns.isEmpty())
+                {
+                    latestRun = recentRuns.get(0);
+                }
             }
-            if (activeEntity == null)
+            else if (dataService != null)
             {
-                activeEntity = allRuns.stream()
-                    .filter(r -> "IN_PROGRESS".equalsIgnoreCase(r.getStatus())
-                        && (dataService == null || dataService.isRunCurrentlyActiveOnDisk(r.getId())))
-                    .findFirst()
-                    .orElse(null);
+                final List<TestRunEntity> allRuns = safeList(dataService.getAllRuns());
+                if (queueRunId != null && !queueRunId.isBlank())
+                {
+                    activeEntity = allRuns.stream()
+                        .filter(r -> queueRunId.equals(r.getId()))
+                        .findFirst()
+                        .orElse(null);
+                }
+                if (activeEntity == null)
+                {
+                    activeEntity = allRuns.stream()
+                        .filter(r -> "IN_PROGRESS".equalsIgnoreCase(r.getStatus())
+                            && dataService.isRunCurrentlyActiveOnDisk(r.getId()))
+                        .findFirst()
+                        .orElse(null);
+                }
+                if (activeEntity == null)
+                {
+                    activeEntity = allRuns.stream()
+                        .limit(RECENT_RUNS_QUERY_LIMIT)
+                        .filter(r -> !"CANCELLED".equalsIgnoreCase(r.getStatus()) && dataService.isRunCurrentlyActiveOnDisk(r.getId()))
+                        .findFirst()
+                        .orElse(null);
+                }
+                if (activeEntity == null && isQueueRunning)
+                {
+                    activeEntity = allRuns.stream()
+                        .filter(r -> "IN_PROGRESS".equalsIgnoreCase(r.getStatus()))
+                        .findFirst()
+                        .orElse(null);
+                }
+                if (activeEntity == null && !running && !allRuns.isEmpty())
+                {
+                    latestRun = allRuns.get(0);
+                }
             }
-            if (activeEntity == null && dataService != null)
+
+            if (activeEntity != null && dataService != null)
             {
-                activeEntity = allRuns.stream()
-                    .limit(5)
-                    .filter(r -> !"CANCELLED".equalsIgnoreCase(r.getStatus()) && dataService.isRunCurrentlyActiveOnDisk(r.getId()))
-                    .findFirst()
-                    .orElse(null);
+                dataService.populateRunTags(List.of(activeEntity));
             }
-            if (activeEntity == null && (isQueueRunning || dataService == null))
+            else if (activeEntity == null && !running && latestRun != null && dataService != null)
             {
-                activeEntity = allRuns.stream()
-                    .filter(r -> "IN_PROGRESS".equalsIgnoreCase(r.getStatus()))
-                    .findFirst()
-                    .orElse(null);
+                dataService.populateRunTags(List.of(latestRun));
             }
 
             String progressText = "";
@@ -452,9 +399,8 @@ public class AuraGlobalModelAdvice
                     progressText = executedCount + " executed";
                 }
             }
-            else if (!allRuns.isEmpty())
+            else if (latestRun != null)
             {
-                final TestRunEntity latestRun = allRuns.get(0);
                 activeRunId = latestRun.getId();
                 running = false;
                 currentBatch = AuraReportDataService.resolveEffectiveBatchName(latestRun.getBatchName(), latestRun.getTags());
@@ -533,12 +479,204 @@ public class AuraGlobalModelAdvice
     }
 
     /**
-     * Backward-compatible overload for {@link #addGlobalAttributes(String, Model)} without HTMX request header.
+     * Backward-compatible overload for {@link #addGlobalAttributes(String, HttpServletRequest, Model)}
+     * without an {@link HttpServletRequest}.
+     *
+     * @param hxRequest optional HTMX request header value
+     * @param model Spring MVC model
+     */
+    public void addGlobalAttributes(final String hxRequest, final Model model)
+    {
+        addGlobalAttributes(hxRequest, null, model);
+    }
+
+    /**
+     * Backward-compatible overload for {@link #addGlobalAttributes(String, HttpServletRequest, Model)}
+     * without HTMX request header or {@link HttpServletRequest}.
      *
      * @param model Spring MVC model
      */
     public void addGlobalAttributes(final Model model)
     {
-        addGlobalAttributes(null, model);
+        addGlobalAttributes(null, null, model);
+    }
+
+    private void populateCandidateFilterAttributes(final Model model)
+    {
+        final Set<String> bSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        final Set<String> lSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        final Set<String> eSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        final Set<String> aSet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        final List<String> availableIdentityTags = new ArrayList<>();
+
+        final Map<String, List<String>> allKnown = dataService != null ? dataService.getAllKnownTagMap() : null;
+        final boolean hasKnownTagMap = allKnown != null && !allKnown.isEmpty();
+
+        if (runRepository != null)
+        {
+            if (!hasKnownTagMap)
+            {
+                for (final String browsersCsv : safeList(runRepository.findDistinctBrowsersCsvByIsDeletedFalse()))
+                {
+                    Arrays.stream(browsersCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).forEach(bSet::add);
+                }
+                for (final String localesCsv : safeList(runRepository.findDistinctLocalesCsvByIsDeletedFalse()))
+                {
+                    Arrays.stream(localesCsv.split(","))
+                        .map(String::trim)
+                        .filter(AuraReportDataService::isRealLocale)
+                        .forEach(lSet::add);
+                }
+                for (final String env : safeList(runRepository.findDistinctEnvironmentsByIsDeletedFalse()))
+                {
+                    if (AuraReportDataService.isRealEnvironment(env))
+                    {
+                        eSet.add(env.trim());
+                    }
+                }
+            }
+            for (final String areasCsv : safeList(runRepository.findDistinctAreasCsvByIsDeletedFalse()))
+            {
+                Arrays.stream(areasCsv.split(","))
+                    .map(String::trim)
+                    .filter(AuraReportDataService::isRealArea)
+                    .map(AuraReportDataService::normalizeArea)
+                    .forEach(aSet::add);
+            }
+        }
+        if (allKnown != null)
+        {
+            bSet.addAll(safeList(allKnown.get("browser")));
+            for (final String loc : safeList(allKnown.get("location")))
+            {
+                if (AuraReportDataService.isRealLocale(loc))
+                {
+                    lSet.add(loc.trim());
+                }
+            }
+            for (final String env : safeList(allKnown.get("environment")))
+            {
+                if (AuraReportDataService.isRealEnvironment(env))
+                {
+                    eSet.add(env.trim());
+                }
+            }
+            for (final String area : safeList(allKnown.get("area")))
+            {
+                if (AuraReportDataService.isRealArea(area))
+                {
+                    aSet.add(AuraReportDataService.normalizeArea(area));
+                }
+            }
+        }
+        if (bSet.isEmpty())
+        {
+            bSet.add("Chrome");
+        }
+        final List<String> candidateLocales = new ArrayList<>(lSet);
+        final List<String> candidateEnvs = new ArrayList<>(eSet);
+        final List<String> candidateAreas = new ArrayList<>();
+        for (final String a : aSet)
+        {
+            if (AuraReportDataService.isRealArea(a))
+            {
+                candidateAreas.add(a);
+            }
+        }
+
+        final Map<String, List<String>> rawCustomTags = (dataService != null)
+            ? dataService.getCandidateCustomTags()
+            : null;
+        final Map<String, List<String>> candidateCustomTags = rawCustomTags != null
+            ? rawCustomTags
+            : Collections.emptyMap();
+
+        if (dataService != null)
+        {
+            final List<String> rawKeys = new ArrayList<>(safeList(dataService.getAllTagKeys()));
+            rawKeys.addAll(candidateCustomTags.keySet());
+            for (final String key : rawKeys)
+            {
+                final String trimmedKey = (key != null) ? key.trim() : "";
+                if (!trimmedKey.isBlank()
+                    && !"batch".equalsIgnoreCase(trimmedKey) && !"batchname".equalsIgnoreCase(trimmedKey)
+                    && !"browser".equalsIgnoreCase(trimmedKey)
+                    && !"locale".equalsIgnoreCase(trimmedKey) && !"location".equalsIgnoreCase(trimmedKey)
+                    && !"environment".equalsIgnoreCase(trimmedKey) && !"env".equalsIgnoreCase(trimmedKey)
+                    && availableIdentityTags.stream().noneMatch(existing -> existing.equalsIgnoreCase(trimmedKey)))
+                {
+                    final String displayKey = (trimmedKey.length() > 1 && Character.isLowerCase(trimmedKey.charAt(0)))
+                        ? Character.toUpperCase(trimmedKey.charAt(0)) + trimmedKey.substring(1)
+                        : trimmedKey;
+                    availableIdentityTags.add(displayKey);
+                }
+            }
+        }
+        availableIdentityTags.sort(String.CASE_INSENSITIVE_ORDER);
+
+        model.addAttribute("candidateBrowsers", new ArrayList<>(bSet));
+        model.addAttribute("candidateLocales", candidateLocales);
+        model.addAttribute("candidateEnvs", candidateEnvs);
+        model.addAttribute("candidateAreas", candidateAreas);
+        model.addAttribute("availableIdentityTags", availableIdentityTags);
+        model.addAttribute("candidateCustomTags", candidateCustomTags);
+    }
+
+    /**
+     * Checks whether the matched Spring MVC handler produces a non-view response
+     * ({@link RestController}, {@link ResponseBody}, {@link HttpEntity}, {@link ResponseBodyEmitter},
+     * {@link StreamingResponseBody}, or a direct-response {@code void}/{@link Void} handler accepting
+     * {@link ServletResponse}, {@link OutputStream}, or {@link Writer}).
+     *
+     * @param request current HTTP servlet request, or {@code null}
+     * @return {@code true} if the handler writes directly without rendering a view template
+     */
+    public static boolean isNonViewRequest(final HttpServletRequest request)
+    {
+        if (request == null)
+        {
+            return false;
+        }
+        final Object handler = request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE);
+        if (handler instanceof final HandlerMethod handlerMethod)
+        {
+            final Class<?> beanType = handlerMethod.getBeanType();
+            final Class<?> returnType = handlerMethod.getMethod().getReturnType();
+            return AnnotatedElementUtils.hasAnnotation(beanType, RestController.class)
+                || AnnotatedElementUtils.hasAnnotation(beanType, ResponseBody.class)
+                || AnnotatedElementUtils.hasAnnotation(handlerMethod.getMethod(), ResponseBody.class)
+                || HttpEntity.class.isAssignableFrom(returnType)
+                || ResponseBodyEmitter.class.isAssignableFrom(returnType)
+                || StreamingResponseBody.class.isAssignableFrom(returnType)
+                || isDirectResponseVoidHandler(handlerMethod, returnType);
+        }
+        return false;
+    }
+
+    private static boolean isDirectResponseVoidHandler(final HandlerMethod handlerMethod, final Class<?> returnType)
+    {
+        if (!void.class.equals(returnType) && !Void.class.equals(returnType))
+        {
+            return false;
+        }
+        for (final Class<?> paramType : handlerMethod.getMethod().getParameterTypes())
+        {
+            if (ServletResponse.class.isAssignableFrom(paramType)
+                || OutputStream.class.isAssignableFrom(paramType)
+                || Writer.class.isAssignableFrom(paramType))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static <T> List<T> safeList(final List<T> source)
+    {
+        if (source == null || source.isEmpty())
+        {
+            return Collections.emptyList();
+        }
+        return source.stream().filter(Objects::nonNull).toList();
     }
 }

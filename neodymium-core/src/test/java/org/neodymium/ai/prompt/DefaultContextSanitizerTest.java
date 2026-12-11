@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.executor.MockSutState;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.util.Neodymium;
 
 /**
  * Unit tests for {@link DefaultContextSanitizer}.
@@ -58,5 +59,81 @@ public class DefaultContextSanitizerTest
         assertFalse(sanitizedPayload.sanitizedStateText().contains("SuperSecret123!"), "State text should not contain raw secret.");
         assertTrue(sanitizedPayload.sanitizedPrompt().contains("[MASKED_VAR_password]"), "Prompt should contain masked placeholder.");
         assertEquals("${password}", sanitizedPayload.maskToVariableMap().get("[MASKED_VAR_password]"), "Mask map should resolve back to variable placeholder.");
+    }
+
+    @Test
+    public void testSanitizeMasksSensitiveConfigAndSystemProperties()
+    {
+        final String sysKey = "neodymium.test.sanitizer.apiSecret";
+        final String prevSys = System.getProperty(sysKey);
+        Neodymium.clearThreadContext();
+        try
+        {
+            Neodymium.configuration().setProperty("neodymium.basicauth.password", "BasicAuthSecret987!");
+            System.setProperty(sysKey, "SysApiSecret654!");
+
+            final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+            final SessionData sessionData = new SessionData();
+            final String resolvedPrompt = sessionData.resolveAvailableVariables(
+                "Navigate to https://dev.example.com with password '${neodymium.basicauth.password}' and token '${" + sysKey + "}'"
+            );
+            final MockSutState sutState = new MockSutState("<div>BasicAuthSecret987!</div>", "hash456");
+
+            final SanitizedPayload payload = sanitizer.sanitize(resolvedPrompt, sutState, sessionData);
+
+            assertFalse(payload.sanitizedPrompt().contains("BasicAuthSecret987!"), "Config password must not leak in prompt.");
+            assertFalse(payload.sanitizedPrompt().contains("SysApiSecret654!"), "System secret must not leak in prompt.");
+            assertFalse(payload.sanitizedStateText().contains("BasicAuthSecret987!"), "Config password must not leak in state.");
+            assertTrue(payload.sanitizedPrompt().contains("[MASKED_VAR_neodymium.basicauth.password]"));
+            assertTrue(payload.sanitizedPrompt().contains("[MASKED_VAR_" + sysKey + "]"));
+            assertEquals("${neodymium.basicauth.password}", payload.maskToVariableMap().get("[MASKED_VAR_neodymium.basicauth.password]"));
+            assertEquals("${" + sysKey + "}", payload.maskToVariableMap().get("[MASKED_VAR_" + sysKey + "]"));
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+            if (prevSys == null)
+            {
+                System.clearProperty(sysKey);
+            }
+            else
+            {
+                System.setProperty(sysKey, prevSys);
+            }
+        }
+    }
+
+    @Test
+    public void testSanitizeInlineUrlCredentialsReversibleInPromptAndOneWayInState()
+    {
+        Neodymium.clearThreadContext();
+        try
+        {
+            Neodymium.configuration().setProperty("neodymium.basicauth.password", "ConfigUrlPass77!");
+
+            final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+            final SessionData sessionData = new SessionData();
+
+            final String rawPrompt = "Open https://cfgUser:ConfigUrlPass77!@cfg.example.com and https://rawUser:HardcodedPass99@raw.example.com/shop";
+            final MockSutState sutState = new MockSutState("<a href='https://domUser:DomInjectedPass@evil.example.com'>link</a>", "hash789");
+
+            final SanitizedPayload payload = sanitizer.sanitize(rawPrompt, sutState, sessionData);
+
+            // Config-backed URL password preserves reversible [MASKED_VAR_*] token
+            assertTrue(payload.sanitizedPrompt().contains("https://cfgUser:[MASKED_VAR_neodymium.basicauth.password]@cfg.example.com"));
+            // Hardcoded URL password in trusted prompt gets reversible [MASKED_URL_PASSWORD_1]
+            assertTrue(payload.sanitizedPrompt().contains("https://rawUser:[MASKED_URL_PASSWORD_1]@raw.example.com/shop"));
+            assertFalse(payload.sanitizedPrompt().contains("HardcodedPass99"));
+            assertEquals("HardcodedPass99", payload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
+
+            // Untrusted DOM URL password gets one-way [REDACTED] and is NOT added to maskToVariableMap
+            assertTrue(payload.sanitizedStateText().contains("https://domUser:[REDACTED]@evil.example.com"));
+            assertFalse(payload.sanitizedStateText().contains("DomInjectedPass"));
+            assertFalse(payload.maskToVariableMap().containsValue("DomInjectedPass"));
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+        }
     }
 }

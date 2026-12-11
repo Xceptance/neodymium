@@ -26,6 +26,7 @@ package com.xceptance.aura.mcp.integration;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xceptance.aura.AuraManagerApplication;
+import com.xceptance.aura.core.service.AuraExecutionService;
 import com.xceptance.aura.core.service.AuraPlaybookService;
 import com.xceptance.aura.mcp.dto.RunStatusResponseDto;
 import com.xceptance.aura.mcp.resource.AuraMcpResourceService;
@@ -49,6 +50,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -86,9 +88,22 @@ public class AuraMcpIntegrationTest
     @Autowired
     private AuraPlaybookService playbookService;
 
+    @Autowired
+    private AuraExecutionService executionService;
+
+    private final List<String> launchedRunIds = new ArrayList<>();
+
     @AfterEach
     public void cleanupTestFiles()
     {
+        for (final String runId : launchedRunIds)
+        {
+            if (runId != null && !runId.isBlank())
+            {
+                executionService.cancelRun(runId);
+            }
+        }
+        launchedRunIds.clear();
         playbookService.deletePlaybook(INTEGRATION_TEST_YAML);
         playbookService.deletePlaybook(INTEGRATION_TEST_YAML_2);
         playbookService.deletePlaybook(LIFECYCLE_TEST_YAML);
@@ -214,7 +229,7 @@ public class AuraMcpIntegrationTest
     @Test
     public void testToolRunTestIndependently()
     {
-        toolService.createTest(INTEGRATION_TEST_YAML, "name: Run Test\nsteps: []\n");
+        toolService.createTest(INTEGRATION_TEST_YAML, executablePlaybook("Run Test"));
         final Map<String, Object> result = toolService.runTest(INTEGRATION_TEST_YAML, "Chrome", null);
         Assertions.assertNotNull(result);
         final String status = (String) result.get("status");
@@ -222,6 +237,7 @@ public class AuraMcpIntegrationTest
         final String runId = (String) result.get("runId");
         Assertions.assertNotNull(runId);
         Assertions.assertTrue(runId.startsWith("run_"));
+        launchedRunIds.add(runId);
         Assertions.assertNotNull(result.get("message"));
 
         if ("ENQUEUED".equals(status))
@@ -235,8 +251,8 @@ public class AuraMcpIntegrationTest
     @Test
     public void testToolRunSuiteIndependently()
     {
-        toolService.createTest(INTEGRATION_TEST_YAML, "name: Suite Test 1\nsteps: []\n");
-        toolService.createTest(INTEGRATION_TEST_YAML_2, "name: Suite Test 2\nsteps: []\n");
+        toolService.createTest(INTEGRATION_TEST_YAML, executablePlaybook("Suite Test 1"));
+        toolService.createTest(INTEGRATION_TEST_YAML_2, executablePlaybook("Suite Test 2"));
         final List<String> paths = List.of(INTEGRATION_TEST_YAML, INTEGRATION_TEST_YAML_2);
         final Map<String, Object> result = toolService.runSuite(paths, "Chrome");
         Assertions.assertNotNull(result);
@@ -245,6 +261,7 @@ public class AuraMcpIntegrationTest
         final String runId = (String) result.get("runId");
         Assertions.assertNotNull(runId);
         Assertions.assertTrue(runId.startsWith("run_"));
+        launchedRunIds.add(runId);
         Assertions.assertNotNull(result.get("message"));
 
         if ("ENQUEUED".equals(status))
@@ -253,6 +270,23 @@ public class AuraMcpIntegrationTest
             Assertions.assertNotNull(position);
             Assertions.assertTrue(position >= 1, "Enqueued suite must have queuePosition >= 1");
         }
+    }
+
+    @Test
+    public void testToolRunTestAndRunSuiteRejectNonExecutablePlaybooks()
+    {
+        toolService.createTest(INTEGRATION_TEST_YAML, "name: Empty Test 1\nsteps: []\n");
+        toolService.createTest(INTEGRATION_TEST_YAML_2, "name: Empty Test 2\nsteps: []\n");
+
+        final Map<String, Object> runResult = toolService.runTest(INTEGRATION_TEST_YAML, "Chrome", null);
+        Assertions.assertEquals("ERROR", runResult.get("status"));
+        Assertions.assertNull(runResult.get("runId"));
+        Assertions.assertTrue(String.valueOf(runResult.get("message")).contains("non-executable"));
+
+        final Map<String, Object> suiteResult = toolService.runSuite(List.of(INTEGRATION_TEST_YAML, INTEGRATION_TEST_YAML_2), "Chrome");
+        Assertions.assertEquals("ERROR", suiteResult.get("status"));
+        Assertions.assertNull(suiteResult.get("runId"));
+        Assertions.assertTrue(String.valueOf(suiteResult.get("message")).contains("non-executable"));
     }
 
     @Test
@@ -385,6 +419,7 @@ public class AuraMcpIntegrationTest
         final String runId = (String) runResult.get("runId");
         Assertions.assertNotNull(runId);
         Assertions.assertTrue(runId.startsWith("run_"));
+        launchedRunIds.add(runId);
 
         // 5. Query status
         final RunStatusResponseDto statusDto = toolService.getStatus(runId);
@@ -456,13 +491,22 @@ public class AuraMcpIntegrationTest
     @Test
     public void testCancelRunPurgesPendingQueue()
     {
-        toolService.createTest(INTEGRATION_TEST_YAML, "name: Cancel Queue Test\nsteps: []\n");
+        toolService.createTest(INTEGRATION_TEST_YAML, executablePlaybook("Cancel Queue Test"));
 
         // Enqueue a run
-        toolService.runTest(INTEGRATION_TEST_YAML, "Chrome", null);
+        final Map<String, Object> run1 = toolService.runTest(INTEGRATION_TEST_YAML, "Chrome", null);
+        final String run1Status = (String) run1.get("status");
+        Assertions.assertTrue("RUNNING".equals(run1Status) || "ENQUEUED".equals(run1Status), "First run status must be RUNNING or ENQUEUED");
+        final String runId1 = (String) run1.get("runId");
+        Assertions.assertNotNull(runId1);
+        launchedRunIds.add(runId1);
 
         final Map<String, Object> run2 = toolService.runTest(INTEGRATION_TEST_YAML, "Chrome", null);
+        final String run2Status = (String) run2.get("status");
+        Assertions.assertTrue("RUNNING".equals(run2Status) || "ENQUEUED".equals(run2Status), "Second run status must be RUNNING or ENQUEUED");
         final String runId2 = (String) run2.get("runId");
+        Assertions.assertNotNull(runId2);
+        launchedRunIds.add(runId2);
 
         // Cancel run2
         final Map<String, Object> cancelStep1 = toolService.cancelRun(runId2, null);
@@ -590,6 +634,11 @@ public class AuraMcpIntegrationTest
         final String rawBody = response.body() != null ? response.body().trim() : "";
         final String jsonPayload = extractJsonRpcPayload(rawBody);
         return mapper.readTree(jsonPayload);
+    }
+
+    private static String executablePlaybook(final String name)
+    {
+        return "name: " + name + "\nsteps:\n  - open: https://example.org\n";
     }
 
     private static String extractJsonRpcPayload(final String rawBody)

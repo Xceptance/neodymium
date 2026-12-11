@@ -52,6 +52,10 @@ public class BrowserConfiguration
 
     private boolean headless;
 
+    private Boolean containerSafeHeadless;
+
+    private boolean containerSafeHeadlessConfigured;
+
     private List<String> arguments;
 
     private List<String> driverArguments;
@@ -230,6 +234,40 @@ public class BrowserConfiguration
     public void setHeadless(boolean headless)
     {
         this.headless = headless;
+    }
+
+    /**
+     * Returns the explicit container-safe headless override ({@code true} to force container-safe Chromium flags on
+     * headless runs, {@code false} to suppress them, or {@code null} to auto-detect Linux CI/container environments).
+     *
+     * @return explicit container-safe headless override, or {@code null} for auto-detection
+     */
+    public Boolean getContainerSafeHeadless()
+    {
+        return containerSafeHeadless;
+    }
+
+    /**
+     * Sets the explicit container-safe headless override and marks it as explicitly configured.
+     *
+     * @param containerSafeHeadless
+     *            {@code true} to force, {@code false} to suppress, or {@code null} for auto-detection
+     */
+    public void setContainerSafeHeadless(final Boolean containerSafeHeadless)
+    {
+        this.containerSafeHeadless = containerSafeHeadless;
+        this.containerSafeHeadlessConfigured = true;
+    }
+
+    /**
+     * Returns whether {@code containerSafeHeadless} was explicitly configured (including explicit {@code auto}),
+     * distinguishing an explicit {@code auto} ({@code null}) from an unconfigured default.
+     *
+     * @return {@code true} if {@link #setContainerSafeHeadless(Boolean)} was called
+     */
+    public boolean isContainerSafeHeadlessConfigured()
+    {
+        return containerSafeHeadlessConfigured;
     }
 
     /**

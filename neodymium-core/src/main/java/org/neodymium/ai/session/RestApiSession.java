@@ -59,7 +59,7 @@ class RestApiSession extends AiSession
     {
         this(
             sessionData,
-            createLlmRegistry(),
+            createLlmRegistry(executionMode),
             new ExecutionEventBus(),
             new RestTargetExecutor(),
             executionMode
@@ -77,11 +77,11 @@ class RestApiSession extends AiSession
         super(sessionData, llmRegistry, eventBus, targetExecutor, executionMode);
     }
 
-    private static LlmRegistry createLlmRegistry()
+    private static LlmRegistry createLlmRegistry(final ExecutionMode executionMode)
     {
         final LlmRegistry registry = new LlmRegistry();
         final AiConfiguration config = AiConfiguration.getInstance();
-        LlmRegistry.bootstrap(registry, config);
+        LlmRegistry.bootstrap(registry, config, executionMode);
         return registry;
     }
 

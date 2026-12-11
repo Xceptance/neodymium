@@ -35,14 +35,23 @@ import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -50,10 +59,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.report.upload.RemoteResultUploadDispatcher;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -114,7 +127,143 @@ public final class InteractiveConsoleEngine {
     private static final long DEFAULT_TIMEOUT_MS = TimeUnit.HOURS.toMillis(1);
     private static final Gson GSON = new Gson();
     private static final Map<String, InteractiveConsoleEngine> ACTIVE_JUNIT_RUNS = new ConcurrentHashMap<>();
+    private static final Map<String, String> LAST_UPLOADED_JSON_DIGEST = new ConcurrentHashMap<>();
+    private static final Map<String, String> LAST_UPLOADED_ATTACHMENT_SIG = new ConcurrentHashMap<>();
+    private static final Object UPLOAD_DEDUP_LOCK = new Object();
+    private static final Pattern INDEXED_EXECUTION_ATTACHMENT_PATTERN = Pattern.compile("^(?:execution|video|playbook)-(\\d+)\\.[^.]+$", Pattern.CASE_INSENSITIVE);
+    private static final AtomicReference<Path> CONFIGURED_RUNS_DIRECTORY = new AtomicReference<>();
+    private static final List<Optional<Path>> MANAGER_HOST_STACK = new ArrayList<>();
+    private static volatile boolean managerHostMode;
     private static volatile String activeRunFolder = initializeRunFolder();
+
+    private static boolean isManagerHostModeActive()
+    {
+        if (managerHostMode)
+        {
+            return true;
+        }
+        synchronized (MANAGER_HOST_STACK)
+        {
+            return !MANAGER_HOST_STACK.isEmpty();
+        }
+    }
+
+    /**
+     * Enables or disables host-server mode for Aura Manager's own JVM so local proxied state writes
+     * never recursively re-upload results to remote {@code neodymium.ai.report.endpoints}.
+     *
+     * @param enabled {@code true} when running inside Aura Manager's host JVM
+     */
+    public static void setManagerHostMode(final boolean enabled)
+    {
+        managerHostMode = enabled;
+    }
+
+    /**
+     * Registers an active Aura Manager host context and optional runs directory fallback on a LIFO stack
+     * so concurrent or sequential Spring contexts restore prior host paths cleanly on shutdown.
+     *
+     * @param runsDir normalized runs base directory, or {@code null}
+     */
+    public static void registerManagerHost(final Path runsDir)
+    {
+        final Path normDir = runsDir != null ? runsDir.toAbsolutePath().normalize() : null;
+        synchronized (MANAGER_HOST_STACK)
+        {
+            MANAGER_HOST_STACK.add(Optional.ofNullable(normDir));
+            if (normDir != null)
+            {
+                CONFIGURED_RUNS_DIRECTORY.set(normDir);
+            }
+        }
+    }
+
+    /**
+     * Unregisters an Aura Manager host context and restores the configured runs directory to the most recent
+     * still-active registered host (or {@code null} when no host contexts remain).
+     *
+     * @param expectedDir expected directory owned by the caller shutting down, or {@code null}
+     */
+    public static void unregisterManagerHost(final Path expectedDir)
+    {
+        final Optional<Path> expectedOpt = Optional.ofNullable(expectedDir != null ? expectedDir.toAbsolutePath().normalize() : null);
+        synchronized (MANAGER_HOST_STACK)
+        {
+            int idxToRemove = -1;
+            for (int i = MANAGER_HOST_STACK.size() - 1; i >= 0; i--)
+            {
+                if (MANAGER_HOST_STACK.get(i).equals(expectedOpt))
+                {
+                    idxToRemove = i;
+                    break;
+                }
+            }
+            if (idxToRemove >= 0)
+            {
+                MANAGER_HOST_STACK.remove(idxToRemove);
+            }
+            else
+            {
+                return;
+            }
+
+            Path restored = null;
+            for (int i = MANAGER_HOST_STACK.size() - 1; i >= 0; i--)
+            {
+                final Optional<Path> entry = MANAGER_HOST_STACK.get(i);
+                if (entry.isPresent())
+                {
+                    restored = entry.get();
+                    break;
+                }
+            }
+            CONFIGURED_RUNS_DIRECTORY.set(restored);
+        }
+    }
+
+    /**
+     * Configures a process-wide runs directory fallback used by proxied console state persistence when
+     * no explicit {@code aura.storage.runs-dir} or {@code aura.report.storage.runs.base-dir} system
+     * property is set on the JVM.
+     *
+     * @param runsDir normalized runs base directory, or {@code null} to clear
+     */
+    public static void setConfiguredRunsDirectory(final Path runsDir)
+    {
+        CONFIGURED_RUNS_DIRECTORY.set(runsDir != null ? runsDir.toAbsolutePath().normalize() : null);
+    }
+
+    /**
+     * Clears the configured runs directory fallback if it matches {@code expectedDir} (or unconditionally when {@code null}).
+     *
+     * @param expectedDir expected directory owned by the caller shutting down, or {@code null}
+     */
+    public static void clearConfiguredRunsDirectory(final Path expectedDir)
+    {
+        if (expectedDir == null)
+        {
+            CONFIGURED_RUNS_DIRECTORY.set(null);
+            return;
+        }
+        final Path normExpected = expectedDir.toAbsolutePath().normalize();
+        CONFIGURED_RUNS_DIRECTORY.compareAndSet(normExpected, null);
+    }
+
+    private static String resolveEffectiveAuraStorageRunsDirectory()
+    {
+        if (System.getProperty("neodymium.ai.storageRuns.directory") != null
+            || isNonBlank(System.getProperty("aura.storage.runs-dir"))
+            || System.getProperty("aura.report.storage.runs.base-dir") != null)
+        {
+            return AiConfiguration.getInstance().getAuraStorageRunsDirectory();
+        }
+        final Path configured = CONFIGURED_RUNS_DIRECTORY.get();
+        if (configured != null)
+        {
+            return configured.toString();
+        }
+        return AiConfiguration.getInstance().getAuraStorageRunsDirectory();
+    }
 
     private static String initializeRunFolder()
     {
@@ -774,7 +923,7 @@ public final class InteractiveConsoleEngine {
                 final File reportsStructuredJson = new File(reportsStructuredDir, "console-execution-" + index + ".json");
 
                 // 4. Structured copy in Aura storage directory (always synced by default unless disabled via empty property)
-                final String auraStorageRunsDirPath = AiConfiguration.getInstance().getAuraStorageRunsDirectory();
+                final String auraStorageRunsDirPath = resolveEffectiveAuraStorageRunsDirectory();
                 final File auraBaseDir = new File(auraStorageRunsDirPath);
                 final File auraStructuredDir = (auraBaseDir.exists() || !auraStorageRunsDirPath.isBlank())
                     ? new File(auraBaseDir, runFolder + "/" + testClassFolder)
@@ -801,6 +950,38 @@ public final class InteractiveConsoleEngine {
                         catch (final Exception ignored)
                         {
                         }
+                    }
+                }
+                final String execStatus = (parsedState.has("status") && !parsedState.get("status").isJsonNull())
+                    ? parsedState.get("status").getAsString().trim()
+                    : "";
+                final boolean isTerminalStatus = !execStatus.isEmpty()
+                    && !"running".equalsIgnoreCase(execStatus)
+                    && !"in_progress".equalsIgnoreCase(execStatus)
+                    && !"executing".equalsIgnoreCase(execStatus)
+                    && !"pending".equalsIgnoreCase(execStatus)
+                    && !"paused".equalsIgnoreCase(execStatus)
+                    && !"waiting".equalsIgnoreCase(execStatus);
+                final boolean remoteUploadEnabled = !isManagerHostModeActive() && !AiConfiguration.getInstance().isManagerActive();
+                RemoteResultUploadDispatcher uploadDispatcher = null;
+                if (remoteUploadEnabled && isTerminalStatus)
+                {
+                    try
+                    {
+                        uploadDispatcher = RemoteResultUploadDispatcher.getInstance();
+                        if (uploadDispatcher.hasConfiguredEndpoints())
+                        {
+                            final String uploadLine = uploadDispatcher.describeUploadStatus();
+                            if (!uploadLine.isEmpty())
+                            {
+                                logText = (logText == null || logText.isBlank()) ? uploadLine : (logText + "\n" + uploadLine);
+                            }
+                        }
+                    }
+                    catch (final Throwable uploadInitEx)
+                    {
+                        LOG.debug("[InteractiveConsole] Remote upload dispatcher unavailable during log flush: {}", uploadInitEx.getMessage());
+                        uploadDispatcher = null;
                     }
                 }
                 if (logText != null && !logText.isBlank())
@@ -981,10 +1162,43 @@ public final class InteractiveConsoleEngine {
                 AtomicFileUtils.writeStringAtomic(executionJson, contentToSave);
                 AtomicFileUtils.writeStringAtomic(structuredJson, contentToSave);
                 tryWriteAtomic(reportsStructuredJson, contentToSave);
-                if (auraStructuredDir != null)
+                final File auraStructuredJson = auraStructuredDir != null
+                    ? new File(auraStructuredDir, "console-execution-" + index + ".json")
+                    : null;
+                if (auraStructuredJson != null)
                 {
-                    final File auraStructuredJson = new File(auraStructuredDir, "console-execution-" + index + ".json");
                     tryWriteAtomic(auraStructuredJson, contentToSave);
+                }
+                final boolean hasAuraJson = auraStructuredJson != null && auraStructuredJson.isFile();
+                if (uploadDispatcher != null && uploadDispatcher.hasConfiguredEndpoints())
+                {
+                    try
+                    {
+                        final File uploadSourceDir = hasAuraJson ? auraStructuredDir : structuredDir;
+                        final File uploadSourceJson = hasAuraJson ? auraStructuredJson : structuredJson;
+                        final List<Path> uploadAttachments = collectAllAttachments(uploadSourceDir, attachmentsArray, index);
+                        final String[] uploadMeta = resolveUploadMetadata(parsedState);
+                        final String uploadTestClass = resolveUploadTestClass(parsedState, testClassFolder);
+                        final String label = testClassFolder + "#" + index;
+                        enqueueIfChanged(
+                            uploadDispatcher,
+                            runFolder,
+                            uploadMeta[0],
+                            uploadTestClass,
+                            label,
+                            uploadMeta[1],
+                            uploadMeta[2],
+                            uploadMeta[3],
+                            uploadSourceJson,
+                            uploadSourceDir,
+                            uploadAttachments,
+                            contentToSave
+                        );
+                    }
+                    catch (final Throwable uploadEx)
+                    {
+                        LOG.debug("[InteractiveConsole] Remote upload enqueue skipped: {}", uploadEx.getMessage());
+                    }
                 }
             }
             catch (final Exception e)
@@ -1074,21 +1288,24 @@ public final class InteractiveConsoleEngine {
             final String testClassFolder = extractTestClassFolder(rawTestName);
             final String ext = videoFile.getName().toLowerCase().endsWith(".gif") ? ".gif" : ".mp4";
 
+            final String auraStorageRunsRoot = resolveEffectiveAuraStorageRunsDirectory();
             final List<String> storageRoots = List.of(
-                AiConfiguration.getInstance().getAuraStorageRunsDirectory(),
+                auraStorageRunsRoot,
                 AiConfiguration.getInstance().getConsoleExecutionLogsDirectory(),
                 AiConfiguration.getInstance().getDiskReportDirectory(),
                 System.getProperty("allure.results.directory", "target/aura-sandbox/allure-results")
             );
 
+            boolean videoUploadEnqueued = false;
             for (final String rootPath : storageRoots)
             {
                 if (rootPath == null || rootPath.isBlank())
                 {
                     continue;
                 }
+                final boolean isAuraStorageRoot = rootPath.equals(auraStorageRunsRoot);
                 final File runDir = new File(rootPath, runFolder);
-                if (!runDir.exists() && !AiConfiguration.getInstance().getAuraStorageRunsDirectory().equals(rootPath))
+                if (!runDir.exists() && !isAuraStorageRoot)
                 {
                     continue;
                 }
@@ -1227,6 +1444,32 @@ public final class InteractiveConsoleEngine {
 
                         final String updatedJson = parsedState.toString();
                         AtomicFileUtils.writeStringAtomic(targetJsonFile, updatedJson);
+                        if (!videoUploadEnqueued && !isManagerHostModeActive() && !AiConfiguration.getInstance().isManagerActive())
+                        {
+                            final RemoteResultUploadDispatcher uploadDispatcher = RemoteResultUploadDispatcher.getInstance();
+                            if (uploadDispatcher.hasConfiguredEndpoints())
+                            {
+                                final String[] uploadMeta = resolveUploadMetadata(parsedState);
+                                final List<Path> videoAttachments = destVideo.isFile() ? List.of(destVideo.toPath()) : List.of();
+                                final String resolvedClass = resolveUploadTestClass(parsedState, targetTestDir.getName());
+                                final String label = targetTestDir.getName() + "#" + index;
+                                enqueueIfChanged(
+                                    uploadDispatcher,
+                                    runFolder,
+                                    uploadMeta[0],
+                                    resolvedClass,
+                                    label,
+                                    uploadMeta[1],
+                                    uploadMeta[2],
+                                    uploadMeta[3],
+                                    targetJsonFile,
+                                    targetTestDir,
+                                    videoAttachments,
+                                    updatedJson
+                                );
+                                videoUploadEnqueued = true;
+                            }
+                        }
                     }
                     catch (final Exception ignored)
                     {
@@ -1238,6 +1481,439 @@ public final class InteractiveConsoleEngine {
         {
             LOG.warn("[InteractiveConsole] Could not attach video to execution log: {}", e.getMessage());
         }
+    }
+
+    static void resetUploadTrackingForTests()
+    {
+        LAST_UPLOADED_JSON_DIGEST.clear();
+        LAST_UPLOADED_ATTACHMENT_SIG.clear();
+        synchronized (MANAGER_HOST_STACK)
+        {
+            MANAGER_HOST_STACK.clear();
+            CONFIGURED_RUNS_DIRECTORY.set(null);
+        }
+        managerHostMode = false;
+    }
+
+    static List<Path> collectAllAttachments(final File auraStructuredDir, final JsonArray attachmentsArray, final int executionIndex)
+    {
+        if (auraStructuredDir == null || !auraStructuredDir.isDirectory())
+        {
+            return List.of();
+        }
+        final Path normRoot = auraStructuredDir.toPath().toAbsolutePath().normalize();
+        Path realRoot = normRoot;
+        try
+        {
+            realRoot = normRoot.toRealPath();
+        }
+        catch (final IOException ignored)
+        {
+        }
+        final Set<Path> seen = new LinkedHashSet<>();
+        if (attachmentsArray != null)
+        {
+            for (final JsonElement attEl : attachmentsArray)
+            {
+                if (attEl != null && attEl.isJsonObject())
+                {
+                    final JsonElement pathEl = attEl.getAsJsonObject().get("path");
+                    if (pathEl != null && !pathEl.isJsonNull() && pathEl.isJsonPrimitive())
+                    {
+                        final String attPathStr = pathEl.getAsString();
+                        if (!attPathStr.isBlank())
+                        {
+                            try
+                            {
+                                final Path normAtt = normRoot.resolve(attPathStr.trim().replace('\\', '/')).normalize();
+                                if (normAtt.startsWith(normRoot)
+                                    && !normAtt.equals(normRoot)
+                                    && Files.isRegularFile(normAtt)
+                                    && normAtt.toRealPath().startsWith(realRoot)
+                                    && isAttachmentForExecutionIndex(normAtt.getFileName().toString(), executionIndex))
+                                {
+                                    seen.add(normAtt);
+                                }
+                            }
+                            catch (final IOException | InvalidPathException ignored)
+                            {
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try (final Stream<Path> walk = Files.walk(normRoot))
+        {
+            final Path effectiveRealRoot = realRoot;
+            walk.filter(Files::isRegularFile)
+                .filter(p -> !Files.isSymbolicLink(p))
+                .filter(p -> !p.getFileName().toString().toLowerCase().endsWith(".json"))
+                .filter(p -> isAttachmentForExecutionIndex(p.getFileName().toString(), executionIndex))
+                .map(p -> p.toAbsolutePath().normalize())
+                .filter(p -> {
+                    try
+                    {
+                        return p.startsWith(normRoot) && p.toRealPath().startsWith(effectiveRealRoot);
+                    }
+                    catch (final IOException e)
+                    {
+                        return false;
+                    }
+                })
+                .forEach(seen::add);
+        }
+        catch (final IOException e)
+        {
+            LOG.debug("[InteractiveConsole] Could not scan attachments in {}: {}", auraStructuredDir, e.getMessage());
+        }
+        return new ArrayList<>(seen);
+    }
+
+    private static boolean isAttachmentForExecutionIndex(final String fileName, final int executionIndex)
+    {
+        if (executionIndex > 1 && ("execution.log".equalsIgnoreCase(fileName) || "playbook.yaml".equalsIgnoreCase(fileName)))
+        {
+            return false;
+        }
+        final Matcher matcher = INDEXED_EXECUTION_ATTACHMENT_PATTERN.matcher(fileName);
+        if (!matcher.matches())
+        {
+            return true;
+        }
+        try
+        {
+            return Integer.parseInt(matcher.group(1)) == executionIndex;
+        }
+        catch (final NumberFormatException e)
+        {
+            return true;
+        }
+    }
+
+    private static String resolveUploadTestClass(final JsonObject parsedState, final String fallbackClassFolder)
+    {
+        final String rawClass = jsonString(parsedState, "testClass");
+        if (rawClass != null && !"yaml".equalsIgnoreCase(rawClass))
+        {
+            final String sanitized = sanitizeMetadataSegment(rawClass);
+            if (sanitized != null)
+            {
+                return sanitized;
+            }
+        }
+        final String playbookFile = jsonString(parsedState, "playbookFile");
+        if (playbookFile != null)
+        {
+            final String sanitized = sanitizeMetadataSegment(playbookFile);
+            if (sanitized != null)
+            {
+                return sanitized;
+            }
+        }
+        final String testFile = stripFragment(jsonString(parsedState, "testFile"));
+        if (isPlaybookFilename(testFile))
+        {
+            final String sanitized = sanitizeMetadataSegment(testFile);
+            if (sanitized != null)
+            {
+                return sanitized;
+            }
+        }
+        final String testNamePrefix = extractYamlPrefixFromTestName(jsonString(parsedState, "testName"));
+        if (testNamePrefix != null)
+        {
+            final String sanitized = sanitizeMetadataSegment(testNamePrefix);
+            if (sanitized != null)
+            {
+                return sanitized;
+            }
+        }
+        return fallbackClassFolder;
+    }
+
+    private static String[] resolveUploadMetadata(final JsonObject parsedState)
+    {
+        final String areaName = resolveUploadAreaName(parsedState);
+        final String batchName = firstNonBlank(
+            jsonString(parsedState, "batchName"),
+            System.getProperty("neodymium.batchName"),
+            System.getProperty("batchName"),
+            "Default"
+        );
+        final String environment = firstNonBlank(
+            jsonString(parsedState, "environment"),
+            System.getProperty("neodymium.environment"),
+            System.getProperty("environment"),
+            "Default"
+        );
+        final String triggerSource = AiConfiguration.getInstance().isCiEnvironment() ? "ci" : "local";
+        return new String[] { areaName, batchName, environment, triggerSource };
+    }
+
+    private static String resolveUploadAreaName(final JsonObject parsedState)
+    {
+        String candidate = jsonString(parsedState, "areaName");
+        if (!isRealAreaValue(candidate) && parsedState != null && parsedState.has("tags") && parsedState.get("tags").isJsonObject())
+        {
+            final JsonObject tagsObj = parsedState.getAsJsonObject("tags");
+            for (final Map.Entry<String, JsonElement> entry : tagsObj.entrySet())
+            {
+                if ("area".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null && !entry.getValue().isJsonNull())
+                {
+                    if (entry.getValue().isJsonArray())
+                    {
+                        for (final JsonElement el : entry.getValue().getAsJsonArray())
+                        {
+                            if (el != null && el.isJsonPrimitive() && !el.getAsString().isBlank())
+                            {
+                                final String val = el.getAsString().trim();
+                                if (isRealAreaValue(val))
+                                {
+                                    candidate = val;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    else if (entry.getValue().isJsonPrimitive() && !entry.getValue().getAsString().isBlank())
+                    {
+                        final String val = entry.getValue().getAsString().trim();
+                        if (isRealAreaValue(val))
+                        {
+                            candidate = val;
+                        }
+                    }
+                    if (isRealAreaValue(candidate))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if (!isRealAreaValue(candidate) && parsedState != null && parsedState.has("localDataBindings") && parsedState.get("localDataBindings").isJsonObject())
+        {
+            final JsonObject bindings = parsedState.getAsJsonObject("localDataBindings");
+            candidate = firstNonBlank(jsonString(bindings, "areaName"), jsonString(bindings, "Area"));
+        }
+        if (candidate == null)
+        {
+            return null;
+        }
+        String cleaned = candidate.trim();
+        while (cleaned.startsWith("@"))
+        {
+            cleaned = cleaned.substring(1).trim();
+        }
+        if (!isRealAreaValue(cleaned))
+        {
+            return null;
+        }
+        return sanitizeMetadataSegment(cleaned);
+    }
+
+    private static boolean isRealAreaValue(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return false;
+        }
+        String cleaned = raw.trim();
+        while (cleaned.startsWith("@"))
+        {
+            cleaned = cleaned.substring(1).trim();
+        }
+        return !cleaned.isEmpty()
+            && !"Default".equalsIgnoreCase(cleaned)
+            && !"General".equalsIgnoreCase(cleaned)
+            && !"Browsing (default)".equalsIgnoreCase(cleaned);
+    }
+
+    private static String stripFragment(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        final int idx = raw.indexOf('#');
+        final String stripped = (idx >= 0 ? raw.substring(0, idx) : raw).trim();
+        return stripped.isEmpty() ? null : stripped;
+    }
+
+    private static boolean isPlaybookFilename(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return false;
+        }
+        final String lower = raw.trim().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps");
+    }
+
+    private static String extractYamlPrefixFromTestName(final String rawTestName)
+    {
+        if (rawTestName == null || rawTestName.isBlank())
+        {
+            return null;
+        }
+        String prefix = rawTestName.trim();
+        if (prefix.contains("#"))
+        {
+            prefix = prefix.substring(0, prefix.indexOf('#'));
+        }
+        if (prefix.contains(" · "))
+        {
+            prefix = prefix.substring(0, prefix.indexOf(" · "));
+        }
+        else if (prefix.contains(" "))
+        {
+            prefix = prefix.substring(0, prefix.indexOf(' '));
+        }
+        prefix = prefix.trim();
+        return isPlaybookFilename(prefix) ? prefix : null;
+    }
+
+    private static void enqueueIfChanged(
+        final RemoteResultUploadDispatcher dispatcher,
+        final String runFolder,
+        final String areaName,
+        final String testClassFolder,
+        final String label,
+        final String batchName,
+        final String environment,
+        final String triggerSource,
+        final File jsonFile,
+        final File attachmentRootDir,
+        final List<Path> candidateAttachments,
+        final String jsonContent)
+    {
+        if (dispatcher == null || jsonFile == null || !jsonFile.isFile())
+        {
+            return;
+        }
+        synchronized (UPLOAD_DEDUP_LOCK)
+        {
+            final String jsonKey = jsonFile.toPath().toAbsolutePath().normalize().toString();
+            final String jsonDigest = sha256Hex(jsonContent != null ? jsonContent : "");
+            final boolean jsonChanged = !jsonDigest.equals(LAST_UPLOADED_JSON_DIGEST.get(jsonKey));
+
+            final String attachmentScopePrefix = (areaName != null ? areaName : "")
+                + "|" + (testClassFolder != null ? testClassFolder : "") + "|";
+            final List<Path> changedAttachments = new ArrayList<>();
+            final Map<String, String> changedSigs = new HashMap<>();
+            if (candidateAttachments != null)
+            {
+                for (final Path attPath : candidateAttachments)
+                {
+                    if (attPath != null && Files.isRegularFile(attPath))
+                    {
+                        final Path norm = attPath.toAbsolutePath().normalize();
+                        final String sig = attachmentSignature(norm);
+                        final String scopedKey = attachmentScopePrefix + norm.toString();
+                        if (!sig.equals(LAST_UPLOADED_ATTACHMENT_SIG.get(scopedKey)))
+                        {
+                            changedAttachments.add(norm);
+                            changedSigs.put(scopedKey, sig);
+                        }
+                    }
+                }
+            }
+
+            if (!jsonChanged && changedAttachments.isEmpty())
+            {
+                return;
+            }
+
+            final boolean enqueued = dispatcher.enqueueExecution(
+                runFolder,
+                areaName,
+                testClassFolder,
+                label,
+                batchName,
+                environment,
+                triggerSource,
+                jsonFile.toPath(),
+                attachmentRootDir != null ? attachmentRootDir.toPath() : jsonFile.toPath().getParent(),
+                changedAttachments
+            );
+            if (enqueued)
+            {
+                LAST_UPLOADED_JSON_DIGEST.put(jsonKey, jsonDigest);
+                LAST_UPLOADED_ATTACHMENT_SIG.putAll(changedSigs);
+            }
+        }
+    }
+
+    private static String attachmentSignature(final Path path)
+    {
+        try
+        {
+            return Files.size(path) + ":" + Files.getLastModifiedTime(path).toMillis();
+        }
+        catch (final IOException e)
+        {
+            return "0:0";
+        }
+    }
+
+    private static String sha256Hex(final String content)
+    {
+        try
+        {
+            final MessageDigest md = MessageDigest.getInstance("SHA-256");
+            final byte[] digest = md.digest(content.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        }
+        catch (final Exception e)
+        {
+            return content.length() + ":" + content.hashCode();
+        }
+    }
+
+    private static String sanitizeMetadataSegment(final String raw)
+    {
+        if (raw == null || raw.isBlank())
+        {
+            return null;
+        }
+        String sanitized = raw.trim()
+            .replace("..", "_")
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace(':', '_')
+            .replace('\0', '_');
+        while (sanitized.startsWith("."))
+        {
+            sanitized = sanitized.substring(1);
+        }
+        return sanitized.isBlank() ? null : sanitized;
+    }
+
+    private static String jsonString(final JsonObject obj, final String key)
+    {
+        if (obj != null && obj.has(key) && !obj.get(key).isJsonNull() && obj.get(key).isJsonPrimitive())
+        {
+            final String val = obj.get(key).getAsString();
+            return (val != null && !val.isBlank()) ? val.trim() : null;
+        }
+        return null;
+    }
+
+    private static String firstNonBlank(final String... values)
+    {
+        for (final String v : values)
+        {
+            if (isNonBlank(v))
+            {
+                return v.trim();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isNonBlank(final String value)
+    {
+        return value != null && !value.isBlank();
     }
 
     private String extractExecutionKey(final JsonObject json)

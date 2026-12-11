@@ -36,6 +36,7 @@ import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.diagnostic.DiagnosticErrorEvent;
 import org.neodymium.ai.event.llm.LlmRequestSentEvent;
 import org.neodymium.ai.event.llm.LlmResponseReceivedEvent;
@@ -117,14 +118,26 @@ public final class VisualRcaStep implements PipelineStep
      */
     private void executeInternal(final ExecutionContext context) throws PipelineException
     {
-        if (!AiConfiguration.getInstance().isVisualRcaEnabled())
+        // 1. Retrieve the active session instance and execution mode
+        final AiSession session = (AiSession) context.getTransientData().get(ExecutionContext.KEY_SESSION);
+        final Object modeObj = context.getTransientData().get(ExecutionContext.KEY_EXECUTION_MODE);
+        final ExecutionMode activeMode = modeObj instanceof ExecutionMode em
+            ? em
+            : (session != null ? session.getExecutionMode() : null);
+
+        if (!AiConfiguration.getInstance().isVisualRcaEnabled(activeMode))
         {
-            LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+            if (activeMode == ExecutionMode.REPLAY_STRICT)
+            {
+                LOGGER.debug("Visual RCA is disabled by default in REPLAY_STRICT mode (set neodymium.ai.visualRca.enabled=true to opt in). Skipping Visual RCA analysis.");
+            }
+            else
+            {
+                LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+            }
             return;
         }
 
-        // 1. Retrieve the active session instance
-        final AiSession session = (AiSession) context.getTransientData().get(ExecutionContext.KEY_SESSION);
         if (session == null)
         {
             LOGGER.debug("No active session found in context. Skipping Visual RCA analysis.");

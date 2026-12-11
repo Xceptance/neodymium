@@ -1859,5 +1859,38 @@ public class YamlPlaybookParserTest
         assertEquals("frag.steps", playbook.getSteps().get(2).getSourceFile());
         assertNull(playbook.getSteps().get(2).getSourcePath());
     }
+
+    @Test
+    public void testYamlPropertiesClassifySensitiveEntriesAndIgnoreNonSecretFlags() throws IOException
+    {
+        final String yamlContent = """
+            properties:
+              neodymium.basicauth.password: "RootBasicSecret!1"
+              neodymium.ai.maxOutputTokens: 4096
+              maskPassword: true
+              neodymium.ai.apiKey: "   "
+            data:
+              - locale: de
+                properties:
+                  neodymium.proxy.socket.password: "RowProxySecret!2"
+                  neodymium.basicauth.username: "demoUser"
+            steps:
+              - Open homepage
+            """;
+
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        manager.write("sensitive-properties.yaml", yamlContent);
+
+        final Playbook playbook = new YamlPlaybookParser().parse("sensitive-properties.yaml", manager);
+        assertEquals(1, playbook.getDataSets().size());
+
+        final Map<String, SessionData.DataEntry> ds = playbook.getDataSets().get(0);
+        assertTrue(ds.get("neodymium.basicauth.password").sensitive(), "Root sensitive property must be marked sensitive");
+        assertTrue(ds.get("neodymium.proxy.socket.password").sensitive(), "Row sensitive property must be marked sensitive");
+        assertFalse(ds.get("neodymium.ai.maxOutputTokens").sensitive(), "Token limit property must not be marked sensitive");
+        assertFalse(ds.get("maskPassword").sensitive(), "Boolean flag property must not be marked sensitive");
+        assertFalse(ds.get("neodymium.ai.apiKey").sensitive(), "Blank property must not be marked sensitive");
+        assertFalse(ds.get("neodymium.basicauth.username").sensitive(), "Username property must not be marked sensitive");
+    }
 }
 
