@@ -147,7 +147,19 @@ public final class TypeAction implements BrowserActionPlugin
                 }
                 else
                 {
-                    element.val(action.getValue());
+                    if (SelenideElementFinder.isUntargetedFocusTrapShim(element, target))
+                    {
+                        throw new IllegalStateException(
+                            "Selector '" + target + "' only matched a hidden focus-trap shim element "
+                            + "(aria-hidden='true', tabindex='-1', <=1px). Target the real interactive input.");
+                    }
+                    final String val = action.getValue();
+                    element.val(val);
+                    if (val != null && !val.isEmpty() && !FillFormAction.verifyAndFallbackInputValue(element, val))
+                    {
+                        throw new IllegalStateException(
+                            "Input element '" + target + "' remained empty after typing (verify selector targets the real interactive input rather than a hidden or focus-trap shim).");
+                    }
                 }
             }
         }

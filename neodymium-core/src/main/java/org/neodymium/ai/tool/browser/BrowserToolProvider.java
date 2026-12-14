@@ -1345,7 +1345,7 @@ public final class BrowserToolProvider
                 {
                     final SelenideElement el = findElement(field.selector());
                     SelenideElementFinder.scrollIntoViewIfNeeded(el);
-                    FillFormAction.fillElement(el, field.value(), field.clearFirst());
+                    FillFormAction.fillElement(el, field.value(), field.clearFirst(), field.selector());
 
                     final ObjectNode entryNode = filledList.addObject();
                     entryNode.put("selector", field.selector());
@@ -1447,6 +1447,12 @@ public final class BrowserToolProvider
                 else
                 {
                     el.shouldBe(Condition.visible).shouldBe(Condition.editable);
+                    if (SelenideElementFinder.isUntargetedFocusTrapShim(el, selector))
+                    {
+                        return ToolResult.error(call.callId(), errorNode(
+                            "Selector '" + selector + "' only matched a hidden focus-trap shim element "
+                            + "(aria-hidden='true', tabindex='-1', <=1px). Inspect the frame DOM and target the real interactive input.").toString());
+                    }
                     if (clearFirst)
                     {
                         try
@@ -1462,6 +1468,12 @@ public final class BrowserToolProvider
                     else
                     {
                         el.sendKeys(text);
+                    }
+                    if (text != null && !text.isEmpty() && !FillFormAction.verifyAndFallbackInputValue(el, text))
+                    {
+                        return ToolResult.error(call.callId(), errorNode(
+                            "Input element matching '" + selector + "' remained empty after typing. "
+                            + "Verify the selector targets the real interactive input rather than a hidden or focus-trap shim.").toString());
                     }
                     if (pressEnter)
                     {

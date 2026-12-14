@@ -1161,7 +1161,7 @@ public final class AgentToolLoopStep implements PipelineStep
                                     updatedArgs.set("domFeatureVector", resJson.path("domFeatureVector"));
                                     updated = true;
                                 }
-                                if (resJson.hasNonNull("frame") && !resJson.path("frame").asText().isBlank())
+                                if (resJson.path("frame").isTextual() && !resJson.path("frame").asText().isBlank())
                                 {
                                     updatedArgs.put("frame", resJson.path("frame").asText().trim());
                                     updated = true;
@@ -1871,11 +1871,11 @@ public final class AgentToolLoopStep implements PipelineStep
                                     updatedArgs.put("selector", resolvedTarget);
                                     updated = true;
                                 }
-                                if (resJson.hasNonNull("frame") && !resJson.path("frame").asText().isBlank())
-                                {
-                                    updatedArgs.put("frame", resJson.path("frame").asText().trim());
-                                    updated = true;
-                                }
+                            }
+                            if (resJson.path("frame").isTextual() && !resJson.path("frame").asText().isBlank())
+                            {
+                                updatedArgs.put("frame", resJson.path("frame").asText().trim());
+                                updated = true;
                             }
                             if (updated)
                             {

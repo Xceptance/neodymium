@@ -26,14 +26,19 @@ package org.neodymium.ai.executor.selenide.plugins;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
+import org.openqa.selenium.StaleElementReferenceException;
+import org.openqa.selenium.WebElement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.codeborne.selenide.Condition;
 import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.SelenideElement;
+import com.codeborne.selenide.ex.ElementNotFound;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -49,6 +54,10 @@ public final class FillFormAction implements BrowserActionPlugin
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(FillFormAction.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Set<String> NON_TEXT_INPUT_TYPES = Set.of(
+        "file", "checkbox", "radio", "submit", "button", "reset", "image",
+        "hidden", "range", "color", "number", "date", "time", "month", "week", "datetime-local"
+    );
 
     /**
      * Constructs a FillFormAction.
@@ -93,11 +102,20 @@ public final class FillFormAction implements BrowserActionPlugin
             final SelenideElement el = SelenideElementFinder.findElement(field.selector());
             SelenideElementFinder.scrollIntoViewIfNeeded(el);
 
-            fillElement(el, field.value(), field.clearFirst());
+            fillElement(el, field.value(), field.clearFirst(), field.selector());
         }
     }
 
     public static void fillElement(final SelenideElement el, final String text, final boolean clearFirst)
+    {
+        fillElement(el, text, clearFirst, null);
+    }
+
+    public static void fillElement(
+        final SelenideElement el,
+        final String text,
+        final boolean clearFirst,
+        final String selector)
     {
         final String val = text != null ? text : "";
         final String tagName = el.getTagName() != null ? el.getTagName().toLowerCase() : "";
@@ -149,6 +167,12 @@ public final class FillFormAction implements BrowserActionPlugin
         else
         {
             el.shouldBe(Condition.visible).shouldBe(Condition.editable);
+            if (SelenideElementFinder.isUntargetedFocusTrapShim(el, selector))
+            {
+                throw new IllegalStateException(
+                    "Selector '" + (selector != null ? selector : "") + "' only matched a hidden focus-trap shim element "
+                    + "(aria-hidden='true', tabindex='-1', <=1px). Target the real interactive input.");
+            }
             if (clearFirst)
             {
                 try
@@ -165,7 +189,164 @@ public final class FillFormAction implements BrowserActionPlugin
             {
                 el.sendKeys(val);
             }
+            if (!val.isEmpty() && !verifyAndFallbackInputValue(el, val))
+            {
+                throw new IllegalStateException(
+                    "Input element remained empty after filling value (verify selector targets the real interactive input rather than a hidden or focus-trap shim).");
+            }
         }
+    }
+
+    /**
+     * Verifies that a non-empty value written into a text-entry {@code <input>} or {@code <textarea>} did not
+     * silently result in an empty field. If the DOM {@code value} is confirmed empty ({@code ""}), retries once
+     * with a non-polling focus click and native {@code sendKeys} (protecting against JS-value-only modes and
+     * controlled/iframe inputs).
+     *
+     * @param el   the target Selenide element
+     * @param text the non-empty text that was entered
+     * @return {@code true} if the field now holds a non-empty value, is not a text-entry input, has an
+     *         unreadable ({@code null}) value, or became stale due to page transition; {@code false} if the
+     *         input is still attached and empty (or non-interactable) after retry
+     */
+    public static boolean verifyAndFallbackInputValue(final SelenideElement el, final String text)
+    {
+        if (el == null || text == null || text.isEmpty())
+        {
+            return true;
+        }
+        final String currentVal;
+        try
+        {
+            final String tag = el.getTagName();
+            if (!"input".equalsIgnoreCase(tag) && !"textarea".equalsIgnoreCase(tag))
+            {
+                return true;
+            }
+            if ("input".equalsIgnoreCase(tag))
+            {
+                final String rawType = el.getAttribute("type");
+                final String normalizedType = rawType != null ? rawType.trim().toLowerCase(Locale.ROOT) : "";
+                if (NON_TEXT_INPUT_TYPES.contains(normalizedType))
+                {
+                    return true;
+                }
+            }
+            currentVal = readInputValue(el);
+        }
+        catch (final StaleElementReferenceException e)
+        {
+            // Element detached due to navigation or re-render; do not false-fail
+            return true;
+        }
+        catch (final Exception | AssertionError t)
+        {
+            LOGGER.debug("Post-fill initial value check skipped due to driver error: {}", t.getMessage());
+            return true;
+        }
+
+        if (currentVal == null || !currentVal.isEmpty())
+        {
+            return true;
+        }
+
+        LOGGER.debug("Input element value is empty after initial fill; retrying with focus click + native sendKeys.");
+        WebElement rawEl = null;
+        try
+        {
+            try
+            {
+                rawEl = el.toWebElement();
+                if (rawEl != null)
+                {
+                    rawEl.click();
+                }
+                else
+                {
+                    el.click();
+                }
+            }
+            catch (final StaleElementReferenceException e)
+            {
+                throw e;
+            }
+            catch (final Exception | AssertionError ignored)
+            {
+                LOGGER.debug("Optional focus click before fallback sendKeys failed (proceeding to sendKeys): {}", ignored.getMessage());
+            }
+
+            el.sendKeys(text);
+        }
+        catch (final StaleElementReferenceException e)
+        {
+            // Element detached due to navigation or re-render; do not false-fail
+            return true;
+        }
+        catch (final Exception | AssertionError e)
+        {
+            LOGGER.debug("Fallback native sendKeys failed on empty input: {}", e.getMessage());
+            return false;
+        }
+
+        try
+        {
+            final String retriedVal = readInputValueAfterRetry(el, rawEl);
+            return retriedVal == null || !retriedVal.isEmpty();
+        }
+        catch (final StaleElementReferenceException | ElementNotFound e)
+        {
+            // Element unmounted or navigated away after sendKeys succeeded
+            return true;
+        }
+        catch (final Exception | AssertionError e)
+        {
+            LOGGER.debug("Post-retry value readback failed after sendKeys succeeded: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private static String readInputValueAfterRetry(final SelenideElement el, final WebElement rawEl)
+    {
+        if (rawEl != null)
+        {
+            try
+            {
+                final String domVal = rawEl.getDomProperty("value");
+                if (domVal != null)
+                {
+                    return domVal;
+                }
+            }
+            catch (final StaleElementReferenceException e)
+            {
+                throw e;
+            }
+            catch (final Exception | AssertionError ignored)
+            {
+            }
+            return rawEl.getAttribute("value");
+        }
+        return readInputValue(el);
+    }
+
+    private static String readInputValue(final SelenideElement el)
+    {
+        try
+        {
+            final String domVal = el.getDomProperty("value");
+            if (domVal != null)
+            {
+                return domVal;
+            }
+        }
+        catch (final StaleElementReferenceException e)
+        {
+            throw e;
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+        }
+        return el.getValue();
     }
 
     public static List<FormFieldEntry> extractFields(final Action action)

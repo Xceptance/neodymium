@@ -600,6 +600,10 @@ public final class PreliminaryReportListener implements ExecutionListener
                                 {
                                     actionEntry.setSubStepInstruction(act.getSubStepInstruction());
                                 }
+                                if (act.getFrame() != null && !act.getFrame().isBlank())
+                                {
+                                    actionEntry.setFrame(act.getFrame());
+                                }
                                 targetStep.addAction(actionEntry);
                             }
                         }
@@ -640,6 +644,11 @@ public final class PreliminaryReportListener implements ExecutionListener
                                         && pa.getSubStepInstruction() != null && !pa.getSubStepInstruction().isBlank())
                                     {
                                         ra.setSubStepInstruction(pa.getSubStepInstruction());
+                                    }
+                                    if ((ra.getFrame() == null || ra.getFrame().isBlank())
+                                        && pa.getFrame() != null && !pa.getFrame().isBlank())
+                                    {
+                                        ra.setFrame(pa.getFrame());
                                     }
                                 }
                             }
@@ -705,6 +714,10 @@ public final class PreliminaryReportListener implements ExecutionListener
                                     else
                                     {
                                         actionEntry.setSubStepInstruction(childEntry.getInstruction());
+                                    }
+                                    if (act.getFrame() != null && !act.getFrame().isBlank())
+                                    {
+                                        actionEntry.setFrame(act.getFrame());
                                     }
                                     childEntry.addAction(actionEntry);
                                 }
@@ -780,6 +793,10 @@ public final class PreliminaryReportListener implements ExecutionListener
                                     else
                                     {
                                         actionEntry.setSubStepInstruction(childEntry.getInstruction());
+                                    }
+                                    if (act.getFrame() != null && !act.getFrame().isBlank())
+                                    {
+                                        actionEntry.setFrame(act.getFrame());
                                     }
                                     childEntry.addAction(actionEntry);
                                 }
@@ -1010,6 +1027,13 @@ public final class PreliminaryReportListener implements ExecutionListener
                 if (action.getSubStepInstruction() != null)
                 {
                     actionEntry.setSubStepInstruction(action.getSubStepInstruction());
+                }
+                final String effectiveFrame = (resolvedAction != null && resolvedAction.getFrame() != null && !resolvedAction.getFrame().isBlank())
+                    ? resolvedAction.getFrame()
+                    : action.getFrame();
+                if (effectiveFrame != null && !effectiveFrame.isBlank())
+                {
+                    actionEntry.setFrame(effectiveFrame);
                 }
                 if (actionExecuted.isHealed() && actionExecuted.isSuccess())
                 {

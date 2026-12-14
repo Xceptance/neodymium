@@ -1165,6 +1165,10 @@ public final class InteractiveStateBuilder
                     {
                         actObj.addProperty("subStepInstruction", action.getSubStepInstruction());
                     }
+                    if (action.getFrame() != null && !action.getFrame().isBlank())
+                    {
+                        actObj.addProperty("frame", action.getFrame());
+                    }
                     actionsArray.add(actObj);
                 }
             }
@@ -1848,6 +1852,10 @@ public final class InteractiveStateBuilder
                     if (action.getSubStepInstruction() != null && !action.getSubStepInstruction().isBlank())
                     {
                         actObj.addProperty("subStepInstruction", action.getSubStepInstruction());
+                    }
+                    if (action.getFrame() != null && !action.getFrame().isBlank())
+                    {
+                        actObj.addProperty("frame", action.getFrame());
                     }
                     arr.add(actObj);
                 }
