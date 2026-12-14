@@ -40,9 +40,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.StringUtils;
@@ -112,10 +114,26 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
     private static final Map<String, String> INLINE_PLAYBOOKS = new ConcurrentHashMap<>();
 
     /**
-     * Constructs a default NeodymiumAiRunner.
+     * Supplier providing {@link AiConfiguration} instances for invocation setup and execution.
+     */
+    private final Supplier<AiConfiguration> configurationSupplier;
+
+    /**
+     * Constructs a default NeodymiumAiRunner backed by {@link AiConfiguration#getInstance()}.
      */
     public NeodymiumAiRunner()
     {
+        this(AiConfiguration::getInstance);
+    }
+
+    /**
+     * Constructs a NeodymiumAiRunner using a custom {@link AiConfiguration} supplier for deterministic unit tests.
+     *
+     * @param configurationSupplier supplier resolving the configuration instance to use
+     */
+    NeodymiumAiRunner(final Supplier<AiConfiguration> configurationSupplier)
+    {
+        this.configurationSupplier = Objects.requireNonNull(configurationSupplier, "configurationSupplier must not be null");
     }
 
     @Override
@@ -300,7 +318,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
         }
         if (modes.isEmpty())
         {
-            modes.add(AiConfiguration.getInstance().getExecutionMode());
+            modes.add(this.configurationSupplier.get().getExecutionMode());
         }
 
         // 2b. Resolve Judge variations
@@ -707,7 +725,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                                             {
                                                 extensions.add(new BrowserExecutionCallback(browser, method.getName()));
                                             }
-                                            extensions.add(new AiInvocationExtension(playbookPath, dataset, mode, dsId, browser, judgeEnabled, linterEnabled, linterFailOnFindings, linterPostFlight, outcomeEnabled, outcomeFailOnError, visualThreshold));
+                                            extensions.add(new AiInvocationExtension(playbookPath, dataset, mode, dsId, browser, judgeEnabled, linterEnabled, linterFailOnFindings, linterPostFlight, outcomeEnabled, outcomeFailOnError, visualThreshold, NeodymiumAiRunner.this.configurationSupplier));
                                             return extensions;
                                         }
                                     });
@@ -814,6 +832,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
         private final Boolean outcomeEnabled;
         private final Boolean outcomeFailOnError;
         private final Double visualThreshold;
+        private final Supplier<AiConfiguration> configurationSupplier;
         private AiSession session;
         private String recordingPath;
         private PlaybookResourceManager resourceManager;
@@ -831,7 +850,8 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             final Boolean linterPostFlight,
             final Boolean outcomeEnabled,
             final Boolean outcomeFailOnError,
-            final Double visualThreshold
+            final Double visualThreshold,
+            final Supplier<AiConfiguration> configurationSupplier
         )
         {
             this.playbookPath = playbookPath;
@@ -847,6 +867,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             this.outcomeEnabled = outcomeEnabled;
             this.outcomeFailOnError = outcomeFailOnError;
             this.visualThreshold = visualThreshold;
+            this.configurationSupplier = Objects.requireNonNull(configurationSupplier, "configurationSupplier must not be null");
         }
 
         @Override
@@ -960,7 +981,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             final SessionData sessionData = new SessionData(this.dataset != null ? new HashMap<>(this.dataset) : new HashMap<>());
             
             final LlmRegistry registry = new LlmRegistry();
-            final AiConfiguration config = AiConfiguration.getInstance();
+            final AiConfiguration config = this.configurationSupplier.get();
             LlmRegistry.bootstrap(registry, config, this.mode);
 
             final ExecutionEventBus eventBus = new ExecutionEventBus();

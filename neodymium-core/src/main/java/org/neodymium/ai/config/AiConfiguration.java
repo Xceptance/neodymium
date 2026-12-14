@@ -137,7 +137,7 @@ public final class AiConfiguration
      *
      * @param envLookup function resolving CI environment variable names to values
      */
-    AiConfiguration(final Function<String, String> envLookup)
+    public AiConfiguration(final Function<String, String> envLookup)
     {
         this.envLookup = Objects.requireNonNull(envLookup, "envLookup must not be null");
         loadHierarchicalProperties();
