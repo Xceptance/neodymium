@@ -2695,7 +2695,7 @@ public class NeodymiumAiRunnerTest
             System.setProperty("neodymium.ai.console.executionLogs.directory", tempDir.resolve("console-logs").toString());
             AiConfiguration.resetInstance();
 
-            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner(() -> new AiConfiguration(key -> null));
             final Method method = SampleStandaloneInteractiveAbortTestClass.class.getMethod("testStandaloneAbort");
             final ExtensionContext extensionContext = createMockExtensionContext(SampleStandaloneInteractiveAbortTestClass.class, method, null);
 
@@ -2780,6 +2780,83 @@ public class NeodymiumAiRunnerTest
             if (consoleServer != null)
             {
                 consoleServer.stop();
+            }
+            restoreOrClearProperty("neodymium.ai.interactive", origInteractive);
+            restoreOrClearProperty("neodymium.managerActive", origManagerActive);
+            restoreOrClearProperty("neodymium.ai.report.disk.directory", origDiskDir);
+            restoreOrClearProperty("neodymium.ai.report.disk.enabled", origDiskEnabled);
+            restoreOrClearProperty("neodymium.ai.console.executionLogs.enabled", origConsoleLogsEnabled);
+            restoreOrClearProperty("neodymium.ai.console.executionLogs.directory", origConsoleLogsDir);
+            AiConfiguration.resetInstance();
+            Neodymium.clearThreadContext();
+            StandaloneAbortMockWebDriverProvider.reset();
+        }
+    }
+
+    /**
+     * Goal: Verifies that in a CI environment, {@link NeodymiumAiRunner} suppresses standalone
+     * {@link InteractiveConsoleServer} startup and console {@link WebDriver} creation even when
+     * {@code neodymium.ai.interactive=true}, and completes {@code afterEach} without blocking on {@code pause-final-*}.
+     */
+    @Test
+    public void testBeforeEachSuppressesStandaloneConsoleServerInCiEnvironment(@TempDir final Path tempDir) throws Exception
+    {
+        final String origInteractive = System.getProperty("neodymium.ai.interactive");
+        final String origManagerActive = System.getProperty("neodymium.managerActive");
+        final String origDiskDir = System.getProperty("neodymium.ai.report.disk.directory");
+        final String origDiskEnabled = System.getProperty("neodymium.ai.report.disk.enabled");
+        final String origConsoleLogsEnabled = System.getProperty("neodymium.ai.console.executionLogs.enabled");
+        final String origConsoleLogsDir = System.getProperty("neodymium.ai.console.executionLogs.directory");
+        StandaloneAbortMockWebDriverProvider.reset();
+        ExecutionContext execCtx = null;
+
+        try
+        {
+            System.setProperty("neodymium.ai.interactive", "true");
+            System.clearProperty("neodymium.managerActive");
+            System.setProperty("neodymium.ai.report.disk.directory", tempDir.resolve("reports").toString());
+            System.setProperty("neodymium.ai.report.disk.enabled", "false");
+            System.setProperty("neodymium.ai.console.executionLogs.enabled", "false");
+            System.setProperty("neodymium.ai.console.executionLogs.directory", tempDir.resolve("console-logs").toString());
+            AiConfiguration.resetInstance();
+
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner(() -> new AiConfiguration(Map.of("CI", "true")::get));
+            final Method method = SampleStandaloneInteractiveAbortTestClass.class.getMethod("testStandaloneAbort");
+            final ExtensionContext extensionContext = createMockExtensionContext(SampleStandaloneInteractiveAbortTestClass.class, method, null);
+
+            final List<TestTemplateInvocationContext> contexts = runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertEquals(1, contexts.size());
+
+            final List<Extension> extensions = contexts.get(0).getAdditionalExtensions();
+            final BeforeEachCallback beforeEach = (BeforeEachCallback) extensions.stream()
+                .filter(e -> e instanceof BeforeEachCallback)
+                .findFirst()
+                .orElseThrow();
+            final AfterEachCallback afterEach = (AfterEachCallback) extensions.stream()
+                .filter(e -> e instanceof AfterEachCallback)
+                .findFirst()
+                .orElseThrow();
+
+            Neodymium.setBrowserName(StandaloneAbortMockWebDriverProvider.class.getName());
+            beforeEach.beforeEach(extensionContext);
+
+            execCtx = (ExecutionContext) extensionContext.getStore(null).get(ExecutionContext.class);
+            Assertions.assertNotNull(execCtx, "ExecutionContext must be stored by beforeEach");
+            Assertions.assertNull(execCtx.getTransientData().get("interactiveConsoleServer"),
+                "CI non-interactive guard must suppress standalone InteractiveConsoleServer creation");
+            Assertions.assertFalse(StandaloneAbortMockWebDriverProvider.wasCreated(),
+                "CI non-interactive guard must not launch standalone console WebDriver");
+
+            Assertions.assertDoesNotThrow(() -> afterEach.afterEach(extensionContext),
+                "afterEach must complete cleanly without blocking on final interactive pause in CI");
+            Assertions.assertFalse(StandaloneAbortMockWebDriverProvider.wasQuitCalled(),
+                "No standalone console WebDriver should exist to quit in CI");
+        }
+        finally
+        {
+            if (execCtx != null && execCtx.getTransientData().get("interactiveConsoleServer") instanceof InteractiveConsoleServer unexpectedServer)
+            {
+                unexpectedServer.stop();
             }
             restoreOrClearProperty("neodymium.ai.interactive", origInteractive);
             restoreOrClearProperty("neodymium.managerActive", origManagerActive);
