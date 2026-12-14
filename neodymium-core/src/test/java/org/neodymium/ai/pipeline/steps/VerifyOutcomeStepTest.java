@@ -55,6 +55,7 @@ import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.VerificationFailureException;
 import org.neodymium.ai.prompt.VerificationIssue;
+import org.neodymium.ai.prompt.VerificationResult;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.util.ScreenshotHasher;
 
@@ -803,9 +804,9 @@ public class VerifyOutcomeStepTest
             final String jsonResponse = """
                 {
                   "rubrics": {
-                    "intentMatch": { "analysis": "Checked ${api_key}", "score": "FAIL" },
-                    "visualDelta": { "analysis": "State unchanged", "score": "FAIL" },
-                    "absenceOfErrors": { "analysis": "Error visible", "score": "FAIL" }
+                    "intentMatch": { "analysis": "Checked SecretKey999! in response", "score": "FAIL" },
+                    "visualDelta": { "analysis": "State unchanged for SecretKey999!", "score": "FAIL" },
+                    "absenceOfErrors": { "analysis": "Error visible: SecretKey999!", "score": "FAIL" }
                   },
                   "overallVerdict": { "passed": false, "summary": "Action for SecretKey999! failed" }
                 }
@@ -829,6 +830,27 @@ public class VerifyOutcomeStepTest
                 "Recorded verdict summary must not leak raw secret value");
             Assertions.assertTrue(issue.summary().contains("[MASKED_VAR_api_key]"),
                 "Recorded verdict summary must mask echoed secret values");
+            Assertions.assertFalse(issue.intentAnalysis().contains("SecretKey999!"),
+                "Recorded intent analysis must not leak raw secret value");
+            Assertions.assertFalse(issue.visualAnalysis().contains("SecretKey999!"),
+                "Recorded visual analysis must not leak raw secret value");
+            Assertions.assertFalse(issue.errorAnalysis().contains("SecretKey999!"),
+                "Recorded error analysis must not leak raw secret value");
+
+            final VerificationResult recordedResult = playbookStep.getVerificationResult();
+            Assertions.assertNotNull(recordedResult, "PlaybookStep must retain sanitized verificationResult");
+            Assertions.assertFalse(recordedResult.getOverallVerdict().summary().contains("SecretKey999!"),
+                "PlaybookStep verificationResult summary must not leak raw secret value");
+            Assertions.assertTrue(recordedResult.getOverallVerdict().summary().contains("[MASKED_VAR_api_key]"),
+                "PlaybookStep verificationResult summary must mask echoed secret values");
+            Assertions.assertFalse(recordedResult.getRubrics().intentMatch().analysis().contains("SecretKey999!"),
+                "PlaybookStep intentMatch analysis must not leak raw secret value");
+            Assertions.assertTrue(recordedResult.getRubrics().intentMatch().analysis().contains("[MASKED_VAR_api_key]"),
+                "PlaybookStep intentMatch analysis must mask echoed secret values");
+            Assertions.assertFalse(recordedResult.getRubrics().visualDelta().analysis().contains("SecretKey999!"),
+                "PlaybookStep visualDelta analysis must not leak raw secret value");
+            Assertions.assertFalse(recordedResult.getRubrics().absenceOfErrors().analysis().contains("SecretKey999!"),
+                "PlaybookStep absenceOfErrors analysis must not leak raw secret value");
         }
         finally
         {

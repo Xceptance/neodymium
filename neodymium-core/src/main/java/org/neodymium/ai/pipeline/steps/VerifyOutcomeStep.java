@@ -536,7 +536,8 @@ public final class VerifyOutcomeStep implements PipelineStep
                     throw new IOException("Semantic outcome verification LLM response was truncated (finishReason: "
                         + (response.finishReason() != null ? response.finishReason() : "LENGTH") + ").");
                 }
-                final VerificationResult result = prompt.parseResponse(response != null ? response.content() : null, context);
+                final VerificationResult rawResult = prompt.parseResponse(response != null ? response.content() : null, context);
+                final VerificationResult result = sanitizeVerificationResult(rawResult, context);
                 if (step != null)
                 {
                     step.setVerificationResult(result);
@@ -549,9 +550,9 @@ public final class VerifyOutcomeStep implements PipelineStep
                     
                     final String stepLoc = step != null ? String.format("%s:%d", step.getSourceFile(), step.getLineNumber()) : "Unknown Location";
                     final String instruction = resolveSafeInstruction(step, context);
-                    final String summary = LlmSanitizerHelper.maskSensitiveForDisplay(
-                        result.getOverallVerdict() != null ? result.getOverallVerdict().summary() : "",
-                        context.getSessionData());
+                    final String summary = result.getOverallVerdict() != null && result.getOverallVerdict().summary() != null
+                        ? result.getOverallVerdict().summary()
+                        : "";
 
                     String intentScore = "FAIL";
                     String intentAnalysis = "";
@@ -746,6 +747,54 @@ public final class VerifyOutcomeStep implements PipelineStep
             context.getTransientData().remove(ExecutionContext.KEY_POST_ACTION_STATE);
             context.getTransientData().remove(ExecutionContext.KEY_PRE_ACTION_STATE);
         }
+    }
+
+    /**
+     * Returns a sanitized copy of the given {@link VerificationResult} with sensitive session
+     * values masked in both the overall verdict summary and every rubric analysis.
+     *
+     * @param raw the parsed verification result, or {@code null}
+     * @param context the execution context carrying session data
+     * @return sanitized verification result, or {@code null} if {@code raw} is {@code null}
+     */
+    private static VerificationResult sanitizeVerificationResult(final VerificationResult raw, final ExecutionContext context)
+    {
+        if (raw == null)
+        {
+            return null;
+        }
+        final VerificationResult.OverallVerdict rawVerdict = raw.getOverallVerdict();
+        final VerificationResult.OverallVerdict safeVerdict = rawVerdict != null
+            ? new VerificationResult.OverallVerdict(
+                rawVerdict.passed(),
+                rawVerdict.summary() != null
+                    ? LlmSanitizerHelper.maskSensitiveForDisplay(rawVerdict.summary(), context != null ? context.getSessionData() : null)
+                    : null)
+            : null;
+
+        final VerificationResult.Rubrics rawRubrics = raw.getRubrics();
+        final VerificationResult.Rubrics safeRubrics = rawRubrics != null
+            ? new VerificationResult.Rubrics(
+                sanitizeRubricItem(rawRubrics.intentMatch(), context),
+                sanitizeRubricItem(rawRubrics.visualDelta(), context),
+                sanitizeRubricItem(rawRubrics.absenceOfErrors(), context))
+            : null;
+
+        return new VerificationResult(safeRubrics, safeVerdict);
+    }
+
+    private static VerificationResult.RubricItem sanitizeRubricItem(
+        final VerificationResult.RubricItem item,
+        final ExecutionContext context)
+    {
+        if (item == null)
+        {
+            return null;
+        }
+        final String safeAnalysis = item.analysis() != null
+            ? LlmSanitizerHelper.maskSensitiveForDisplay(item.analysis(), context != null ? context.getSessionData() : null)
+            : null;
+        return new VerificationResult.RubricItem(safeAnalysis, item.score());
     }
 
     /**

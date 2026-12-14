@@ -2569,6 +2569,54 @@ public class RunStorageSyncServiceTest
             Assertions.assertEquals(2, metrics.path("verifiedStepsCount").asInt());
             Assertions.assertEquals(2, metrics.path("verificationFailedStepsCount").asInt());
             Assertions.assertEquals(2, metrics.path("warningsCount").asInt());
+
+            // Verify stale explicit zero counts still fall back to computing from blocks and warnings
+            final String staleZeroJson = """
+                {
+                  "id": "exec-verif-stale-zero",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.VerifMetricsTest",
+                  "testMethod": "testVerificationMetricsStaleZero",
+                  "title": "DS_STALE_ZERO",
+                  "status": "passed",
+                  "verifiedStepsCount": 0,
+                  "verificationFailedStepsCount": 0,
+                  "warningsCount": 0,
+                  "warnings": [ "Fallback warning" ],
+                  "blocks": {
+                    "steps": [
+                      {
+                        "instruction": "Step 1",
+                        "status": "passed",
+                        "verificationResult": { "passed": true }
+                      },
+                      {
+                        "instruction": "Step 2",
+                        "status": "passed",
+                        "verificationResult": { "passed": false }
+                      }
+                    ]
+                  }
+                }
+                """.formatted(runId);
+            Files.writeString(classDir.resolve("console-execution-2.json"), staleZeroJson, StandardCharsets.UTF_8);
+
+            final Optional<String> runJsonOpt2 = storageService.buildRunJsonContent(runDir.toFile(), runId, true);
+            Assertions.assertTrue(runJsonOpt2.isPresent(), "run.json content must be generated with second execution");
+            final JsonNode metricNodes2 = new ObjectMapper().readTree(runJsonOpt2.get()).path("executionMetrics");
+            JsonNode staleMetrics = null;
+            for (final JsonNode entry : metricNodes2)
+            {
+                if ("exec-verif-stale-zero".equals(entry.path("id").asText()))
+                {
+                    staleMetrics = entry;
+                    break;
+                }
+            }
+            Assertions.assertNotNull(staleMetrics, "Metrics entry for exec-verif-stale-zero must exist");
+            Assertions.assertEquals(1, staleMetrics.path("verifiedStepsCount").asInt());
+            Assertions.assertEquals(1, staleMetrics.path("verificationFailedStepsCount").asInt());
+            Assertions.assertEquals(1, staleMetrics.path("warningsCount").asInt());
         }
         finally
         {

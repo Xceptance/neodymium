@@ -6072,6 +6072,7 @@ public final class StaticResourceSyntaxTest
             "            instruction: 'Login and verify dashboard',\n" +
             "            status: 'passed',\n" +
             "            duration: 1200,\n" +
+            "            stats: { standardCalls: 1, verificationCalls: 1, standardInputTokens: 100, standardOutputTokens: 20, verificationInputTokens: 80, verificationOutputTokens: 15 },\n" +
             "            verificationResult: {\n" +
             "                passed: true,\n" +
             "                overallVerdict: { passed: true, summary: 'Login page displayed properly' },\n" +
@@ -6202,6 +6203,16 @@ public final class StaticResourceSyntaxTest
             "const card3 = html.slice(s3, s4);\n" +
             "const card4 = html.slice(s4);\n" +
             "assert(card0.includes('badge-verif-pass') && card0.includes('🔍 VERIFIED'), 'Step 0 must show VERIFIED badge');\n" +
+            "assert(card0.includes('2 LLM call(s), 180 in/ 35 out'), 'Step 0 must fall back to standardCalls + verificationCalls when calls array is absent');\n" +
+            "const dedupHtml = sandbox.renderExecutionWarningsCard(\n" +
+            "    ['[Semantic Verification] Step 1 (\"Click Next\"): Button disabled'],\n" +
+            "    [\n" +
+            "        { instruction: 'Click Next', summary: 'Button disabled' },\n" +
+            "        { instruction: 'Click Next', summary: 'Unexpected 500 banner' }\n" +
+            "    ]\n" +
+            ");\n" +
+            "assert(dedupHtml.includes('Unexpected 500 banner'), 'Distinct failed verification with identical step instruction must not be suppressed');\n" +
+            "assert(dedupHtml.includes('(2)'), 'Warnings count must reflect both distinct entries');\n" +
             "assert(card0.includes('Verification: PASSED'), 'Step 0 must show passed verification footer chip');\n" +
             "assert(card0.includes('🔍 Semantic Outcome Verification') && card0.includes('VERDICT: PASSED'), 'Step 0 must render Overview verification card');\n" +
             "assert(card0.includes('🎯 Intent Match') && card0.includes('🖼️ Visual Delta') && card0.includes('🛡️ Error Check'), 'Step 0 must render all 3 rubric cards');\n" +

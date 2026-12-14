@@ -1648,8 +1648,9 @@ public class LocalRunJsonStorageService
                     metricObj.put("failedStepsCount", extractStepsFailed(objNode));
                     metricObj.put("healedStepsCount", healedSteps);
                     metricObj.put("healed", isHealed);
-                    metricObj.put("verifiedStepsCount", extractStepsVerified(objNode));
-                    metricObj.put("verificationFailedStepsCount", extractStepsVerificationFailed(objNode));
+                    final int[] verifCounts = extractVerificationCounts(objNode);
+                    metricObj.put("verifiedStepsCount", verifCounts[0]);
+                    metricObj.put("verificationFailedStepsCount", verifCounts[1]);
                     metricObj.put("warningsCount", extractWarningsCount(objNode));
                     metricObj.put("llmCallsCount", extractLlmCalls(objNode));
                     metricObj.put("llmTotalTokens", extractLlmTokens(objNode));
@@ -1984,36 +1985,29 @@ public class LocalRunJsonStorageService
         return (node.path("healed").asBoolean(false) || "healed".equalsIgnoreCase(status)) ? 1 : 0;
     }
 
-    private int extractStepsVerified(final JsonNode node)
+    private int[] extractVerificationCounts(final JsonNode node)
     {
-        if (node.has("verifiedStepsCount") && node.path("verifiedStepsCount").isInt())
-        {
-            return node.path("verifiedStepsCount").asInt();
-        }
-        return TestExecutionDto.countVerificationResults(node.path("blocks"))[0];
-    }
-
-    private int extractStepsVerificationFailed(final JsonNode node)
-    {
-        if (node.has("verificationFailedStepsCount") && node.path("verificationFailedStepsCount").isInt())
-        {
-            return node.path("verificationFailedStepsCount").asInt();
-        }
-        return TestExecutionDto.countVerificationResults(node.path("blocks"))[1];
+        final int explicitVerified = (node.has("verifiedStepsCount") && node.path("verifiedStepsCount").isInt())
+            ? Math.max(0, node.path("verifiedStepsCount").asInt())
+            : 0;
+        final int explicitFailed = (node.has("verificationFailedStepsCount") && node.path("verificationFailedStepsCount").isInt())
+            ? Math.max(0, node.path("verificationFailedStepsCount").asInt())
+            : 0;
+        final int[] computed = TestExecutionDto.countVerificationResults(node.path("blocks"));
+        return new int[] {
+            Math.max(explicitVerified, computed[0]),
+            Math.max(explicitFailed, computed[1])
+        };
     }
 
     private int extractWarningsCount(final JsonNode node)
     {
-        if (node.has("warningsCount") && node.path("warningsCount").isInt())
-        {
-            return node.path("warningsCount").asInt();
-        }
+        final int explicitCount = (node.has("warningsCount") && node.path("warningsCount").isInt())
+            ? Math.max(0, node.path("warningsCount").asInt())
+            : 0;
         final JsonNode warningsNode = node.path("warnings");
-        if (warningsNode.isArray())
-        {
-            return warningsNode.size();
-        }
-        return 0;
+        final int arraySize = warningsNode.isArray() ? warningsNode.size() : 0;
+        return Math.max(explicitCount, arraySize);
     }
 
     private int extractLlmCalls(final JsonNode node)

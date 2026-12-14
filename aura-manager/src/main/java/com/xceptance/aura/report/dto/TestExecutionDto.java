@@ -2365,13 +2365,7 @@ public final class TestExecutionDto
     {
         if (this.warnings != null && !this.warnings.isEmpty())
         {
-            try
-            {
-                return OBJECT_MAPPER.writeValueAsString(this.warnings);
-            }
-            catch (final Exception ignored)
-            {
-            }
+            return OBJECT_MAPPER.valueToTree(this.warnings).toString();
         }
         return "";
     }

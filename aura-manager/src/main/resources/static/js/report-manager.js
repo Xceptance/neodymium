@@ -4421,9 +4421,15 @@ function renderExecutionWarningsCard(warnings, failedVerifSteps) {
     verifFailures.forEach(fv => {
         const fvInstr = fv.instruction || '';
         const fvSummary = fv.summary || '';
-        const alreadyCovered = items.some(existing =>
-            (fvSummary && existing.includes(fvSummary)) || (fvInstr && existing.includes(fvInstr))
-        );
+        const alreadyCovered = items.some(existing => {
+            if (fvSummary && fvInstr) {
+                return existing.includes(fvSummary) && existing.includes(fvInstr);
+            }
+            if (fvSummary) {
+                return existing.includes(fvSummary);
+            }
+            return Boolean(fvInstr && existing.includes(fvInstr));
+        });
         if (!alreadyCovered) {
             const fallbackMsg = `[Semantic Verification] ${fvInstr || 'Step'}${fvSummary ? ': ' + fvSummary : ' verification failed'}`;
             if (!seen.has(fallbackMsg)) {
@@ -7314,7 +7320,11 @@ function renderStepsForExecution(activeRow) {
             // Per-step totals (number of actions, screenshots and LLM calls) from console-log.json step data.
             const stepActionsCount = isUnexecutedOrSkipped ? 0 : (Array.isArray(s.actions) ? s.actions.length : 0);
             const stepScreenshotsCount = isUnexecutedOrSkipped ? 0 : screenshotSources.length;
-            const stepLlmCallsCount = isUnexecutedOrSkipped ? 0 : (Array.isArray(calls) ? calls.length : 0);
+            let stepLlmCallsCount = isUnexecutedOrSkipped ? 0 : (Array.isArray(calls) ? calls.length : 0);
+            if (!isUnexecutedOrSkipped && stepLlmCallsCount === 0) {
+                stepLlmCallsCount = (Number(s.standardCalls || s.standard_calls || (s.stats && s.stats.standardCalls) || 0) || 0)
+                    + (Number(s.verificationCalls || s.verification_calls || (s.stats && s.stats.verificationCalls) || 0) || 0);
+            }
             let stepInTokens = 0;
             let stepOutTokens = 0;
             if (Array.isArray(calls)) {
