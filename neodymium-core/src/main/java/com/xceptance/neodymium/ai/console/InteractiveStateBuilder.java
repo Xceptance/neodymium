@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -50,6 +51,7 @@ import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.playbook.linter.PlaybookLinterFinding;
+import org.neodymium.ai.prompt.VerificationResult;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.report.TestExecutionReport.CategoryTokenUsage;
 import org.neodymium.ai.report.TestExecutionReport.ReportActionEntry;
@@ -57,6 +59,7 @@ import org.neodymium.ai.report.TestExecutionReport.ReportLlmCallEntry;
 import org.neodymium.ai.report.TestExecutionReport.ReportMetrics;
 import org.neodymium.ai.report.TestExecutionReport.ReportScreenshotEntry;
 import org.neodymium.ai.report.TestExecutionReport.ReportStepEntry;
+import org.neodymium.ai.runner.StateMachineRunner;
 import org.neodymium.ai.session.AiSession;
 
 import com.google.gson.Gson;
@@ -733,13 +736,35 @@ public final class InteractiveStateBuilder
             }
         }
 
+        final Set<String> mergedWarnings = new LinkedHashSet<>();
+        if (execReport != null && execReport.getWarnings() != null)
+        {
+            for (final String w : execReport.getWarnings())
+            {
+                if (w != null && !w.isBlank())
+                {
+                    mergedWarnings.add(w.trim());
+                }
+            }
+        }
+        if (context != null)
+        {
+            for (final String w : StateMachineRunner.collectSessionWarnings(context))
+            {
+                if (w != null && !w.isBlank())
+                {
+                    mergedWarnings.add(w.trim());
+                }
+            }
+        }
+
         // Enrich with TestExecutionReport data if available
         if (execReport != null)
         {
             state.add("metrics", serializeMetrics(execReport.getMetrics()));
             state.add("llmCalls", serializeLlmCalls(execReport.getLlmCalls()));
             state.add("screenshots", serializeScreenshots(execReport.getScreenshots()));
-            state.add("warnings", serializeWarnings(execReport.getWarnings()));
+            state.add("warnings", serializeWarnings(new ArrayList<>(mergedWarnings)));
 
             if (execReport.getFailureReason() != null && !execReport.getFailureReason().isBlank())
             {
@@ -763,6 +788,10 @@ public final class InteractiveStateBuilder
             {
                 state.addProperty("endTime", Instant.ofEpochMilli(execReport.getEndTimeMs()).toString());
             }
+        }
+        else if (!mergedWarnings.isEmpty())
+        {
+            state.add("warnings", serializeWarnings(new ArrayList<>(mergedWarnings)));
         }
 
         final AiConfiguration aiConfig = AiConfiguration.getInstance();
@@ -1316,6 +1345,17 @@ public final class InteractiveStateBuilder
             }
         }
 
+        final boolean effectiveStepFailed = status == PlaybookStepStatus.FAILED
+            || step.isFailed()
+            || (obj.has("status") && "failed".equalsIgnoreCase(obj.get("status").getAsString()));
+        final VerificationResult effectiveVr = (reportStep != null && reportStep.getVerificationResult() != null)
+            ? reportStep.getVerificationResult()
+            : step.getVerificationResult();
+        if (effectiveVr != null && (!effectiveStepFailed || !effectiveVr.passed()))
+        {
+            obj.add("verificationResult", serializeVerificationResult(effectiveVr));
+        }
+
         if (step.hasSubSteps() && step.getSubSteps() != null && !step.getSubSteps().isEmpty())
         {
             final JsonArray subStepsArr = new JsonArray();
@@ -1424,24 +1464,34 @@ public final class InteractiveStateBuilder
                         }
                         subObj.add("actions", subActArr);
                     }
-                    if (reportStep != null && reportStep.getSubSteps() != null && reportStep.getSubSteps().size() > sIdx)
+                    final ReportStepEntry repSub = (reportStep != null && reportStep.getSubSteps() != null && reportStep.getSubSteps().size() > sIdx)
+                        ? reportStep.getSubSteps().get(sIdx)
+                        : null;
+                    if (repSub != null)
                     {
-                        final ReportStepEntry repSub = reportStep.getSubSteps().get(sIdx);
-                        if (repSub != null)
+                        if (!subObj.has("actions") && !repSub.getActions().isEmpty())
                         {
-                            if (!subObj.has("actions") && !repSub.getActions().isEmpty())
-                            {
-                                subObj.add("actions", serializeReportActions(repSub.getActions()));
-                            }
-                            if (!repSub.getScreenshots().isEmpty())
-                            {
-                                subObj.add("screenshots", serializeScreenshots(repSub.getScreenshots()));
-                            }
-                            if (!repSub.getLlmCalls().isEmpty())
-                            {
-                                subObj.add("llmCalls", serializeLlmCalls(repSub.getLlmCalls()));
-                            }
+                            subObj.add("actions", serializeReportActions(repSub.getActions()));
                         }
+                        if (!repSub.getScreenshots().isEmpty())
+                        {
+                            subObj.add("screenshots", serializeScreenshots(repSub.getScreenshots()));
+                        }
+                        if (!repSub.getLlmCalls().isEmpty())
+                        {
+                            subObj.add("llmCalls", serializeLlmCalls(repSub.getLlmCalls()));
+                        }
+                    }
+                    final VerificationResult subVr = (repSub != null && repSub.getVerificationResult() != null)
+                        ? repSub.getVerificationResult()
+                        : sub.getVerificationResult();
+                    final boolean subFailed = subStatus == PlaybookStepStatus.FAILED
+                        || sub.isFailed()
+                        || "failed".equalsIgnoreCase(subStatusStr)
+                        || (repSub != null && "FAILED".equalsIgnoreCase(repSub.getStatus()));
+                    if (subVr != null && (!subFailed || !subVr.passed()))
+                    {
+                        subObj.add("verificationResult", serializeVerificationResult(subVr));
                     }
                     subStepsArr.add(subObj);
                 }
@@ -1863,6 +1913,10 @@ public final class InteractiveStateBuilder
             obj.addProperty("standardInputTokens", step.getStandardInputTokens() > 0 ? step.getStandardInputTokens() : (matchedStats != null ? matchedStats.getStandardInputTokens() : 0));
             obj.addProperty("standardOutputTokens", step.getStandardOutputTokens() > 0 ? step.getStandardOutputTokens() : (matchedStats != null ? matchedStats.getStandardOutputTokens() : 0));
             obj.addProperty("standardCachedTokens", step.getStandardCachedTokens() > 0 ? step.getStandardCachedTokens() : (matchedStats != null ? matchedStats.getStandardCachedTokens() : 0));
+            obj.addProperty("verificationCalls", step.getVerificationCalls() > 0 ? step.getVerificationCalls() : (matchedStats != null ? matchedStats.getVerificationCalls() : 0));
+            obj.addProperty("verificationInputTokens", step.getVerificationInputTokens() > 0 ? step.getVerificationInputTokens() : (matchedStats != null ? matchedStats.getVerificationInputTokens() : 0));
+            obj.addProperty("verificationOutputTokens", step.getVerificationOutputTokens() > 0 ? step.getVerificationOutputTokens() : (matchedStats != null ? matchedStats.getVerificationOutputTokens() : 0));
+            obj.addProperty("verificationCachedTokens", step.getVerificationCachedTokens() > 0 ? step.getVerificationCachedTokens() : (matchedStats != null ? matchedStats.getVerificationCachedTokens() : 0));
         }
         else if (matchedStats != null)
         {
@@ -1885,6 +1939,10 @@ public final class InteractiveStateBuilder
             obj.addProperty("standardInputTokens", matchedStats.getStandardInputTokens());
             obj.addProperty("standardOutputTokens", matchedStats.getStandardOutputTokens());
             obj.addProperty("standardCachedTokens", matchedStats.getStandardCachedTokens());
+            obj.addProperty("verificationCalls", matchedStats.getVerificationCalls());
+            obj.addProperty("verificationInputTokens", matchedStats.getVerificationInputTokens());
+            obj.addProperty("verificationOutputTokens", matchedStats.getVerificationOutputTokens());
+            obj.addProperty("verificationCachedTokens", matchedStats.getVerificationCachedTokens());
         }
         else if (pbStep != null && pbStep.getContextLevel() != null && !pbStep.getContextLevel().isBlank())
         {
@@ -1895,6 +1953,58 @@ public final class InteractiveStateBuilder
             {
                 obj.addProperty("contextLevel", parts[parts.length - 1].trim());
             }
+        }
+        return obj;
+    }
+
+    private static JsonObject serializeVerificationResult(final VerificationResult vr)
+    {
+        final JsonObject obj = new JsonObject();
+        obj.addProperty("passed", vr.passed());
+
+        final VerificationResult.OverallVerdict verdict = vr.getOverallVerdict();
+        if (verdict != null)
+        {
+            final JsonObject verdictObj = new JsonObject();
+            verdictObj.addProperty("passed", verdict.passed());
+            if (verdict.summary() != null)
+            {
+                verdictObj.addProperty("summary", verdict.summary());
+            }
+            obj.add("overallVerdict", verdictObj);
+        }
+
+        final VerificationResult.Rubrics rubrics = vr.getRubrics();
+        if (rubrics != null)
+        {
+            final JsonObject rubricsObj = new JsonObject();
+            if (rubrics.intentMatch() != null)
+            {
+                rubricsObj.add("intentMatch", serializeRubricItem(rubrics.intentMatch()));
+            }
+            if (rubrics.visualDelta() != null)
+            {
+                rubricsObj.add("visualDelta", serializeRubricItem(rubrics.visualDelta()));
+            }
+            if (rubrics.absenceOfErrors() != null)
+            {
+                rubricsObj.add("absenceOfErrors", serializeRubricItem(rubrics.absenceOfErrors()));
+            }
+            obj.add("rubrics", rubricsObj);
+        }
+        return obj;
+    }
+
+    private static JsonObject serializeRubricItem(final VerificationResult.RubricItem item)
+    {
+        final JsonObject obj = new JsonObject();
+        if (item.score() != null)
+        {
+            obj.addProperty("score", item.score());
+        }
+        if (item.analysis() != null)
+        {
+            obj.addProperty("analysis", item.analysis());
         }
         return obj;
     }
@@ -1927,6 +2037,10 @@ public final class InteractiveStateBuilder
                         : ("NOT RUN".equalsIgnoreCase(rawStatus) || "NOT_RUN".equalsIgnoreCase(rawStatus)) ? "not_run"
                         : rawStatus.toLowerCase(Locale.ROOT);
                     subObj.addProperty("status", normalizedStatus);
+                    if (sub.getVerificationResult() != null && (!"failed".equalsIgnoreCase(normalizedStatus) || !sub.getVerificationResult().passed()))
+                    {
+                        subObj.add("verificationResult", serializeVerificationResult(sub.getVerificationResult()));
+                    }
                     if (sub.isExpectedFailure())
                     {
                         subObj.addProperty("expectedFailure", true);

@@ -35,6 +35,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.prompt.VerificationResult;
 
 /**
  * Tests for {@link HtmlReportGenerator} to ensure the generated client-side
@@ -659,6 +660,44 @@ public class HtmlReportGeneratorTest
 
         Assertions.assertTrue(html.contains("⚙️ Active Run Properties (0)"), "HTML must show 0 count when no active properties exist");
         Assertions.assertTrue(html.contains("No active configuration properties were recorded for this execution."), "HTML must show empty message");
+    }
+
+    @Test
+    @DisplayName("Verify HTML report displays VERIFIED and VERIF FAILED badges including failed verification on failed steps")
+    public void testVerificationBadgesRenderedForPassedAndFailedSteps()
+    {
+        final TestExecutionReport report = new TestExecutionReport();
+        report.setTestName("Verification Badge Test");
+        report.setStatus("FAILED");
+        report.setSuccess(false);
+
+        final TestExecutionReport.ReportStepEntry passedVerified = new TestExecutionReport.ReportStepEntry(0, "Verified step");
+        passedVerified.setStatus("PASSED");
+        passedVerified.setVerificationResult(new VerificationResult(true, "All criteria met"));
+
+        final TestExecutionReport.ReportStepEntry softFailed = new TestExecutionReport.ReportStepEntry(1, "Soft failed verification step");
+        softFailed.setStatus("PASSED");
+        softFailed.setVerificationResult(new VerificationResult(false, "Soft verification mismatch"));
+
+        final TestExecutionReport.ReportStepEntry hardFailed = new TestExecutionReport.ReportStepEntry(2, "Hard failed verification step");
+        hardFailed.setStatus("FAILED");
+        hardFailed.setVerificationResult(new VerificationResult(false, "Hard verification failure"));
+
+        final TestExecutionReport.ReportStepEntry stalePassFailed = new TestExecutionReport.ReportStepEntry(3, "Failed step with stale pass");
+        stalePassFailed.setStatus("FAILED");
+        stalePassFailed.setVerificationResult(new VerificationResult(true, "Stale pass"));
+
+        report.addStep(passedVerified);
+        report.addStep(softFailed);
+        report.addStep(hardFailed);
+        report.addStep(stalePassFailed);
+
+        final String html = new HtmlReportGenerator().generate(report);
+        Assertions.assertTrue(html.contains("🔍 VERIFIED"));
+        Assertions.assertTrue(html.contains("⚠️ VERIF FAILED"));
+        Assertions.assertTrue(html.contains("Soft verification mismatch"));
+        Assertions.assertTrue(html.contains("Hard verification failure"));
+        Assertions.assertFalse(html.contains("title=\"Stale pass\""), "Stale passing verification must not render on failed step");
     }
 }
 

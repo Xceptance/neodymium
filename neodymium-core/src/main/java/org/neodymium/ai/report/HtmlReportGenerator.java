@@ -871,7 +871,7 @@ public final class HtmlReportGenerator
         {
             sb.append("              <span class=\"escalation-badge\">⚡ ").append(step.getEscalations()).append(" esc</span>\n");
         }
-        if (step.getVerificationResult() != null && !"FAILED".equalsIgnoreCase(step.getStatus()))
+        if (step.getVerificationResult() != null && (!"FAILED".equalsIgnoreCase(step.getStatus()) || !step.getVerificationResult().passed()))
         {
             final boolean pass = step.getVerificationResult().passed();
             final String badgeCls = pass ? "verification-badge-pass" : "verification-badge-fail";
@@ -1479,8 +1479,10 @@ public final class HtmlReportGenerator
 
                 var verifBadge = document.getElementById('inspVerificationBadge');
                 var tabVerifBadge = document.getElementById('tabVerifBadge');
-                if (step.verificationResult && step.status !== 'FAILED') {
-                    var vPass = step.verificationResult.passed !== undefined ? step.verificationResult.passed : (step.verificationResult.overallVerdict ? step.verificationResult.overallVerdict.passed : false);
+                var vPass = step.verificationResult
+                    ? (step.verificationResult.passed !== undefined ? step.verificationResult.passed : (step.verificationResult.overallVerdict ? step.verificationResult.overallVerdict.passed : false))
+                    : false;
+                if (step.verificationResult && (step.status !== 'FAILED' || !vPass)) {
                     verifBadge.style.display = 'inline-block';
                     verifBadge.textContent = vPass ? '🔍 VERIFIED' : '⚠️ VERIF FAILED';
                     verifBadge.className = 'badge-flag ' + (vPass ? 'verification-badge-pass' : 'verification-badge-fail');

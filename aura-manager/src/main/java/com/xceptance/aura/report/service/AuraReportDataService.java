@@ -4389,8 +4389,10 @@ public class AuraReportDataService
             final Map<String, List<String>> runTagsMap = getRunTagsMap(runEntity);
             for (final TestExecutionDto exec : rawExecutions)
             {
-                // Ensure healed steps count is computed and cached before omitting blocks
+                // Ensure healed and verification counts are computed and cached before omitting blocks
                 exec.getHealedStepsCount();
+                exec.getVerificationFailedStepsCount();
+                exec.getVerifiedStepsCount();
 
                 // Omit heavy step trees and screenshots on initial report opening (loaded on demand when clicked)
                 exec.setSteps(null);

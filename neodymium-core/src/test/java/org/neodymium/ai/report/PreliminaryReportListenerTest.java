@@ -2207,6 +2207,48 @@ public class PreliminaryReportListenerTest
     }
 
     @Test
+    @DisplayName("Verify failed step retains failing verificationResult when failOnError fails verification")
+    public void testFailedStepRetainsFailingVerificationResult(@TempDir final Path tempDir)
+    {
+        final ExecutionContext ctx = new ExecutionContext(new SessionData());
+        ExecutionContext.setActiveContext(ctx);
+
+        try
+        {
+            final ExecutionEventBus bus = new ExecutionEventBus();
+            final PreliminaryReportListener listener = new PreliminaryReportListener(tempDir, EnumSet.of(DiskReportFormat.JSON), true);
+            bus.registerListener(listener);
+
+            final PlaybookStep failedVerifStep = new PlaybookStep("Verify order confirmation");
+            failedVerifStep.setStatus(PlaybookStepStatus.FAILED);
+            failedVerifStep.setFailed(true);
+            final VerificationResult.Rubrics rubrics = new VerificationResult.Rubrics(
+                new VerificationResult.RubricItem("Confirmation message missing", "FAIL"),
+                new VerificationResult.RubricItem("Page unchanged", "FAIL"),
+                new VerificationResult.RubricItem("No system alert", "PASS")
+            );
+            final VerificationResult.OverallVerdict verdict = new VerificationResult.OverallVerdict(false, "Order confirmation was not displayed");
+            failedVerifStep.setVerificationResult(new VerificationResult(rubrics, verdict));
+
+            bus.dispatch(new StepStartedEvent(failedVerifStep, 0));
+            bus.dispatch(new StepFinishedEvent(failedVerifStep, PlaybookStepStatus.FAILED));
+
+            final TestExecutionReport report = listener.getReport();
+            assertNotNull(report);
+            assertEquals(1, report.getSteps().size());
+            final TestExecutionReport.ReportStepEntry stepEntry = report.getSteps().get(0);
+            assertEquals("FAILED", stepEntry.getStatus());
+            assertNotNull(stepEntry.getVerificationResult(), "Failed step must retain failing verificationResult");
+            assertFalse(stepEntry.getVerificationResult().passed());
+            assertEquals("Order confirmation was not displayed", stepEntry.getVerificationResult().getOverallVerdict().summary());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
     @DisplayName("Verify HtmlIndexReportGenerator omits tag pills from table rows for compact layout while keeping them in search attribute")
     public void testHtmlIndexReportGeneratorRendersTags(@TempDir final Path testDir) throws Exception
     {

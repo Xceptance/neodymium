@@ -569,7 +569,7 @@ public final class PreliminaryReportListener implements ExecutionListener
                     {
                         targetStep.setScreenshotHashDim(pbStep.getScreenshotHashDim());
                     }
-                    if (isStepSuccess && pbStep.getVerificationResult() != null)
+                    if (pbStep.getVerificationResult() != null && (isStepSuccess || !pbStep.getVerificationResult().passed()))
                     {
                         targetStep.setVerificationResult(pbStep.getVerificationResult());
                     }

@@ -30,6 +30,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.config.SafePathResolver;
 import com.xceptance.aura.report.dto.RunReportDto;
+import com.xceptance.aura.report.dto.TestExecutionDto;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -1647,6 +1648,10 @@ public class LocalRunJsonStorageService
                     metricObj.put("failedStepsCount", extractStepsFailed(objNode));
                     metricObj.put("healedStepsCount", healedSteps);
                     metricObj.put("healed", isHealed);
+                    final int[] verifCounts = extractVerificationCounts(objNode);
+                    metricObj.put("verifiedStepsCount", verifCounts[0]);
+                    metricObj.put("verificationFailedStepsCount", verifCounts[1]);
+                    metricObj.put("warningsCount", extractWarningsCount(objNode));
                     metricObj.put("llmCallsCount", extractLlmCalls(objNode));
                     metricObj.put("llmTotalTokens", extractLlmTokens(objNode));
                     metricObj.put("inputTokensCount", extractInputTokens(objNode));
@@ -1978,6 +1983,31 @@ public class LocalRunJsonStorageService
         }
         final String status = node.path("status").asText("");
         return (node.path("healed").asBoolean(false) || "healed".equalsIgnoreCase(status)) ? 1 : 0;
+    }
+
+    private int[] extractVerificationCounts(final JsonNode node)
+    {
+        final int explicitVerified = (node.has("verifiedStepsCount") && node.path("verifiedStepsCount").isInt())
+            ? Math.max(0, node.path("verifiedStepsCount").asInt())
+            : 0;
+        final int explicitFailed = (node.has("verificationFailedStepsCount") && node.path("verificationFailedStepsCount").isInt())
+            ? Math.max(0, node.path("verificationFailedStepsCount").asInt())
+            : 0;
+        final int[] computed = TestExecutionDto.countVerificationResults(node.path("blocks"));
+        return new int[] {
+            Math.max(explicitVerified, computed[0]),
+            Math.max(explicitFailed, computed[1])
+        };
+    }
+
+    private int extractWarningsCount(final JsonNode node)
+    {
+        final int explicitCount = (node.has("warningsCount") && node.path("warningsCount").isInt())
+            ? Math.max(0, node.path("warningsCount").asInt())
+            : 0;
+        final JsonNode warningsNode = node.path("warnings");
+        final int arraySize = warningsNode.isArray() ? warningsNode.size() : 0;
+        return Math.max(explicitCount, arraySize);
     }
 
     private int extractLlmCalls(final JsonNode node)

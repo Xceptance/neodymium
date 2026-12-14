@@ -29,6 +29,7 @@ import com.codeborne.selenide.WebDriverRunner;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -437,7 +438,7 @@ public final class StateMachineRunner
                         // Add failure to warnings/reporting list
                         @SuppressWarnings("unchecked")
                         final List<String> warnings = (List<String>) context.getTransientData()
-                            .computeIfAbsent("verificationWarnings", k -> new ArrayList<String>());
+                            .computeIfAbsent(ExecutionContext.KEY_VERIFICATION_WARNINGS, k -> new ArrayList<String>());
 
                         final String resolvedOptInstruction = maskSensitiveForDisplay(
                             (context.getSessionData() != null && playbookStep.getInstruction() != null)
@@ -704,13 +705,12 @@ public final class StateMachineRunner
             }
             else
             {
-                @SuppressWarnings("unchecked")
-                final List<String> warningsList = (List<String>) context.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+                final List<String> warningsList = collectSessionWarnings(context);
 
                 try
                 {
                     context.getTransientData().put(ExecutionContext.KEY_SESSION_FINISHED_HANDLED, true);
-                    this.session.getEventBus().dispatch(new SessionFinishedEvent(durationMs, success, warningsList != null ? warningsList : Collections.emptyList()));
+                    this.session.getEventBus().dispatch(new SessionFinishedEvent(durationMs, success, warningsList));
                     logFinalStatsSummary(context, durationMs, success, failureCause);
                     this.session.runPostHooks(success);
                 }
@@ -720,6 +720,110 @@ public final class StateMachineRunner
                 }
             }
         }
+    }
+
+    /**
+     * Collects and deduplicates execution warnings and formatted semantic verification warnings
+     * from the given execution context in deterministic insertion order.
+     *
+     * @param context the execution context, or {@code null}
+     * @return merged list of human-readable warning strings
+     */
+    public static List<String> collectSessionWarnings(final ExecutionContext context)
+    {
+        if (context == null || context.getTransientData() == null)
+        {
+            return Collections.emptyList();
+        }
+
+        final Set<String> merged = new LinkedHashSet<>();
+
+        final Object execWarningsObj = context.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+        if (execWarningsObj instanceof List<?> execWarnings)
+        {
+            for (final Object entry : execWarnings)
+            {
+                if (entry != null)
+                {
+                    final String text = entry.toString();
+                    if (text != null && !text.isBlank())
+                    {
+                        merged.add(text.trim());
+                    }
+                }
+            }
+        }
+
+        final Object verifWarningsObj = context.getTransientData().get(ExecutionContext.KEY_VERIFICATION_WARNINGS);
+        if (verifWarningsObj instanceof List<?> verifWarnings)
+        {
+            for (final Object warnObj : verifWarnings)
+            {
+                final String formatted = formatVerificationWarning(warnObj);
+                if (formatted != null && !formatted.isBlank())
+                {
+                    merged.add(formatted);
+                }
+            }
+        }
+
+        return new ArrayList<>(merged);
+    }
+
+    /**
+     * Formats a verification warning entry (such as a {@link VerificationIssue} or string message)
+     * into a concise single-line human-readable warning string.
+     *
+     * @param warnObj the raw warning entry from {@link ExecutionContext#KEY_VERIFICATION_WARNINGS}
+     * @return formatted warning message, or {@code null} if empty
+     */
+    public static String formatVerificationWarning(final Object warnObj)
+    {
+        if (warnObj == null)
+        {
+            return null;
+        }
+        if (warnObj instanceof VerificationIssue issue)
+        {
+            final StringBuilder sb = new StringBuilder("[Semantic Verification]");
+            if (issue.stepLocation() != null && !issue.stepLocation().isBlank())
+            {
+                sb.append(" Step ").append(issue.stepLocation().trim());
+            }
+            if (issue.instruction() != null && !issue.instruction().isBlank())
+            {
+                sb.append(" (\"").append(issue.instruction().trim()).append("\")");
+            }
+            final String detail = (issue.summary() != null && !issue.summary().isBlank())
+                ? issue.summary()
+                : issue.rawMessage();
+            if (detail != null && !detail.isBlank())
+            {
+                sb.append(": ").append(detail.trim());
+            }
+
+            final List<String> scoreParts = new ArrayList<>();
+            if (issue.intentScore() != null && !issue.intentScore().isBlank())
+            {
+                scoreParts.add("Intent: " + issue.intentScore().trim());
+            }
+            if (issue.visualScore() != null && !issue.visualScore().isBlank())
+            {
+                scoreParts.add("Visual: " + issue.visualScore().trim());
+            }
+            if (issue.errorScore() != null && !issue.errorScore().isBlank())
+            {
+                scoreParts.add("Error Check: " + issue.errorScore().trim());
+            }
+            if (!scoreParts.isEmpty())
+            {
+                sb.append(" [").append(String.join(", ", scoreParts)).append("]");
+            }
+            return sb.toString().trim();
+        }
+
+        final String text = warnObj.toString();
+        return (text != null && !text.isBlank()) ? text.trim() : null;
     }
 
     /**
@@ -862,7 +966,7 @@ public final class StateMachineRunner
                 String.format("%,d", rcaCalls), String.format("%,d", rcaTotal), String.format("%,d", rcaIn), String.format("%,d", rcaOut), String.format("%,d", rcaCached));
         LOGGER.debug("╚════════════════════════════════════════════════════════════════════════════════════");
         @SuppressWarnings("unchecked")
-        final List<Object> warnings = (List<Object>) context.getTransientData().get("verificationWarnings");
+        final List<Object> warnings = (List<Object>) context.getTransientData().get(ExecutionContext.KEY_VERIFICATION_WARNINGS);
         if (warnings != null && !warnings.isEmpty())
         {
             LOGGER.warn("════════════════════════════════════════════════════════════════════════════════");
