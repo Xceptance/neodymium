@@ -90,7 +90,6 @@ import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.WebElement;
 
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -4272,9 +4271,10 @@ public class AgentToolLoopStepTest
         Assertions.assertEquals("", AgentToolLoopStep.escapeSessionVariableValue(null));
 
         final SessionData sessionData = new SessionData();
-        sessionData.set("lineItemCount", "CART\n1");
-        sessionData.set("quotedVar", "foo \"bar\"");
-        sessionData.set("tabbedVar", "col1\tcol2");
+        sessionData.putStored("lineItemCount", "CART\n1", false);
+        sessionData.putStored("quotedVar", "foo \"bar\"", false);
+        sessionData.putStored("tabbedVar", "col1\tcol2", false);
+        sessionData.putDynamic("unreferencedCol", "table", false);
 
         final ExecutionContext ctx = new ExecutionContext(sessionData);
         ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Inspect page");
@@ -4294,6 +4294,7 @@ public class AgentToolLoopStepTest
         Assertions.assertTrue(prompt.contains("- lineItemCount: \"CART\\n1\""), "Must escape newline in session variable");
         Assertions.assertTrue(prompt.contains("- quotedVar: \"foo \\\"bar\\\"\""), "Must escape double quotes in session variable");
         Assertions.assertTrue(prompt.contains("- tabbedVar: \"col1\\tcol2\""), "Must escape tabs in session variable");
+        Assertions.assertFalse(prompt.contains("unreferencedCol"), "Unreferenced dataset/dynamic variables must not be dumped into Active Session Variables");
         Assertions.assertFalse(prompt.contains("CART\n1"), "Prompt must not contain raw unescaped newlines in session variables");
     }
 
@@ -8060,5 +8061,264 @@ public class AgentToolLoopStepTest
                 });
         Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(closingDefaultRef[0]));
         Assertions.assertEquals(List.of("closing-tab", "surviving-main"), retrySwitchedHandles);
+    }
+
+    @Test
+    public void testPromptKeepsUnexpandedTemplateWithStepParametersAndHidesUnstoredDatasetVars() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("unrefCol", "chair", false);
+        sessionData.putStored("storedOrderId", "ORD-77", false);
+
+        final PlaybookStep playbookStep = new PlaybookStep("Search \"${searchTerm}\" in header");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Search \"table\" in header");
+
+        final AtomicReference<String> capturedPrompt = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            capturedPrompt.set(req.userMessage());
+            return new LlmResponse(
+                "Done",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Done")))
+            );
+        };
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final AgentToolLoopStep loopStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5);
+        loopStep.execute(ctx);
+
+        final String prompt = capturedPrompt.get();
+        Assertions.assertNotNull(prompt);
+        Assertions.assertTrue(prompt.contains("### Test Instruction:\nSearch \"${searchTerm}\" in header"),
+            "Non-visual prompt must preserve unexpanded template in Test Instruction");
+        Assertions.assertTrue(prompt.contains("(Step parameters: ${searchTerm}=\"table\")"),
+            "Prompt must annotate only step-referenced parameters");
+        Assertions.assertTrue(prompt.contains("- storedOrderId: \"ORD-77\""),
+            "Active Session Variables must retain explicitly stored STORE variables");
+        Assertions.assertFalse(prompt.contains("unrefCol"),
+            "Unreferenced dataset/dynamic variables must not be dumped into Active Session Variables");
+        Assertions.assertEquals("Search \"table\" in header",
+            ctx.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION),
+            "KEY_CURRENT_INSTRUCTION must stay resolved for downstream verifiers");
+    }
+
+    @Test
+    public void testPreExecutionPlaceholderGuardRejectionAllowsCleanRetryAndCompleteStep() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("otherVar", "chair", false);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        final List<ToolCall> executedFillCalls = new ArrayList<>();
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fill input", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                executedFillCalls.add(call);
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Enter \"${searchTerm}\" into search");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Enter \"table\" into search");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AtomicReference<String> turn2Feedback = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse(
+                    "Trying hallucinated variable",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(new ToolCall("c-1", "fill", MAPPER.createObjectNode()
+                        .put("selector", "#${otherVar}")
+                        .put("text", "${otherVar}")))
+                );
+            }
+            if (t == 2)
+            {
+                for (final ChatMessage msg : req.messages())
+                {
+                    if (msg.role() == ChatMessage.Role.TOOL && msg.content() != null && msg.content().contains("otherVar"))
+                    {
+                        turn2Feedback.set(msg.content());
+                    }
+                }
+                return new LlmResponse(
+                    "Retrying with valid step variable",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(new ToolCall("c-2", "fill", MAPPER.createObjectNode()
+                        .put("selector", "#search")
+                        .put("text", "${searchTerm}")))
+                );
+            }
+            return new LlmResponse(
+                "Completing step",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Entered table")))
+            );
+        };
+
+        final AgentToolLoopStep loopStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5);
+        loopStep.execute(ctx);
+
+        Assertions.assertEquals(3, turn.get(), "Step should succeed on Turn 3 without being locked out by Turn 1 guard rejection");
+        Assertions.assertNotNull(turn2Feedback.get());
+        Assertions.assertTrue(turn2Feedback.get().contains("${searchTerm}"),
+            "Guard feedback should list valid step variables");
+        Assertions.assertEquals(1, executedFillCalls.size());
+        Assertions.assertEquals("table", executedFillCalls.get(0).arguments().path("text").asText());
+        Assertions.assertEquals(1, playbookStep.getActions().size());
+        Assertions.assertEquals("#search", playbookStep.getActions().get(0).getTarget());
+        Assertions.assertEquals("${searchTerm}", playbookStep.getActions().get(0).getValue());
+    }
+
+    @Test
+    public void testCompoundSubStepsUsePerSubStepSanitizationContext() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fill input", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_text", "Assert text", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Verified");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Complete step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final PlaybookStep sub1 = new PlaybookStep("Enter \"${searchTerm}\" into #search");
+        final PlaybookStep sub2 = new PlaybookStep("Assert .products table shows \"Editable\"");
+        final PlaybookStep parent = new PlaybookStep("Search and check table:");
+        parent.setSubSteps(List.of(sub1, sub2));
+
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, parent);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Search and check table:");
+        ctx.getTransientData().put(ExecutionContext.KEY_INTERNAL_MILESTONES,
+            List.of("Enter \"table\" into #search", "Assert .products table shows \"Editable\""));
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Step 1", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-fill", "fill", MAPPER.createObjectNode().put("selector", "#search").put("text", "table"))));
+            }
+            if (t == 2)
+            {
+                return new LlmResponse("Step 2", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-assert", "assert_text", MAPPER.createObjectNode()
+                        .put("selector", ".products table")
+                        .put("expectedText", "table Editable"))));
+            }
+            return new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                List.of(new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Verified table Editable"))));
+        };
+
+        final AgentToolLoopStep loopStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 6);
+        loopStep.execute(ctx);
+
+        Assertions.assertEquals(2, parent.getActions().size());
+        Assertions.assertEquals("${searchTerm}", parent.getActions().get(0).getValue());
+        Assertions.assertEquals(".products table", parent.getActions().get(1).getTarget());
+        Assertions.assertEquals("table Editable", parent.getActions().get(1).getValue(),
+            "Sub-step 2 without ${searchTerm} must not replace 'table' in its action value");
     }
 }

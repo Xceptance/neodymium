@@ -33,9 +33,12 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.client.ChatMessage;
@@ -44,6 +47,7 @@ import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.executor.SutState;
+import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.tool.ToolCall;
@@ -62,7 +66,8 @@ public final class LlmSanitizerHelper
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(LlmSanitizerHelper.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final Pattern MASKED_TOKEN_PATTERN = Pattern.compile("\\[MASKED_(?:VAR|URL_PASSWORD)_[^\\]]+\\]");
+    private static final Pattern MASKED_TOKEN_PATTERN = Pattern.compile("\\[(?:MASKED_(?:VAR|URL_PASSWORD)_[^\\]]+|REDACTED)\\]");
+    private static final String REDACTED_TOKEN = "[REDACTED]";
     private static final String URL_PASSWORD_MASK_PREFIX = "[MASKED_URL_PASSWORD_";
     private static final Pattern ALREADY_MASKED_URL_PASSWORD_PATTERN = Pattern.compile(
         "^(?:(?:\\$\\{[^}]+\\})+|\\[MASKED_(?:VAR|URL_PASSWORD)_[^\\]]+\\]|\\[REDACTED\\])$"
@@ -96,8 +101,12 @@ public final class LlmSanitizerHelper
         }
 
         final SutState lastState = (SutState) ctx.getTransientData().get(ExecutionContext.KEY_LAST_STATE);
-        final ContextSanitizer sanitizer = new DefaultContextSanitizer();
-        final SanitizedPayload basePayload = sanitizer.sanitize(request.userMessage(), lastState, ctx.getSessionData());
+        final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+        final Set<String> baseReversibleKeys = resolveStepReversibleSensitiveKeys(ctx);
+        final Set<String> matchedPromptKeys = new LinkedHashSet<>();
+        final SanitizedPayload basePayload = sanitizer.sanitize(
+            request.userMessage(), lastState, ctx.getSessionData(), baseReversibleKeys, matchedPromptKeys);
+        recordPromptMaskedSensitiveKeys(ctx, matchedPromptKeys);
 
         if (request.messages() == null || request.messages().isEmpty())
         {
@@ -129,12 +138,41 @@ public final class LlmSanitizerHelper
             }
         }
         final Map<String, String> sensitiveMap = ctx.getSessionData().getRawSensitiveData();
+        final Set<String> effectiveReversible = resolveStepReversibleSensitiveKeys(ctx);
         String sanitizedLatestUserPrompt = basePayload.sanitizedPrompt();
         for (final ChatMessage msg : request.messages())
         {
             if (msg.role() == Role.USER && msg.content() != null)
             {
-                final String varMasked = maskSensitiveValues(msg.content(), sensitiveMap);
+                final String varMasked;
+                if (effectiveReversible != null)
+                {
+                    final Set<String> turnMatchedKeys = new LinkedHashSet<>();
+                    varMasked = DefaultContextSanitizer.maskPromptPreservingEmbeddedDomRedaction(
+                        msg.content(), sensitiveMap, effectiveReversible, turnMatchedKeys);
+                    recordPromptMaskedSensitiveKeys(ctx, turnMatchedKeys);
+                    for (final String key : turnMatchedKeys)
+                    {
+                        final String secretVal = sensitiveMap.get(key);
+                        if (secretVal != null && !secretVal.isEmpty())
+                        {
+                            chronologicalMaskMap.put("[MASKED_VAR_" + key + "]", "${" + key + "}");
+                        }
+                    }
+                }
+                else
+                {
+                    final Set<String> turnMatchedKeys = new LinkedHashSet<>();
+                    varMasked = maskSensitiveValues(msg.content(), sensitiveMap, null, turnMatchedKeys);
+                    for (final String key : turnMatchedKeys)
+                    {
+                        final String secretVal = sensitiveMap.get(key);
+                        if (secretVal != null && !secretVal.isEmpty())
+                        {
+                            chronologicalMaskMap.put("[MASKED_VAR_" + key + "]", "${" + key + "}");
+                        }
+                    }
+                }
                 final String urlMasked = maskPromptUrlCredentials(varMasked, chronologicalMaskMap);
                 if (msg.content().equals(request.userMessage()))
                 {
@@ -170,10 +208,11 @@ public final class LlmSanitizerHelper
         final Map<String, String> sensitiveMap = (ctx != null && ctx.getSessionData() != null)
             ? ctx.getSessionData().getRawSensitiveData()
             : Map.of();
-        final MaskingContext maskingContext = createMaskingContext(sensitiveMap);
+        final Set<String> reversibleKeys = resolveStepReversibleSensitiveKeys(ctx);
+        final MaskingContext untrustedMaskingContext = createMaskingContext(sensitiveMap, reversibleKeys);
         final Map<String, String> urlPasswordToToken = extractUrlPasswordToTokenMap(payload.maskToVariableMap());
 
-        final List<SutAttachment> sanitizedAttachments = sanitizeAttachments(original.attachments(), maskingContext, urlPasswordToToken);
+        final List<SutAttachment> sanitizedAttachments = sanitizeAttachments(original.attachments(), untrustedMaskingContext, urlPasswordToToken);
         final List<SutAttachment> wireAttachments = WireImageOptimizer.optimize(sanitizedAttachments);
 
         final List<ChatMessage> updatedMessages;
@@ -182,7 +221,7 @@ public final class LlmSanitizerHelper
             updatedMessages = new ArrayList<>();
             for (final ChatMessage msg : original.messages())
             {
-                final List<SutAttachment> sanitizedMsgAtts = sanitizeAttachments(msg.attachments(), maskingContext, urlPasswordToToken);
+                final List<SutAttachment> sanitizedMsgAtts = sanitizeAttachments(msg.attachments(), untrustedMaskingContext, urlPasswordToToken);
                 final List<SutAttachment> optimizedMsgAtts = (sanitizedMsgAtts != null && !sanitizedMsgAtts.isEmpty())
                     ? WireImageOptimizer.optimize(sanitizedMsgAtts)
                     : sanitizedMsgAtts;
@@ -195,7 +234,16 @@ public final class LlmSanitizerHelper
                 }
                 else if (sanitizedContent != null)
                 {
-                    sanitizedContent = maskJsonOrTextContent(sanitizedContent, maskingContext, urlPasswordToToken);
+                    if (msg.role() == Role.USER && reversibleKeys != null)
+                    {
+                        final String domMasked = DefaultContextSanitizer.maskPromptPreservingEmbeddedDomRedaction(
+                            sanitizedContent, sensitiveMap, reversibleKeys, null);
+                        sanitizedContent = redactUrlCredentials(domMasked, urlPasswordToToken);
+                    }
+                    else
+                    {
+                        sanitizedContent = maskJsonOrTextContent(sanitizedContent, untrustedMaskingContext, urlPasswordToToken);
+                    }
                 }
 
                 List<ToolCall> sanitizedToolCalls = msg.toolCalls();
@@ -208,7 +256,7 @@ public final class LlmSanitizerHelper
                         if (tc.arguments() != null && tc.arguments().isObject())
                         {
                             final ObjectNode argsCopy = ((ObjectNode) tc.arguments()).deepCopy();
-                            final boolean changed = maskObjectNode(argsCopy, maskingContext, urlPasswordToToken, true);
+                            final boolean changed = maskObjectNode(argsCopy, untrustedMaskingContext, urlPasswordToToken, true);
                             if (changed)
                             {
                                 if (updatedCalls == null)
@@ -345,13 +393,89 @@ public final class LlmSanitizerHelper
      */
     public static String maskSensitiveValues(final String content, final Map<String, String> sensitiveMap)
     {
+        return maskSensitiveValues(content, sensitiveMap, null, null);
+    }
+
+    /**
+     * Masks sensitive values in the provided content, emitting reversible {@code [MASKED_VAR_key]}
+     * tokens for keys in {@code reversibleKeys} and one-way {@code [REDACTED]} for all other sensitive keys.
+     * Passing {@code null} for {@code reversibleKeys} keeps all keys reversible (legacy mode).
+     *
+     * @param content the raw text or JSON string to sanitize
+     * @param sensitiveMap map of variable keys to raw secret values
+     * @param reversibleKeys optional set of keys allowed to emit reversible tokens, or {@code null}
+     * @return sanitized string with secrets masked
+     */
+    public static String maskSensitiveValues(
+            final String content,
+            final Map<String, String> sensitiveMap,
+            final Set<String> reversibleKeys)
+    {
+        return maskSensitiveValues(content, sensitiveMap, reversibleKeys, null);
+    }
+
+    static String maskSensitiveValues(
+            final String content,
+            final Map<String, String> sensitiveMap,
+            final Set<String> reversibleKeys,
+            final Set<String> matchedKeysOut)
+    {
         if (content == null || content.isEmpty() || sensitiveMap == null || sensitiveMap.isEmpty())
         {
             return content;
         }
 
-        final MaskingContext context = createMaskingContext(sensitiveMap);
-        return context != null ? context.mask(content) : content;
+        final MaskingContext context = createMaskingContext(sensitiveMap, reversibleKeys);
+        return context != null ? context.mask(content, matchedKeysOut) : content;
+    }
+
+    /**
+     * Resolves the set of sensitive variable keys eligible for reversible {@code [MASKED_VAR_key]}
+     * tokens for the active {@link PlaybookStep} in {@code ctx}, or {@code null} if no active
+     * {@link PlaybookStep} is bound (legacy unscoped behavior).
+     *
+     * @param ctx active execution context
+     * @return set of step-referenced and prompt-matched sensitive keys, or {@code null} if unscoped
+     */
+    public static Set<String> resolveStepReversibleSensitiveKeys(final ExecutionContext ctx)
+    {
+        if (ctx == null || ctx.getSessionData() == null)
+        {
+            return null;
+        }
+        final Object stepObj = ctx.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
+        if (!(stepObj instanceof final PlaybookStep step))
+        {
+            return null;
+        }
+        final SanitizationContext sanitizationCtx = SanitizationContext.forStep(step, ctx.getSessionData());
+        final Set<String> keys = new LinkedHashSet<>(sanitizationCtx.getReferencedSensitiveKeys());
+        final Object promptMaskedObj = ctx.getTransientData().get(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS);
+        if (promptMaskedObj instanceof final Set<?> promptSet)
+        {
+            for (final Object k : promptSet)
+            {
+                if (k instanceof final String s && !s.isEmpty())
+                {
+                    keys.add(s);
+                }
+            }
+        }
+        return keys;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void recordPromptMaskedSensitiveKeys(final ExecutionContext ctx, final Set<String> matchedKeys)
+    {
+        if (ctx == null || matchedKeys == null || matchedKeys.isEmpty())
+        {
+            return;
+        }
+        final Set<String> stored = (Set<String>) ctx.getTransientData().computeIfAbsent(
+            ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS,
+            k -> ConcurrentHashMap.newKeySet()
+        );
+        stored.addAll(matchedKeys);
     }
 
     /**
@@ -671,16 +795,24 @@ public final class LlmSanitizerHelper
      * @param pattern compiled regex pattern alternating existing tokens and quoted secrets
      * @param secretToToken mapping from plaintext secret string to masked token e.g. {@code [MASKED_VAR_key]}
      */
-    private record MaskingContext(Pattern pattern, Map<String, String> secretToToken)
+    private record MaskingContext(
+            Pattern pattern,
+            Map<String, String> secretToToken,
+            Map<String, String> secretToReversibleKey)
     {
         /**
          * Replaces occurrences of secrets in the given content with their corresponding masked tokens,
-         * preserving any pre-existing masked tokens without re-masking them.
+         * preserving any pre-existing masked or redacted tokens without re-masking them.
          *
          * @param content text content to mask
          * @return masked content
          */
         String mask(final String content)
+        {
+            return mask(content, null);
+        }
+
+        String mask(final String content, final Set<String> matchedKeysOut)
         {
             if (content == null || content.isEmpty())
             {
@@ -693,7 +825,7 @@ public final class LlmSanitizerHelper
             {
                 if (matcher.group(1) != null)
                 {
-                    // Group 1: Pre-existing [MASKED_VAR_...] token - preserve as-is without re-masking substrings
+                    // Group 1: Pre-existing [MASKED_VAR_...] or [REDACTED] token - preserve as-is
                     matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group(1)));
                 }
                 else
@@ -701,6 +833,14 @@ public final class LlmSanitizerHelper
                     // Group 2: Secret value match
                     final String matchedSecret = matcher.group(2);
                     final String token = this.secretToToken.get(matchedSecret);
+                    if (matchedKeysOut != null && this.secretToReversibleKey != null)
+                    {
+                        final String key = this.secretToReversibleKey.get(matchedSecret);
+                        if (key != null)
+                        {
+                            matchedKeysOut.add(key);
+                        }
+                    }
                     matcher.appendReplacement(sb, Matcher.quoteReplacement(token != null ? token : matchedSecret));
                 }
             }
@@ -710,14 +850,17 @@ public final class LlmSanitizerHelper
     }
 
     /**
-     * Builds an immutable {@link MaskingContext} from the given sensitive map.
-     * Secrets are sorted length-descending to ensure longer prefixes match before shorter substrings,
-     * with deterministic alphabetical tie-breaking across variable keys.
+     * Builds an immutable {@link MaskingContext} from the given sensitive map with Unicode
+     * alphanumeric edge boundaries so secrets never match mid-word inside unrelated values.
      *
      * @param sensitiveMap map of variable names to secret values
+     * @param reversibleKeys optional set of keys producing reversible {@code [MASKED_VAR_key]} tokens,
+     *                       or {@code null} to treat all keys as reversible
      * @return compiled masking context, or {@code null} if no non-empty secrets exist
      */
-    private static MaskingContext createMaskingContext(final Map<String, String> sensitiveMap)
+    private static MaskingContext createMaskingContext(
+            final Map<String, String> sensitiveMap,
+            final Set<String> reversibleKeys)
     {
         if (sensitiveMap == null || sensitiveMap.isEmpty())
         {
@@ -738,21 +881,39 @@ public final class LlmSanitizerHelper
             return null;
         }
 
-        // Sort by secret length descending so longer substrings match before shorter ones,
-        // with deterministic secondary sorting by variable key to break ties identically across JVM runs.
+        // Sort by secret length descending, preferring reversible keys on ties, then alphabetically by key.
         sortedEntries.sort((a, b) -> {
             final int cmp = Integer.compare(b.getValue().length(), a.getValue().length());
-            return cmp != 0 ? cmp : a.getKey().compareTo(b.getKey());
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+            if (reversibleKeys != null)
+            {
+                final boolean aRev = reversibleKeys.contains(a.getKey());
+                final boolean bRev = reversibleKeys.contains(b.getKey());
+                if (aRev != bRev)
+                {
+                    return aRev ? -1 : 1;
+                }
+            }
+            return a.getKey().compareTo(b.getKey());
         });
 
         final Map<String, String> secretToToken = new HashMap<>();
+        final Map<String, String> secretToReversibleKey = new HashMap<>();
         final List<String> distinctSecrets = new ArrayList<>();
         for (final Map.Entry<String, String> entry : sortedEntries)
         {
             final String secret = entry.getValue();
             if (!secretToToken.containsKey(secret))
             {
-                secretToToken.put(secret, "[MASKED_VAR_" + entry.getKey() + "]");
+                final boolean isReversible = reversibleKeys == null || reversibleKeys.contains(entry.getKey());
+                secretToToken.put(secret, isReversible ? "[MASKED_VAR_" + entry.getKey() + "]" : REDACTED_TOKEN);
+                if (isReversible)
+                {
+                    secretToReversibleKey.put(secret, entry.getKey());
+                }
                 distinctSecrets.add(secret);
             }
         }
@@ -765,12 +926,29 @@ public final class LlmSanitizerHelper
             {
                 patternBuilder.append('|');
             }
-            patternBuilder.append(Pattern.quote(distinctSecrets.get(i)));
+            patternBuilder.append(wrapWithAlphanumericBoundaries(distinctSecrets.get(i)));
         }
         patternBuilder.append(')');
 
         final Pattern pattern = Pattern.compile(patternBuilder.toString());
-        return new MaskingContext(pattern, secretToToken);
+        return new MaskingContext(pattern, secretToToken, secretToReversibleKey);
+    }
+
+    private static String wrapWithAlphanumericBoundaries(final String secret)
+    {
+        final StringBuilder sb = new StringBuilder();
+        final int firstCp = secret.codePointAt(0);
+        final int lastCp = secret.codePointBefore(secret.length());
+        if (Character.isLetterOrDigit(firstCp))
+        {
+            sb.append("(?<![\\p{L}\\p{N}])");
+        }
+        sb.append(Pattern.quote(secret));
+        if (Character.isLetterOrDigit(lastCp))
+        {
+            sb.append("(?![\\p{L}\\p{N}])");
+        }
+        return sb.toString();
     }
 
     /**
@@ -786,13 +964,31 @@ public final class LlmSanitizerHelper
      */
     public static String maskJsonOrTextContent(final String content, final Map<String, String> sensitiveMap)
     {
+        return maskJsonOrTextContent(content, sensitiveMap, (Set<String>) null);
+    }
+
+    /**
+     * Sanitizes sensitive values within text or structured JSON content using optional step-scoped reversibility.
+     * Keys in {@code reversibleKeys} emit {@code [MASKED_VAR_key]}, while unreferenced sensitive keys emit
+     * one-way {@code [REDACTED]}.
+     *
+     * @param content the raw string or JSON payload
+     * @param sensitiveMap map of variable names to secret values
+     * @param reversibleKeys optional set of reversible keys, or {@code null} for legacy all-reversible mode
+     * @return masked content with valid JSON preserved where applicable
+     */
+    public static String maskJsonOrTextContent(
+            final String content,
+            final Map<String, String> sensitiveMap,
+            final Set<String> reversibleKeys)
+    {
         if (content == null || content.isBlank())
         {
             return content;
         }
 
         final MaskingContext maskingContext = (sensitiveMap != null && !sensitiveMap.isEmpty())
-            ? createMaskingContext(sensitiveMap)
+            ? createMaskingContext(sensitiveMap, reversibleKeys)
             : null;
         return maskJsonOrTextContent(content, maskingContext, null);
     }

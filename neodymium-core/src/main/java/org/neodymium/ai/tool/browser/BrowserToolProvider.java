@@ -6747,7 +6747,7 @@ public final class BrowserToolProvider
                 {
                     final boolean isSensitive = variableName.toLowerCase(Locale.ROOT).contains("password")
                             || variableName.toLowerCase(Locale.ROOT).contains("secret");
-                    sessionData.putDynamic(variableName, valueToStore, isSensitive);
+                    sessionData.putStored(variableName, valueToStore, isSensitive);
                 }
                 else
                 {

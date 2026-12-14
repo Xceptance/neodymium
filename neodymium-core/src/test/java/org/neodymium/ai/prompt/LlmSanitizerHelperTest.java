@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,6 +47,7 @@ import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.client.SutAttachment;
+import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.tool.ToolCall;
@@ -278,11 +280,14 @@ public class LlmSanitizerHelperTest
             "semicolon", ";",
             "subVar", "VAR_"
         );
-        final String input = "Code: 01; [MASKED_VAR_existing]; VAR_end";
+        final String input = "Code: 01 0 1; [MASKED_VAR_existing]; VAR_end";
 
         final String masked = LlmSanitizerHelper.maskSensitiveValues(input, sensitiveMap);
 
-        assertEquals("Code: [MASKED_VAR_digitZero][MASKED_VAR_digitOne][MASKED_VAR_semicolon] [MASKED_VAR_existing][MASKED_VAR_semicolon] [MASKED_VAR_subVar]end", masked);
+        assertEquals(
+            "Code: 01 [MASKED_VAR_digitZero] [MASKED_VAR_digitOne][MASKED_VAR_semicolon] [MASKED_VAR_existing][MASKED_VAR_semicolon] [MASKED_VAR_subVar]end",
+            masked
+        );
         assertFalse(masked.contains("[MASKED_VAR_[MASKED_VAR_"), "Single-digit and substring secrets must not corrupt existing or newly generated mask tokens");
     }
 
@@ -754,9 +759,9 @@ public class LlmSanitizerHelperTest
         sessionData.putDynamic("partSecret", "CorePart", true);
         ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
 
-        // 1. Chronological multi-turn token stability + masked username + embedded secret substring in URL password
+        // 1. Chronological multi-turn token stability + masked username + boundary-delimited secret in URL password
         final ChatMessage turn1User = ChatMessage.user("Open https://hiddenAdmin:passA@first.example.com");
-        final ChatMessage turn2User = ChatMessage.user("Then open https://user2:preCorePartPost@second.example.com");
+        final ChatMessage turn2User = ChatMessage.user("Then open https://user2:pre-CorePart-Post@second.example.com and literal preCorePartPost");
         final LlmRequest multiTurnReq = new LlmRequest(
             List.of(
                 ChatMessage.system("sys"),
@@ -780,9 +785,9 @@ public class LlmSanitizerHelperTest
             "Open https://[MASKED_VAR_secretUser]:[MASKED_URL_PASSWORD_1]@first.example.com",
             sanitized.messages().get(1).content()
         );
-        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1)
+        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1) and does not corrupt preCorePartPost mid-word
         assertEquals(
-            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com",
+            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com and literal preCorePartPost",
             sanitized.userMessage()
         );
         assertEquals("passA", payload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
@@ -801,7 +806,7 @@ public class LlmSanitizerHelperTest
             null
         );
         final LlmResponse unmasked = LlmSanitizerHelper.unmaskResponse(resp, payload.maskToVariableMap());
-        assertEquals("pre${partSecret}Post", unmasked.toolCalls().get(0).arguments().path("password").asText());
+        assertEquals("pre-${partSecret}-Post", unmasked.toolCalls().get(0).arguments().path("password").asText());
 
         // 3. Null ExecutionContext + null userMessage must still redact URL credentials in text attachments
         ExecutionContext.setActiveContext(null);
@@ -822,6 +827,65 @@ public class LlmSanitizerHelperTest
             StandardCharsets.UTF_8
         );
         assertEquals("Error calling https://noCtxUser:[REDACTED]@host.example.com", attDecoded);
+    }
+
+    @Test
+    public void testStepScopedRequestRedactsUnreferencedSecretsAndPreservesNumericSubstrings()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefPass-555!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-999!", true);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${refSecret} and verify order 82901749");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final String attB64 = Base64.getEncoder().encodeToString(
+                "Attachment UnrefSecret-999! and RefPass-555!".getBytes(StandardCharsets.UTF_8));
+            final LlmRequest request = new LlmRequest(
+                List.of(
+                    ChatMessage.system("sys"),
+                    new ChatMessage(ChatMessage.Role.TOOL, "{\"val\":\"UnrefSecret-999!\",\"pin\":\"9017\",\"order\":\"82901749\"}", null, "tc-1", "query_dom", null),
+                    ChatMessage.user("Step instruction uses RefPass-555!\n\n### Current Page State & Interactive Elements:\n<input value='UnrefSecret-999!'/>")
+                ),
+                List.of(),
+                List.of(new SutAttachment("text/plain", "trace.txt", attB64)),
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+            final String toolMsg = wireReq.messages().get(1).content();
+            assertFalse(toolMsg.contains("UnrefSecret-999!"));
+            assertTrue(toolMsg.contains("[REDACTED]"));
+            assertTrue(toolMsg.contains("82901749"), "Numeric secret 9017 must not corrupt 82901749");
+            assertTrue(toolMsg.contains("[REDACTED]") && !toolMsg.contains("[MASKED_VAR_secret.pin]"));
+
+            final String userMsg = wireReq.userMessage();
+            assertTrue(userMsg.contains("[MASKED_VAR_refSecret]"));
+            assertTrue(userMsg.contains("[REDACTED]"));
+            assertFalse(userMsg.contains("UnrefSecret-999!"));
+
+            final String attDecoded = new String(
+                Base64.getDecoder().decode(wireReq.attachments().get(0).base64Data()), StandardCharsets.UTF_8);
+            assertEquals("Attachment [REDACTED] and [MASKED_VAR_refSecret]", attDecoded);
+
+            final Set<String> reversibleKeys = LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(ctx);
+            assertNotNull(reversibleKeys);
+            assertTrue(reversibleKeys.contains("refSecret"));
+            assertFalse(reversibleKeys.contains("unrefSecret"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
     }
 }
 

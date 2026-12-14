@@ -32,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.neodymium.util.Neodymium;
 
@@ -874,5 +875,35 @@ public final class SessionDataTest
         {
             System.setProperty(key, previousValue);
         }
+    }
+
+    @Test
+    public void testPutStoredAndMarkStoredTrackVariablesAcrossSnapshotsAndRollbacks()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("datasetCol", "table", false);
+        assertFalse(sessionData.isStoredVariable("datasetCol"));
+        assertTrue(sessionData.getStoredVariableNames().isEmpty());
+
+        sessionData.putStored("orderId", "ORD-100", false);
+        sessionData.putStored("storedSecret", "S3cr3t!", true);
+        assertTrue(sessionData.isStoredVariable("orderId"));
+        assertTrue(sessionData.isStoredVariable("storedSecret"));
+        assertEquals(Set.of("orderId", "storedSecret"), sessionData.getStoredVariableNames());
+        assertEquals("ORD-100", sessionData.get("orderId"));
+        assertTrue(sessionData.getEntry("storedSecret").sensitive());
+
+        sessionData.captureSnapshot(1);
+
+        sessionData.putStored("laterStepVar", "LATER-200", false);
+        sessionData.markStored("datasetCol");
+        assertTrue(sessionData.isStoredVariable("laterStepVar"));
+        assertTrue(sessionData.isStoredVariable("datasetCol"));
+
+        sessionData.rollbackToStep(1);
+        assertTrue(sessionData.isStoredVariable("orderId"));
+        assertTrue(sessionData.isStoredVariable("storedSecret"));
+        assertFalse(sessionData.isStoredVariable("laterStepVar"));
+        assertFalse(sessionData.isStoredVariable("datasetCol"));
     }
 }

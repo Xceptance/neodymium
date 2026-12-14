@@ -88,6 +88,7 @@ public final class ExecutionContext
     public static final String KEY_RUNTIME_INCLUDE_STACK = "runtimeIncludeStack";
     public static final String KEY_CURRENT_PLAYBOOK_IDENTIFIER = "currentPlaybookIdentifier";
     public static final String KEY_CURRENT_PLAYBOOK_STEP = "currentPlaybookStep";
+    public static final String KEY_PROMPT_MASKED_SENSITIVE_VARS = "promptMaskedSensitiveVars";
     public static final String KEY_CURRENT_INSTRUCTION = "currentInstruction";
     public static final String KEY_ACTIVE_PROMPT = "activePrompt";
     public static final String KEY_CURRENT_STEP_ACTIONS = "currentStepActions";
