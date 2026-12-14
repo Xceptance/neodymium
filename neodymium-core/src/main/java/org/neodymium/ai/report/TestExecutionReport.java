@@ -1144,6 +1144,7 @@ public final class TestExecutionReport
         private String expectedTarget;
         private Integer subStepIndex;
         private String subStepInstruction;
+        private String frame;
 
         public ReportActionEntry()
         {
@@ -1333,6 +1334,16 @@ public final class TestExecutionReport
         public void setSubStepInstruction(final String subStepInstruction)
         {
             this.subStepInstruction = subStepInstruction;
+        }
+
+        public String getFrame()
+        {
+            return this.frame;
+        }
+
+        public void setFrame(final String frame)
+        {
+            this.frame = frame;
         }
     }
 

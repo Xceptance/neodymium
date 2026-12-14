@@ -45,6 +45,7 @@ import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.util.SelectorSyntaxChecker;
 import org.openqa.selenium.By;
 import org.openqa.selenium.InvalidSelectorException;
+import org.openqa.selenium.Rectangle;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebElement;
 import org.slf4j.Logger;
@@ -667,6 +668,45 @@ public final class SelenideElementFinder
         }
     }
 
+    private static final int VISIBILITY_NORMAL = 0;
+    private static final int VISIBILITY_DEGENERATE = 1;
+    private static final int VISIBILITY_FOCUS_TRAP_SHIM = 2;
+
+    private static final Pattern TRAILING_CHAIN_FILTER_PATTERN = Pattern.compile(
+        "(?i)(?:\\s*>>\\s*(?:nth\\s*=\\s*-?\\d+|visible\\s*=\\s*(?:true|false)))+\\s*$");
+    private static final Pattern EXPLICIT_ARIA_HIDDEN_TRUE_PATTERN = Pattern.compile(
+        "(?i)aria-hidden\\s*=\\s*['\"]?true['\"]?");
+    private static final Pattern EXPLICIT_NEGATIVE_TABINDEX_PATTERN = Pattern.compile(
+        "(?i)tabindex\\s*=\\s*['\"]?-\\d+['\"]?");
+
+    private static final String CLASSIFY_ELEMENTS_VISIBILITY_SCRIPT =
+        "var els = arguments[0];"
+        + "if (!els) return [];"
+        + "var collapsedClipRe = /^rect\\(\\s*[01](?:px)?[\\s,]+[01](?:px)?[\\s,]+[01](?:px)?[\\s,]+[01](?:px)?\\s*\\)$/i;"
+        + "var out = [];"
+        + "for (var i = 0; i < els.length; i++) {"
+        + "  var el = els[i];"
+        + "  if (!el) { out.push(0); continue; }"
+        + "  var ariaHiddenAttr = el.getAttribute ? el.getAttribute('aria-hidden') : null;"
+        + "  var ariaHidden = !!(ariaHiddenAttr && ariaHiddenAttr.trim().toLowerCase() === 'true');"
+        + "  var tabIndexAttr = el.getAttribute ? el.getAttribute('tabindex') : null;"
+        + "  var isNegTabIndex = tabIndexAttr !== null && !isNaN(parseInt(tabIndexAttr, 10)) && parseInt(tabIndexAttr, 10) < 0;"
+        + "  var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;"
+        + "  var isTiny = !rect || rect.width <= 1 || rect.height <= 1;"
+        + "  var style = window.getComputedStyle ? window.getComputedStyle(el) : null;"
+        + "  var isOpacityZero = !!(style && style.opacity === '0');"
+        + "  var isClipped = !!(style && ((style.clip && collapsedClipRe.test(style.clip.trim()))"
+        + "      || (style.clipPath && style.clipPath.indexOf('inset(50%') !== -1)));"
+        + "  if (ariaHidden && isNegTabIndex && isTiny) {"
+        + "    out.push(2);"
+        + "  } else if (ariaHidden || isTiny || isOpacityZero || isClipped) {"
+        + "    out.push(1);"
+        + "  } else {"
+        + "    out.push(0);"
+        + "  }"
+        + "}"
+        + "return out;";
+
     public static SelenideElement findFirstVisible(final ElementsCollection els, final String originalTarget)
     {
         if (els == null)
@@ -677,11 +717,6 @@ public final class SelenideElementFinder
         try
         {
             final ElementsCollection visibleEls = els.filter(Condition.visible);
-            if (visibleEls.isEmpty())
-            {
-                return null;
-            }
-
             final String cleanTarget = originalTarget != null ? originalTarget.trim() : "";
             final boolean targetIsRoot = "body".equalsIgnoreCase(cleanTarget) || "html".equalsIgnoreCase(cleanTarget);
             final ElementsCollection candidates = targetIsRoot
@@ -691,42 +726,360 @@ public final class SelenideElementFinder
                         return "html".equalsIgnoreCase(tag) || "body".equalsIgnoreCase(tag) || "head".equalsIgnoreCase(tag);
                     })));
 
-            if (candidates.isEmpty())
+            final ElementsCollection snapshot = candidates.snapshot();
+            if (snapshot.isEmpty())
             {
                 return null;
             }
 
-            if (candidates.size() == 1)
+            final List<SelenideElement> preferred = filterOutFocusTrapShimsAndDeprioritizeDegenerate(snapshot, cleanTarget);
+            if (preferred.isEmpty())
             {
-                final SelenideElement single = candidates.first();
+                return null;
+            }
+
+            // Preserve Selenide's locator-backed stale-element auto-retry for the common single-match case
+            if (snapshot.size() == 1 && preferred.size() == 1)
+            {
+                final SelenideElement locatorBacked = candidates.first();
+                return locatorBacked.is(Condition.visible) ? locatorBacked : null;
+            }
+
+            if (preferred.size() == 1)
+            {
+                final SelenideElement single = preferred.get(0);
                 return single.is(Condition.visible) ? single : null;
             }
 
             if (!cleanTarget.isBlank())
             {
-                final SelenideElement matched = candidates.find(Condition.or("target match",
-                    Condition.exactText(cleanTarget),
-                    Condition.value(cleanTarget),
-                    Condition.attribute("aria-label", cleanTarget)));
-                if (matched.is(Condition.visible))
+                for (final SelenideElement candidate : preferred)
                 {
-                    return matched;
+                    try
+                    {
+                        if (candidate.is(Condition.or("target match",
+                                Condition.exactText(cleanTarget),
+                                Condition.value(cleanTarget),
+                                Condition.attribute("aria-label", cleanTarget)))
+                            && candidate.is(Condition.visible))
+                        {
+                            return candidate;
+                        }
+                    }
+                    catch (final Exception | AssertionError ignored)
+                    {
+                    }
                 }
             }
 
-            final SelenideElement focused = candidates.find(Condition.focused);
-            if (focused.is(Condition.visible))
+            for (final SelenideElement candidate : preferred)
             {
-                return focused;
+                try
+                {
+                    if (candidate.is(Condition.focused) && candidate.is(Condition.visible))
+                    {
+                        return candidate;
+                    }
+                }
+                catch (final Exception | AssertionError ignored)
+                {
+                }
             }
 
-            final SelenideElement first = candidates.first();
-            return first.is(Condition.visible) ? first : null;
+            for (final SelenideElement candidate : preferred)
+            {
+                try
+                {
+                    if (candidate.is(Condition.visible))
+                    {
+                        return candidate;
+                    }
+                }
+                catch (final Exception | AssertionError ignored)
+                {
+                }
+            }
+            return null;
         }
         catch (final AssertionError | Exception ignored)
         {
             return null;
         }
+    }
+
+    /**
+     * Filters out non-interactive focus-trap shims (such as Adyen's 1x1 px {@code #shiftTabField} with
+     * {@code aria-hidden="true"} and {@code tabindex="-1"}) unless explicitly targeted by selector, and
+     * deprioritizes visually degenerate elements (tiny, {@code opacity: 0}, collapsed-clip, or
+     * {@code aria-hidden="true"}) whenever at least one normal visible candidate matches.
+     *
+     * @param snapshot    snapshotted visible candidate elements
+     * @param cleanTarget trimmed original target selector
+     * @return prioritized list of candidate elements (may be empty if only an untargeted focus-trap shim matched)
+     */
+    private static List<SelenideElement> filterOutFocusTrapShimsAndDeprioritizeDegenerate(
+        final ElementsCollection snapshot,
+        final String cleanTarget)
+    {
+        final List<SelenideElement> selenideList = new ArrayList<>();
+        final List<WebElement> webElements = new ArrayList<>();
+        for (final SelenideElement el : snapshot)
+        {
+            try
+            {
+                webElements.add(el.toWebElement());
+                selenideList.add(el);
+            }
+            catch (final AssertionError | Exception ignored)
+            {
+            }
+        }
+        if (selenideList.isEmpty())
+        {
+            return List.of();
+        }
+
+        final int[] classifications = classifyElementsVisibility(webElements);
+        final List<SelenideElement> normal = new ArrayList<>();
+        final List<SelenideElement> degenerate = new ArrayList<>();
+        final List<SelenideElement> explicitlyTargetedShims = new ArrayList<>();
+
+        for (int i = 0; i < selenideList.size(); i++)
+        {
+            final SelenideElement selEl = selenideList.get(i);
+            final WebElement webEl = webElements.get(i);
+            final int cls = i < classifications.length ? classifications[i] : VISIBILITY_NORMAL;
+            if (cls == VISIBILITY_NORMAL)
+            {
+                normal.add(selEl);
+            }
+            else if (cls == VISIBILITY_DEGENERATE)
+            {
+                degenerate.add(selEl);
+            }
+            else if (isExplicitlyTargeted(cleanTarget, webEl))
+            {
+                explicitlyTargetedShims.add(selEl);
+            }
+            else
+            {
+                LOG.debug("Skipping non-interactive focus-trap shim element for selector '{}'", cleanTarget);
+            }
+        }
+
+        if (!normal.isEmpty())
+        {
+            return normal;
+        }
+        if (!degenerate.isEmpty())
+        {
+            return degenerate;
+        }
+        return explicitlyTargetedShims;
+    }
+
+    private static int[] classifyElementsVisibility(final List<WebElement> elements)
+    {
+        final int[] result = new int[elements.size()];
+        try
+        {
+            final Object raw = Selenide.executeJavaScript(CLASSIFY_ELEMENTS_VISIBILITY_SCRIPT, elements);
+            if (raw instanceof final List<?> list && list.size() == elements.size())
+            {
+                for (int i = 0; i < list.size(); i++)
+                {
+                    if (list.get(i) instanceof final Number n)
+                    {
+                        result[i] = n.intValue();
+                    }
+                }
+                return result;
+            }
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+            LOG.trace("JS visibility classification failed; falling back to WebElement attributes: {}", ignored.getMessage());
+        }
+
+        // Fallback when JavaScript classification is unavailable (e.g. unit-test mock drivers)
+        for (int i = 0; i < elements.size(); i++)
+        {
+            result[i] = classifyElementFallback(elements.get(i));
+        }
+        return result;
+    }
+
+    private static int classifyElementFallback(final WebElement el)
+    {
+        try
+        {
+            final boolean ariaHidden = "true".equalsIgnoreCase(el.getAttribute("aria-hidden"));
+            final String tabIndexStr = el.getAttribute("tabindex");
+            boolean negTabIndex = false;
+            if (tabIndexStr != null && !tabIndexStr.isBlank())
+            {
+                try
+                {
+                    negTabIndex = Integer.parseInt(tabIndexStr.trim()) < 0;
+                }
+                catch (final NumberFormatException ignored)
+                {
+                }
+            }
+            boolean isTiny = false;
+            try
+            {
+                final Rectangle rect = el.getRect();
+                if (rect != null)
+                {
+                    isTiny = rect.getWidth() <= 1 || rect.getHeight() <= 1;
+                }
+            }
+            catch (final Exception | AssertionError ignored)
+            {
+            }
+            if (ariaHidden && negTabIndex && isTiny)
+            {
+                return VISIBILITY_FOCUS_TRAP_SHIM;
+            }
+            if (ariaHidden || isTiny)
+            {
+                return VISIBILITY_DEGENERATE;
+            }
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+        }
+        return VISIBILITY_NORMAL;
+    }
+
+    /**
+     * Checks whether the given element is a non-interactive focus-trap shim (e.g. Adyen's 1x1 px
+     * {@code #shiftTabField} with {@code aria-hidden="true"} and {@code tabindex="-1"}) that was not
+     * explicitly targeted by {@code selector}. Used by input tools to guard against timeout fallbacks
+     * silently typing into a skipped shim.
+     *
+     * @param el       the resolved Selenide element
+     * @param selector the selector string used to locate {@code el} (may be null)
+     * @return {@code true} if {@code el} is an untargeted focus-trap shim
+     */
+    public static boolean isUntargetedFocusTrapShim(final SelenideElement el, final String selector)
+    {
+        if (el == null)
+        {
+            return false;
+        }
+        final WebElement webEl;
+        try
+        {
+            webEl = el.toWebElement();
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+            return false;
+        }
+        if (webEl == null)
+        {
+            return false;
+        }
+        final int[] classifications = classifyElementsVisibility(List.of(webEl));
+        if (classifications.length == 0 || classifications[0] != VISIBILITY_FOCUS_TRAP_SHIM)
+        {
+            return false;
+        }
+        final String cleanTarget = selector != null ? selector.trim() : "";
+        return !isExplicitlyTargeted(cleanTarget, webEl);
+    }
+
+    private static boolean isExplicitlyTargeted(final String cleanTarget, final WebElement el)
+    {
+        if (cleanTarget == null || cleanTarget.isBlank() || el == null)
+        {
+            return false;
+        }
+        final String terminal = extractTerminalSelectorSegment(cleanTarget);
+        if (EXPLICIT_ARIA_HIDDEN_TRUE_PATTERN.matcher(terminal).find()
+            || EXPLICIT_NEGATIVE_TABINDEX_PATTERN.matcher(terminal).find())
+        {
+            return true;
+        }
+        try
+        {
+            final String id = el.getAttribute("id");
+            if (id != null && !id.isBlank())
+            {
+                final String quotedId = Pattern.quote(id);
+                if (Pattern.compile("#" + quotedId + "(?:$|[^A-Za-z0-9_-])").matcher(terminal).find()
+                    || Pattern.compile("(?:^|[\\s>])id=" + quotedId + "(?:$|[\\s>])").matcher(terminal).find()
+                    || terminal.contains("[id='" + id + "']")
+                    || terminal.contains("[id=\"" + id + "\"]")
+                    || terminal.contains("@id='" + id + "'")
+                    || terminal.contains("@id=\"" + id + "\""))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (final Exception | AssertionError ignored)
+        {
+        }
+        return false;
+    }
+
+    private static String extractTerminalSelectorSegment(final String selector)
+    {
+        final String stripped = TRAILING_CHAIN_FILTER_PATTERN.matcher(selector.trim()).replaceFirst("").trim();
+        boolean inSingle = false;
+        boolean inDouble = false;
+        int bracketDepth = 0;
+        int parenDepth = 0;
+        int lastSplit = -1;
+
+        for (int i = 0; i < stripped.length(); i++)
+        {
+            final char c = stripped.charAt(i);
+            if (c == '\'' && !inDouble)
+            {
+                inSingle = !inSingle;
+            }
+            else if (c == '"' && !inSingle)
+            {
+                inDouble = !inDouble;
+            }
+            else if (!inSingle && !inDouble)
+            {
+                if (c == '[')
+                {
+                    bracketDepth++;
+                }
+                else if (c == ']')
+                {
+                    bracketDepth = Math.max(0, bracketDepth - 1);
+                }
+                else if (c == '(')
+                {
+                    parenDepth++;
+                }
+                else if (c == ')')
+                {
+                    parenDepth = Math.max(0, parenDepth - 1);
+                }
+                else if (bracketDepth == 0 && parenDepth == 0
+                    && (Character.isWhitespace(c) || c == '>' || c == '+' || c == '~' || c == '/'))
+                {
+                    lastSplit = i;
+                }
+            }
+        }
+        if (lastSplit >= 0 && lastSplit + 1 < stripped.length())
+        {
+            final String tail = stripped.substring(lastSplit + 1).trim();
+            if (!tail.isEmpty())
+            {
+                return tail;
+            }
+        }
+        return stripped;
     }
 
     private static SelenideElement findInShadowRoots(final String rawCandidate)

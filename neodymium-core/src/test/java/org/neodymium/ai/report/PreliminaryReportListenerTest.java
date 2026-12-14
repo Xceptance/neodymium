@@ -4109,6 +4109,54 @@ public class PreliminaryReportListenerTest
         assertEquals(expectedTotal, indexedBases.size());
     }
 
+    @Test
+    @DisplayName("Verify ActionExecutedEvent preserves Action.frame in ReportActionEntry and InteractiveStateBuilder JSON")
+    public void testActionFramePropagatesToReportEntryAndConsoleJson() throws Exception
+    {
+        final PreliminaryReportListener listener = new PreliminaryReportListener(
+            this.tempFolder,
+            EnumSet.noneOf(DiskReportFormat.class),
+            true
+        );
+        final ExecutionEventBus bus = new ExecutionEventBus();
+        bus.registerListener(listener);
+
+        final ExecutionContext ctx = new ExecutionContext(new SessionData());
+        ExecutionContext.setActiveContext(ctx);
+
+        final PlaybookStep step = new PlaybookStep("Enter credit card number");
+        ctx.getTransientData().put("playbook.steps", List.of(step));
+        bus.dispatch(new StepStartedEvent(step, 0));
+
+        final Action action = new Action("TYPE", "input", List.of("4111111111111111"), "Type card number", "");
+        action.setFrame("span[data-cse=\"encryptedCardNumber\"] iframe");
+        bus.dispatch(new ActionExecutedEvent(action, action, true, null, false));
+        bus.dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
+
+        final List<TestExecutionReport.ReportStepEntry> steps = listener.getReport().getSteps();
+        assertEquals(1, steps.size());
+        assertEquals(1, steps.get(0).getActions().size());
+        assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", steps.get(0).getActions().get(0).getFrame(),
+            "ReportActionEntry must preserve Action.frame");
+
+        final String consoleJson = InteractiveStateBuilder.buildStateJson(
+            null, ctx, "run-frame-test", 0, "passed", null, listener.getReport());
+        final JsonNode root = new ObjectMapper().readTree(consoleJson);
+        final JsonNode actionsNode = root.path("blocks").path("steps").get(0).path("actions");
+        assertEquals(1, actionsNode.size());
+        assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", actionsNode.get(0).path("frame").asText(),
+            "InteractiveStateBuilder console JSON must serialize action frame from ReportActionEntry");
+
+        // Also verify direct PlaybookStep.getActions() serialization when no TestExecutionReport is supplied
+        step.setActions(List.of(action));
+        final String stepOnlyJson = InteractiveStateBuilder.buildStateJson(
+            null, ctx, "run-frame-test", 0, "passed", null, null);
+        final JsonNode stepOnlyActions = new ObjectMapper().readTree(stepOnlyJson).path("blocks").path("steps").get(0).path("actions");
+        assertEquals(1, stepOnlyActions.size());
+        assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", stepOnlyActions.get(0).path("frame").asText(),
+            "InteractiveStateBuilder console JSON must serialize action frame directly from PlaybookStep.getActions()");
+    }
+
     /**
      * Standalone child JVM entrypoint used by {@link #testConcurrentMultiJvmReportIndexUpdatesPreserveAllEntries}.
      */
