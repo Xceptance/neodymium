@@ -167,6 +167,10 @@ public final class PlaybookToolReplayer
 
         final ToolRegistry effectiveRegistry = registry != null ? registry : createDefaultRegistry();
         final ToolContext effectiveContext = context != null ? context : new SimpleToolContext(effectiveRegistry);
+        if (sessionData != null && effectiveContext.getVariable("neodymium.sessionData", SessionData.class).isEmpty())
+        {
+            effectiveContext.setVariable("neodymium.sessionData", sessionData);
+        }
         final TargetExecutor effectiveExecutor = targetExecutor != null
             ? targetExecutor
             : effectiveContext.getVariable("neodymium.targetExecutor", TargetExecutor.class).orElse(null);
@@ -657,6 +661,11 @@ public final class PlaybookToolReplayer
         final ToolContext toolContext = new SimpleToolContext(effectiveRegistry);
         if (executionContext != null)
         {
+            toolContext.setVariable("neodymium.executionContext", executionContext);
+            if (executionContext.getSessionData() != null)
+            {
+                toolContext.setVariable("neodymium.sessionData", executionContext.getSessionData());
+            }
             final Integer replays = (Integer) executionContext.getTransientData().getOrDefault(ExecutionContext.KEY_TOTAL_REPLAYS, 0);
             executionContext.getTransientData().put(ExecutionContext.KEY_TOTAL_REPLAYS, replays + 1);
             return replayStep(step, effectiveRegistry, toolContext, executionContext.getSessionData());
@@ -698,7 +707,9 @@ public final class PlaybookToolReplayer
                 || "browser_navigate".equals(toolName) || "get_page_source".equals(toolName)
                 || "assert_url".equals(toolName) || "browser_assert_url".equals(toolName)
                 || "assert_title".equals(toolName) || "browser_assert_title".equals(toolName)
-                || "assert_count".equals(toolName) || "browser_assert_count".equals(toolName))
+                || "assert_count".equals(toolName) || "browser_assert_count".equals(toolName)
+                || (("store".equals(cleanTool) || "browser_store".equals(cleanTool))
+                        && "count".equalsIgnoreCase(args.path("mode").asText("").trim())))
         {
             return null;
         }

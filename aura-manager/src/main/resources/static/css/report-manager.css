@@ -5455,5 +5455,212 @@ body:not(.light-mode) {
     background: rgba(59, 130, 246, 0.1) !important;
 }
 
+/* Semantic Outcome Verification & Execution Warnings */
+.text-verif-warn {
+    color: #b45309;
+    font-weight: 600;
+    font-size: 0.72rem;
+}
+
+.badge-verif-pass {
+    background: #dcfce7;
+    color: #166534;
+    border: 1px solid rgba(22, 163, 74, 0.35);
+}
+
+.badge-verif-fail {
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid rgba(217, 119, 6, 0.4);
+}
+
+.step-stat-chip.verif-pass {
+    background: #f0fdf4;
+    color: #166534;
+    border: 1px solid #bbf7d0;
+    font-weight: 600;
+}
+
+.step-stat-chip.verif-fail {
+    background: #fffbeb;
+    color: #b45309;
+    border: 1px solid #fde68a;
+    font-weight: 600;
+}
+
+.execution-warnings-box {
+    background: #fffbeb;
+    border: 1px solid rgba(217, 119, 6, 0.35);
+    border-left: 4px solid #d97706;
+    border-radius: var(--radius-md, 8px);
+    padding: 0.75rem 0.95rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.execution-warnings-header {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: #b45309;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.execution-warnings-list {
+    margin: 0;
+    padding-left: 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    font-size: 0.78rem;
+    color: #78350f;
+    line-height: 1.45;
+    word-break: break-word;
+}
+
+.verification-result-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md, 8px);
+    padding: 0.75rem 0.85rem;
+    margin-top: 0.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+
+.verification-result-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    padding-bottom: 0.45rem;
+    border-bottom: 1px solid var(--border);
+}
+
+.verification-result-title {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.verification-result-summary {
+    font-size: 0.8rem;
+    color: var(--text-main);
+    line-height: 1.45;
+    background: var(--bg-panel);
+    padding: 0.55rem 0.75rem;
+    border-radius: 6px;
+    border-left: 3px solid var(--accent, #2563eb);
+    word-break: break-word;
+}
+
+.verification-rubrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 0.5rem;
+}
+
+.verification-rubric-item {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.5rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.verification-rubric-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+}
+
+.verification-rubric-name {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.verification-rubric-score {
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 0.1rem 0.4rem;
+    border-radius: 4px;
+    font-family: var(--font-mono, monospace);
+    text-transform: uppercase;
+}
+
+.verification-rubric-analysis {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    line-height: 1.4;
+    word-break: break-word;
+}
+
+[data-theme="dark"] .text-verif-warn,
+:root.force-dark .text-verif-warn,
+:root[data-bs-theme="dark"] .text-verif-warn {
+    color: #fbbf24;
+}
+
+[data-theme="dark"] .badge-verif-pass,
+:root.force-dark .badge-verif-pass,
+:root[data-bs-theme="dark"] .badge-verif-pass {
+    background: rgba(22, 163, 74, 0.2);
+    color: #4ade80;
+    border-color: rgba(74, 222, 128, 0.4);
+}
+
+[data-theme="dark"] .badge-verif-fail,
+:root.force-dark .badge-verif-fail,
+:root[data-bs-theme="dark"] .badge-verif-fail {
+    background: rgba(217, 119, 6, 0.22);
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.4);
+}
+
+[data-theme="dark"] .step-stat-chip.verif-pass,
+:root.force-dark .step-stat-chip.verif-pass,
+:root[data-bs-theme="dark"] .step-stat-chip.verif-pass {
+    background: rgba(22, 163, 74, 0.18);
+    color: #4ade80;
+    border-color: rgba(74, 222, 128, 0.35);
+}
+
+[data-theme="dark"] .step-stat-chip.verif-fail,
+:root.force-dark .step-stat-chip.verif-fail,
+:root[data-bs-theme="dark"] .step-stat-chip.verif-fail {
+    background: rgba(217, 119, 6, 0.18);
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.35);
+}
+
+[data-theme="dark"] .execution-warnings-box,
+:root.force-dark .execution-warnings-box,
+:root[data-bs-theme="dark"] .execution-warnings-box {
+    background: rgba(217, 119, 6, 0.12);
+    border-color: rgba(251, 191, 36, 0.35);
+    border-left-color: #f59e0b;
+}
+
+[data-theme="dark"] .execution-warnings-header,
+:root.force-dark .execution-warnings-header,
+:root[data-bs-theme="dark"] .execution-warnings-header {
+    color: #fbbf24;
+}
+
+[data-theme="dark"] .execution-warnings-list,
+:root.force-dark .execution-warnings-list,
+:root[data-bs-theme="dark"] .execution-warnings-list {
+    color: #fde68a;
+}
+
 
 

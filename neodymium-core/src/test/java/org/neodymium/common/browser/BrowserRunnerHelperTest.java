@@ -24,11 +24,15 @@
 package org.neodymium.common.browser;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.net.MalformedURLException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -36,6 +40,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.neodymium.common.browser.BrowserRunnerHelper.Sleeper;
 import org.neodymium.common.browser.BrowserRunnerHelper.WebDriverStateContainerSupplier;
 import org.neodymium.util.Neodymium;
@@ -48,6 +53,7 @@ import org.openqa.selenium.edge.EdgeOptions;
 
 import com.browserup.bup.BrowserUpProxy;
 import org.neodymium.common.browser.configuration.BrowserConfiguration;
+import org.neodymium.common.browser.configuration.MultibrowserConfiguration;
 import org.neodymium.common.browser.wrappers.ChromeBuilder;
 import org.neodymium.common.browser.wrappers.EdgeBuilder;
 import org.neodymium.common.browser.wrappers.IEBuilder;
@@ -507,6 +513,173 @@ public class BrowserRunnerHelperTest
         final ChromeOptions targetWithCapBlink = new ChromeOptions();
         BrowserRunnerHelper.applyDesktopHeadlessHoverSettings(targetWithCapBlink, headlessConfig, capWithBlink);
         Assertions.assertTrue(extractArgs(targetWithCapBlink, "goog:chromeOptions").isEmpty());
+    }
+
+    @Test
+    public void testApplyHeadlessArgumentForChromeAndEdgeAndSkipsDuplicates()
+    {
+        // Headless Chrome adds --headless
+        final BrowserConfiguration headlessConfig = new BrowserConfiguration();
+        headlessConfig.setHeadless(true);
+        final ChromeOptions chromeOptions = new ChromeOptions();
+        BrowserRunnerHelper.applyHeadlessArgument(chromeOptions, headlessConfig, null);
+        Assertions.assertEquals(List.of("--headless"), extractArgs(chromeOptions, "goog:chromeOptions"));
+
+        // Headless Edge adds --headless
+        final EdgeOptions edgeOptions = new EdgeOptions();
+        BrowserRunnerHelper.applyHeadlessArgument(edgeOptions, headlessConfig, null);
+        Assertions.assertEquals(List.of("--headless"), extractArgs(edgeOptions, "ms:edgeOptions"));
+
+        // Non-headless does not add --headless
+        final BrowserConfiguration headedConfig = new BrowserConfiguration();
+        headedConfig.setHeadless(false);
+        final EdgeOptions headedEdgeOptions = new EdgeOptions();
+        BrowserRunnerHelper.applyHeadlessArgument(headedEdgeOptions, headedConfig, null);
+        Assertions.assertTrue(extractArgs(headedEdgeOptions, "ms:edgeOptions").isEmpty());
+
+        // Already configured --headless=new in config arguments is not duplicated
+        final BrowserConfiguration explicitHeadlessNewConfig = new BrowserConfiguration();
+        explicitHeadlessNewConfig.setHeadless(true);
+        explicitHeadlessNewConfig.setArguments(List.of("--headless=new"));
+        final ChromeOptions chromeWithHeadlessNew = new ChromeOptions();
+        BrowserRunnerHelper.applyHeadlessArgument(chromeWithHeadlessNew, explicitHeadlessNewConfig, null);
+        Assertions.assertTrue(extractArgs(chromeWithHeadlessNew, "goog:chromeOptions").isEmpty());
+    }
+
+    @Test
+    public void testApplyContainerSafeHeadlessFlagsAutoDetectsLinuxCiOrContainerOnly()
+    {
+        final BrowserConfiguration headlessConfig = new BrowserConfiguration();
+        headlessConfig.setHeadless(true);
+
+        // Linux + CI/container + headless Chrome -> adds both flags
+        final ChromeOptions linuxCiChrome = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(linuxCiChrome, headlessConfig, null, null, true, true);
+        Assertions.assertEquals(
+                List.of(BrowserRunnerHelper.CHROMIUM_NO_SANDBOX_ARG, BrowserRunnerHelper.CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG),
+                extractArgs(linuxCiChrome, "goog:chromeOptions"));
+
+        // Linux + CI/container + headless Edge (via --headless=new arg) -> adds both flags
+        final BrowserConfiguration argHeadlessConfig = new BrowserConfiguration();
+        argHeadlessConfig.setHeadless(false);
+        argHeadlessConfig.setArguments(List.of("--headless=new"));
+        final EdgeOptions linuxCiEdge = new EdgeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(linuxCiEdge, argHeadlessConfig, null, null, true, true);
+        Assertions.assertEquals(
+                List.of(BrowserRunnerHelper.CHROMIUM_NO_SANDBOX_ARG, BrowserRunnerHelper.CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG),
+                extractArgs(linuxCiEdge, "ms:edgeOptions"));
+
+        // Local Linux (not CI/container) -> skipped
+        final ChromeOptions localLinuxChrome = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(localLinuxChrome, headlessConfig, null, null, true, false);
+        Assertions.assertTrue(extractArgs(localLinuxChrome, "goog:chromeOptions").isEmpty());
+
+        // Non-Linux CI -> skipped
+        final ChromeOptions macCiChrome = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(macCiChrome, headlessConfig, null, null, false, true);
+        Assertions.assertTrue(extractArgs(macCiChrome, "goog:chromeOptions").isEmpty());
+
+        // Non-headless on Linux CI -> skipped
+        final BrowserConfiguration headedConfig = new BrowserConfiguration();
+        headedConfig.setHeadless(false);
+        final ChromeOptions headedLinuxCi = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(headedLinuxCi, headedConfig, null, null, true, true);
+        Assertions.assertTrue(extractArgs(headedLinuxCi, "goog:chromeOptions").isEmpty());
+
+        // Deduplicates flags already present in config or options
+        final BrowserConfiguration partialConfig = new BrowserConfiguration();
+        partialConfig.setHeadless(true);
+        partialConfig.setArguments(List.of(BrowserRunnerHelper.CHROMIUM_NO_SANDBOX_ARG));
+        final ChromeOptions partialChrome = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(partialChrome, partialConfig, null, null, true, true);
+        Assertions.assertEquals(
+                List.of(BrowserRunnerHelper.CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG),
+                extractArgs(partialChrome, "goog:chromeOptions"));
+    }
+
+    @Test
+    public void testApplyContainerSafeHeadlessFlagsRespectsExplicitOverride()
+    {
+        final BrowserConfiguration headlessConfig = new BrowserConfiguration();
+        headlessConfig.setHeadless(true);
+
+        // Explicit true forces flags on local non-Linux headless run
+        final ChromeOptions forcedOn = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(forcedOn, headlessConfig, null, Boolean.TRUE, false, false);
+        Assertions.assertEquals(
+                List.of(BrowserRunnerHelper.CHROMIUM_NO_SANDBOX_ARG, BrowserRunnerHelper.CHROMIUM_DISABLE_DEV_SHM_USAGE_ARG),
+                extractArgs(forcedOn, "goog:chromeOptions"));
+
+        // Explicit true still does not affect non-headless run
+        final BrowserConfiguration headedConfig = new BrowserConfiguration();
+        headedConfig.setHeadless(false);
+        final ChromeOptions headedForcedOn = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(headedForcedOn, headedConfig, null, Boolean.TRUE, true, true);
+        Assertions.assertTrue(extractArgs(headedForcedOn, "goog:chromeOptions").isEmpty());
+
+        // Explicit false suppresses flags even on Linux CI/container
+        final ChromeOptions forcedOff = new ChromeOptions();
+        BrowserRunnerHelper.applyContainerSafeHeadlessFlags(forcedOff, headlessConfig, null, Boolean.FALSE, true, true);
+        Assertions.assertTrue(extractArgs(forcedOff, "goog:chromeOptions").isEmpty());
+    }
+
+    @Test
+    public void testIsCiOrContainerEnvironmentDetection(@TempDir final Path tempDir) throws IOException
+    {
+        final Path missingDocker = tempDir.resolve("missing-dockerenv");
+        final Path missingPodman = tempDir.resolve("missing-containerenv");
+
+        Assertions.assertFalse(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of(), missingDocker, missingPodman));
+        Assertions.assertFalse(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("CI", "false"), missingDocker, missingPodman));
+        Assertions.assertFalse(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("CI", "0"), missingDocker, missingPodman));
+
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("CI", "true"), missingDocker, missingPodman));
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("GITHUB_ACTIONS", "true"), missingDocker, missingPodman));
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("GITLAB_CI", "true"), missingDocker, missingPodman));
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("JENKINS_URL", "https://ci.example.com"), missingDocker, missingPodman));
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of("KUBERNETES_SERVICE_HOST", "10.0.0.1"), missingDocker, missingPodman));
+
+        final Path dockerMarker = Files.createFile(tempDir.resolve(".dockerenv"));
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of(), dockerMarker, missingPodman));
+
+        final Path podmanMarker = Files.createFile(tempDir.resolve(".containerenv"));
+        Assertions.assertTrue(BrowserRunnerHelper.isCiOrContainerEnvironment(Map.of(), missingDocker, podmanMarker));
+    }
+
+    @Test
+    public void testResolveContainerSafeHeadlessOverrideRespectsExplicitAutoAndIsolatedProperties()
+    {
+        final String propKey = MultibrowserConfiguration.BROWSER_GLOBAL_CONTAINER_SAFE_HEADLESS;
+        final Properties isolatedProps = new Properties();
+
+        // Unconfigured config falls back to isolated system properties
+        final BrowserConfiguration unconfigured = new BrowserConfiguration();
+        Assertions.assertFalse(unconfigured.isContainerSafeHeadlessConfigured());
+
+        isolatedProps.setProperty(propKey, "true");
+        Assertions.assertEquals(Boolean.TRUE,
+                                BrowserRunnerHelper.resolveContainerSafeHeadlessOverride(unconfigured, isolatedProps));
+
+        isolatedProps.setProperty(propKey, "false");
+        Assertions.assertEquals(Boolean.FALSE,
+                                BrowserRunnerHelper.resolveContainerSafeHeadlessOverride(unconfigured, isolatedProps));
+
+        isolatedProps.setProperty(propKey, "auto");
+        Assertions.assertNull(BrowserRunnerHelper.resolveContainerSafeHeadlessOverride(unconfigured, isolatedProps));
+
+        // Explicit config = TRUE overrides isolated system property = false
+        isolatedProps.setProperty(propKey, "false");
+        final BrowserConfiguration explicitTrue = new BrowserConfiguration();
+        explicitTrue.setContainerSafeHeadless(Boolean.TRUE);
+        Assertions.assertEquals(Boolean.TRUE,
+                                BrowserRunnerHelper.resolveContainerSafeHeadlessOverride(explicitTrue, isolatedProps));
+
+        // Explicit config = auto (null, configured=true) is NOT defeated by isolated system property = true
+        isolatedProps.setProperty(propKey, "true");
+        final BrowserConfiguration explicitAuto = new BrowserConfiguration();
+        explicitAuto.setContainerSafeHeadless(null);
+        Assertions.assertTrue(explicitAuto.isContainerSafeHeadlessConfigured());
+        Assertions.assertNull(BrowserRunnerHelper.resolveContainerSafeHeadlessOverride(explicitAuto, isolatedProps));
     }
 
     @SuppressWarnings("unchecked")

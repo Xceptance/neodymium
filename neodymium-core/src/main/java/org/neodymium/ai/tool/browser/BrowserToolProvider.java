@@ -48,11 +48,13 @@ import org.neodymium.ai.executor.selenide.plugins.FillFormAction.FormFieldEntry;
 import org.neodymium.ai.executor.selenide.plugins.IncludeAction;
 import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.ContextLevel;
+import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.monitor.ConsoleLogEntry;
 import org.neodymium.ai.monitor.ConsoleLogMonitor;
 import org.neodymium.ai.monitor.NetworkFailure;
 import org.neodymium.ai.monitor.NetworkTrafficMonitor;
 import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.util.AiAssertions;
 import org.neodymium.ai.util.DomQuiescenceWatcher;
 import org.neodymium.ai.util.ScreenshotHasher;
@@ -106,6 +108,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -127,6 +130,27 @@ public final class BrowserToolProvider
     private static final long ASSERT_COUNT_POLL_INTERVAL_MS = 100L;
 
     private static final long ASSERT_COUNT_STALE_RETRY_MS = 25L;
+
+    /**
+     * Hard character cap applied to sanitized {@code outerHTML} returned by {@code inspect}.
+     */
+    static final int MAX_INSPECT_OUTER_HTML_CHARS = 16_000;
+
+    /**
+     * Hard character cap applied to extracted {@code text} returned by {@code inspect}.
+     */
+    static final int MAX_INSPECT_TEXT_CHARS = 4_000;
+
+    private static final int MAX_INSPECT_STYLE_ATTR_CHARS = 200;
+
+    private static final int MAX_INSPECT_SRCSET_ATTR_CHARS = 160;
+
+    private static final int MAX_INSPECT_GENERIC_ATTR_CHARS = 1_000;
+
+    private static final int INSPECT_TRUNCATED_GENERIC_ATTR_PREVIEW_CHARS = 300;
+
+    private static final Pattern BASE64_DATA_URI_PATTERN = Pattern.compile(
+            "(?i)(data:[^,\"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)");
 
     /**
      * Domain-neutral CSS selector list matching single-field form wrappers for guarded
@@ -1305,7 +1329,7 @@ public final class BrowserToolProvider
                 final JsonNode args = call.arguments();
                 if (args == null || !args.hasNonNull("fields"))
                 {
-                    return ToolResult.error(call.callId(), "Argument 'fields' is required.");
+                    return ToolResult.error(call.callId(), errorNode("Argument 'fields' is required.").toString());
                 }
 
                 final List<FormFieldEntry> fieldEntries = new ArrayList<>();
@@ -1313,7 +1337,7 @@ public final class BrowserToolProvider
 
                 if (fieldEntries.isEmpty())
                 {
-                    return ToolResult.error(call.callId(), "Argument 'fields' must contain at least one field entry.");
+                    return ToolResult.error(call.callId(), errorNode("Argument 'fields' must contain at least one field entry.").toString());
                 }
 
                 final ArrayNode filledList = MAPPER.createArrayNode();
@@ -1321,7 +1345,7 @@ public final class BrowserToolProvider
                 {
                     final SelenideElement el = findElement(field.selector());
                     SelenideElementFinder.scrollIntoViewIfNeeded(el);
-                    FillFormAction.fillElement(el, field.value(), field.clearFirst());
+                    FillFormAction.fillElement(el, field.value(), field.clearFirst(), field.selector());
 
                     final ObjectNode entryNode = filledList.addObject();
                     entryNode.put("selector", field.selector());
@@ -1423,6 +1447,12 @@ public final class BrowserToolProvider
                 else
                 {
                     el.shouldBe(Condition.visible).shouldBe(Condition.editable);
+                    if (SelenideElementFinder.isUntargetedFocusTrapShim(el, selector))
+                    {
+                        return ToolResult.error(call.callId(), errorNode(
+                            "Selector '" + selector + "' only matched a hidden focus-trap shim element "
+                            + "(aria-hidden='true', tabindex='-1', <=1px). Inspect the frame DOM and target the real interactive input.").toString());
+                    }
                     if (clearFirst)
                     {
                         try
@@ -1438,6 +1468,12 @@ public final class BrowserToolProvider
                     else
                     {
                         el.sendKeys(text);
+                    }
+                    if (text != null && !text.isEmpty() && !FillFormAction.verifyAndFallbackInputValue(el, text))
+                    {
+                        return ToolResult.error(call.callId(), errorNode(
+                            "Input element matching '" + selector + "' remained empty after typing. "
+                            + "Verify the selector targets the real interactive input rather than a hidden or focus-trap shim.").toString());
                     }
                     if (pressEnter)
                     {
@@ -2081,7 +2117,7 @@ public final class BrowserToolProvider
 
                 if (selector.isBlank() && text.isBlank())
                 {
-                    return ToolResult.error(call.callId(), "Target selector or text must be specified for hover action");
+                    return ToolResult.error(call.callId(), errorNode("Target selector or text must be specified for hover action").toString());
                 }
 
                 final String targetDesc = !selector.isBlank() ? selector : text;
@@ -3409,23 +3445,33 @@ public final class BrowserToolProvider
         schema.put("type", "object");
         final ObjectNode props = schema.putObject("properties");
         props.putObject("selector").put("type", "string").put("description", "CSS or XPath selector targeting the elements to count");
-        props.putObject("count").put("type", "integer").put("description", "Expected count of matching elements");
+        props.putObject("count").put("type", "integer").put("description", "Expected count of matching elements (required unless 'compareToVariable' is provided)");
+        props.putObject("compareToVariable").put("type", "string").put(
+                "description",
+                "Name of a session variable holding an integer count to compare against (e.g. 'storedPreviousCount' or '${storedPreviousCount}'). "
+                        + "Resolved dynamically at runtime; takes precedence over 'count' when provided.");
         final ArrayNode operatorEnum = props.putObject("operator")
                 .put("type", "string")
-                .put("description", "Comparison operator ('EXACT', 'MIN', 'MAX', default: 'EXACT')")
+                .put("description", "Comparison operator ('EXACT', 'MIN' (>=), 'MAX' (<=), 'GT' (>), 'LT' (<), 'NOT_EQUALS' (!=), default: 'EXACT')")
                 .putArray("enum");
         operatorEnum.add("EXACT");
         operatorEnum.add("MIN");
         operatorEnum.add("MAX");
+        operatorEnum.add("GT");
+        operatorEnum.add("LT");
         operatorEnum.add("NOT_EQUALS");
         props.putObject("visibleOnly").put("type", "boolean").put("description", "Whether to count only visible elements (default: true)");
         props.putObject("negated").put("type", "boolean").put("description", "Whether to assert that count does not equal the expected value (default: false)");
 
         final ArrayNode req = schema.putArray("required");
         req.add("selector");
-        req.add("count");
 
-        final ToolDefinition def = new ToolDefinition("assert_count", "Asserts that the count of elements matching a selector satisfies expected criteria (exact, min, max, or not equals)", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "assert_count",
+                "Asserts that the count of elements matching a selector satisfies expected criteria "
+                        + "(EXACT, MIN (>=), MAX (<=), GT (>), LT (<), or NOT_EQUALS (!=)), "
+                        + "against either a static 'count' or a dynamic session variable via 'compareToVariable'",
+                schema);
         return new AiTool()
         {
             @Override
@@ -3444,15 +3490,110 @@ public final class BrowserToolProvider
                 }
 
                 final JsonNode args = call.arguments();
+                final boolean hasCompareToVariable = args.hasNonNull("compareToVariable")
+                        && !args.path("compareToVariable").asText().isBlank();
                 final boolean hasCount = args.hasNonNull("count");
                 final boolean hasExpected = hasCount || args.hasNonNull("expectedCount");
                 final boolean hasMin = args.hasNonNull("minCount");
                 final boolean hasMax = args.hasNonNull("maxCount");
 
-                if (!hasExpected && !hasMin && !hasMax)
+                if (!hasCompareToVariable && !hasExpected && !hasMin && !hasMax)
                 {
-                    return ToolResult.error(call.callId(), errorNode("A count constraint ('count', 'expectedCount', 'minCount', or 'maxCount') must be specified for assert_count.").toString());
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("A count constraint ('count', 'compareToVariable', 'expectedCount', 'minCount', or 'maxCount') must be specified for assert_count.").toString());
                 }
+
+                final String rawOperator = args.hasNonNull("operator") ? args.path("operator").asText("") : "";
+                final String operator = normalizeCountOperator(rawOperator);
+                if (operator == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Unsupported operator '" + rawOperator + "' for assert_count. Supported operators: EXACT, MIN, MAX, GT, LT, NOT_EQUALS.").toString());
+                }
+
+                final Integer primaryTargetCount;
+                final String compareVarName;
+                if (hasCompareToVariable)
+                {
+                    compareVarName = extractVariableName(args.path("compareToVariable").asText());
+                    if (compareVarName.isEmpty())
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("'compareToVariable' must specify a non-empty variable name for assert_count.").toString());
+                    }
+                    final SessionData sessionData = resolveSessionData(context);
+                    if (sessionData == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("No active ExecutionContext or SessionData found to resolve compareToVariable '" + compareVarName + "'.").toString());
+                    }
+                    final SessionData.DataEntry entry = sessionData.getEntry(compareVarName);
+                    final Object resolvedVal = sessionData.get(compareVarName);
+                    if (resolvedVal == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Session variable '" + compareVarName + "' referenced by 'compareToVariable' was not found in SessionData.").toString());
+                    }
+                    primaryTargetCount = parseSessionCountValue(resolvedVal);
+                    if (primaryTargetCount == null)
+                    {
+                        final boolean isSensitive = entry != null && entry.sensitive();
+                        final String safeVal = isSensitive ? "[REDACTED]" : String.valueOf(resolvedVal);
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Session variable '" + compareVarName + "' has non-integer value '" + safeVal
+                                        + "' and cannot be used with 'compareToVariable' in assert_count.").toString());
+                    }
+                }
+                else if (hasCount)
+                {
+                    compareVarName = null;
+                    primaryTargetCount = parseStrictIntegerNode(args.path("count"));
+                    if (primaryTargetCount == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Invalid integer value for 'count' in assert_count: '" + args.path("count").asText() + "'.").toString());
+                    }
+                }
+                else if (hasExpected)
+                {
+                    compareVarName = null;
+                    primaryTargetCount = parseStrictIntegerNode(args.path("expectedCount"));
+                    if (primaryTargetCount == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Invalid integer value for 'expectedCount' in assert_count: '" + args.path("expectedCount").asText() + "'.").toString());
+                    }
+                }
+                else
+                {
+                    compareVarName = null;
+                    primaryTargetCount = null;
+                }
+
+                final Integer parsedMin = hasMin ? parseStrictIntegerNode(args.path("minCount")) : null;
+                if (!hasCompareToVariable && !hasCount && hasMin && parsedMin == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Invalid integer value for 'minCount' in assert_count: '" + args.path("minCount").asText() + "'.").toString());
+                }
+                final Integer parsedMax = hasMax ? parseStrictIntegerNode(args.path("maxCount")) : null;
+                if (!hasCompareToVariable && !hasCount && hasMax && parsedMax == null)
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Invalid integer value for 'maxCount' in assert_count: '" + args.path("maxCount").asText() + "'.").toString());
+                }
+                final Integer minCountVal = (!hasCompareToVariable && !hasCount) ? parsedMin : null;
+                final Integer maxCountVal = (!hasCompareToVariable && !hasCount) ? parsedMax : null;
 
                 if (!WebDriverRunner.hasWebDriverStarted())
                 {
@@ -3462,8 +3603,7 @@ public final class BrowserToolProvider
                 final boolean visibleOnly = !args.has("visibleOnly") || args.path("visibleOnly").asBoolean(true);
                 final boolean negated = args.path("negated").asBoolean(false)
                         || args.path("not").asBoolean(false);
-                final String operator = args.path("operator").asText("EXACT").toUpperCase(Locale.ROOT);
-                final boolean isNotEquals = "NOT_EQUALS".equals(operator) || "NOT_EQUAL".equals(operator) || "NEQ".equals(operator) || negated;
+                final boolean isNotEquals = "NOT_EQUALS".equals(operator) || negated;
 
                 final long timeoutMs = Math.max(0L, Configuration.timeout);
                 final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
@@ -3483,11 +3623,10 @@ public final class BrowserToolProvider
 
                         final String failureMessage = evaluateCountFailure(
                                 selector,
-                                args,
-                                hasCount,
-                                hasExpected,
-                                hasMin,
-                                hasMax,
+                                primaryTargetCount,
+                                compareVarName,
+                                minCountVal,
+                                maxCountVal,
                                 operator,
                                 isNotEquals,
                                 snapshot.actualCount(),
@@ -3556,18 +3695,24 @@ public final class BrowserToolProvider
                 res.put("actualCount", lastSnapshot.actualCount());
                 res.put("totalInDom", lastSnapshot.totalElements());
                 res.put("visibleOnly", visibleOnly);
+                res.put("operator", operator);
                 res.put("negated", negated);
-                if (hasExpected)
+                if (compareVarName != null)
                 {
-                    res.put("expectedCount", args.path("expectedCount").asInt());
+                    res.put("compareToVariable", compareVarName);
+                    res.put("resolvedBaselineCount", primaryTargetCount);
                 }
-                if (hasMin)
+                if (primaryTargetCount != null)
                 {
-                    res.put("minCount", args.path("minCount").asInt());
+                    res.put("expectedCount", primaryTargetCount);
                 }
-                if (hasMax)
+                if (parsedMin != null)
                 {
-                    res.put("maxCount", args.path("maxCount").asInt());
+                    res.put("minCount", parsedMin);
+                }
+                if (parsedMax != null)
+                {
+                    res.put("maxCount", parsedMax);
                 }
                 res.put("matched", true);
                 return ToolResult.success(call.callId(), res.toString());
@@ -3698,91 +3843,254 @@ public final class BrowserToolProvider
     }
 
     /**
+     * Resolves {@link SessionData} from the active {@link ExecutionContext} or fallback variables on {@link ToolContext}.
+     *
+     * @param context optional tool context carrying execution context, session data, or session references
+     * @return the resolved {@link SessionData}, or {@code null} if unavailable
+     */
+    private static SessionData resolveSessionData(final ToolContext context)
+    {
+        final ExecutionContext activeCtx = ExecutionContext.getActiveContext();
+        if (activeCtx != null && activeCtx.getSessionData() != null)
+        {
+            return activeCtx.getSessionData();
+        }
+        if (context != null)
+        {
+            final ExecutionContext ctxFromTool = context.getVariable("neodymium.executionContext", ExecutionContext.class).orElse(null);
+            if (ctxFromTool != null && ctxFromTool.getSessionData() != null)
+            {
+                return ctxFromTool.getSessionData();
+            }
+            final SessionData directSessionData = context.getVariable("neodymium.sessionData", SessionData.class).orElse(null);
+            if (directSessionData != null)
+            {
+                return directSessionData;
+            }
+            final AiSession session = context.getVariable("neodymium.session", AiSession.class).orElse(null);
+            if (session != null && session.getSessionData() != null)
+            {
+                return session.getSessionData();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Normalizes raw {@code assert_count} operator strings and common symbolic or textual aliases
+     * into canonical operator tokens ({@code EXACT}, {@code MIN}, {@code MAX}, {@code GT}, {@code LT}, {@code NOT_EQUALS}).
+     *
+     * @param rawOperator raw operator value from tool arguments (may be null or blank)
+     * @return canonical operator string, or {@code null} if the operator is unrecognized
+     */
+    private static String normalizeCountOperator(final String rawOperator)
+    {
+        if (rawOperator == null || rawOperator.isBlank())
+        {
+            return "EXACT";
+        }
+        final String normalized = rawOperator.trim().toUpperCase(Locale.ROOT);
+        return switch (normalized)
+        {
+            case "EXACT", "EQUALS", "EQUAL", "EQ", "==", "=" -> "EXACT";
+            case "MIN", ">=", "GTE", "AT_LEAST", "GREATER_THAN_OR_EQUAL" -> "MIN";
+            case "MAX", "<=", "LTE", "AT_MOST", "LESS_THAN_OR_EQUAL" -> "MAX";
+            case "GT", ">", "GREATER_THAN", "MORE_THAN" -> "GT";
+            case "LT", "<", "LESS_THAN", "FEWER_THAN" -> "LT";
+            case "NOT_EQUALS", "NOT_EQUAL", "NEQ", "!=", "NOT" -> "NOT_EQUALS";
+            default -> null;
+        };
+    }
+
+    /**
+     * Extracts a bare variable name from either raw names ({@code storedPreviousCount}) or
+     * placeholder syntax ({@code ${storedPreviousCount}} / {@code $storedPreviousCount}).
+     *
+     * @param rawRef raw variable reference string
+     * @return trimmed variable name, or empty string if null
+     */
+    private static String extractVariableName(final String rawRef)
+    {
+        if (rawRef == null)
+        {
+            return "";
+        }
+        final String trimmed = rawRef.trim();
+        if (trimmed.startsWith("${") && trimmed.endsWith("}") && trimmed.length() >= 3)
+        {
+            return trimmed.substring(2, trimmed.length() - 1).trim();
+        }
+        if (trimmed.startsWith("$") && !trimmed.startsWith("${") && trimmed.length() > 1)
+        {
+            return trimmed.substring(1).trim();
+        }
+        return trimmed;
+    }
+
+    /**
+     * Strictly parses an integer from a JSON argument node without coercing invalid values to zero.
+     *
+     * @param node JSON argument node
+     * @return parsed {@link Integer}, or {@code null} if missing, non-integral, or unparseable
+     */
+    private static Integer parseStrictIntegerNode(final JsonNode node)
+    {
+        if (node == null || node.isNull() || node.isMissingNode())
+        {
+            return null;
+        }
+        if (node.isIntegralNumber() && node.canConvertToInt())
+        {
+            return node.intValue();
+        }
+        if (node.isTextual())
+        {
+            final String text = node.asText().trim();
+            if (text.isEmpty())
+            {
+                return null;
+            }
+            try
+            {
+                return Integer.parseInt(text);
+            }
+            catch (final NumberFormatException e)
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Parses a session variable value into an integer baseline count.
+     *
+     * @param rawVal raw object retrieved from {@link SessionData}
+     * @return parsed {@link Integer}, or {@code null} if null or non-integer
+     */
+    private static Integer parseSessionCountValue(final Object rawVal)
+    {
+        if (rawVal == null)
+        {
+            return null;
+        }
+        if (rawVal instanceof final Integer i)
+        {
+            return i;
+        }
+        if (rawVal instanceof final Long l)
+        {
+            return (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) ? l.intValue() : null;
+        }
+        if (rawVal instanceof final Short s)
+        {
+            return s.intValue();
+        }
+        if (rawVal instanceof final Byte b)
+        {
+            return b.intValue();
+        }
+        final String text = String.valueOf(rawVal).trim();
+        if (text.isEmpty())
+        {
+            return null;
+        }
+        try
+        {
+            return Integer.parseInt(text);
+        }
+        catch (final NumberFormatException e)
+        {
+            return null;
+        }
+    }
+
+    /**
      * Evaluates {@code assert_count} constraints against a counted snapshot and returns a diagnostic failure
      * message if any constraint fails, or {@code null} when satisfied.
      *
-     * @param selector      target selector
-     * @param args          tool arguments node
-     * @param hasCount      whether {@code count} is specified
-     * @param hasExpected   whether {@code count} or {@code expectedCount} is specified
-     * @param hasMin        whether {@code minCount} is specified
-     * @param hasMax        whether {@code maxCount} is specified
-     * @param operator      normalized comparison operator
-     * @param isNotEquals   whether negated / not-equals comparison applies
-     * @param actualCount   effective observed element count
-     * @param totalElements total matched elements in DOM
-     * @param timeoutMs     configured polling timeout in milliseconds
+     * @param selector           target selector
+     * @param primaryTargetCount resolved integer count target (from {@code compareToVariable}, {@code count}, or {@code expectedCount}), or {@code null}
+     * @param compareVarName     variable name if {@code compareToVariable} was used, or {@code null}
+     * @param minCountVal        legacy {@code minCount} constraint when no primary count/variable applies, or {@code null}
+     * @param maxCountVal        legacy {@code maxCount} constraint when no primary count/variable applies, or {@code null}
+     * @param operator           normalized comparison operator
+     * @param isNotEquals        whether negated / not-equals comparison applies
+     * @param actualCount        effective observed element count
+     * @param totalElements      total matched elements in DOM
+     * @param timeoutMs          configured polling timeout in milliseconds
      * @return failure message string, or {@code null} if the assertion holds
      */
     private static String evaluateCountFailure(
             final String selector,
-            final JsonNode args,
-            final boolean hasCount,
-            final boolean hasExpected,
-            final boolean hasMin,
-            final boolean hasMax,
+            final Integer primaryTargetCount,
+            final String compareVarName,
+            final Integer minCountVal,
+            final Integer maxCountVal,
             final String operator,
             final boolean isNotEquals,
             final int actualCount,
             final int totalElements,
             final long timeoutMs)
     {
+        final String varSuffix = compareVarName != null ? " (from variable '" + compareVarName + "')" : "";
         if (isNotEquals)
         {
-            final int targetCount = hasCount ? args.path("count").asInt() : (hasExpected ? args.path("expectedCount").asInt() : 0);
+            final int targetCount = primaryTargetCount != null ? primaryTargetCount : 0;
             if (actualCount == targetCount)
             {
-                return formatCountFailure(selector, "count to not equal " + targetCount, actualCount, totalElements, timeoutMs);
+                return formatCountFailure(selector, "count to not equal " + targetCount + varSuffix, actualCount, totalElements, timeoutMs);
             }
         }
-        else if (hasCount && "MIN".equals(operator))
+        else if (primaryTargetCount != null)
         {
-            final int min = args.path("count").asInt();
-            if (actualCount < min)
+            switch (operator)
             {
-                return formatCountFailure(selector, "at least " + min + " elements", actualCount, totalElements, timeoutMs);
-            }
-        }
-        else if (hasCount && "MAX".equals(operator))
-        {
-            final int max = args.path("count").asInt();
-            if (actualCount > max)
-            {
-                return formatCountFailure(selector, "at most " + max + " elements", actualCount, totalElements, timeoutMs);
-            }
-        }
-        else if (hasCount)
-        {
-            final int expected = args.path("count").asInt();
-            if (actualCount != expected)
-            {
-                return formatCountFailure(selector, "exactly " + expected + " elements", actualCount, totalElements, timeoutMs);
-            }
-        }
-        else if (hasExpected)
-        {
-            final int expected = args.path("expectedCount").asInt();
-            if (actualCount != expected)
-            {
-                return formatCountFailure(selector, "exactly " + expected + " elements", actualCount, totalElements, timeoutMs);
+                case "GT" ->
+                {
+                    if (actualCount <= primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "more than " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                case "LT" ->
+                {
+                    if (actualCount >= primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "fewer than " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                case "MIN" ->
+                {
+                    if (actualCount < primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "at least " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                case "MAX" ->
+                {
+                    if (actualCount > primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "at most " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
+                default ->
+                {
+                    if (actualCount != primaryTargetCount)
+                    {
+                        return formatCountFailure(selector, "exactly " + primaryTargetCount + " elements" + varSuffix, actualCount, totalElements, timeoutMs);
+                    }
+                }
             }
         }
 
-        if (!hasCount && hasMin)
+        if (minCountVal != null && actualCount < minCountVal)
         {
-            final int min = args.path("minCount").asInt();
-            if (actualCount < min)
-            {
-                return formatCountFailure(selector, "at least " + min + " elements", actualCount, totalElements, timeoutMs);
-            }
+            return formatCountFailure(selector, "at least " + minCountVal + " elements", actualCount, totalElements, timeoutMs);
         }
-        if (!hasCount && hasMax)
+        if (maxCountVal != null && actualCount > maxCountVal)
         {
-            final int max = args.path("maxCount").asInt();
-            if (actualCount > max)
-            {
-                return formatCountFailure(selector, "at most " + max + " elements", actualCount, totalElements, timeoutMs);
-            }
+            return formatCountFailure(selector, "at most " + maxCountVal + " elements", actualCount, totalElements, timeoutMs);
         }
         return null;
     }
@@ -5360,6 +5668,13 @@ public final class BrowserToolProvider
                             return 0;
                         });
 
+                        function redactBase64(str) {
+                            if (!str || str.toLowerCase().indexOf(';base64,') === -1) return str;
+                            return str.replace(/(data:[^,"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)/gi, function(_, prefix, payload) {
+                                return prefix + '[omitted ' + payload.length + ' chars]';
+                            });
+                        }
+
                         var results = [];
                         var seen = new Set();
 
@@ -5413,6 +5728,7 @@ public final class BrowserToolProvider
                             var elText = (el.innerText || el.textContent || '').trim();
                             var maxTextLen = ancestorLevels > 0 ? 150 : 80;
                             var maxHtmlLen = ancestorLevels > 0 ? 500 : 200;
+                            var cleanOuterHtml = redactBase64(el.outerHTML || '');
 
                             results.push({
                                 tag: tag,
@@ -5423,7 +5739,7 @@ public final class BrowserToolProvider
                                 domIndex: domIdx,
                                 dataAi: autoId || null,
                                 y: Math.round(rect.top + window.scrollY),
-                                outerHtml: el.outerHTML.length > maxHtmlLen ? el.outerHTML.substring(0, maxHtmlLen) + '…' : el.outerHTML
+                                outerHtml: cleanOuterHtml.length > maxHtmlLen ? cleanOuterHtml.substring(0, maxHtmlLen) + '…' : cleanOuterHtml
                             });
                             if (results.length >= maxCount) break;
                         }
@@ -5482,6 +5798,17 @@ public final class BrowserToolProvider
                     }
                     catch (final Exception ignored)
                     {
+                    }
+                }
+
+                if (matchesNode != null && matchesNode.isArray())
+                {
+                    for (final JsonNode match : matchesNode)
+                    {
+                        if (match instanceof final ObjectNode matchObj && matchObj.hasNonNull("outerHtml"))
+                        {
+                            matchObj.put("outerHtml", redactBase64DataUris(matchObj.path("outerHtml").asText()));
+                        }
                     }
                 }
 
@@ -5553,6 +5880,99 @@ public final class BrowserToolProvider
         return selector.replaceAll("\\[([a-zA-Z0-9_:-]+[~|^$*]?=(?:\"[^\"]*\"|'[^']*'|[^\\]\\s]+))\\]", "[$1 i]");
     }
 
+    /**
+     * Redacts inline {@code data:...;base64,...} URI payloads while preserving the MIME prefix
+     * and reporting the omitted character count.
+     *
+     * @param input raw HTML, attribute value, or text string
+     * @return sanitized string with inline base64 payloads replaced, or original string when none are present
+     */
+    static String redactBase64DataUris(final String input)
+    {
+        if (input == null || input.isEmpty() || !input.toLowerCase(Locale.ROOT).contains(";base64,"))
+        {
+            return input;
+        }
+        final Matcher matcher = BASE64_DATA_URI_PATTERN.matcher(input);
+        final StringBuilder sb = new StringBuilder(input.length());
+        boolean found = false;
+        while (matcher.find())
+        {
+            found = true;
+            final String replacement = matcher.group(1) + "[omitted " + matcher.group(2).length() + " chars]";
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        if (!found)
+        {
+            return input;
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    /**
+     * Truncates a string to {@code maxChars} and appends an explicit length indicator.
+     *
+     * @param input    text to cap
+     * @param maxChars maximum characters to retain before the indicator
+     * @return original string if within limit, otherwise capped string with total length notice
+     */
+    static String capWithTruncationNotice(final String input, final int maxChars)
+    {
+        if (input == null || input.length() <= maxChars)
+        {
+            return input;
+        }
+        return input.substring(0, maxChars) + "... [truncated, total " + input.length() + " chars]";
+    }
+
+    /**
+     * Applies defensive Java-side base64 redaction and hard length caps to the JSON payload
+     * produced by the {@code inspect} browser script.
+     *
+     * @param node parsed JSON object returned from the {@code inspect} script
+     */
+    static void sanitizeAndCapInspectNode(final ObjectNode node)
+    {
+        if (node == null)
+        {
+            return;
+        }
+        final String rawOuterHtml = node.path("outerHTML").asText("");
+        final int originalOuterHtmlLength = node.hasNonNull("originalOuterHtmlLength")
+                ? node.path("originalOuterHtmlLength").asInt(rawOuterHtml.length())
+                : rawOuterHtml.length();
+        final boolean jsTruncated = node.path("truncated").asBoolean(false);
+        boolean htmlTruncated = node.path("outerHtmlTruncated").asBoolean(false);
+        boolean textTruncated = node.path("textTruncated").asBoolean(false);
+        node.remove("outerHtmlTruncated");
+        node.remove("textTruncated");
+
+        String sanitizedHtml = redactBase64DataUris(rawOuterHtml);
+        if (!htmlTruncated && sanitizedHtml.length() > MAX_INSPECT_OUTER_HTML_CHARS)
+        {
+            sanitizedHtml = capWithTruncationNotice(sanitizedHtml, MAX_INSPECT_OUTER_HTML_CHARS);
+            htmlTruncated = true;
+        }
+
+        String sanitizedText = redactBase64DataUris(node.path("text").asText(""));
+        if (!textTruncated && sanitizedText.length() > MAX_INSPECT_TEXT_CHARS)
+        {
+            sanitizedText = capWithTruncationNotice(sanitizedText, MAX_INSPECT_TEXT_CHARS);
+            textTruncated = true;
+        }
+
+        node.put("outerHTML", sanitizedHtml);
+        node.put("text", sanitizedText);
+        node.put("originalOuterHtmlLength", originalOuterHtmlLength);
+        node.put("truncated", jsTruncated || htmlTruncated || textTruncated);
+        if (htmlTruncated && !node.hasNonNull("note"))
+        {
+            node.put("note", "outerHTML exceeded " + MAX_INSPECT_OUTER_HTML_CHARS
+                    + " chars and was truncated. Inspect a narrower child selector or use query_dom to locate specific descendant elements.");
+        }
+    }
+
     private static AiTool createInspectTool()
     {
         final ObjectNode schema = MAPPER.createObjectNode();
@@ -5560,7 +5980,10 @@ public final class BrowserToolProvider
         schema.putObject("properties").putObject("selector").put("type", "string").put("description", "Selector of the element to inspect");
         schema.putArray("required").add("selector");
 
-        final ToolDefinition def = new ToolDefinition("inspect", "Inspects a specific DOM element, returning its full outerHTML, attributes, and visibility", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "inspect",
+                "Inspects a specific DOM element, returning its sanitized outerHTML (capped, with scripts, SVG vector bodies, and base64 data URIs omitted), text, attributes, bounding box, and visibility",
+                schema);
         return new AiTool()
         {
             @Override
@@ -5593,25 +6016,202 @@ public final class BrowserToolProvider
                 }
 
                 final String inspectScript = """
+                    var outerArgs = arguments;
                     return (function(el, sel) {
                         if (!el) return null;
+                        var maxHtmlLen = typeof outerArgs[2] === 'number' ? outerArgs[2] : 16000;
+                        var maxTextLen = typeof outerArgs[3] === 'number' ? outerArgs[3] : 4000;
+                        var maxStyleLen = typeof outerArgs[4] === 'number' ? outerArgs[4] : 200;
+                        var maxSrcsetLen = typeof outerArgs[5] === 'number' ? outerArgs[5] : 160;
+                        var maxGenericAttrLen = typeof outerArgs[6] === 'number' ? outerArgs[6] : 1000;
+                        var genericAttrPreviewLen = typeof outerArgs[7] === 'number' ? outerArgs[7] : 300;
+
+                        function redactBase64(str) {
+                            if (!str || str.toLowerCase().indexOf(';base64,') === -1) return str;
+                            return str.replace(/(data:[^,"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)/gi, function(_, prefix, payload) {
+                                return prefix + '[omitted ' + payload.length + ' chars]';
+                            });
+                        }
+
                         var rect = el.getBoundingClientRect();
-                        var style = window.getComputedStyle(el);
-                        return JSON.stringify({
+                        var computedStyle = window.getComputedStyle(el);
+                        var rawOuterHtml = el.outerHTML || '';
+                        var originalOuterHtmlLength = rawOuterHtml.length;
+
+                        var clone = el.cloneNode(true);
+
+                        // 1. Strip script, style, and noscript blocks inside the cloned subtree
+                        var noiseEls = clone.querySelectorAll('script, style, noscript');
+                        for (var ni = 0; ni < noiseEls.length; ni++) {
+                            if (noiseEls[ni].parentNode) {
+                                noiseEls[ni].parentNode.removeChild(noiseEls[ni]);
+                            }
+                        }
+
+                        // 2. Strip HTML comment nodes
+                        if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+                            var commentWalker = document.createTreeWalker(clone, NodeFilter.SHOW_COMMENT, null);
+                            var comments = [];
+                            var cNode;
+                            while ((cNode = commentWalker.nextNode())) {
+                                comments.push(cNode);
+                            }
+                            for (var ci = 0; ci < comments.length; ci++) {
+                                if (comments[ci].parentNode) {
+                                    comments[ci].parentNode.removeChild(comments[ci]);
+                                }
+                            }
+                        }
+
+                        // 3. Strip redundant <source> elements inside <picture> when an <img> is present
+                        var pictures = [];
+                        if (clone.tagName && clone.tagName.toLowerCase() === 'picture') {
+                            pictures.push(clone);
+                        }
+                        var descPictures = clone.querySelectorAll('picture');
+                        for (var pi = 0; pi < descPictures.length; pi++) {
+                            pictures.push(descPictures[pi]);
+                        }
+                        for (var pj = 0; pj < pictures.length; pj++) {
+                            var pic = pictures[pj];
+                            if (pic.querySelector('img')) {
+                                var sources = pic.querySelectorAll('source');
+                                for (var si = 0; si < sources.length; si++) {
+                                    if (sources[si] !== clone && sources[si].parentNode) {
+                                        sources[si].parentNode.removeChild(sources[si]);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Collapse SVG vector bodies while preserving <svg> attributes and accessible titles
+                        var svgs = [];
+                        if (clone.tagName && clone.tagName.toLowerCase() === 'svg') {
+                            svgs.push(clone);
+                        }
+                        var descSvgs = clone.querySelectorAll('svg');
+                        for (var vi = 0; vi < descSvgs.length; vi++) {
+                            svgs.push(descSvgs[vi]);
+                        }
+                        var vectorSelector = 'path, defs, clipPath, clippath, mask, linearGradient, lineargradient, radialGradient, radialgradient, stop, polygon, polyline, circle, rect, ellipse, line, use, symbol, filter, pattern, image, metadata';
+                        for (var vj = 0; vj < svgs.length; vj++) {
+                            var svg = svgs[vj];
+                            var vectorNodes = svg.querySelectorAll(vectorSelector);
+                            var removedVectorCount = 0;
+                            for (var vk = 0; vk < vectorNodes.length; vk++) {
+                                if (vectorNodes[vk].parentNode) {
+                                    vectorNodes[vk].parentNode.removeChild(vectorNodes[vk]);
+                                    removedVectorCount++;
+                                }
+                            }
+                            var groups = svg.querySelectorAll('g');
+                            for (var gi = groups.length - 1; gi >= 0; gi--) {
+                                var grp = groups[gi];
+                                if (grp.children.length === 0 && !grp.querySelector('title, desc, text, tspan, foreignObject') && (grp.textContent || '').trim() === '' && grp.parentNode) {
+                                    grp.parentNode.removeChild(grp);
+                                    removedVectorCount++;
+                                }
+                            }
+                            for (var sc = svg.childNodes.length - 1; sc >= 0; sc--) {
+                                var ch = svg.childNodes[sc];
+                                if (ch.nodeType === 3 && !ch.nodeValue.trim()) {
+                                    svg.removeChild(ch);
+                                }
+                            }
+                            if (removedVectorCount > 0) {
+                                svg.appendChild(document.createComment(' svg vector content omitted '));
+                            }
+                        }
+
+                        // 5. Sanitize attributes (base64 data URIs, srcset, oversized style, and mega-attributes)
+                        var allNodes = [clone];
+                        var descNodes = clone.querySelectorAll('*');
+                        for (var di = 0; di < descNodes.length; di++) {
+                            allNodes.push(descNodes[di]);
+                        }
+                        for (var ai = 0; ai < allNodes.length; ai++) {
+                            var node = allNodes[ai];
+                            if (!node.attributes) continue;
+                            for (var aj = 0; aj < node.attributes.length; aj++) {
+                                var attr = node.attributes[aj];
+                                var aName = (attr.name || '').toLowerCase();
+                                var aVal = attr.value || '';
+                                var updated = redactBase64(aVal);
+                                if ((aName === 'srcset' || aName === 'data-srcset') && updated.length > maxSrcsetLen) {
+                                    if (node !== clone) {
+                                        var omittedSrcset = '[omitted ' + updated.length + ' chars]';
+                                        if (omittedSrcset.length < updated.length) {
+                                            updated = omittedSrcset;
+                                        }
+                                    } else {
+                                        var cappedSrcset = updated.substring(0, maxSrcsetLen) + '... [omitted ' + (updated.length - maxSrcsetLen) + ' chars]';
+                                        if (cappedSrcset.length < updated.length) {
+                                            updated = cappedSrcset;
+                                        }
+                                    }
+                                } else if (aName === 'style' && updated.length > maxStyleLen) {
+                                    var cappedStyle = updated.substring(0, maxStyleLen) + '... [omitted ' + (updated.length - maxStyleLen) + ' chars]';
+                                    if (cappedStyle.length < updated.length) {
+                                        updated = cappedStyle;
+                                    }
+                                } else if (updated.length > maxGenericAttrLen) {
+                                    var cappedAttr = updated.substring(0, genericAttrPreviewLen) + '... [omitted ' + (updated.length - genericAttrPreviewLen) + ' chars]';
+                                    if (cappedAttr.length < updated.length) {
+                                        updated = cappedAttr;
+                                    }
+                                }
+                                if (updated !== aVal) {
+                                    attr.value = updated;
+                                }
+                            }
+                        }
+
+                        var sanitizedHtml = redactBase64(clone.outerHTML || '');
+                        var outerHtmlTruncated = false;
+                        if (sanitizedHtml.length > maxHtmlLen) {
+                            sanitizedHtml = sanitizedHtml.substring(0, maxHtmlLen) + '... [truncated, total ' + sanitizedHtml.length + ' chars]';
+                            outerHtmlTruncated = true;
+                        }
+
+                        var rawText = redactBase64(((typeof el.innerText === 'string' ? el.innerText : (clone.textContent || '')) || '').trim());
+                        var textTruncated = false;
+                        if (rawText.length > maxTextLen) {
+                            rawText = rawText.substring(0, maxTextLen) + '... [truncated, total ' + rawText.length + ' chars]';
+                            textTruncated = true;
+                        }
+
+                        var payload = {
                             selector: sel,
                             tagName: (el.tagName || '').toLowerCase(),
-                            outerHTML: el.outerHTML,
-                            text: (el.innerText || '').trim(),
-                            visible: style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0,
+                            outerHTML: sanitizedHtml,
+                            originalOuterHtmlLength: originalOuterHtmlLength,
+                            truncated: outerHtmlTruncated || textTruncated,
+                            outerHtmlTruncated: outerHtmlTruncated,
+                            textTruncated: textTruncated,
+                            text: rawText,
+                            visible: computedStyle.display !== 'none' && computedStyle.visibility !== 'hidden' && rect.width > 0 && rect.height > 0,
                             boundingBox: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) }
-                        });
+                        };
+                        if (outerHtmlTruncated) {
+                            payload.note = 'outerHTML exceeded ' + maxHtmlLen + ' chars and was truncated. Inspect a narrower child selector or use query_dom to locate specific descendant elements.';
+                        }
+                        return JSON.stringify(payload);
                     })(arguments[0], arguments[1]);
                     """;
 
                 final Object result;
                 try
                 {
-                    result = Selenide.executeJavaScript(inspectScript, el.getWrappedElement(), selector);
+                    result = Selenide.executeJavaScript(
+                            inspectScript,
+                            el.getWrappedElement(),
+                            selector,
+                            MAX_INSPECT_OUTER_HTML_CHARS,
+                            MAX_INSPECT_TEXT_CHARS,
+                            MAX_INSPECT_STYLE_ATTR_CHARS,
+                            MAX_INSPECT_SRCSET_ATTR_CHARS,
+                            MAX_INSPECT_GENERIC_ATTR_CHARS,
+                            INSPECT_TRUNCATED_GENERIC_ATTR_PREVIEW_CHARS);
                 }
                 catch (final Exception e)
                 {
@@ -5625,13 +6225,14 @@ public final class BrowserToolProvider
                 try
                 {
                     final ObjectNode node = (ObjectNode) MAPPER.readTree(result.toString());
+                    sanitizeAndCapInspectNode(node);
                     node.put("status", "SUCCESS");
                     node.put("action", "inspect");
                     return ToolResult.success(call.callId(), node.toString());
                 }
                 catch (final Exception e)
                 {
-                    return ToolResult.success(call.callId(), result.toString());
+                    return ToolResult.success(call.callId(), redactBase64DataUris(result.toString()));
                 }
             }
         };
@@ -5979,13 +6580,23 @@ public final class BrowserToolProvider
         schema.put("type", "object");
         final ObjectNode props = schema.putObject("properties");
         props.putObject("variableName").put("type", "string").put("description", "Name of the variable to store the value in session data");
-        props.putObject("selector").put("type", "string").put("description", "CSS, XPath, or text locator of the element to capture text from");
+        props.putObject("selector").put("type", "string").put("description", "CSS, XPath, or text locator of the element(s) to capture text or element count from");
         props.putObject("value").put("type", "string").put("description", "Literal value to store directly instead of reading element text");
+        final ArrayNode modeEnum = props.putObject("mode")
+                .put("type", "string")
+                .put("description", "Capture mode: 'text' (default, captures text/value of a single element) or 'count' (captures the number of elements matching 'selector')")
+                .putArray("enum");
+        modeEnum.add("text");
+        modeEnum.add("count");
+        props.putObject("visibleOnly").put("type", "boolean").put("description", "When mode is 'count', whether to count only visible elements (default: true)");
         props.putObject("adjust").put("type", "boolean").put("description", "Whether to normalize price/currency/numeric formatting (default: false)");
         final ArrayNode req = schema.putArray("required");
         req.add("variableName");
 
-        final ToolDefinition def = new ToolDefinition("store", "Captures text from a DOM element or stores a specified value into an execution session variable for later use", schema);
+        final ToolDefinition def = new ToolDefinition(
+                "store",
+                "Captures text or matched element count from DOM elements, or stores a literal value into an execution session variable for later use",
+                schema);
         return new AiTool()
         {
             @Override
@@ -6037,10 +6648,66 @@ public final class BrowserToolProvider
                     return ToolResult.error(call.callId(), errorNode("store requires a non-empty 'variableName'").toString());
                 }
 
+                final String rawMode = args.hasNonNull("mode") ? args.path("mode").asText("").trim().toLowerCase(Locale.ROOT) : "text";
+                final String mode = rawMode.isEmpty() ? "text" : rawMode;
+                if (!"text".equals(mode) && !"count".equals(mode))
+                {
+                    return ToolResult.error(
+                            call.callId(),
+                            errorNode("Unsupported store mode '" + rawMode + "'. Supported modes: 'text', 'count'.").toString());
+                }
+
                 final boolean adjust = args.path("adjust").asBoolean(false);
                 final String valueToStore;
+                CountSnapshot countSnapshot = null;
+                boolean visibleOnly = true;
+                String countSelector = null;
 
-                if (args.hasNonNull("value") && !args.path("value").asText().isBlank() && !valueUsedAsVarName)
+                if ("count".equals(mode))
+                {
+                    countSelector = resolveSelector(args);
+                    if (countSelector == null || countSelector.isBlank())
+                    {
+                        return ToolResult.error(call.callId(), errorNode("store with mode='count' requires a non-empty 'selector'").toString());
+                    }
+                    if (!WebDriverRunner.hasWebDriverStarted())
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("No active browser window found to count elements for '" + countSelector + "'").toString());
+                    }
+
+                    visibleOnly = !args.has("visibleOnly") || args.path("visibleOnly").asBoolean(true);
+                    final int maxAttempts = 3;
+                    for (int attempt = 1; attempt <= maxAttempts; attempt++)
+                    {
+                        try
+                        {
+                            countSnapshot = evaluateElementCount(countSelector, visibleOnly);
+                            break;
+                        }
+                        catch (final Exception e)
+                        {
+                            if (isFatalSessionException(e) || isInvalidSelectorException(e) || !isStaleException(e) || attempt == maxAttempts)
+                            {
+                                return ToolResult.error(
+                                        call.callId(),
+                                        errorNode("Failed to count elements for '" + countSelector + "': " + e.getMessage()).toString());
+                            }
+                            LOGGER.debug("Transient stale element while counting '{}' in store (attempt {}/{}): {}. Retrying.",
+                                    countSelector, attempt, maxAttempts, e.getMessage());
+                            Selenide.sleep(ASSERT_COUNT_STALE_RETRY_MS);
+                        }
+                    }
+                    if (countSnapshot == null)
+                    {
+                        return ToolResult.error(
+                                call.callId(),
+                                errorNode("Failed to count elements for '" + countSelector + "': unable to obtain count snapshot").toString());
+                    }
+                    valueToStore = String.valueOf(countSnapshot.actualCount());
+                }
+                else if (args.hasNonNull("value") && !args.path("value").asText().isBlank() && !valueUsedAsVarName)
                 {
                     final String literalVal = args.path("value").asText();
                     valueToStore = adjust ? AiAssertions.normalizeNumericOrPrice(literalVal) : literalVal;
@@ -6075,16 +6742,12 @@ public final class BrowserToolProvider
                     }
                 }
 
-                ExecutionContext execCtx = ExecutionContext.getActiveContext();
-                if (execCtx == null && context != null)
+                final SessionData sessionData = resolveSessionData(context);
+                if (sessionData != null)
                 {
-                    execCtx = context.getVariable("neodymium.executionContext", ExecutionContext.class).orElse(null);
-                }
-
-                if (execCtx != null && execCtx.getSessionData() != null)
-                {
-                    final boolean isSensitive = variableName.toLowerCase().contains("password") || variableName.toLowerCase().contains("secret");
-                    execCtx.getSessionData().putDynamic(variableName, valueToStore, isSensitive);
+                    final boolean isSensitive = variableName.toLowerCase(Locale.ROOT).contains("password")
+                            || variableName.toLowerCase(Locale.ROOT).contains("secret");
+                    sessionData.putDynamic(variableName, valueToStore, isSensitive);
                 }
                 else
                 {
@@ -6095,7 +6758,18 @@ public final class BrowserToolProvider
                 resultNode.put("status", "success");
                 resultNode.put("variableName", variableName);
                 resultNode.put("storedValue", valueToStore);
-                resultNode.put("message", "Stored variable '" + variableName + "' = \"" + valueToStore + "\"");
+                if ("count".equals(mode) && countSnapshot != null)
+                {
+                    resultNode.put("mode", "count");
+                    resultNode.put("actualCount", countSnapshot.actualCount());
+                    resultNode.put("totalInDom", countSnapshot.totalElements());
+                    resultNode.put("visibleOnly", visibleOnly);
+                    resultNode.put("message", "Stored element count for '" + countSelector + "' in variable '" + variableName + "' = \"" + valueToStore + "\"");
+                }
+                else
+                {
+                    resultNode.put("message", "Stored variable '" + variableName + "' = \"" + valueToStore + "\"");
+                }
                 return ToolResult.success(call.callId(), resultNode.toString());
             }
         };

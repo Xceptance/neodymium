@@ -35,6 +35,7 @@ import com.xceptance.neodymium.aura.QueueRunProgressListener;
 import com.xceptance.neodymium.aura.dto.DatasetSelection;
 import com.xceptance.neodymium.aura.dto.RunRequest;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -590,6 +592,51 @@ public final class AuraQueueServiceTest
     }
 
     @Test
+    public final void testUpdateExecutionSnapshotsDoesNotCreatePhantomFallbackWhenScopedExecutionExists() throws Exception
+    {
+        final Path tempDir = Files.createTempDirectory("aura-queue-scoped-exec-");
+        try
+        {
+            final File runDir = tempDir.toFile();
+            final String className = "Aura_tests_scoped_yaml_Test";
+            final File testDir = new File(runDir, className);
+            Assertions.assertTrue(testDir.mkdirs());
+
+            final File scopedExec = new File(testDir, "console-execution-f1-p1001_aaaa-1-11111111.json");
+            final ObjectMapper mapper = new ObjectMapper();
+            final ObjectNode node = mapper.createObjectNode();
+            node.put("id", "f1-p1001_aaaa-1-11111111");
+            node.put("status", "running");
+            node.put("runActive", true);
+            mapper.writeValue(scopedExec, node);
+
+            queueService.updateExecutionSnapshotsAndFallbacks(
+                "run_scoped_123",
+                className,
+                List.of("ds1"),
+                List.of("Default"),
+                List.of(runDir),
+                0,
+                false,
+                false,
+                null
+            );
+
+            final ObjectNode updatedScoped = (ObjectNode) mapper.readTree(scopedExec);
+            Assertions.assertEquals("passed", updatedScoped.path("status").asText());
+            Assertions.assertFalse(updatedScoped.path("runActive").asBoolean(true));
+            Assertions.assertFalse(
+                new File(testDir, "console-execution-1.json").exists(),
+                "Phantom console-execution-1.json must NOT be created when a scoped execution JSON already exists"
+            );
+        }
+        finally
+        {
+            AuraQueueService.deleteDirRecursively(tempDir.toFile());
+        }
+    }
+
+    @Test
     public void testIngestBatchExecutionFilesDeduplicatesAcrossMultipleStorageRoots() throws Exception
     {
         final java.nio.file.Path tempDir1 = Files.createTempDirectory("aura_queue_test_storage1_");
@@ -760,14 +807,20 @@ public final class AuraQueueServiceTest
             engine.pushState(runningState);
 
             final Path classDir = storageDir.resolve(runId).resolve("Aura_tests_checkout_yaml_Test");
-            final Path exec1 = classDir.resolve("console-execution-1.json");
-            final Path exec2 = classDir.resolve("console-execution-2.json");
-            Assertions.assertTrue(Files.exists(exec1), "Initial running snapshot must exist at console-execution-1.json");
+            final List<Path> initialFiles = listExecutionJsonFiles(classDir);
+            Assertions.assertEquals(1, initialFiles.size(), "Initial running snapshot must contain exactly 1 execution JSON file");
+            final Path exec1 = initialFiles.getFirst();
             Assertions.assertTrue(new ObjectMapper().readTree(exec1.toFile()).path("runActive").asBoolean(false));
 
             queueService.stopCurrentTest();
 
-            Assertions.assertFalse(Files.exists(exec2), "stopCurrentTest must NOT create a phantom console-execution-2.json");
+            final List<Path> afterFiles = listExecutionJsonFiles(classDir);
+            Assertions.assertEquals(1, afterFiles.size(), "stopCurrentTest must NOT create a phantom second execution JSON file");
+            Assertions.assertEquals(
+                exec1,
+                afterFiles.getFirst(),
+                "stopCurrentTest must update the existing scoped snapshot in place without creating a phantom second file"
+            );
             final JsonNode updated = new ObjectMapper().readTree(exec1.toFile());
             Assertions.assertEquals("skipped", updated.path("status").asText(), "Existing snapshot must become skipped");
             Assertions.assertEquals("cancelled", updated.path("runnerStatus").asText(), "Existing snapshot runnerStatus must be cancelled");
@@ -1071,6 +1124,24 @@ public final class AuraQueueServiceTest
             restoreOrClearProperty("neodymium.ai.test", prevTestProp);
             AuraQueueService.deleteDirRecursively(tempDir);
             fileService.clearYamlFilesCache();
+        }
+    }
+
+    private static List<Path> listExecutionJsonFiles(final Path classDir) throws IOException
+    {
+        if (!Files.isDirectory(classDir))
+        {
+            return List.of();
+        }
+        try (final Stream<Path> files = Files.list(classDir))
+        {
+            return files
+                .filter(p -> {
+                    final String name = p.getFileName().toString();
+                    return name.startsWith("console-execution-") && name.endsWith(".json");
+                })
+                .sorted()
+                .toList();
         }
     }
 

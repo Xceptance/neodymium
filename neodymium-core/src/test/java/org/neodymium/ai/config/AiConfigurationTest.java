@@ -111,19 +111,66 @@ public class AiConfigurationTest
     {
         System.setProperty("neodymium.ai.interactive", "false");
         System.setProperty("neodymium.managerActive", "false");
-        AiConfiguration.resetInstance();
 
-        final AiConfiguration falseConfig = AiConfiguration.getInstance();
+        final AiConfiguration falseConfig = new AiConfiguration(key -> null);
         assertFalse(falseConfig.isInteractive(), "Interactive mode should be false when set to false.");
         assertFalse(falseConfig.isManagerActive(), "Manager active should be false when set to false.");
 
         System.setProperty("neodymium.ai.interactive", "true");
         System.setProperty("neodymium.managerActive", "true");
-        AiConfiguration.resetInstance();
 
-        final AiConfiguration trueConfig = AiConfiguration.getInstance();
-        assertTrue(trueConfig.isInteractive(), "Interactive mode should resolve true when property is set to true.");
+        final AiConfiguration trueConfig = new AiConfiguration(key -> null);
+        assertTrue(trueConfig.isInteractive(), "Interactive mode should resolve true when property is set to true outside CI.");
         assertTrue(trueConfig.isManagerActive(), "Manager active should resolve true when property is set to true.");
+    }
+
+    @Test
+    public void testIsCiEnvironmentDetectsStandardCiVariables()
+    {
+        assertTrue(new AiConfiguration(Map.of("CI", "true")::get).isCiEnvironment(),
+            "CI=true should be detected as CI environment.");
+        assertTrue(new AiConfiguration(Map.of("GITHUB_ACTIONS", "true")::get).isCiEnvironment(),
+            "GITHUB_ACTIONS=true should be detected as CI environment.");
+        assertTrue(new AiConfiguration(Map.of("GITLAB_CI", "true")::get).isCiEnvironment(),
+            "GITLAB_CI=true should be detected as CI environment.");
+        assertTrue(new AiConfiguration(Map.of("JENKINS_URL", "https://jenkins.example.com/")::get).isCiEnvironment(),
+            "JENKINS_URL should be detected as CI environment.");
+    }
+
+    @Test
+    public void testIsCiEnvironmentIgnoresUnsetBlankAndFalsyValues()
+    {
+        assertFalse(new AiConfiguration(key -> null).isCiEnvironment(),
+            "No CI variables should not be detected as CI.");
+        assertFalse(new AiConfiguration(Map.of("CI", "   ")::get).isCiEnvironment(),
+            "Blank CI variable should not be detected as CI.");
+        assertFalse(new AiConfiguration(Map.of("CI", "false")::get).isCiEnvironment(),
+            "CI=false should not be detected as CI.");
+        assertFalse(new AiConfiguration(Map.of("CI", "0")::get).isCiEnvironment(),
+            "CI=0 should not be detected as CI.");
+        assertFalse(new AiConfiguration(Map.of("GITLAB_CI", "no", "GITHUB_ACTIONS", "off")::get).isCiEnvironment(),
+            "Falsy CI variables should not be detected as CI.");
+    }
+
+    @Test
+    public void testIsInteractiveForcedFalseInCiEnvironments()
+    {
+        System.setProperty("neodymium.ai.interactive", "true");
+
+        for (final String ciVar : new String[] { "CI", "GITHUB_ACTIONS", "GITLAB_CI", "JENKINS_URL" })
+        {
+            final String value = "JENKINS_URL".equals(ciVar) ? "https://jenkins.local/" : "true";
+            final AiConfiguration ciConfig = new AiConfiguration(Map.of(ciVar, value)::get);
+            assertFalse(ciConfig.isInteractive(),
+                "Interactive mode must be forced false when " + ciVar + " is set.");
+            // Verify repeated invocations stay false and remain idempotent
+            assertFalse(ciConfig.isInteractive(),
+                "Repeated isInteractive() calls in CI must remain false.");
+        }
+
+        final AiConfiguration nonCiConfig = new AiConfiguration(Map.of("CI", "false")::get);
+        assertTrue(nonCiConfig.isInteractive(),
+            "Interactive mode should remain enabled when CI=false.");
     }
 
     @Test
@@ -759,6 +806,54 @@ public class AiConfigurationTest
             assertEquals(0.95, AiConfiguration.getInstance().getCoordinateSsimMinScore(false), 0.0001,
                 "Invalid value '" + invalid + "' should fall back to 0.95 when strong DOM identity is unverified.");
         }
+    }
+
+    @Test
+    public void testIsVisualRcaEnabledModeAwareDefaultsAndOverrides()
+    {
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
+        final AiConfiguration defaultConfig = AiConfiguration.getInstance();
+
+        assertFalse(defaultConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Visual RCA must default to false in REPLAY_STRICT mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_WITH_HEALING),
+            "Visual RCA must default to true in REPLAY_WITH_HEALING mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.LLM_ONLY),
+            "Visual RCA must default to true in LLM_ONLY mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.FORCE_RECORDING),
+            "Visual RCA must default to true in FORCE_RECORDING mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(ExecutionMode.AUTO),
+            "Visual RCA must default to true in AUTO mode.");
+        assertTrue(defaultConfig.isVisualRcaEnabled(null),
+            "Visual RCA must default to true when execution mode is null.");
+
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+        final AiConfiguration optInConfig = AiConfiguration.getInstance();
+        assertTrue(optInConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Explicit neodymium.ai.visualRca.enabled=true must enable Visual RCA in REPLAY_STRICT.");
+        assertTrue(optInConfig.isVisualRcaEnabled(ExecutionMode.LLM_ONLY));
+
+        System.setProperty("neodymium.ai.visualRca.enabled", "false");
+        AiConfiguration.resetInstance();
+        final AiConfiguration optOutConfig = AiConfiguration.getInstance();
+        assertFalse(optOutConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT));
+        assertFalse(optOutConfig.isVisualRcaEnabled(ExecutionMode.LLM_ONLY));
+        assertFalse(optOutConfig.isVisualRcaEnabled(ExecutionMode.REPLAY_WITH_HEALING));
+
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
+
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("neodymium.ai.visualRca.enabled", true, false);
+        ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
+        assertTrue(AiConfiguration.getInstance().isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Dynamic SessionData override true must opt in Visual RCA for REPLAY_STRICT.");
+
+        ExecutionContext.setActiveContext(null);
+        assertFalse(AiConfiguration.getInstance().isVisualRcaEnabled(ExecutionMode.REPLAY_STRICT),
+            "Clearing active ExecutionContext must revert REPLAY_STRICT Visual RCA to false.");
     }
 }
 

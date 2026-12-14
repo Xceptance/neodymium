@@ -23,19 +23,25 @@
  */
 package com.xceptance.aura.report.service;
 
+import com.xceptance.aura.config.AuraManagerProperties;
+import com.xceptance.aura.config.SafePathResolver;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.util.Optional;
+import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
+import org.springframework.web.util.UriUtils;
 
 /**
- * Pluggable implementation mocking bucket storage using a local disk folder.
+ * Pluggable implementation storing attachments in a configurable local disk folder.
  *
  * @author Xceptance GmbH 2026
  */
@@ -45,46 +51,163 @@ public class LocalFolderAttachmentStorageService implements AttachmentStorageSer
 {
     private static final Logger LOG = LoggerFactory.getLogger(LocalFolderAttachmentStorageService.class);
 
-    @Value("${aura.report.storage.attachments.local.base-dir:storage/attachments/}")
-    private String baseDir;
+    private final AuraManagerProperties properties;
+
+    public LocalFolderAttachmentStorageService()
+    {
+        this(new AuraManagerProperties());
+    }
+
+    @Autowired
+    public LocalFolderAttachmentStorageService(final AuraManagerProperties properties)
+    {
+        this.properties = properties != null ? properties : new AuraManagerProperties();
+    }
 
     @Override
     public String storeAttachment(final String runId, final String filename, final byte[] content, final String contentType)
     {
         try
         {
-            final Path runDir = Paths.get(baseDir, "runs", runId);
-            Files.createDirectories(runDir);
-            final Path file = runDir.resolve(filename);
+            final Path file = resolveSafeAttachmentPath(runId, filename);
+            if (file == null)
+            {
+                LOG.warn("Rejected unsafe attachment path for run {}: {}", runId, filename);
+                return "";
+            }
+            Files.createDirectories(file.getParent());
             Files.write(file, content);
-            LOG.info("Saved local mock attachment for run {}: {}", runId, file.toAbsolutePath());
-            return "/runs/" + runId + "/" + filename;
+            LOG.info("Saved local attachment for run {}: {}", runId, file.toAbsolutePath());
+            final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+            final Path runDir = runsRoot.resolve(runId.trim()).normalize();
+            final String normalizedRelative = runDir.relativize(file).toString().replace('\\', '/');
+            return buildEncodedAttachmentUrl(runId.trim(), normalizedRelative);
         }
         catch (final IOException e)
         {
-            LOG.error("Failed to store local mock attachment for run {}: {}", runId, e.getMessage(), e);
+            LOG.error("Failed to store local attachment for run {}: {}", runId, e.getMessage(), e);
             return "";
         }
     }
 
     @Override
-    public void deleteRunAttachments(final String runId)
+    public Optional<byte[]> readAttachment(final String runId, final String filename)
     {
+        final Path file = resolveSafeAttachmentPath(runId, filename);
+        if (file == null || !Files.isRegularFile(file) || !Files.isReadable(file))
+        {
+            return Optional.empty();
+        }
         try
         {
-            final Path runDir = Paths.get(baseDir, "runs", runId);
+            return Optional.of(Files.readAllBytes(file));
+        }
+        catch (final IOException e)
+        {
+            LOG.warn("Failed to read local attachment for run {} ({}): {}", runId, filename, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private Path resolveSafeAttachmentPath(final String runId, final String filename)
+    {
+        if (!SafePathResolver.isSafeSegment(runId))
+        {
+            return null;
+        }
+        final String[] parts = SafePathResolver.splitSafeRelativePath(filename);
+        if (parts == null)
+        {
+            return null;
+        }
+        try
+        {
+            final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+            final Path runDir = runsRoot.resolve(runId.trim()).normalize();
+            if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot))
+            {
+                return null;
+            }
+            Path resolved = runDir;
+            for (final String part : parts)
+            {
+                resolved = resolved.resolve(part);
+            }
+            resolved = resolved.normalize();
+            if (!resolved.startsWith(runDir) || resolved.equals(runDir))
+            {
+                return null;
+            }
+            SafePathResolver.verifySafeWriteTarget(runsRoot, resolved);
+            return resolved;
+        }
+        catch (final IllegalArgumentException | IOException e)
+        {
+            return null;
+        }
+    }
+
+    private static String buildEncodedAttachmentUrl(final String runId, final String relativeFilename)
+    {
+        final StringBuilder sb = new StringBuilder("/runs/");
+        sb.append(UriUtils.encodePathSegment(runId, StandardCharsets.UTF_8));
+        for (final String seg : relativeFilename.replace('\\', '/').split("/", -1))
+        {
+            if (!seg.isEmpty())
+            {
+                sb.append('/').append(UriUtils.encodePathSegment(seg, StandardCharsets.UTF_8));
+            }
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public void deleteRunAttachments(final String runId)
+    {
+        final Path runDir = resolveSafeRunDir(runId);
+        if (runDir == null)
+        {
+            LOG.warn("Rejected unsafe runId for attachment deletion: {}", runId);
+            return;
+        }
+        try
+        {
             if (Files.exists(runDir))
             {
-                Files.walk(runDir)
-                    .map(Path::toFile)
-                    .sorted((o1, o2) -> -o1.compareTo(o2))
-                    .forEach(File::delete);
-                LOG.info("Deleted local mock attachment folder for run {}", runId);
+                try (final Stream<Path> walk = Files.walk(runDir))
+                {
+                    walk.map(Path::toFile)
+                        .sorted((o1, o2) -> -o1.compareTo(o2))
+                        .forEach(File::delete);
+                }
+                LOG.info("Deleted local attachment folder for run {}", runId);
             }
         }
         catch (final IOException e)
         {
-            LOG.warn("Failed to delete local mock attachments for run {}: {}", runId, e.getMessage());
+            LOG.warn("Failed to delete local attachments for run {}: {}", runId, e.getMessage());
+        }
+    }
+
+    private Path resolveSafeRunDir(final String runId)
+    {
+        if (!SafePathResolver.isSafeSegment(runId))
+        {
+            return null;
+        }
+        try
+        {
+            final Path runsRoot = properties.resolveAttachmentsDir().resolve("runs").toAbsolutePath().normalize();
+            final Path runDir = runsRoot.resolve(runId.trim()).normalize();
+            if (!runDir.startsWith(runsRoot) || runDir.equals(runsRoot) || Files.isSymbolicLink(runDir))
+            {
+                return null;
+            }
+            return runDir;
+        }
+        catch (final InvalidPathException e)
+        {
+            return null;
         }
     }
 }

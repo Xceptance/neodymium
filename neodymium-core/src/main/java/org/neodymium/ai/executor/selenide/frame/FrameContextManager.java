@@ -31,11 +31,17 @@ import java.util.Objects;
 import org.neodymium.ai.executor.selenide.LocatorResolver;
 import org.neodymium.ai.executor.selenide.VolatileIdDetector;
 import org.openqa.selenium.By;
+import org.openqa.selenium.InvalidElementStateException;
+import org.openqa.selenium.InvalidSelectorException;
+import org.openqa.selenium.JavascriptException;
 import org.openqa.selenium.JavascriptExecutor;
+import org.openqa.selenium.NoSuchElementException;
 import org.openqa.selenium.NoSuchFrameException;
 import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.UnhandledAlertException;
 import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.WebElement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -389,6 +395,18 @@ public final class FrameContextManager
             descend(driver, hierarchy);
             ACTIVE_FRAME_PATH.set(normalizeFramePath(framePath));
             return new FrameScope(driver, true, previous);
+        }
+        catch (final NoSuchFrameException | NoSuchElementException | StaleElementReferenceException
+                | InvalidSelectorException | InvalidElementStateException | JavascriptException
+                | IllegalArgumentException e)
+        {
+            restoreContext(driver, previous);
+            throw new NoSuchFrameException("Failed to switch to frame hierarchy '" + framePath + "': " + e.getMessage(), e);
+        }
+        catch (final WebDriverException e)
+        {
+            ACTIVE_FRAME_PATH.remove();
+            throw e;
         }
         catch (final Exception e)
         {

@@ -128,7 +128,9 @@ public final class AuraManagerEditorUiTest
             "MarkerChipTest.yaml", "MetaPreservationTest.yaml",
             "AllControlTagsTest.yaml", "AllActionChipsTest.yaml", "InsertSubstepRowTest.yaml", "EditorSubstepMockRunTest.yaml",
             "UndoRedoFullTest.yaml", "UndoRedoIntegrityTest.yaml", "ScrollPaletteTest.yaml",
-            "RawYamlErrorScrollTest.yaml", "RawYamlNormalScrollTest.yaml"
+            "RawYamlErrorScrollTest.yaml", "RawYamlNormalScrollTest.yaml",
+            "Clean Close Test.yaml", "Delete Line Include Test.yaml",
+            "Highlight Include Test.yaml", "MainTest.playbook.yaml"
         };
 
         for (final String dirPath : dirPaths)

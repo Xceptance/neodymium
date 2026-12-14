@@ -142,15 +142,27 @@ public final class ToolCallVariableResolver
                 && ("store".equalsIgnoreCase(call.toolName().trim()) || "browser_store".equalsIgnoreCase(call.toolName().trim()));
         final boolean isScriptTool = call.toolName() != null
                 && ("execute_script".equalsIgnoreCase(call.toolName().trim()) || "browser_execute_script".equalsIgnoreCase(call.toolName().trim()));
-        final boolean changed = normalizeObjectNode(args, sessionData, isStoreTool, isScriptTool);
+        final boolean isAssertCountTool = isAssertCountTool(call);
+        final boolean changed = normalizeObjectNode(args, sessionData, isStoreTool, isScriptTool, isAssertCountTool);
         return changed ? new ToolCall(call.callId(), call.toolName(), args) : call;
+    }
+
+    private static boolean isAssertCountTool(final ToolCall call)
+    {
+        if (call == null || call.toolName() == null)
+        {
+            return false;
+        }
+        final String name = call.toolName().trim();
+        return "assert_count".equalsIgnoreCase(name) || "browser_assert_count".equalsIgnoreCase(name);
     }
 
     private static boolean normalizeObjectNode(
             final ObjectNode objectNode,
             final SessionData sessionData,
             final boolean isStoreTool,
-            final boolean isScriptTool)
+            final boolean isScriptTool,
+            final boolean isAssertCountTool)
     {
         boolean changed = false;
         final List<String> fieldNames = new ArrayList<>();
@@ -163,6 +175,11 @@ public final class ToolCallVariableResolver
         for (final String key : fieldNames)
         {
             if (isStoreTool && ("variableName".equals(key) || "variable".equals(key) || "name".equals(key) || "key".equals(key)))
+            {
+                continue;
+            }
+
+            if (isAssertCountTool && "compareToVariable".equals(key))
             {
                 continue;
             }
@@ -185,7 +202,7 @@ public final class ToolCallVariableResolver
             }
             else if (child.isObject())
             {
-                if (normalizeObjectNode((ObjectNode) child, sessionData, false, isScriptTool))
+                if (normalizeObjectNode((ObjectNode) child, sessionData, false, isScriptTool, false))
                 {
                     changed = true;
                 }
@@ -222,7 +239,7 @@ public final class ToolCallVariableResolver
             }
             else if (element.isObject())
             {
-                if (normalizeObjectNode((ObjectNode) element, sessionData, false, isScriptTool))
+                if (normalizeObjectNode((ObjectNode) element, sessionData, false, isScriptTool, false))
                 {
                     changed = true;
                 }
@@ -283,6 +300,7 @@ public final class ToolCallVariableResolver
                 && ("store".equalsIgnoreCase(call.toolName().trim()) || "browser_store".equalsIgnoreCase(call.toolName().trim()));
         final boolean isScriptTool = call.toolName() != null
                 && ("execute_script".equalsIgnoreCase(call.toolName().trim()) || "browser_execute_script".equalsIgnoreCase(call.toolName().trim()));
+        final boolean isAssertCountTool = isAssertCountTool(call);
         final String storeTargetVar;
         if (isStoreTool)
         {
@@ -312,7 +330,7 @@ public final class ToolCallVariableResolver
             storeTargetVar = null;
         }
 
-        final boolean changed = resolveObjectNode(args, sessionData, isStoreTool, isScriptTool, storeTargetVar, skipSensitive);
+        final boolean changed = resolveObjectNode(args, sessionData, isStoreTool, isScriptTool, isAssertCountTool, storeTargetVar, skipSensitive);
         return changed ? new ToolCall(call.callId(), call.toolName(), args) : call;
     }
 
@@ -321,6 +339,7 @@ public final class ToolCallVariableResolver
             final SessionData sessionData,
             final boolean isStoreTool,
             final boolean isScriptTool,
+            final boolean isAssertCountTool,
             final String storeTargetVar,
             final boolean skipSensitive)
     {
@@ -335,6 +354,11 @@ public final class ToolCallVariableResolver
         for (final String key : fieldNames)
         {
             if (isStoreTool && ("variableName".equals(key) || "variable".equals(key) || "name".equals(key) || "key".equals(key)))
+            {
+                continue;
+            }
+
+            if (isAssertCountTool && "compareToVariable".equals(key))
             {
                 continue;
             }
@@ -398,7 +422,7 @@ public final class ToolCallVariableResolver
             }
             else if (child.isObject())
             {
-                if (resolveObjectNode((ObjectNode) child, sessionData, false, isScriptTool, null, skipSensitive))
+                if (resolveObjectNode((ObjectNode) child, sessionData, false, isScriptTool, false, null, skipSensitive))
                 {
                     changed = true;
                 }
@@ -442,7 +466,7 @@ public final class ToolCallVariableResolver
             }
             else if (element.isObject())
             {
-                if (resolveObjectNode((ObjectNode) element, sessionData, false, isScriptTool, null, skipSensitive))
+                if (resolveObjectNode((ObjectNode) element, sessionData, false, isScriptTool, false, null, skipSensitive))
                 {
                     changed = true;
                 }

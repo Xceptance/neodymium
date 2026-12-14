@@ -26,12 +26,14 @@ package org.neodymium.common.browser.configuration;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 
 import org.apache.commons.lang3.StringUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.openqa.selenium.MutableCapabilities;
 import org.openqa.selenium.chrome.ChromeOptions;
 import org.openqa.selenium.edge.EdgeOptions;
@@ -48,6 +50,8 @@ import org.neodymium.util.Neodymium;
  */
 public class BrowserConfigurationMapper
 {
+    private static final Logger LOGGER = LoggerFactory.getLogger(BrowserConfigurationMapper.class);
+
     private static final String BROWSER = "browser";
 
     private static final String BROWSER_VERSION = "version";
@@ -77,6 +81,8 @@ public class BrowserConfigurationMapper
     private static final String ACCEPT_INSECURE_CERTS = "acceptInsecureCertificates";
 
     private static final String HEADLESS = "headless";
+
+    private static final String CONTAINER_SAFE_HEADLESS = "containerSafeHeadless";
 
     private static final String ARGUMENTS = "arguments";
 
@@ -109,15 +115,49 @@ public class BrowserConfigurationMapper
      * Map passed data to {@link BrowserConfiguration} object
      * 
      * @param browserProfileConfiguration
+     *            per-profile configuration map
      * @param globalHeadless
+     *            global headless fallback value
      * @param globalAcceptInsecureCertificates
+     *            global acceptInsecureCertificates fallback value
      * @param globalPageLoadStrategy
+     *            global pageLoadStrategy fallback value
      * @param globalBrowserResolution
+     *            global browserResolution fallback value
      * @return created {@link BrowserConfiguration} object
      */
     public BrowserConfiguration map(final Map<String, String> browserProfileConfiguration, final String globalHeadless,
                                     final String globalAcceptInsecureCertificates,
                                     final String globalPageLoadStrategy, final String globalBrowserResolution)
+    {
+        return map(browserProfileConfiguration, globalHeadless, globalAcceptInsecureCertificates,
+                   globalPageLoadStrategy, globalBrowserResolution, null, null);
+    }
+
+    /**
+     * Map passed data to {@link BrowserConfiguration} object, including additive global browser CLI arguments
+     * and container-safe headless override.
+     *
+     * @param browserProfileConfiguration
+     *            per-profile configuration map
+     * @param globalHeadless
+     *            global headless fallback value
+     * @param globalAcceptInsecureCertificates
+     *            global acceptInsecureCertificates fallback value
+     * @param globalPageLoadStrategy
+     *            global pageLoadStrategy fallback value
+     * @param globalBrowserResolution
+     *            global browserResolution fallback value
+     * @param globalArguments
+     *            global semicolon-delimited browser CLI arguments appended to profile arguments
+     * @param globalContainerSafeHeadless
+     *            global container-safe headless override ({@code "true"}, {@code "false"}, or {@code null} for auto-detection)
+     * @return created {@link BrowserConfiguration} object
+     */
+    public BrowserConfiguration map(final Map<String, String> browserProfileConfiguration, final String globalHeadless,
+                                    final String globalAcceptInsecureCertificates,
+                                    final String globalPageLoadStrategy, final String globalBrowserResolution,
+                                    final String globalArguments, final String globalContainerSafeHeadless)
     {
         final BrowserConfiguration browserConfiguration = new BrowserConfiguration();
 
@@ -341,18 +381,22 @@ public class BrowserConfigurationMapper
             browserConfiguration.setHeadless(Boolean.valueOf(globalHeadless));
         }
 
-        // additional browser arguments
-        final String arguments = browserProfileConfiguration.get(ARGUMENTS);
-        if (!StringUtils.isEmpty(arguments))
+        // container-safe headless override (true / false / auto -> null for auto-detect)
+        final String containerSafeHeadless = browserProfileConfiguration.get(CONTAINER_SAFE_HEADLESS);
+        if (StringUtils.isNotBlank(containerSafeHeadless))
         {
-            final List<String> args = new LinkedList<>();
+            browserConfiguration.setContainerSafeHeadless(parseContainerSafeHeadless(containerSafeHeadless));
+        }
+        else if (StringUtils.isNotBlank(globalContainerSafeHeadless))
+        {
+            browserConfiguration.setContainerSafeHeadless(parseContainerSafeHeadless(globalContainerSafeHeadless));
+        }
 
-            for (final String arg : arguments.split(";"))
-            {
-                // cut off trailing/leading whitespace because the browsers can't handle it
-                args.add(arg.trim());
-            }
-            browserConfiguration.setArguments(args);
+        // additional browser arguments (profile arguments + additive global arguments, deduplicated in order)
+        final List<String> mergedArguments = mergeArguments(browserProfileConfiguration.get(ARGUMENTS), globalArguments);
+        if (!mergedArguments.isEmpty())
+        {
+            browserConfiguration.setArguments(mergedArguments);
         }
 
         // additional browser arguments
@@ -447,6 +491,91 @@ public class BrowserConfigurationMapper
         if (!StringUtils.isEmpty(browserWidthHeight[0]))
         {
             browserConfiguration.setBrowserHeight(Integer.parseInt(browserWidthHeight[1]));
+        }
+    }
+
+    /**
+     * Parses a tri-state {@code containerSafeHeadless} configuration value:
+     * {@code "true"} &rarr; {@link Boolean#TRUE}, {@code "false"} &rarr; {@link Boolean#FALSE},
+     * {@code "auto"} or blank &rarr; {@code null} (auto-detect). Unrecognized values log a warning
+     * and fall back to {@code null} (auto-detect) instead of silently disabling container safety.
+     *
+     * @param rawValue
+     *            raw property value (may be {@code null})
+     * @return {@link Boolean#TRUE}, {@link Boolean#FALSE}, or {@code null} for auto-detection
+     */
+    public static Boolean parseContainerSafeHeadless(final String rawValue)
+    {
+        if (StringUtils.isBlank(rawValue))
+        {
+            return null;
+        }
+        final String normalized = rawValue.trim().toLowerCase(Locale.ROOT);
+        if ("true".equals(normalized))
+        {
+            return Boolean.TRUE;
+        }
+        if ("false".equals(normalized))
+        {
+            return Boolean.FALSE;
+        }
+        if ("auto".equals(normalized))
+        {
+            return null;
+        }
+        LOGGER.warn("Unrecognized containerSafeHeadless value '{}'; expected 'true', 'false', or 'auto'. Falling back to auto-detection.",
+                    rawValue.trim());
+        return null;
+    }
+
+    /**
+     * Parses semicolon-delimited per-profile and global browser arguments, trimming whitespace,
+     * skipping blank tokens, and appending global arguments after profile arguments.
+     * Per-profile tokens are preserved in full (including repeated non-flag value tokens such as
+     * {@code -width; 800; -height; 800}); appended global flag tokens (starting with {@code -})
+     * are deduplicated against already-present arguments.
+     *
+     * @param profileArguments
+     *            per-profile semicolon-delimited arguments (may be {@code null})
+     * @param globalArguments
+     *            global semicolon-delimited arguments (may be {@code null})
+     * @return merged ordered list of non-blank arguments
+     */
+    private List<String> mergeArguments(final String profileArguments, final String globalArguments)
+    {
+        final List<String> merged = new ArrayList<>();
+        appendParsedArguments(profileArguments, merged, false);
+        appendParsedArguments(globalArguments, merged, true);
+        return merged;
+    }
+
+    private void appendParsedArguments(final String rawArguments, final List<String> target, final boolean deduplicateFlags)
+    {
+        if (StringUtils.isBlank(rawArguments))
+        {
+            return;
+        }
+        final List<String> tokens = new ArrayList<>();
+        for (final String arg : rawArguments.split(";"))
+        {
+            final String trimmed = arg.trim();
+            if (!trimmed.isEmpty())
+            {
+                tokens.add(trimmed);
+            }
+        }
+        for (int i = 0; i < tokens.size(); i++)
+        {
+            final String token = tokens.get(i);
+            final boolean isFlagWithSeparateValue = token.startsWith("-")
+                    && !token.contains("=")
+                    && (i + 1 < tokens.size())
+                    && !tokens.get(i + 1).startsWith("-");
+            if (deduplicateFlags && token.startsWith("-") && !isFlagWithSeparateValue && target.contains(token))
+            {
+                continue;
+            }
+            target.add(token);
         }
     }
 }

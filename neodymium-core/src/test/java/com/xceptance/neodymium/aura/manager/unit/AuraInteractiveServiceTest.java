@@ -33,6 +33,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -283,8 +284,10 @@ public final class AuraInteractiveServiceTest
 
             for (final Path root : List.of(storageDir, logsDir, reportsDir))
             {
-                final Path runAFile = root.resolve("run_20261124_200001/WikipediaSearchTest/console-execution-1.json");
-                final Path runBFile = root.resolve("run_20261124_200002/WikipediaSearchTest/console-execution-1.json");
+                final Path runADir = root.resolve("run_20261124_200001/WikipediaSearchTest");
+                final Path runBDir = root.resolve("run_20261124_200002/WikipediaSearchTest");
+                final Path runAFile = findSingleExecutionJson(runADir);
+                final Path runBFile = findSingleExecutionJson(runBDir);
                 Assertions.assertTrue(Files.exists(runAFile), "Run A JSON must remain in its own folder under " + root);
                 Assertions.assertTrue(Files.exists(runBFile), "Run B JSON must be written to its own folder under " + root);
 
@@ -305,6 +308,22 @@ public final class AuraInteractiveServiceTest
             restoreOrClearProperty("neodymium.ai.report.disk.directory", origReportsDir);
             restoreOrClearProperty("neodymium.ai.storageRuns.directory", origStorageDir);
             AiConfiguration.resetInstance();
+        }
+    }
+
+    private static Path findSingleExecutionJson(final Path classDir) throws IOException
+    {
+        Assertions.assertTrue(Files.isDirectory(classDir), "Expected class directory to exist: " + classDir);
+        try (final Stream<Path> files = Files.list(classDir))
+        {
+            final List<Path> matches = files
+                .filter(p -> {
+                    final String name = p.getFileName().toString();
+                    return name.startsWith("console-execution-") && name.endsWith(".json");
+                })
+                .toList();
+            Assertions.assertEquals(1, matches.size(), "Expected exactly 1 execution JSON in " + classDir + " but found " + matches);
+            return matches.getFirst();
         }
     }
 

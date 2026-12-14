@@ -1071,40 +1071,63 @@ public class Action
             if (this.value != null && !this.value.isEmpty())
             {
                 final String v = this.value.get(0).trim();
-                if (v.startsWith(">="))
+                final String op;
+                final String operand;
+                if (v.startsWith("!="))
                 {
-                    try
-                    {
-                        final int parsedMin = Integer.parseInt(v.substring(2).trim());
-                        args.put("count", parsedMin);
-                        args.put("operator", "MIN");
-                        args.put("minCount", parsedMin);
-                    }
-                    catch (final NumberFormatException ignored)
-                    {
-                    }
+                    op = "NOT_EQUALS";
+                    operand = v.substring(2).trim();
+                }
+                else if (v.startsWith(">="))
+                {
+                    op = "MIN";
+                    operand = v.substring(2).trim();
+                }
+                else if (v.startsWith(">"))
+                {
+                    op = "GT";
+                    operand = v.substring(1).trim();
                 }
                 else if (v.startsWith("<="))
                 {
-                    try
-                    {
-                        final int parsedMax = Integer.parseInt(v.substring(2).trim());
-                        args.put("count", parsedMax);
-                        args.put("operator", "MAX");
-                        args.put("maxCount", parsedMax);
-                    }
-                    catch (final NumberFormatException ignored)
-                    {
-                    }
+                    op = "MAX";
+                    operand = v.substring(2).trim();
+                }
+                else if (v.startsWith("<"))
+                {
+                    op = "LT";
+                    operand = v.substring(1).trim();
+                }
+                else
+                {
+                    op = this.negated ? "NOT_EQUALS" : "EXACT";
+                    operand = v;
+                }
+
+                if (operand.startsWith("${") && operand.endsWith("}") && operand.length() > 3)
+                {
+                    args.put("compareToVariable", operand.substring(2, operand.length() - 1).trim());
+                    args.put("operator", op);
                 }
                 else
                 {
                     try
                     {
-                        final int parsedExact = Integer.parseInt(v);
-                        args.put("count", parsedExact);
-                        args.put("operator", "EXACT");
-                        args.put("expectedCount", parsedExact);
+                        final int parsed = Integer.parseInt(operand);
+                        args.put("count", parsed);
+                        args.put("operator", op);
+                        if ("MIN".equals(op))
+                        {
+                            args.put("minCount", parsed);
+                        }
+                        else if ("MAX".equals(op))
+                        {
+                            args.put("maxCount", parsed);
+                        }
+                        else if ("EXACT".equals(op))
+                        {
+                            args.put("expectedCount", parsed);
+                        }
                     }
                     catch (final NumberFormatException ignored)
                     {
@@ -1575,6 +1598,25 @@ public class Action
             {
                 value = args.path("title").asText();
             }
+            else if ("assert_count".equals(name) && args.hasNonNull("compareToVariable") && !args.path("compareToVariable").asText().isBlank())
+            {
+                final String rawVar = args.path("compareToVariable").asText().trim();
+                final String varName;
+                if (rawVar.startsWith("${") && rawVar.endsWith("}") && rawVar.length() > 3)
+                {
+                    varName = rawVar.substring(2, rawVar.length() - 1).trim();
+                }
+                else if (rawVar.startsWith("$") && !rawVar.startsWith("${") && rawVar.length() > 1)
+                {
+                    varName = rawVar.substring(1).trim();
+                }
+                else
+                {
+                    varName = rawVar;
+                }
+                final String op = args.path("operator").asText("EXACT").trim().toUpperCase(Locale.ROOT);
+                value = formatCountOperatorPrefix(op, negated) + "${" + varName + "}";
+            }
             else if (args.hasNonNull("expectedCount"))
             {
                 value = String.valueOf(args.path("expectedCount").asInt());
@@ -1582,23 +1624,8 @@ public class Action
             else if (args.hasNonNull("count"))
             {
                 final int c = args.path("count").asInt();
-                final String op = args.path("operator").asText("EXACT").toUpperCase(Locale.ROOT);
-                if ("MIN".equals(op))
-                {
-                    value = ">=" + c;
-                }
-                else if ("MAX".equals(op))
-                {
-                    value = "<=" + c;
-                }
-                else if ("NOT_EQUALS".equals(op) || "NOT_EQUAL".equals(op) || "NEQ".equals(op) || "NOT".equals(op) || negated)
-                {
-                    value = "!=" + c;
-                }
-                else
-                {
-                    value = String.valueOf(c);
-                }
+                final String op = args.path("operator").asText("EXACT").trim().toUpperCase(Locale.ROOT);
+                value = formatCountOperatorPrefix(op, negated) + c;
             }
             else if (args.hasNonNull("minCount"))
             {
@@ -1881,5 +1908,26 @@ public class Action
         {
             return null;
         }
+    }
+
+    /**
+     * Maps normalized or alias {@code assert_count} operator tokens to symbolic value prefixes
+     * for {@link Action} serialization.
+     *
+     * @param operator uppercased operator string
+     * @param negated  whether the assertion is negated
+     * @return prefix string ({@code >=}, {@code <=}, {@code >}, {@code <}, {@code !=}, or empty string)
+     */
+    private static String formatCountOperatorPrefix(final String operator, final boolean negated)
+    {
+        return switch (operator)
+        {
+            case "MIN", ">=", "GTE", "AT_LEAST", "GREATER_THAN_OR_EQUAL" -> ">=";
+            case "MAX", "<=", "LTE", "AT_MOST", "LESS_THAN_OR_EQUAL" -> "<=";
+            case "GT", ">", "GREATER_THAN", "MORE_THAN" -> ">";
+            case "LT", "<", "LESS_THAN", "FEWER_THAN" -> "<";
+            case "NOT_EQUALS", "NOT_EQUAL", "NEQ", "!=", "NOT" -> "!=";
+            default -> negated ? "!=" : "";
+        };
     }
 }

@@ -650,7 +650,13 @@ public final class YamlPlaybookParser implements PlaybookParser
                     final Map<String, SessionData.DataEntry> datasetMap = new HashMap<>();
                     for (final Map.Entry<String, String> propEntry : rootProperties.entrySet())
                     {
-                        datasetMap.put(propEntry.getKey(), new SessionData.DataEntry(propEntry.getValue(), false));
+                        datasetMap.put(
+                            propEntry.getKey(),
+                            new SessionData.DataEntry(
+                                propEntry.getValue(),
+                                SessionData.isSensitivePropertyEntry(propEntry.getKey(), propEntry.getValue())
+                            )
+                        );
                     }
                     final Map<String, List<String>> resolvedTags = TagUtils.resolveTags(fileRootTags, null);
                     if (!resolvedTags.isEmpty())
@@ -1462,23 +1468,14 @@ public final class YamlPlaybookParser implements PlaybookParser
     }
 
     /**
-     * Checks if a key represents a sensitive parameter based on case-insensitive matches.
+     * Checks if a key represents a sensitive parameter by delegating to {@link SessionData#isSensitiveKey(String)}.
      *
      * @param key the variable parameter key
-     * @return true if the key contains sensitive terms, false otherwise
+     * @return true if the key denotes a sensitive parameter, false otherwise
      */
     private boolean isSensitiveKey(final String key)
     {
-        if (key == null)
-        {
-            return false;
-        }
-        final String lower = key.toLowerCase();
-        return lower.contains("password") 
-            || lower.contains("token") 
-            || lower.contains("secret") 
-            || lower.contains("private") 
-            || lower.contains("sensitive");
+        return SessionData.isSensitiveKey(key);
     }
 
     private Playbook parseAndMerge(
@@ -1852,7 +1849,13 @@ public final class YamlPlaybookParser implements PlaybookParser
         // 1. Populate root-level properties first
         for (final Map.Entry<String, String> propEntry : rootProperties.entrySet())
         {
-            datasetMap.put(propEntry.getKey(), new SessionData.DataEntry(propEntry.getValue(), false));
+            datasetMap.put(
+                propEntry.getKey(),
+                new SessionData.DataEntry(
+                    propEntry.getValue(),
+                    SessionData.isSensitivePropertyEntry(propEntry.getKey(), propEntry.getValue())
+                )
+            );
         }
 
         // 2. Parse dataset keys and local row properties
@@ -1887,7 +1890,13 @@ public final class YamlPlaybookParser implements PlaybookParser
         // 4. Overlay row-level properties
         for (final Map.Entry<String, String> propEntry : rowProperties.entrySet())
         {
-            datasetMap.put(propEntry.getKey(), new SessionData.DataEntry(propEntry.getValue(), false));
+            datasetMap.put(
+                propEntry.getKey(),
+                new SessionData.DataEntry(
+                    propEntry.getValue(),
+                    SessionData.isSensitivePropertyEntry(propEntry.getKey(), propEntry.getValue())
+                )
+            );
         }
 
         injectMetaEntries(datasetMap, rawMeta, fileName, identifier);

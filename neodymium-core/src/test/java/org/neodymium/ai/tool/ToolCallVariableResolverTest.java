@@ -379,4 +379,37 @@ public class ToolCallVariableResolverTest
         Assertions.assertEquals("alice", resolved.arguments().path("items").get(0).asText());
         Assertions.assertEquals("${password}", resolved.arguments().path("items").get(1).asText());
     }
+
+    @Test
+    public void testNormalizeAndResolvePreservesAssertCountCompareToVariable()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("storedPreviousCount", "12", false);
+        sessionData.putDynamic("gridId", "plp-product-grid", false);
+
+        for (final String toolName : new String[] { "assert_count", "browser_assert_count" })
+        {
+            for (final String varRef : new String[] { "${storedPreviousCount}", "$storedPreviousCount", "storedPreviousCount" })
+            {
+                final ObjectNode args = MAPPER.createObjectNode();
+                args.put("selector", "#${gridId} .product-card");
+                args.put("operator", "GT");
+                args.put("compareToVariable", varRef);
+
+                final ToolCall call = new ToolCall("call-" + toolName, toolName, args);
+
+                final ToolCall normalized = ToolCallVariableResolver.normalizePlaceholders(call, sessionData);
+                Assertions.assertEquals(varRef, normalized.arguments().path("compareToVariable").asText());
+                Assertions.assertEquals("#${gridId} .product-card", normalized.arguments().path("selector").asText());
+
+                final ToolCall resolved = ToolCallVariableResolver.resolveVariables(call, sessionData);
+                Assertions.assertEquals(varRef, resolved.arguments().path("compareToVariable").asText());
+                Assertions.assertEquals("#plp-product-grid .product-card", resolved.arguments().path("selector").asText());
+
+                final ToolCall resolvedNonSensitive = ToolCallVariableResolver.resolveNonSensitiveVariables(call, sessionData);
+                Assertions.assertEquals(varRef, resolvedNonSensitive.arguments().path("compareToVariable").asText());
+                Assertions.assertEquals("#plp-product-grid .product-card", resolvedNonSensitive.arguments().path("selector").asText());
+            }
+        }
+    }
 }

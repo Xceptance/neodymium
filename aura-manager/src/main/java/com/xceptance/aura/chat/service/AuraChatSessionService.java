@@ -27,6 +27,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.xceptance.aura.chat.dto.ChatMessageDto;
 import com.xceptance.aura.chat.dto.ChatSessionDto;
+import com.xceptance.aura.config.AuraManagerProperties;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -46,7 +47,6 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
@@ -76,12 +76,22 @@ public class AuraChatSessionService
     }
 
     /**
-     * Constructs a session service using an optional Spring-configured history directory.
+     * Constructs a session service using Spring-configured {@link AuraManagerProperties}.
+     *
+     * @param properties centralized Aura Manager properties resolving the chat history directory
+     */
+    @Autowired
+    public AuraChatSessionService(final AuraManagerProperties properties)
+    {
+        this((properties != null ? properties : new AuraManagerProperties()).resolveChatHistoryDir().toAbsolutePath().normalize().toFile());
+    }
+
+    /**
+     * Constructs a session service using an optional configured history directory path string.
      *
      * @param historyDir configured history directory path, or {@code null}/blank for {@code <user.dir>/chat-history}
      */
-    @Autowired
-    public AuraChatSessionService(@Value("${aura.chat.history-dir:#{null}}") final String historyDir)
+    public AuraChatSessionService(final String historyDir)
     {
         this(resolveHistoryDir(historyDir));
     }

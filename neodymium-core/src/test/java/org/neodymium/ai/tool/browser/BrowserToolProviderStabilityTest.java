@@ -54,9 +54,14 @@ import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolDefinition;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
+import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.executor.selenide.selector.PlaywrightBy;
+import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.ai.replay.PlaybookToolReplayer;
+import org.neodymium.ai.tool.SimpleToolContext;
 import org.openqa.selenium.By;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.WebDriver;
@@ -4719,6 +4724,411 @@ public class BrowserToolProviderStabilityTest
             }
             return null;
         });
+    }
+
+    @Test
+    public void testAssertCountAndStoreSchemaExposeStrictOperatorsAndCountMode()
+    {
+        final JsonNode assertSchema = this.registry.getTool("assert_count").orElseThrow().getDefinition().parametersSchema();
+        final JsonNode assertProps = assertSchema.path("properties");
+        final JsonNode operatorEnum = assertProps.path("operator").path("enum");
+        final List<String> ops = new ArrayList<>();
+        for (final JsonNode op : operatorEnum)
+        {
+            ops.add(op.asText());
+        }
+        Assertions.assertTrue(ops.containsAll(List.of("EXACT", "MIN", "MAX", "GT", "LT", "NOT_EQUALS")),
+                "Expected EXACT, MIN, MAX, GT, LT, NOT_EQUALS in operator enum, got: " + ops);
+        Assertions.assertEquals("string", assertProps.path("compareToVariable").path("type").asText());
+
+        final List<String> required = new ArrayList<>();
+        for (final JsonNode req : assertSchema.path("required"))
+        {
+            required.add(req.asText());
+        }
+        Assertions.assertTrue(required.contains("selector"));
+        Assertions.assertFalse(required.contains("count"), "count must be optional when compareToVariable is supported");
+
+        final JsonNode storeProps = this.registry.getTool("store").orElseThrow().getDefinition().parametersSchema().path("properties");
+        final List<String> storeModes = new ArrayList<>();
+        for (final JsonNode modeNode : storeProps.path("mode").path("enum"))
+        {
+            storeModes.add(modeNode.asText());
+        }
+        Assertions.assertTrue(storeModes.containsAll(List.of("text", "count")), "Expected text and count modes, got: " + storeModes);
+        Assertions.assertEquals("boolean", storeProps.path("visibleOnly").path("type").asText());
+    }
+
+    @Test
+    public void testAssertCountGtAndLtOperatorsAliasesAndStrictBoundaries() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        try
+        {
+            Configuration.timeout = 2000;
+
+            for (final String gtOp : List.of("GT", ">", "GREATER_THAN", "MORE_THAN"))
+            {
+                final AtomicInteger gtPolls = new AtomicInteger(0);
+                registerMockCountDriver(() -> gtPolls.get() < 3 ? 12 : 13, false, gtPolls);
+                final ObjectNode gtArgs = MAPPER.createObjectNode();
+                gtArgs.put("selector", ".product-card");
+                gtArgs.put("count", 12);
+                gtArgs.put("operator", gtOp);
+                final ToolResult gtRes = executeAssertCount("call-gt-" + gtOp, gtArgs);
+                Assertions.assertEquals(ToolResult.Status.SUCCESS, gtRes.status());
+                final JsonNode gtJson = MAPPER.readTree(gtRes.content());
+                Assertions.assertEquals(13, gtJson.path("actualCount").asInt());
+                Assertions.assertEquals("GT", gtJson.path("operator").asText());
+                Assertions.assertEquals(12, gtJson.path("expectedCount").asInt());
+                Assertions.assertTrue(gtPolls.get() >= 3);
+            }
+
+            for (final String ltOp : List.of("LT", "<", "LESS_THAN", "FEWER_THAN"))
+            {
+                final AtomicInteger ltPolls = new AtomicInteger(0);
+                registerMockCountDriver(() -> ltPolls.get() < 3 ? 5 : 4, false, ltPolls);
+                final ObjectNode ltArgs = MAPPER.createObjectNode();
+                ltArgs.put("selector", ".product-card");
+                ltArgs.put("count", 5);
+                ltArgs.put("operator", ltOp);
+                final ToolResult ltRes = executeAssertCount("call-lt-" + ltOp, ltArgs);
+                Assertions.assertEquals(ToolResult.Status.SUCCESS, ltRes.status());
+                final JsonNode ltJson = MAPPER.readTree(ltRes.content());
+                Assertions.assertEquals(4, ltJson.path("actualCount").asInt());
+                Assertions.assertEquals("LT", ltJson.path("operator").asText());
+                Assertions.assertEquals(5, ltJson.path("expectedCount").asInt());
+                Assertions.assertTrue(ltPolls.get() >= 3);
+            }
+
+            // Strict boundaries: actual == target MUST fail for GT and LT
+            Configuration.timeout = 100;
+            final AtomicInteger boundaryGtPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 12, false, boundaryGtPolls);
+            final ObjectNode gtBoundaryArgs = MAPPER.createObjectNode();
+            gtBoundaryArgs.put("selector", ".product-card");
+            gtBoundaryArgs.put("count", 12);
+            gtBoundaryArgs.put("operator", "GT");
+            final AssertionError gtErr = Assertions.assertThrows(AssertionError.class,
+                    () -> executeAssertCount("call-gt-boundary", gtBoundaryArgs));
+            Assertions.assertTrue(gtErr.getMessage().contains("expected more than 12 elements"), gtErr.getMessage());
+
+            final AtomicInteger boundaryLtPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 5, false, boundaryLtPolls);
+            final ObjectNode ltBoundaryArgs = MAPPER.createObjectNode();
+            ltBoundaryArgs.put("selector", ".product-card");
+            ltBoundaryArgs.put("count", 5);
+            ltBoundaryArgs.put("operator", "LT");
+            final AssertionError ltErr = Assertions.assertThrows(AssertionError.class,
+                    () -> executeAssertCount("call-lt-boundary", ltBoundaryArgs));
+            Assertions.assertTrue(ltErr.getMessage().contains("expected fewer than 5 elements"), ltErr.getMessage());
+
+            // Unsupported operator returns ToolResult.Status.ERROR without polling
+            final AtomicInteger invalidOpPolls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 5, false, invalidOpPolls);
+            final ObjectNode badOpArgs = MAPPER.createObjectNode();
+            badOpArgs.put("selector", ".product-card");
+            badOpArgs.put("count", 5);
+            badOpArgs.put("operator", "APPROX");
+            final ToolResult badOpRes = executeAssertCount("call-bad-op", badOpArgs);
+            Assertions.assertEquals(ToolResult.Status.ERROR, badOpRes.status());
+            Assertions.assertTrue(badOpRes.content().contains("Unsupported operator"), badOpRes.content());
+            Assertions.assertEquals(0, invalidOpPolls.get());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testStoreModeCountVisibleTotalAndStaleRetry() throws Exception
+    {
+        final WebElement visibleEl = createMockVisibleWebElement("article", false);
+        final WebElement hiddenEl = createMockDomElement("article", "", "", false, null, null);
+        final List<WebElement> mixedElements = List.of(visibleEl, hiddenEl, visibleEl, hiddenEl, visibleEl);
+        final MockJsDriver mixedDriver = createProxy(MockJsDriver.class,
+                (proxy, method, args) ->
+                {
+                    final String name = method.getName();
+                    if ("findElements".equals(name))
+                    {
+                        return mixedElements;
+                    }
+                    if ("executeScript".equals(name))
+                    {
+                        final String script = args != null && args.length > 0 && args[0] != null ? args[0].toString() : "";
+                        if (script.contains("getClientRects"))
+                        {
+                            return 3;
+                        }
+                    }
+                    return null;
+                }
+        );
+
+        final SessionData sessionData = new SessionData();
+        final ExecutionContext execCtx = new ExecutionContext(sessionData);
+        ExecutionContext.setActiveContext(execCtx);
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 500;
+        try
+        {
+            final AiTool storeTool = this.registry.getTool("store").orElseThrow();
+
+            // 1. No active WebDriver fails fast in mode='count'
+            WebDriverRunner.closeWebDriver();
+            final ObjectNode noDriverArgs = MAPPER.createObjectNode();
+            noDriverArgs.put("variableName", "noDriverCount");
+            noDriverArgs.put("selector", ".product-card");
+            noDriverArgs.put("mode", "count");
+            final ToolResult noDriverRes = storeTool.execute(new ToolCall("call-store-no-driver", "store", noDriverArgs), null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, noDriverRes.status());
+
+            // 2. visibleOnly=true (default) stores 3 visible elements out of 5 in DOM
+            WebDriverRunner.setWebDriver(mixedDriver);
+            final ObjectNode visibleArgs = MAPPER.createObjectNode();
+            visibleArgs.put("variableName", "visibleCount");
+            visibleArgs.put("selector", ".product-card");
+            visibleArgs.put("mode", "count");
+            final ToolResult visibleRes = storeTool.execute(new ToolCall("call-store-vis", "store", visibleArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, visibleRes.status());
+            final JsonNode visibleJson = MAPPER.readTree(visibleRes.content());
+            Assertions.assertEquals("count", visibleJson.path("mode").asText());
+            Assertions.assertEquals("3", visibleJson.path("storedValue").asText());
+            Assertions.assertEquals(3, visibleJson.path("actualCount").asInt());
+            Assertions.assertEquals(5, visibleJson.path("totalInDom").asInt());
+            Assertions.assertTrue(visibleJson.path("visibleOnly").asBoolean());
+            Assertions.assertEquals("3", sessionData.get("visibleCount"));
+
+            // 3. visibleOnly=false stores all 5 matched DOM elements
+            final ObjectNode totalArgs = MAPPER.createObjectNode();
+            totalArgs.put("variableName", "totalCount");
+            totalArgs.put("selector", ".product-card");
+            totalArgs.put("mode", "count");
+            totalArgs.put("visibleOnly", false);
+            final ToolResult totalRes = storeTool.execute(new ToolCall("call-store-all", "store", totalArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, totalRes.status());
+            final JsonNode totalJson = MAPPER.readTree(totalRes.content());
+            Assertions.assertEquals("5", totalJson.path("storedValue").asText());
+            Assertions.assertEquals(5, totalJson.path("actualCount").asInt());
+            Assertions.assertEquals(5, totalJson.path("totalInDom").asInt());
+            Assertions.assertFalse(totalJson.path("visibleOnly").asBoolean());
+            Assertions.assertEquals("5", sessionData.get("totalCount"));
+
+            // 4. Stale element retry recovers cleanly in mode='count'
+            final AtomicInteger staleAttempts = new AtomicInteger(0);
+            registerMockCountDriver(() -> 12, true, staleAttempts);
+            final ObjectNode staleArgs = MAPPER.createObjectNode();
+            staleArgs.put("variableName", "retriedCount");
+            staleArgs.put("selector", ".product-card");
+            staleArgs.put("mode", "count");
+            final ToolResult staleRes = storeTool.execute(new ToolCall("call-store-stale", "store", staleArgs), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, staleRes.status());
+            Assertions.assertEquals("12", sessionData.get("retriedCount"));
+            Assertions.assertEquals(2, staleAttempts.get());
+
+            // 5. Missing selector and unsupported mode return ERROR
+            final ObjectNode missingSelArgs = MAPPER.createObjectNode();
+            missingSelArgs.put("variableName", "missingSel");
+            missingSelArgs.put("mode", "count");
+            Assertions.assertEquals(ToolResult.Status.ERROR,
+                    storeTool.execute(new ToolCall("call-store-nosel", "store", missingSelArgs), null).status());
+
+            final ObjectNode badModeArgs = MAPPER.createObjectNode();
+            badModeArgs.put("variableName", "badMode");
+            badModeArgs.put("selector", ".product-card");
+            badModeArgs.put("mode", "attribute");
+            final ToolResult badModeRes = storeTool.execute(new ToolCall("call-store-badmode", "store", badModeArgs), null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, badModeRes.status());
+            Assertions.assertTrue(badModeRes.content().contains("Unsupported store mode"), badModeRes.content());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountCompareToVariableFormatsAndPrecedence() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 200;
+        ExecutionContext.setActiveContext(null);
+        try
+        {
+            final AtomicInteger polls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 24, false, polls);
+
+            final SessionData sessionData = new SessionData();
+            sessionData.putDynamic("storedPreviousCount", "12", false);
+            final SimpleToolContext toolContext = new SimpleToolContext(this.registry);
+            toolContext.setVariable("neodymium.sessionData", sessionData);
+
+            final AiTool assertCountTool = this.registry.getTool("assert_count").orElseThrow();
+
+            for (final String ref : List.of("storedPreviousCount", "${storedPreviousCount}", "$storedPreviousCount"))
+            {
+                final ObjectNode args = MAPPER.createObjectNode();
+                args.put("selector", ".product-card");
+                args.put("operator", "GT");
+                args.put("compareToVariable", ref);
+                // Stale static count (99) must be overridden by compareToVariable (12)
+                args.put("count", 99);
+
+                final ToolResult res = assertCountTool.execute(new ToolCall("call-var-" + ref, "assert_count", args), toolContext);
+                Assertions.assertEquals(ToolResult.Status.SUCCESS, res.status());
+                final JsonNode json = MAPPER.readTree(res.content());
+                Assertions.assertEquals("storedPreviousCount", json.path("compareToVariable").asText());
+                Assertions.assertEquals(12, json.path("resolvedBaselineCount").asInt());
+                Assertions.assertEquals(12, json.path("expectedCount").asInt());
+                Assertions.assertEquals(24, json.path("actualCount").asInt());
+            }
+
+            // Boundary check when count matches dynamic baseline (12 == 12)
+            registerMockCountDriver(() -> 12, false, polls);
+            final ObjectNode failArgs = MAPPER.createObjectNode();
+            failArgs.put("selector", ".product-card");
+            failArgs.put("operator", "GT");
+            failArgs.put("compareToVariable", "${storedPreviousCount}");
+            failArgs.put("count", 1);
+
+            final AssertionError err = Assertions.assertThrows(AssertionError.class,
+                    () -> assertCountTool.execute(new ToolCall("call-var-precedence-fail", "assert_count", failArgs), toolContext));
+            Assertions.assertTrue(err.getMessage().contains("expected more than 12 elements (from variable 'storedPreviousCount')"),
+                    err.getMessage());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountCompareToVariableReplayStrictAdaptsToLayoutChanges() throws Exception
+    {
+        final long originalTimeout = Configuration.timeout;
+        Configuration.timeout = 200;
+        ExecutionContext.setActiveContext(null);
+        try
+        {
+            final PlaybookStep recordedStep = new PlaybookStep("Store count and assert growth");
+            recordedStep.setSchemaVersion(PlaybookStep.CURRENT_SCHEMA_VERSION);
+
+            final ObjectNode storeArgs = MAPPER.createObjectNode();
+            storeArgs.put("variableName", "storedPreviousCount");
+            storeArgs.put("selector", ".product-card");
+            storeArgs.put("mode", "count");
+            recordedStep.addToolCall(new ToolCall("call-store", "store", storeArgs));
+
+            final ObjectNode assertArgs = MAPPER.createObjectNode();
+            assertArgs.put("selector", ".product-card");
+            assertArgs.put("operator", "GT");
+            assertArgs.put("compareToVariable", "${storedPreviousCount}");
+            recordedStep.addToolCall(new ToolCall("call-assert", "assert_count", assertArgs));
+
+            // Run 1: page size 12 -> 24 after scroll
+            final AtomicInteger run1FindCalls = new AtomicInteger(0);
+            registerMockCountDriver(() -> run1FindCalls.get() == 1 ? 12 : 24, false, run1FindCalls);
+            final SessionData run1Data = new SessionData();
+            final SimpleToolContext run1Ctx = new SimpleToolContext(this.registry);
+            run1Ctx.setVariable("neodymium.executionMode", ExecutionMode.REPLAY_STRICT);
+            final ToolResult run1Res = PlaybookToolReplayer.replayStep(recordedStep, this.registry, run1Ctx, run1Data);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, run1Res.status());
+            Assertions.assertEquals("12", run1Data.get("storedPreviousCount"));
+
+            // Run 2: layout changed to 20 per page -> 35 after scroll (same recorded PlaybookStep)
+            final AtomicInteger run2FindCalls = new AtomicInteger(0);
+            registerMockCountDriver(() -> run2FindCalls.get() == 1 ? 20 : 35, false, run2FindCalls);
+            final SessionData run2Data = new SessionData();
+            final SimpleToolContext run2Ctx = new SimpleToolContext(this.registry);
+            run2Ctx.setVariable("neodymium.executionMode", ExecutionMode.REPLAY_STRICT);
+            final ToolResult run2Res = PlaybookToolReplayer.replayStep(recordedStep, this.registry, run2Ctx, run2Data);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, run2Res.status());
+            Assertions.assertEquals("20", run2Data.get("storedPreviousCount"));
+
+            // Failure run: 20 -> 20 (scroll loaded no new items) fails dynamically against 20
+            final AtomicInteger failFindCalls = new AtomicInteger(0);
+            registerMockCountDriver(() -> 20, false, failFindCalls);
+            final SessionData failData = new SessionData();
+            final SimpleToolContext failCtx = new SimpleToolContext(this.registry);
+            failCtx.setVariable("neodymium.executionMode", ExecutionMode.REPLAY_STRICT);
+            final ConclusiveFailureException ex = Assertions.assertThrows(
+                    ConclusiveFailureException.class,
+                    () -> PlaybookToolReplayer.replayStep(recordedStep, this.registry, failCtx, failData)
+            );
+            Assertions.assertTrue(ex.getMessage().contains("expected more than 20 elements"), ex.getMessage());
+            Assertions.assertTrue(ex.getMessage().contains("storedPreviousCount"), ex.getMessage());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            Configuration.timeout = originalTimeout;
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
+    public void testAssertCountCompareToVariableErrorCases() throws Exception
+    {
+        ExecutionContext.setActiveContext(null);
+        final AiTool assertCountTool = this.registry.getTool("assert_count").orElseThrow();
+
+        // 1. Missing SessionData
+        final ObjectNode missingCtxArgs = MAPPER.createObjectNode();
+        missingCtxArgs.put("selector", ".product-card");
+        missingCtxArgs.put("operator", "GT");
+        missingCtxArgs.put("compareToVariable", "storedPreviousCount");
+        final ToolResult missingCtxRes = assertCountTool.execute(new ToolCall("call-err-noctx", "assert_count", missingCtxArgs), null);
+        Assertions.assertEquals(ToolResult.Status.ERROR, missingCtxRes.status());
+        Assertions.assertTrue(missingCtxRes.content().contains("No active ExecutionContext or SessionData"), missingCtxRes.content());
+
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("plainNonNumeric", "abc", false);
+        sessionData.putDynamic("secretToken", "super-secret-value", true);
+        final SimpleToolContext toolContext = new SimpleToolContext(this.registry);
+        toolContext.setVariable("neodymium.sessionData", sessionData);
+
+        // 2. Missing variable
+        final ObjectNode missingVarArgs = MAPPER.createObjectNode();
+        missingVarArgs.put("selector", ".product-card");
+        missingVarArgs.put("operator", "GT");
+        missingVarArgs.put("compareToVariable", "${doesNotExist}");
+        final ToolResult missingVarRes = assertCountTool.execute(new ToolCall("call-err-missing", "assert_count", missingVarArgs), toolContext);
+        Assertions.assertEquals(ToolResult.Status.ERROR, missingVarRes.status());
+        Assertions.assertTrue(missingVarRes.content().contains("doesNotExist"), missingVarRes.content());
+
+        // 3. Plain non-integer value
+        final ObjectNode plainErrArgs = MAPPER.createObjectNode();
+        plainErrArgs.put("selector", ".product-card");
+        plainErrArgs.put("operator", "GT");
+        plainErrArgs.put("compareToVariable", "plainNonNumeric");
+        final ToolResult plainErrRes = assertCountTool.execute(new ToolCall("call-err-plain", "assert_count", plainErrArgs), toolContext);
+        Assertions.assertEquals(ToolResult.Status.ERROR, plainErrRes.status());
+        Assertions.assertTrue(plainErrRes.content().contains("abc"), plainErrRes.content());
+
+        // 4. Sensitive non-integer value redacted
+        final ObjectNode sensErrArgs = MAPPER.createObjectNode();
+        sensErrArgs.put("selector", ".product-card");
+        sensErrArgs.put("operator", "GT");
+        sensErrArgs.put("compareToVariable", "secretToken");
+        final ToolResult sensErrRes = assertCountTool.execute(new ToolCall("call-err-sens", "assert_count", sensErrArgs), toolContext);
+        Assertions.assertEquals(ToolResult.Status.ERROR, sensErrRes.status());
+        Assertions.assertTrue(sensErrRes.content().contains("[REDACTED]"), sensErrRes.content());
+        Assertions.assertFalse(sensErrRes.content().contains("super-secret-value"), sensErrRes.content());
+
+        // 5. Empty placeholder ${}
+        final ObjectNode emptyPlaceholderArgs = MAPPER.createObjectNode();
+        emptyPlaceholderArgs.put("selector", ".product-card");
+        emptyPlaceholderArgs.put("operator", "GT");
+        emptyPlaceholderArgs.put("compareToVariable", "${}");
+        final ToolResult emptyPlaceholderRes = assertCountTool.execute(new ToolCall("call-err-emptyref", "assert_count", emptyPlaceholderArgs), toolContext);
+        Assertions.assertEquals(ToolResult.Status.ERROR, emptyPlaceholderRes.status());
     }
 }
 

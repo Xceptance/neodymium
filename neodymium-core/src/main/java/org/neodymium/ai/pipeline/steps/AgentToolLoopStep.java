@@ -53,6 +53,7 @@ import org.neodymium.ai.executor.SutState;
 import org.neodymium.ai.executor.TargetExecutor;
 import org.neodymium.ai.executor.selenide.BrowserSutState;
 import org.neodymium.ai.executor.selenide.HoverStateManager;
+import org.neodymium.ai.executor.selenide.frame.FrameContextManager;
 import org.neodymium.ai.executor.selenide.plugins.ClickAction;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
@@ -99,8 +100,13 @@ import org.openqa.selenium.InvalidElementStateException;
 import org.openqa.selenium.InvalidSelectorException;
 import org.openqa.selenium.JavascriptException;
 import org.openqa.selenium.NoSuchElementException;
+import org.openqa.selenium.NoSuchFrameException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.SessionNotCreatedException;
 import org.openqa.selenium.StaleElementReferenceException;
 import org.openqa.selenium.TimeoutException;
+import org.openqa.selenium.UnhandledAlertException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
 import org.slf4j.Logger;
@@ -141,6 +147,12 @@ public final class AgentToolLoopStep implements PipelineStep
 
     public static final String KEY_TOOL_LOOP_SUMMARY = "toolLoopSummary";
     public static final String KEY_EXECUTED_TOOL_CALLS = "executedToolCalls";
+
+    /**
+     * Minimum character length above which a stale {@code inspect} tool output is eligible
+     * for post-mutation pruning from conversation history.
+     */
+    static final int INSPECT_TOOL_PRUNE_THRESHOLD_CHARS = 512;
 
     private static final Pattern HINT_SELECTOR_PATTERN = Pattern.compile("(?i)\\(\\s*hint\\s*:\\s*([^)]+)\\)");
     private static final Pattern IF_IS_VISIBLE_PATTERN = Pattern.compile("(?i)\\bif\\s+is\\s+visible\\b");
@@ -372,7 +384,36 @@ public final class AgentToolLoopStep implements PipelineStep
                     {
                         userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(guardedData.get(key))).append("\"\n");
                     }
-                    userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n\n");
+                    userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n");
+                    final String templateInstruction = step != null
+                            ? (step.getRawInstruction() != null ? step.getRawInstruction() : step.getInstruction())
+                            : null;
+                    if (templateInstruction != null && !templateInstruction.isBlank())
+                    {
+                        final Set<String> templateRefs = activeSessionData.extractVariableNames(templateInstruction);
+                        final List<String> referencedVars = new ArrayList<>();
+                        for (final String key : eligibleKeys)
+                        {
+                            if (templateRefs.contains(key))
+                            {
+                                referencedVars.add(key);
+                            }
+                        }
+                        if (!referencedVars.isEmpty())
+                        {
+                            userPrompt.append("Current step references session variable(s): ");
+                            for (int i = 0; i < referencedVars.size(); i++)
+                            {
+                                if (i > 0)
+                                {
+                                    userPrompt.append(", ");
+                                }
+                                userPrompt.append("${").append(referencedVars.get(i)).append("}");
+                            }
+                            userPrompt.append(". For count assertions against a stored variable, pass compareToVariable: \"<variableName>\" in 'assert_count' instead of hardcoding its numeric value in 'count'.\n");
+                        }
+                    }
+                    userPrompt.append("\n");
                 }
             }
         }
@@ -562,8 +603,8 @@ public final class AgentToolLoopStep implements PipelineStep
         systemPrompt.append("### OPERATING RULES:\n");
         systemPrompt.append("1. SCOPE & FAIL-FAST DISCIPLINE: Execute only the explicit action or assertion described in the instruction or milestones. Do not anticipate subsequent steps, invent off-script 'navigate' URLs, or click unrelated menus/links when a target is missing. Do not re-execute actions already completed by the immediately preceding step (such as re-clicking a toggle or trigger link); if an expected target from a preceding step is not yet present in the initial DOM, invoke 'request_context' to refresh the DOM first. If the page displays an error (e.g. 404/500) or active CAPTCHA/bot challenge: execute normally if the instructed target or check is present on that page; otherwise, if the target is missing or blocked (ignoring passive footer badges), invoke 'fail_step' with a clear QA reason.\n");
         systemPrompt.append("2. GROUNDING & EXECUTION: Selectors are evaluated via Selenide (standard CSS, XPath, or text matching). Selenide auto-scrolls elements into view during actions; use 'scroll' only to trigger lazy-loaded content or to reposition elements for visual verification. To inspect DOM, use 'query_dom'. Prior DOM snapshots are pruned after Turn 1 to minimize token context; if you need DOM details or element selectors in subsequent turns, invoke 'query_dom' (for specific element subtrees) or 'request_context' (for a fresh DOM snapshot). When querying DOM with 'query_dom', specify distinctive multi-word phrases or specific selectors from the instruction (rather than generic single words) to locate the exact target element directly. When targeting an element specified by an ordinal or position (e.g. 'the first item', 'second row', '3rd element', 'nth element', 'the last row', or checking order after sorting), you MUST preserve that positional targeting using parent-scoped positional selectors (prefer 0-based Playwright indexing on the item or data-row selector, such as `ul >> li >> nth=2` or `#table .data-row >> nth=2 >> button`; avoid `.row-class:nth-of-type(N)` or `:nth-child(N)` in `<div>`-based tables/grids with header or mixed sibling elements, since CSS `:nth-of-type`/`:nth-child` count by HTML tag rather than class) rather than substituting an ID, text, or class of the element found at that position during recording. When targeting an element described by a dynamic name or parameter in a container (e.g. 'table row with item name X', 'the card for product Y'), you MUST scope the selector to the matching container (e.g. `tr[title=\"X\"] td.price` or `tr:has-text(\"X\") >> td.price`) rather than using an un-scoped selector (such as bare `tr td.price`) that matches multiple rows or relies on accidental row ordering. NEVER click interactive controls via generic wrapper tags with `:has-text(...)` (such as `div:has-text(\"...\")` or `div:has-text(\"...\") >> nth=0`), because `:has-text(...)` matches enclosing ancestor `<div>` wrappers; prefer specific classes, attributes, roles, or exact-text `:text-is(\"...\")` targeting the interactive leaf element. Remember that Playwright '>> nth=N' indexes across ALL matches in DOM order (including hidden elements such as closed header menus/drawers) and flattens descendants across all matched containers; when chaining '>> nth=N' after a generic container selector, scope to a unique visible ancestor or append ':visible' before '>> nth=N' (e.g. 'div:has(> span:text-is(\"...\")):visible >> span >> nth=1'). If target elements lack distinctive text, IDs, or stable classes (e.g. icon-only buttons, SVG/canvas controls, or CSS-in-JS obfuscated soup), invoke 'mark_elements' to overlay visual markers and target by marker index (e.g. click(target: \"marker:3\")). Never propose the exact same failing tool call without changing selector or state.\n");
-        systemPrompt.append("3. ACTION STEPS: For action instructions (such as clicking buttons or links, filling fields, selecting dropdowns, checking checkboxes/radios, or navigating), once all actions and field values explicitly requested by the instruction are executed, the step goal is completely satisfied. When interacting with form controls, use 'fill' for text inputs, 'select' for dropdown menus, and 'check' for checkboxes and radio buttons (which is idempotent and sets the target state) rather than 'click'. Propose [action, complete_step] in the same turn if only a single action was requested, or call 'complete_step' once all requested actions have succeeded. DO NOT execute uncommanded assertions, probe unrelated elements, or verify downstream side-effects that belong to subsequent steps. If the target element is missing (including when 'query_dom' returns 0 matches) or an action fails (e.g., target element is disabled, missing, or non-interactable), DO NOT substitute uncommanded assertions (such as 'assert_element_state') and DO NOT call 'complete_step' to skip the step; invoke 'fail_step' instead (even if the wording calls the target optional—only explicit conditional clauses under Rule 6 may complete without acting). Cohesive multi-field operations: When an instruction commands setting multiple form fields or values (e.g. entering card number, expiry date, and CVV), you may propose the sequential [fill/type, ..., complete_step] calls in the same turn to execute all requested fields cohesively. Do not batch actions across navigation or state-changing page transitions.\n");
-        systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively.\n");
+        systemPrompt.append("3. ACTION STEPS: For action instructions (such as clicking buttons or links, filling fields, selecting dropdowns, checking checkboxes/radios, or navigating), once all actions and field values explicitly requested by the instruction are executed, the step goal is completely satisfied. When interacting with form controls, use 'fill' for text inputs, 'select' for dropdown menus, and 'check' for checkboxes and radio buttons (which is idempotent and sets the target state) rather than 'click'. Propose [action, complete_step] in the same turn if only a single action was requested, or call 'complete_step' once all requested actions have succeeded. DO NOT execute uncommanded assertions, probe unrelated elements, or verify downstream side-effects that belong to subsequent steps. If the target element is missing (including when 'query_dom' returns 0 matches) or an action fails (e.g., target element is disabled, missing, or non-interactable), DO NOT substitute uncommanded assertions (such as 'assert_element_state') and DO NOT call 'complete_step' to skip the step; invoke 'fail_step' instead (even if the wording calls the target optional—only explicit conditional clauses under Rule 6 may complete without acting). Cohesive multi-field operations: When an instruction commands setting multiple form fields or values (e.g. entering card number, expiry date, and CVV), you may propose the sequential [fill/type, ..., complete_step] calls in the same turn to execute all requested fields cohesively. Do not batch actions across navigation or state-changing page transitions. You may also precede a single action with read-only 'store' call(s) in the same turn (e.g. [store, scroll, complete_step]) to capture pre-action state.\n");
+        systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively. For relative or dynamic element count checks, use 'store' with mode: 'count' before the action and 'assert_count' with 'GT'/'LT' and 'compareToVariable' referencing the stored variable name.\n");
         if (isVisual)
         {
             systemPrompt.append("5. VISUAL CHECKS: When verifying visual appearance or when a screenshot is provided, inspect the screenshot visually to verify whether the condition is met on screen, then invoke 'complete_step'. Do not query DOM or escalate context for visual checks.\n");
@@ -1128,7 +1169,7 @@ public final class AgentToolLoopStep implements PipelineStep
                                     updatedArgs.set("domFeatureVector", resJson.path("domFeatureVector"));
                                     updated = true;
                                 }
-                                if (resJson.hasNonNull("frame") && !resJson.path("frame").asText().isBlank())
+                                if (resJson.path("frame").isTextual() && !resJson.path("frame").asText().isBlank())
                                 {
                                     updatedArgs.put("frame", resJson.path("frame").asText().trim());
                                     updated = true;
@@ -1591,6 +1632,40 @@ public final class AgentToolLoopStep implements PipelineStep
                             LOGGER.warn("⚠️ Tool syntax error; escalating active context depth to: {}", activeContextLevel);
                         }
                     }
+                    catch (final NoSuchFrameException | NoSuchWindowException e)
+                    {
+                        final String safeMsg = LlmSanitizerHelper.maskSensitiveForDisplay(e.getMessage(), context.getSessionData());
+                        if (hasFatalSessionCause(e))
+                        {
+                            LOGGER.error("💀 Stop Criterion 6 triggered: Fatal environment failure: {}", safeMsg);
+                            throw new ConclusiveFailureException("Fatal environment failure: " + safeMsg, e);
+                        }
+
+                        if (e instanceof NoSuchWindowException)
+                        {
+                            if (WebDriverRunner.hasWebDriverStarted() && !recoverOpenWindow(WebDriverRunner.getWebDriver()))
+                            {
+                                LOGGER.error("💀 Stop Criterion 6 triggered: Fatal environment failure (no remaining open browser windows): {}", safeMsg);
+                                throw new ConclusiveFailureException("Fatal environment failure: " + safeMsg, e);
+                            }
+                            LOGGER.warn("Tool window/tab error in '{}': {}", effectiveCall.toolName(), safeMsg);
+                            toolExecResult = ToolResult.error(effectiveCall.callId(),
+                                    "Window/tab error: " + safeMsg + ". The target window or tab is no longer available; re-inspect the active page state before retrying.");
+                        }
+                        else
+                        {
+                            LOGGER.warn("Tool frame error in '{}': {}", effectiveCall.toolName(), safeMsg);
+                            toolExecResult = ToolResult.error(effectiveCall.callId(),
+                                    "Frame error: " + safeMsg + ". Ensure frameSelector targets an actual <iframe> or <frame> element (not a wrapper container like <div> or <span>), or omit frameSelector if the element is in the main document.");
+                        }
+
+                        if (activeContextLevel.escalate() != null)
+                        {
+                            activeContextLevel = activeContextLevel.escalate();
+                            context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, activeContextLevel);
+                            LOGGER.warn("⚠️ Tool frame/window error; escalating active context depth to: {}", activeContextLevel);
+                        }
+                    }
                     catch (final WebDriverException e)
                     {
                         // Stop Criterion 6: Fatal Environment Failure
@@ -1804,11 +1879,11 @@ public final class AgentToolLoopStep implements PipelineStep
                                     updatedArgs.put("selector", resolvedTarget);
                                     updated = true;
                                 }
-                                if (resJson.hasNonNull("frame") && !resJson.path("frame").asText().isBlank())
-                                {
-                                    updatedArgs.put("frame", resJson.path("frame").asText().trim());
-                                    updated = true;
-                                }
+                            }
+                            if (resJson.path("frame").isTextual() && !resJson.path("frame").asText().isBlank())
+                            {
+                                updatedArgs.put("frame", resJson.path("frame").asText().trim());
+                                updated = true;
                             }
                             if (updated)
                             {
@@ -2366,35 +2441,243 @@ public final class AgentToolLoopStep implements PipelineStep
         final String replacement = "### Current Page State & Interactive Elements:\n"
                 + "[Initial page state omitted after Turn 1 — use browser tools for current page state]\n\n";
 
+        final Map<String, ToolCall> toolCallsById = indexToolCallsById(conversation);
+        final int lastSuccessfulMutationIndex = findLastSuccessfulMutationIndex(conversation, toolCallsById);
+
         for (int i = 1; i < conversation.size(); i++)
         {
             final ChatMessage msg = conversation.get(i);
-            if (msg == null || msg.role() != Role.USER || msg.content() == null)
+            if (msg == null || msg.content() == null)
             {
                 continue;
             }
 
-            final String content = msg.content();
-            final int domIdx = content.indexOf(domSectionHeader);
-            final boolean isUnprunedDom = domIdx != -1 && !content.contains("[Initial page state omitted");
-
-            if (isUnprunedDom)
+            if (msg.role() == Role.USER)
             {
-                final int nextSectionIdx = content.indexOf("\n\n### ", domIdx + domSectionHeader.length());
-                final String prefix = content.substring(0, domIdx);
-                final String suffix = (nextSectionIdx != -1) ? content.substring(nextSectionIdx) : "";
-                final String prunedContent = prefix + replacement + suffix;
-                final int prunedChars = content.length() - prunedContent.length();
+                final String content = msg.content();
+                final int domIdx = content.indexOf(domSectionHeader);
+                final boolean isUnprunedDom = domIdx != -1 && !content.contains("[Initial page state omitted");
 
-                conversation.set(i, ChatMessage.user(prunedContent, Collections.emptyList()));
-                LOGGER.debug("✂️ Pruned expired DOM from message index {} (saved ~{} chars / ~{} tokens)",
-                        i, prunedChars, prunedChars / 4);
+                if (isUnprunedDom)
+                {
+                    final int nextSectionIdx = content.indexOf("\n\n### ", domIdx + domSectionHeader.length());
+                    final String prefix = content.substring(0, domIdx);
+                    final String suffix = (nextSectionIdx != -1) ? content.substring(nextSectionIdx) : "";
+                    final String prunedContent = prefix + replacement + suffix;
+                    final int prunedChars = content.length() - prunedContent.length();
+
+                    conversation.set(i, ChatMessage.user(prunedContent, Collections.emptyList()));
+                    LOGGER.debug("✂️ Pruned expired DOM from message index {} (saved ~{} chars / ~{} tokens)",
+                            i, prunedChars, prunedChars / 4);
+                }
+                else if (msg.attachments() != null && !msg.attachments().isEmpty())
+                {
+                    conversation.set(i, ChatMessage.user(content, Collections.emptyList()));
+                }
             }
-            else if (msg.attachments() != null && !msg.attachments().isEmpty())
+            else if (msg.role() == Role.TOOL
+                    && i < lastSuccessfulMutationIndex
+                    && msg.content().length() > INSPECT_TOOL_PRUNE_THRESHOLD_CHARS
+                    && isInspectToolMessage(msg, toolCallsById)
+                    && isSuccessfulToolMessageContent(msg.content()))
             {
-                conversation.set(i, ChatMessage.user(content, Collections.emptyList()));
+                final String prunedInspectContent = buildPrunedInspectMessageContent(msg, toolCallsById);
+                if (prunedInspectContent != null)
+                {
+                    final int prunedChars = msg.content().length() - prunedInspectContent.length();
+                    conversation.set(i, ChatMessage.tool(msg.toolCallId(), msg.toolName(), prunedInspectContent));
+                    LOGGER.debug("✂️ Pruned post-mutation inspect output from message index {} (saved ~{} chars / ~{} tokens)",
+                            i, prunedChars, prunedChars / 4);
+                }
             }
         }
+    }
+
+    private static Map<String, ToolCall> indexToolCallsById(final List<ChatMessage> conversation)
+    {
+        final Map<String, ToolCall> callsById = new LinkedHashMap<>();
+        for (final ChatMessage msg : conversation)
+        {
+            if (msg != null && msg.role() == Role.ASSISTANT && msg.hasToolCalls())
+            {
+                for (final ToolCall tc : msg.toolCalls())
+                {
+                    if (tc != null && tc.callId() != null && !tc.callId().isBlank())
+                    {
+                        callsById.put(tc.callId(), tc);
+                    }
+                }
+            }
+        }
+        return callsById;
+    }
+
+    private static int findLastSuccessfulMutationIndex(
+            final List<ChatMessage> conversation,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        int lastIdx = -1;
+        for (int i = 1; i < conversation.size(); i++)
+        {
+            final ChatMessage msg = conversation.get(i);
+            if (msg == null || msg.role() != Role.TOOL)
+            {
+                continue;
+            }
+            final String toolName = resolveToolNameForMessage(msg, toolCallsById);
+            if (isMutatingTool(toolName) && isSuccessfulToolMessageContent(msg.content()))
+            {
+                lastIdx = i;
+            }
+        }
+        return lastIdx;
+    }
+
+    private static String resolveToolNameForMessage(
+            final ChatMessage msg,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        if (msg.toolName() != null && !msg.toolName().isBlank())
+        {
+            return msg.toolName();
+        }
+        if (msg.toolCallId() != null)
+        {
+            final ToolCall tc = toolCallsById.get(msg.toolCallId());
+            if (tc != null)
+            {
+                return tc.toolName();
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeInspectActionName(final String name)
+    {
+        if (name == null)
+        {
+            return "";
+        }
+        if (name.startsWith("browser_"))
+        {
+            return name.substring("browser_".length());
+        }
+        if (name.startsWith("mock_"))
+        {
+            return name.substring("mock_".length());
+        }
+        return name;
+    }
+
+    private static JsonNode parseJsonPrefix(final String content)
+    {
+        if (content == null)
+        {
+            return null;
+        }
+        final String trimmed = content.trim();
+        if (!trimmed.startsWith("{"))
+        {
+            return null;
+        }
+        final int alertBoundary = trimmed.indexOf("\n\n");
+        final String jsonCandidate = alertBoundary != -1 ? trimmed.substring(0, alertBoundary) : trimmed;
+        try
+        {
+            return MAPPER.readTree(jsonCandidate);
+        }
+        catch (final Exception ignored)
+        {
+            return null;
+        }
+    }
+
+    private static boolean isInspectToolMessage(
+            final ChatMessage msg,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        final String cleanName = normalizeInspectActionName(resolveToolNameForMessage(msg, toolCallsById));
+        if ("inspect".equals(cleanName))
+        {
+            return true;
+        }
+        final JsonNode parsed = parseJsonPrefix(msg.content());
+        return parsed != null && "inspect".equals(parsed.path("action").asText(""));
+    }
+
+    private static boolean isSuccessfulToolMessageContent(final String content)
+    {
+        if (content == null || content.isBlank())
+        {
+            return false;
+        }
+        final String trimmed = content.trim();
+        final String lowerTrimmed = trimmed.toLowerCase(Locale.ROOT);
+        if (trimmed.startsWith("Tool failed")
+                || trimmed.startsWith("Tool error:")
+                || trimmed.startsWith("Target element not found:")
+                || trimmed.startsWith("Policy violation:")
+                || trimmed.startsWith("Cannot complete step")
+                || trimmed.startsWith("AssertionError")
+                || lowerTrimmed.startsWith("error:")
+                || lowerTrimmed.startsWith("failed:"))
+        {
+            return false;
+        }
+        final JsonNode parsed = parseJsonPrefix(trimmed);
+        if (parsed != null)
+        {
+            final String status = parsed.path("status").asText("");
+            if ("ERROR".equalsIgnoreCase(status)
+                    || "SKIPPED".equalsIgnoreCase(status)
+                    || "REJECTED".equalsIgnoreCase(status))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String buildPrunedInspectMessageContent(
+            final ChatMessage msg,
+            final Map<String, ToolCall> toolCallsById)
+    {
+        String selector = "";
+        String tagName = "";
+        final JsonNode parsed = parseJsonPrefix(msg.content());
+        if (parsed != null)
+        {
+            if (parsed.path("pruned").asBoolean(false))
+            {
+                return null;
+            }
+            selector = parsed.path("selector").asText("");
+            tagName = parsed.path("tagName").asText("");
+        }
+        if (selector.isBlank() && msg.toolCallId() != null)
+        {
+            final ToolCall tc = toolCallsById.get(msg.toolCallId());
+            if (tc != null && tc.arguments() != null)
+            {
+                selector = tc.arguments().path("selector").asText("");
+            }
+        }
+        if (selector.isBlank())
+        {
+            selector = "element";
+        }
+
+        final ObjectNode prunedNode = MAPPER.createObjectNode();
+        prunedNode.put("status", "SUCCESS");
+        prunedNode.put("action", "inspect");
+        prunedNode.put("selector", selector);
+        if (!tagName.isBlank())
+        {
+            prunedNode.put("tagName", tagName);
+        }
+        prunedNode.put("pruned", true);
+        prunedNode.put("note", "[Previous inspect(\"" + selector + "\") output pruned after page mutation]");
+        return prunedNode.toString();
     }
 
     static void pruneExpiredDomFromConversation(final List<ChatMessage> conversation, final boolean hasFreshDomIncoming)
@@ -3249,6 +3532,16 @@ public final class AgentToolLoopStep implements PipelineStep
                 || "request_context".equals(clean);
     }
 
+    private static boolean isStoreTool(final String toolName)
+    {
+        if (toolName == null)
+        {
+            return false;
+        }
+        final String clean = toolName.startsWith("browser_") ? toolName.substring("browser_".length()) : toolName;
+        return "store".equalsIgnoreCase(clean.trim());
+    }
+
     private static boolean isBatchableTool(final String toolName)
     {
         return isFormInputAction(toolName) || isAssertionTool(toolName);
@@ -3267,7 +3560,40 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             return false;
         }
-        for (int i = 0; i < limit; i++)
+
+        int storePrefixCount = 0;
+        while (storePrefixCount < limit && isStoreTool(proposedCalls.get(storePrefixCount).toolName()))
+        {
+            storePrefixCount++;
+        }
+
+        if (storePrefixCount == 0)
+        {
+            for (int i = 0; i < limit; i++)
+            {
+                if (!isBatchableTool(proposedCalls.get(i).toolName()))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        final int remaining = limit - storePrefixCount;
+        if (remaining == 0)
+        {
+            return true;
+        }
+        if (remaining == 1)
+        {
+            final String tailName = proposedCalls.get(storePrefixCount).toolName();
+            return tailName != null
+                    && !"complete_step".equals(tailName)
+                    && !"fail_step".equals(tailName)
+                    && !"include".equals(tailName)
+                    && !isDiscoveryTool(tailName);
+        }
+        for (int i = storePrefixCount; i < limit; i++)
         {
             if (!isBatchableTool(proposedCalls.get(i).toolName()))
             {
@@ -3294,9 +3620,12 @@ public final class AgentToolLoopStep implements PipelineStep
             return call;
         }
 
+        final String trimmedToolName = call.toolName() != null ? call.toolName().trim() : "";
+        final boolean isAssertCountCall = "assert_count".equalsIgnoreCase(trimmedToolName)
+                || "browser_assert_count".equalsIgnoreCase(trimmedToolName);
         final Set<String> excludedVars;
         final String variableKeyField;
-        if (call.toolName() != null && "store".equalsIgnoreCase(call.toolName().trim()))
+        if (isStoreTool(call.toolName()))
         {
             if (args.hasNonNull("variableName") && !args.path("variableName").asText().isBlank())
             {
@@ -3335,7 +3664,8 @@ public final class AgentToolLoopStep implements PipelineStep
             if (field.getValue().isTextual())
             {
                 final String fieldName = field.getKey();
-                if (variableKeyField != null && variableKeyField.equals(fieldName))
+                if ((variableKeyField != null && variableKeyField.equals(fieldName))
+                        || (isAssertCountCall && "compareToVariable".equals(fieldName)))
                 {
                     sanitizedArgs.put(fieldName, field.getValue().asText());
                 }
@@ -4368,6 +4698,88 @@ public final class AgentToolLoopStep implements PipelineStep
         }
         final String name = stripNamespacePrefix(toolName.trim()).toLowerCase();
         return name.startsWith("assert") || name.startsWith("browser_assert");
+    }
+
+    /**
+     * Checks whether the given throwable or any cause in its chain indicates a terminated or uncreated WebDriver session.
+     *
+     * @param throwable the throwable to inspect
+     * @return {@code true} if a fatal session exception is present in the cause chain
+     */
+    private static boolean hasFatalSessionCause(final Throwable throwable)
+    {
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth++ < 16)
+        {
+            if (current instanceof NoSuchSessionException || current instanceof SessionNotCreatedException)
+            {
+                return true;
+            }
+            final Throwable cause = current.getCause();
+            if (cause == current)
+            {
+                break;
+            }
+            current = cause;
+        }
+        return false;
+    }
+
+    /**
+     * Attempts to recover from a {@link NoSuchWindowException} by switching the active driver to the first still-open
+     * browser window and resetting tracked frame state.
+     *
+     * @param driver the active WebDriver instance
+     * @return {@code true} if the driver switched to an open window, {@code false} if no open windows remain or the session is dead
+     */
+    static boolean recoverOpenWindow(final WebDriver driver)
+    {
+        if (driver == null)
+        {
+            return false;
+        }
+        final Set<String> handles;
+        try
+        {
+            handles = driver.getWindowHandles();
+        }
+        catch (final Exception e)
+        {
+            LOGGER.debug("Failed to inspect open window handles during NoSuchWindowException recovery: {}", e.getMessage());
+            return false;
+        }
+        if (handles == null || handles.isEmpty())
+        {
+            return false;
+        }
+        for (final String handle : handles)
+        {
+            try
+            {
+                driver.switchTo().window(handle);
+                try
+                {
+                    driver.switchTo().defaultContent();
+                }
+                catch (final UnhandledAlertException ignored)
+                {
+                    // Best effort: target window may have an open alert dialog
+                }
+                FrameContextManager.resetActiveFramePath();
+                HoverStateManager.clear();
+                return true;
+            }
+            catch (final NoSuchSessionException | SessionNotCreatedException e)
+            {
+                return false;
+            }
+            catch (final Exception ignored)
+            {
+                // Window handle may have closed concurrently; try next handle
+            }
+        }
+        return false;
     }
 
     private static boolean isElementNotFoundFailure(final Throwable t)

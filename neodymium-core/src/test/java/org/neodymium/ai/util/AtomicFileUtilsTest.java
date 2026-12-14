@@ -86,4 +86,55 @@ public class AtomicFileUtilsTest
             Assertions.assertEquals(1, count, "Directory should only contain the final file and no leftover temp files");
         }
     }
+
+    @Test
+    @DisplayName("Verify atomic file copy creates, overwrites, handles no-ops, and leaves no temp files")
+    public void testCopyAtomic(@TempDir final Path tempDir) throws IOException
+    {
+        final Path source1 = tempDir.resolve("src-video-1.mp4");
+        final Path source2 = tempDir.resolve("src-video-2.mp4");
+        final Path targetDir = tempDir.resolve("nested/target");
+        final Path target = targetDir.resolve("video-final.mp4");
+
+        Files.writeString(source1, "video-bytes-v1", StandardCharsets.UTF_8);
+        Files.writeString(source2, "video-bytes-v2-longer", StandardCharsets.UTF_8);
+
+        AtomicFileUtils.copyAtomic(source1, target);
+        Assertions.assertTrue(Files.exists(target), "Target file should exist after atomic copy");
+        Assertions.assertEquals("video-bytes-v1", Files.readString(target, StandardCharsets.UTF_8));
+
+        AtomicFileUtils.copyAtomic(source2.toFile(), target.toFile());
+        Assertions.assertEquals("video-bytes-v2-longer", Files.readString(target, StandardCharsets.UTF_8));
+
+        // Same-path and missing-source calls should be safe no-ops
+        AtomicFileUtils.copyAtomic(target, target);
+        Assertions.assertEquals("video-bytes-v2-longer", Files.readString(target, StandardCharsets.UTF_8));
+        AtomicFileUtils.copyAtomic(tempDir.resolve("does-not-exist.mp4"), target);
+        Assertions.assertEquals("video-bytes-v2-longer", Files.readString(target, StandardCharsets.UTF_8));
+
+        try (final var stream = Files.list(targetDir))
+        {
+            Assertions.assertEquals(1, stream.count(), "Target directory must contain only the destination file and no temp files");
+        }
+    }
+
+    @Test
+    @DisplayName("Verify atomic string write handles lone UTF-16 surrogates safely using replacement characters")
+    public void testWriteStringAtomicHandlesLoneSurrogatesSafely(@TempDir final Path tempDir) throws IOException
+    {
+        final Path targetPath = tempDir.resolve("surrogate.html");
+        final String contentWithLoneSurrogate = "Failure output with \uD83D lone surrogate";
+
+        AtomicFileUtils.writeStringAtomic(targetPath, contentWithLoneSurrogate);
+
+        Assertions.assertTrue(Files.exists(targetPath), "Target file must exist even with lone surrogate characters");
+        final String readBack = Files.readString(targetPath, StandardCharsets.UTF_8);
+        Assertions.assertTrue(readBack.contains("Failure output with "));
+        Assertions.assertTrue(readBack.contains(" lone surrogate"));
+
+        try (final var stream = Files.list(tempDir))
+        {
+            Assertions.assertEquals(1, stream.count(), "Directory must contain only the target file and no leftover temp files");
+        }
+    }
 }

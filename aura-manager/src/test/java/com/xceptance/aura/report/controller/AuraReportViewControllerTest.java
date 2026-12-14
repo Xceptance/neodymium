@@ -23,6 +23,8 @@
  */
 package com.xceptance.aura.report.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xceptance.aura.report.dto.AreaRunPointDto;
 import com.xceptance.aura.report.dto.AreaSummaryDto;
 import com.xceptance.aura.report.dto.BatchAreaTrendDto;
@@ -39,6 +41,7 @@ import com.xceptance.aura.report.dto.TagRatioCardDto;
 import com.xceptance.aura.report.dto.TestBaseAreaDto;
 import com.xceptance.aura.report.dto.TestBaseClassDto;
 import com.xceptance.aura.report.dto.TestBaseDataDto;
+import com.xceptance.aura.report.dto.TestClassSummaryDto;
 import com.xceptance.aura.report.dto.TestExecutionDto;
 import com.xceptance.aura.report.dto.TokenCostPointGroupDto;
 import com.xceptance.aura.report.dto.TokenCostTrendDto;
@@ -82,11 +85,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
-import org.springframework.core.io.Resource;
 import org.springframework.mock.web.MockHttpServletResponse;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.ui.ConcurrentModel;
 import org.springframework.ui.Model;
@@ -6478,6 +6480,221 @@ public class AuraReportViewControllerTest
             "Empty run must display clean timeline empty state");
         Assertions.assertFalse(emptyHtml.contains("id=\"executionTimelineContainer\""),
             "Empty run must not render empty timeline track container");
+    }
+
+    @Test
+    public void testRunReportRendersVerificationFailureAndWarningSubLabels()
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        resolver.setCacheable(false);
+        engine.setTemplateResolver(resolver);
+
+        final StandardLinkBuilder linkBuilder = new StandardLinkBuilder()
+        {
+            @Override
+            protected String computeContextPath(
+                final IExpressionContext expressionContext,
+                final String base,
+                final Map<String, Object> parameters)
+            {
+                return "";
+            }
+        };
+        engine.setLinkBuilder(linkBuilder);
+
+        final TestExecutionDto verifFailedExec = new TestExecutionDto(
+            "exec-verif-fail",
+            "RUN-VERIF-1",
+            "com.xceptance.shop.CheckoutTest",
+            "testAdvisoryVerificationFailure",
+            "DS1",
+            "CheckoutTest",
+            "",
+            "",
+            "passed-clean",
+            "AI",
+            "US",
+            "en_US",
+            "Chrome",
+            "NONE",
+            new ArrayList<>(),
+            null,
+            "Default",
+            new ArrayList<>(),
+            Map.of(),
+            Map.of(),
+            null,
+            null,
+            "exec-verif-fail",
+            "DS1",
+            "AI",
+            "AI",
+            null,
+            null,
+            null,
+            1_790_000_000_000L,
+            5,
+            0,
+            1500L,
+            "1500 ms",
+            1,
+            250L,
+            0.001,
+            "",
+            "",
+            "",
+            "",
+            null,
+            null,
+            "",
+            false,
+            null,
+            null,
+            Collections.emptyMap(),
+            null
+        );
+        verifFailedExec.setVerifiedStepsCount(1);
+        verifFailedExec.setVerificationFailedStepsCount(2);
+        verifFailedExec.setWarnings(List.of("Step 2 mismatch"));
+
+        final TestExecutionDto warningOnlyExec = new TestExecutionDto(
+            "exec-warn-only",
+            "RUN-VERIF-1",
+            "com.xceptance.shop.CheckoutTest",
+            "testOptionalWarningOnly",
+            "DS2",
+            "CheckoutTest",
+            "",
+            "",
+            "passed-clean",
+            "AI",
+            "US",
+            "en_US",
+            "Chrome",
+            "NONE",
+            new ArrayList<>(),
+            null,
+            "Default",
+            new ArrayList<>(),
+            Map.of(),
+            Map.of(),
+            null,
+            null,
+            "exec-warn-only",
+            "DS2",
+            "AI",
+            "AI",
+            null,
+            null,
+            null,
+            1_790_000_002_000L,
+            4,
+            0,
+            1000L,
+            "1000 ms",
+            1,
+            150L,
+            0.001,
+            "",
+            "",
+            "",
+            "",
+            null,
+            null,
+            "",
+            false,
+            null,
+            null,
+            Collections.emptyMap(),
+            null
+        );
+        warningOnlyExec.setVerificationFailedStepsCount(0);
+        warningOnlyExec.setWarnings(List.of("Optional step skipped"));
+
+        final List<TestExecutionDto> executions = List.of(verifFailedExec, warningOnlyExec);
+        final TestClassSummaryDto classSummary = new TestClassSummaryDto(
+            "CheckoutTest", "classContainerCheckoutTest", "",
+            2, 2, 0, 0, 0, 0, 0, executions
+        );
+        final AreaSummaryDto areaSummary = new AreaSummaryDto(
+            "Default", "default", "",
+            2, 2, 0, 0, 0, 0, 0, List.of(classSummary)
+        );
+        final RunReportDto report = new RunReportDto(
+            "RUN-VERIF-1", "VerifBatch", "2026-12-11", "2.5s",
+            2, 2, 0, 0, 0, 0, 0, executions, List.of(areaSummary)
+        );
+
+        final Context context = new Context(Locale.US);
+        context.setVariable("runId", "RUN-VERIF-1");
+        context.setVariable("report", report);
+
+        final String html = engine.process("fragments/run-report", Set.of("runReport"), context);
+        Assertions.assertNotNull(html);
+        Assertions.assertTrue(html.contains("data-verif-failed-count=\"2\""),
+            "Execution row must expose data-verif-failed-count");
+        Assertions.assertTrue(html.contains("data-warnings-count=\"1\""),
+            "Execution row must expose data-warnings-count");
+        Assertions.assertTrue(html.contains("⚠️ 2 verif failed"),
+            "PASSED row with failOnError=false verification failures must display ⚠️ 2 verif failed sub-label");
+        Assertions.assertTrue(html.contains("⚠️ 1 warning(s)"),
+            "PASSED row with warnings and 0 verification failures must display ⚠️ 1 warning(s) sub-label");
+    }
+
+    @Test
+    public void testGetExecutionStepsReturnsWarningsAndVerificationResultsJson() throws Exception
+    {
+        final ObjectMapper objectMapper = new ObjectMapper();
+        final String execJson = """
+            {
+                "id": "exec-verif-json",
+                "runId": "RUN-VERIF-JSON",
+                "testClass": "com.xceptance.shop.OrderTest",
+                "testMethod": "checkout",
+                "status": "passed-clean",
+                "warnings": ["Step 1: Verify banner — Banner missing"],
+                "blocks": {
+                    "steps": [
+                        {
+                            "instruction": "Verify banner",
+                            "status": "passed",
+                            "verificationResult": {
+                                "passed": false,
+                                "overallVerdict": { "passed": false, "summary": "Banner missing" },
+                                "rubrics": {
+                                    "intentMatch": { "score": "FAIL", "analysis": "Not visible" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+            """;
+        final TestExecutionDto exec = objectMapper.readValue(execJson, TestExecutionDto.class);
+        Mockito.when(dataService.getExecutionDetails("RUN-VERIF-JSON", "exec-verif-json")).thenReturn(exec);
+
+        final MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
+        final MvcResult mvcResult = mockMvc.perform(
+            get("/fragments/test-side-panel/steps")
+                .param("runId", "RUN-VERIF-JSON")
+                .param("rowId", "exec-verif-json")
+        )
+            .andExpect(status().isOk())
+            .andReturn();
+
+        final JsonNode responseJson = objectMapper.readTree(mvcResult.getResponse().getContentAsString());
+        Assertions.assertEquals(1, responseJson.path("warnings").size());
+        Assertions.assertEquals("Step 1: Verify banner — Banner missing", responseJson.path("warnings").get(0).asText());
+        Assertions.assertEquals(1, responseJson.path("warningsCount").asInt());
+        Assertions.assertEquals(0, responseJson.path("verifiedStepsCount").asInt());
+        Assertions.assertEquals(1, responseJson.path("verificationFailedStepsCount").asInt());
+        Assertions.assertFalse(
+            responseJson.path("blocks").path("steps").get(0).path("verificationResult").path("passed").asBoolean(true));
     }
 }
 

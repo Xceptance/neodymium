@@ -27,6 +27,7 @@ import com.codeborne.selenide.Condition;
 import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.ex.ElementNotFound;
 import com.codeborne.selenide.impl.Alias;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.gson.JsonObject;
@@ -78,14 +79,21 @@ import org.neodymium.ai.tool.ToolContext;
 import org.neodymium.ai.tool.ToolDefinition;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
+import org.neodymium.ai.executor.selenide.frame.FrameContextManager;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import org.neodymium.ai.tool.guard.QualityJudgeToolInterceptor;
+import org.openqa.selenium.NoSuchFrameException;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
+import org.openqa.selenium.UnhandledAlertException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.WebElement;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -7137,6 +7145,978 @@ public class AgentToolLoopStepTest
         final StepTimeoutExceededException thrown = Assertions.assertThrows(StepTimeoutExceededException.class, () -> step.execute(this.context));
         Assertions.assertEquals(1, thrown.getTimeoutSeconds());
     }
+
+    @Test
+    public void testPruneExpiredDomPreservesConsecutiveUnmutatedInspectOutputs()
+    {
+        final String bigHtml1 = "<div>" + "a".repeat(2500) + "</div>";
+        final String bigHtml2 = "<div>" + "b".repeat(2500) + "</div>";
+        final String inspectContent1 = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#panel-1\",\"tagName\":\"div\",\"outerHTML\":\"" + bigHtml1 + "\"}";
+        final String inspectContent2 = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#panel-2\",\"tagName\":\"div\",\"outerHTML\":\"" + bigHtml2 + "\"}";
+
+        final List<ChatMessage> conversation = new ArrayList<>();
+        conversation.add(ChatMessage.system("System prompt"));
+        conversation.add(ChatMessage.user("Inspect panels"));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-1", "inspect", MAPPER.createObjectNode().put("selector", "#panel-1")))));
+        conversation.add(ChatMessage.tool("c-1", "inspect", inspectContent1));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-2", "inspect", MAPPER.createObjectNode().put("selector", "#panel-2")))));
+        conversation.add(ChatMessage.tool("c-2", "inspect", inspectContent2));
+        // A FAILED click after inspect must NOT prune prior inspect outputs
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-3", "click", MAPPER.createObjectNode().put("selector", "#missing")))));
+        conversation.add(ChatMessage.tool("c-3", "click", "Tool failed with error: Element not found"));
+
+        AgentToolLoopStep.pruneExpiredDomFromConversation(conversation);
+
+        Assertions.assertEquals(inspectContent1, conversation.get(3).content(),
+                "Consecutive inspect output before failed mutation must remain intact");
+        Assertions.assertEquals(inspectContent2, conversation.get(5).content(),
+                "Second inspect output before failed mutation must remain intact");
+    }
+
+    @Test
+    public void testPruneExpiredDomPrunesOversizedInspectAfterSuccessfulMutation() throws Exception
+    {
+        final String hugeOuterHtml = "<div class='pdp'>" + "x".repeat(10_000) + "</div>";
+        final ObjectNode inspectResponse = MAPPER.createObjectNode();
+        inspectResponse.put("status", "SUCCESS");
+        inspectResponse.put("action", "inspect");
+        inspectResponse.put("selector", "[data-testid='cockpit-xpdp']");
+        inspectResponse.put("tagName", "div");
+        inspectResponse.put("outerHTML", hugeOuterHtml);
+        inspectResponse.put("text", "Product details");
+        final String largeInspectPayload = inspectResponse.toString();
+
+        final ObjectNode inspectSchema = MAPPER.createObjectNode();
+        inspectSchema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("inspect", "Inspects DOM element", inspectSchema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), largeInspectPayload);
+            }
+        });
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("click", "Clicks element", inspectSchema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\",\"action\":\"click\"}");
+            }
+        });
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", inspectSchema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click 'Was gehört dazu?'");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("", new TokenUsage(100, 20, 120), "mock",
+                        List.of(new ToolCall("call-insp", "inspect",
+                                MAPPER.createObjectNode().put("selector", "[data-testid='cockpit-xpdp']"))));
+            }
+            if (t == 2)
+            {
+                // Right after inspect (no mutation yet), Turn 2 MUST see the full inspect output
+                final ChatMessage inspectMsg = req.messages().stream()
+                        .filter(m -> m.role() == Role.TOOL && "call-insp".equals(m.toolCallId()))
+                        .findFirst()
+                        .orElseThrow();
+                Assertions.assertTrue(inspectMsg.content().contains("x".repeat(10_000)),
+                        "Turn 2 must see full unpruned inspect output before any mutation");
+                return new LlmResponse("", new TokenUsage(120, 20, 140), "mock",
+                        List.of(new ToolCall("call-clk", "click",
+                                MAPPER.createObjectNode().put("selector", "[data-testid='whats-included']"))));
+            }
+            if (t == 3)
+            {
+                // After successful click mutation, Turn 1 inspect output MUST be pruned to a JSON stub
+                final ChatMessage inspectMsg = req.messages().stream()
+                        .filter(m -> m.role() == Role.TOOL && "call-insp".equals(m.toolCallId()))
+                        .findFirst()
+                        .orElseThrow();
+                Assertions.assertEquals("inspect", inspectMsg.toolName());
+                Assertions.assertFalse(inspectMsg.content().contains("x".repeat(100)),
+                        "Post-mutation inspect output must be pruned: " + inspectMsg.content());
+                final JsonNode prunedJson = MAPPER.readTree(inspectMsg.content());
+                Assertions.assertTrue(prunedJson.isObject());
+                Assertions.assertTrue(prunedJson.path("pruned").asBoolean());
+                Assertions.assertEquals("[data-testid='cockpit-xpdp']", prunedJson.path("selector").asText());
+                Assertions.assertTrue(prunedJson.path("note").asText().contains(
+                        "[Previous inspect(\"[data-testid='cockpit-xpdp']\") output pruned after page mutation]"));
+
+                return new LlmResponse("Done", new TokenUsage(50, 10, 60), "mock",
+                        List.of(new ToolCall("call-done", "complete_step",
+                                MAPPER.createObjectNode().put("summary", "Clicked button"))));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 30);
+        step.execute(this.context);
+
+        Assertions.assertEquals("Clicked button", this.context.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+        Assertions.assertEquals(3, turn.get());
+    }
+
+    @Test
+    public void testPruneExpiredDomSameBatchClickThenInspectPrunesOnlyPreMutationInspect() throws Exception
+    {
+        final String oldPayload = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#old\",\"tagName\":\"div\",\"outerHTML\":\"<div>"
+                + "o".repeat(5_000) + "</div>\"}";
+        final String newPayload = "{\"status\":\"SUCCESS\",\"action\":\"inspect\",\"selector\":\"#new-panel\",\"tagName\":\"div\",\"outerHTML\":\"<div>"
+                + "n".repeat(5_000) + "</div>\"}";
+
+        final List<ChatMessage> conversation = new ArrayList<>();
+        conversation.add(ChatMessage.system("System prompt"));
+        conversation.add(ChatMessage.user("Switch tab and inspect"));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-old", "inspect", MAPPER.createObjectNode().put("selector", "#old")))));
+        conversation.add(ChatMessage.tool("c-old", "inspect", oldPayload));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-click", "click", MAPPER.createObjectNode().put("selector", "#tab-2")),
+                new ToolCall("c-new", "inspect", MAPPER.createObjectNode().put("selector", "#new-panel")))));
+        conversation.add(ChatMessage.tool("c-click", "click", "{\"status\":\"SUCCESS\",\"action\":\"click\"}"));
+        conversation.add(ChatMessage.tool("c-new", "inspect", newPayload));
+
+        AgentToolLoopStep.pruneExpiredDomFromConversation(conversation);
+
+        final JsonNode prunedOld = MAPPER.readTree(conversation.get(3).content());
+        Assertions.assertTrue(prunedOld.path("pruned").asBoolean(), "Pre-mutation inspect(#old) must be pruned");
+        Assertions.assertEquals("#old", prunedOld.path("selector").asText());
+
+        Assertions.assertEquals(newPayload, conversation.get(6).content(),
+                "Post-mutation inspect(#new-panel) in the same batch must NOT be pruned");
+    }
+
+    @Test
+    public void testPruneExpiredDomPreservesFailedInspectMessageBeforeMutation()
+    {
+        final String failedInspectPayload = "{\"status\":\"ERROR\",\"action\":\"inspect\",\"selector\":\"#broken\",\"error\":\""
+                + "e".repeat(800) + "\"}";
+
+        final List<ChatMessage> conversation = new ArrayList<>();
+        conversation.add(ChatMessage.system("System prompt"));
+        conversation.add(ChatMessage.user("Inspect and click"));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-fail-insp", "inspect", MAPPER.createObjectNode().put("selector", "#broken")))));
+        conversation.add(ChatMessage.tool("c-fail-insp", "inspect", failedInspectPayload));
+        conversation.add(ChatMessage.assistant(List.of(
+                new ToolCall("c-click", "click", MAPPER.createObjectNode().put("selector", "#ok")))));
+        conversation.add(ChatMessage.tool("c-click", "click", "{\"status\":\"SUCCESS\",\"action\":\"click\"}"));
+
+        AgentToolLoopStep.pruneExpiredDomFromConversation(conversation);
+
+        Assertions.assertEquals(failedInspectPayload, conversation.get(3).content(),
+                "Failed inspect ERROR message must NOT be rewritten to pruned SUCCESS");
+    }
+
+    @Test
+    public void testStorePrefixBatchWithSingleActionExecutesInSingleTurn() throws Exception
+    {
+        final List<String> executedOrder = new ArrayList<>();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores value or count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("store:" + call.arguments().path("mode").asText());
+                return ToolResult.success(call.callId(), "{\"status\":\"success\",\"variableName\":\"storedPreviousCount\",\"storedValue\":\"12\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls page", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("scroll:" + call.arguments().path("direction").asText());
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Capture visible product card count and scroll down");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION,
+                "Capture the current number of visible product cards in 'storedPreviousCount', then scroll to the bottom.");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Capturing card count then scrolling", new TokenUsage(100, 20, 120), "mock",
+                        List.of(
+                                new ToolCall("call-1", "store", MAPPER.createObjectNode()
+                                        .put("variableName", "storedPreviousCount")
+                                        .put("selector", ".product-card")
+                                        .put("mode", "count")),
+                                new ToolCall("call-2", "scroll", MAPPER.createObjectNode()
+                                        .put("direction", "bottom")),
+                                new ToolCall("call-3", "complete_step", MAPPER.createObjectNode()
+                                        .put("summary", "Captured count and scrolled"))
+                        ));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(1, turn.get(), "store + single action + complete_step must finish in 1 LLM turn");
+        Assertions.assertEquals(List.of("store:count", "scroll:bottom"), executedOrder);
+        Assertions.assertEquals(2, playbookStep.getToolCalls().size());
+        Assertions.assertEquals("store", playbookStep.getToolCalls().get(0).toolName());
+        Assertions.assertEquals("scroll", playbookStep.getToolCalls().get(1).toolName());
+        Assertions.assertEquals(2, playbookStep.getActions().size());
+    }
+
+    @Test
+    public void testStorePrefixBatchAbortsRemainingCallsOnStoreError() throws Exception
+    {
+        final List<String> executedOrder = new ArrayList<>();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        final AtomicBoolean failStore = new AtomicBoolean(true);
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores value or count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (failStore.getAndSet(false))
+                {
+                    return ToolResult.error(call.callId(), "{\"status\":\"ERROR\",\"error\":\"Selector empty\"}");
+                }
+                executedOrder.add("store");
+                return ToolResult.success(call.callId(), "{\"status\":\"success\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls page", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("scroll");
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Capture count and scroll");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Capture count and scroll");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse("Attempt store + scroll", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("call-1", "store", MAPPER.createObjectNode()
+                                        .put("variableName", "cnt")
+                                        .put("selector", ".bad")
+                                        .put("mode", "count")),
+                                new ToolCall("call-2", "scroll", MAPPER.createObjectNode()
+                                        .put("direction", "bottom")),
+                                new ToolCall("call-3", "complete_step", MAPPER.createObjectNode()
+                                        .put("summary", "Should be skipped on error"))
+                        ));
+            }
+            if (t == 2)
+            {
+                // Verify skipped tool message was recorded and retry cleanly
+                final String lastContent = req.messages().get(req.messages().size() - 1).content();
+                Assertions.assertTrue(lastContent.contains("SKIPPED"), "Expected SKIPPED tool result for aborted scroll: " + lastContent);
+                return new LlmResponse("Retry store + scroll", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("call-4", "store", MAPPER.createObjectNode()
+                                        .put("variableName", "cnt")
+                                        .put("selector", ".good")
+                                        .put("mode", "count")),
+                                new ToolCall("call-5", "scroll", MAPPER.createObjectNode()
+                                        .put("direction", "bottom")),
+                                new ToolCall("call-6", "complete_step", MAPPER.createObjectNode()
+                                        .put("summary", "Recovered and completed"))
+                        ));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(2, turn.get());
+        Assertions.assertEquals(List.of("store", "scroll"), executedOrder, "Scroll from turn 1 must be aborted when leading store fails");
+    }
+
+    @Test
+    public void testStorePrefixFollowedByMultipleNonBatchableActionsIsNotCohesiveBatch() throws Exception
+    {
+        final List<String> executedOrder = new ArrayList<>();
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores value", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("store");
+                return ToolResult.success(call.callId(), "{\"status\":\"success\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("scroll");
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("click", "Clicks", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedOrder.add("click");
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep("Store, scroll, then click");
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Store count, scroll, and click button");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                // [store, scroll, click] has 2 non-batchable trailing actions -> must NOT run as a batch
+                return new LlmResponse("Proposing store + scroll + click", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("call-1", "store", MAPPER.createObjectNode().put("variableName", "v").put("value", "1")),
+                                new ToolCall("call-2", "scroll", MAPPER.createObjectNode().put("direction", "bottom")),
+                                new ToolCall("call-3", "click", MAPPER.createObjectNode().put("selector", "#load-more"))
+                        ));
+            }
+            if (t == 2)
+            {
+                Assertions.assertEquals(List.of("store"), executedOrder, "Only leading store should execute on Turn 1");
+                return new LlmResponse("Now completing", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("call-4", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        step.execute(this.context);
+
+        Assertions.assertEquals(2, turn.get());
+        Assertions.assertEquals(List.of("store"), executedOrder);
+    }
+
+    @Test
+    public void testTwoTurnStoreCountThenCompareToVariableFlow() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        final ExecutionContext flowCtx = new ExecutionContext(sessionData);
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+
+        final AtomicInteger liveCardCount = new AtomicInteger(12);
+        final AtomicReference<String> capturedCompareVar = new AtomicReference<>();
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("store", "Stores count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                final String varName = call.arguments().path("variableName").asText();
+                final String countStr = String.valueOf(liveCardCount.get());
+                sessionData.putDynamic(varName, countStr, false);
+                return ToolResult.success(call.callId(), "{\"status\":\"success\",\"variableName\":\"" + varName + "\",\"storedValue\":\"" + countStr + "\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("scroll", "Scrolls", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                liveCardCount.set(24);
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_count", "Asserts count", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                final String varRef = call.arguments().path("compareToVariable").asText();
+                capturedCompareVar.set(varRef);
+                final String bareName = varRef.startsWith("${") && varRef.endsWith("}")
+                        ? varRef.substring(2, varRef.length() - 1)
+                        : varRef;
+                final int baseline = Integer.parseInt(String.valueOf(sessionData.get(bareName)));
+                Assertions.assertTrue(liveCardCount.get() > baseline);
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\",\"matched\":true}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        // Step 1: capture count and scroll in 1 LLM call
+        final PlaybookStep step1 = new PlaybookStep("Capture the current number of visible product cards in 'storedPreviousCount', then scroll to the bottom.");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step1);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, step1.getInstruction());
+
+        final AtomicInteger totalLlmCalls = new AtomicInteger(0);
+        final AgentLoopLlmCaller step1Caller = (req, ctx) ->
+        {
+            totalLlmCalls.incrementAndGet();
+            return new LlmResponse("Capturing pre-scroll count and scrolling", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("s1-store", "store", MAPPER.createObjectNode()
+                                    .put("variableName", "storedPreviousCount")
+                                    .put("selector", ".product-card")
+                                    .put("mode", "count")),
+                            new ToolCall("s1-scroll", "scroll", MAPPER.createObjectNode().put("direction", "bottom")),
+                            new ToolCall("s1-done", "complete_step", MAPPER.createObjectNode().put("summary", "Scrolled"))
+                    ));
+        };
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), step1Caller, 10).execute(flowCtx);
+        Assertions.assertEquals("12", sessionData.get("storedPreviousCount"));
+
+        // Step 2: verify > ${storedPreviousCount} in 1 LLM call (with raw template hint + unexpanded compareToVariable)
+        final PlaybookStep step2 = new PlaybookStep("Verify that more than ${storedPreviousCount} visible product cards are displayed in the grid.");
+        step2.setRawInstruction("Verify that more than ${storedPreviousCount} visible product cards are displayed in the grid.");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step2);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify that more than 12 visible product cards are displayed in the grid.");
+        flowCtx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", "Verify that more than 12 visible product cards are displayed in the grid.");
+
+        final AgentLoopLlmCaller step2Caller = (req, ctx) ->
+        {
+            totalLlmCalls.incrementAndGet();
+            final String userMsg = req.messages().get(req.messages().size() - 1).content();
+            Assertions.assertTrue(userMsg.contains("Current step references session variable(s): ${storedPreviousCount}"),
+                    "Expected prompt hint for template-referenced storedPreviousCount, got:\n" + userMsg);
+            Assertions.assertTrue(userMsg.contains("compareToVariable"), userMsg);
+
+            return new LlmResponse("Asserting dynamic count > storedPreviousCount", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("s2-assert", "assert_count", MAPPER.createObjectNode()
+                                    .put("selector", ".product-card")
+                                    .put("operator", "GT")
+                                    .put("compareToVariable", "${storedPreviousCount}")),
+                            new ToolCall("s2-done", "complete_step", MAPPER.createObjectNode().put("summary", "Verified count increased"))
+                    ));
+        };
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), step2Caller, 10).execute(flowCtx);
+
+        Assertions.assertEquals(2, totalLlmCalls.get(), "Entire capture+scroll -> dynamic assert_count flow must complete in 2 LLM calls total");
+        Assertions.assertEquals("${storedPreviousCount}", capturedCompareVar.get(),
+                "compareToVariable must arrive unexpanded at assert_count rather than being resolved to '12'");
+    }
+
+    @Test
+    public void testNoSuchFrameExceptionIsRecoverableAndEscalatesContextLevel() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        final AtomicInteger callCount = new AtomicInteger(0);
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("frame_fill", "Fills input in frame", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (callCount.incrementAndGet() == 1)
+                {
+                    throw new NoSuchFrameException("Failed to switch to frame hierarchy 'span[data-cse=\"encryptedCardNumber\"] >>> iframe': no such frame");
+                }
+                return ToolResult.success(call.callId(), "Filled card number inside iframe");
+            }
+        });
+
+        final ContextLevel initialLevel = ContextLevel.MINIMAL;
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, initialLevel);
+
+        final AtomicReference<String> observedToolError = new AtomicReference<>();
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int currentTurn = turn.incrementAndGet();
+            if (currentTurn == 1)
+            {
+                return new LlmResponse("Trying frame fill with wrapper span", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c1", "frame_fill", MAPPER.createObjectNode())));
+            }
+            if (currentTurn == 2)
+            {
+                req.messages().stream()
+                        .filter(m -> m.content() != null && m.content().contains("Frame error:"))
+                        .map(m -> m.content())
+                        .findFirst()
+                        .ifPresent(observedToolError::set);
+                return new LlmResponse("Retrying with valid iframe selector", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("c2", "frame_fill", MAPPER.createObjectNode()),
+                                new ToolCall("c3", "complete_step", MAPPER.createObjectNode().put("summary", "Recovered after frame error"))
+                        ));
+            }
+            return new LlmResponse("Done", new TokenUsage(5, 5, 10), "mock",
+                    List.of(new ToolCall("c4", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+
+        Assertions.assertEquals(2, callCount.get(), "Agent must retry tool after recoverable NoSuchFrameException");
+        Assertions.assertNotNull(observedToolError.get(), "Recoverable frame error hint must be fed back to the LLM");
+        Assertions.assertTrue(observedToolError.get().contains("<iframe>"),
+                "Error message must guide LLM to target <iframe>/<frame> elements, got: " + observedToolError.get());
+        Assertions.assertEquals(initialLevel.escalate(),
+                this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL),
+                "Active context level must escalate on NoSuchFrameException");
+    }
+
+    @Test
+    public void testNoSuchWindowExceptionIsRecoverableAndEscalatesContextLevel() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        final AtomicInteger callCount = new AtomicInteger(0);
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("popup_click", "Clicks element in popup", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if (callCount.incrementAndGet() == 1)
+                {
+                    throw new NoSuchWindowException("no such window: target window already closed");
+                }
+                return ToolResult.success(call.callId(), "Clicked on main window");
+            }
+        });
+
+        final ContextLevel initialLevel = ContextLevel.MINIMAL;
+        this.context.getTransientData().put(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL, initialLevel);
+
+        final AtomicReference<String> observedToolError = new AtomicReference<>();
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            final int currentTurn = turn.incrementAndGet();
+            if (currentTurn == 1)
+            {
+                return new LlmResponse("Clicking popup button", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("w1", "popup_click", MAPPER.createObjectNode())));
+            }
+            req.messages().stream()
+                    .filter(m -> m.content() != null && m.content().contains("Window/tab error:"))
+                    .map(m -> m.content())
+                    .findFirst()
+                    .ifPresent(observedToolError::set);
+            return new LlmResponse("Continuing on active window", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("w2", "popup_click", MAPPER.createObjectNode()),
+                            new ToolCall("w3", "complete_step", MAPPER.createObjectNode().put("summary", "Recovered after closed popup"))
+                    ));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        Assertions.assertDoesNotThrow(() -> step.execute(this.context));
+
+        Assertions.assertEquals(2, callCount.get(), "Agent must retry after recoverable NoSuchWindowException");
+        Assertions.assertNotNull(observedToolError.get(), "Recoverable window/tab error hint must be fed back to the LLM");
+        Assertions.assertTrue(observedToolError.get().contains("no longer available"),
+                "Error message must explain closed window/tab state, got: " + observedToolError.get());
+        Assertions.assertEquals(initialLevel.escalate(),
+                this.context.getTransientData().get(ExecutionContext.KEY_CURRENT_CONTEXT_LEVEL),
+                "Active context level must escalate on NoSuchWindowException");
+    }
+
+    @Test
+    public void testNoSuchFrameExceptionWithFatalSessionCauseTriggersStopCriterion6()
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("dead_session_frame", "Throws wrapped dead session", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                throw new NoSuchFrameException("Failed to switch to frame", new NoSuchSessionException("Session ID is null"));
+            }
+        });
+
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+                new LlmResponse("Trying frame action", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("d1", "dead_session_frame", MAPPER.createObjectNode())));
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 10);
+        final ConclusiveFailureException thrown = Assertions.assertThrows(ConclusiveFailureException.class, () -> step.execute(this.context));
+        Assertions.assertTrue(thrown.getMessage().contains("Fatal environment failure"));
+    }
+
+    @Test
+    public void testRecoverOpenWindowHandlesEmptyDeadSessionAndFallbackRace()
+    {
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(null));
+
+        // 1. Empty handles -> fatal (false)
+        final WebDriver emptyDriver = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) -> "getWindowHandles".equals(method.getName()) ? Set.of() : null);
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(emptyDriver));
+
+        // 2. Dead session -> fatal (false)
+        final WebDriver deadDriver = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        throw new NoSuchSessionException("Browser session closed");
+                    }
+                    return null;
+                });
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(deadDriver));
+
+        // 3. First handle closes concurrently, second handle succeeds even when defaultContent throws UnhandledAlertException
+        final List<String> switchedHandles = new ArrayList<>();
+        final WebDriver[] fallbackRef = new WebDriver[1];
+        final WebDriver.TargetLocator locator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.TargetLocator.class},
+                (proxy, method, args) ->
+                {
+                    if ("window".equals(method.getName()))
+                    {
+                        final String handle = String.valueOf(args[0]);
+                        if ("stale-popup".equals(handle))
+                        {
+                            throw new NoSuchWindowException("Popup closed mid-switch");
+                        }
+                        switchedHandles.add(handle);
+                        return fallbackRef[0];
+                    }
+                    if ("defaultContent".equals(method.getName()))
+                    {
+                        throw new UnhandledAlertException("Alert open on main window");
+                    }
+                    return null;
+                });
+        final Set<String> orderedHandles = new LinkedHashSet<>(List.of("stale-popup", "main-window"));
+        fallbackRef[0] = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        return orderedHandles;
+                    }
+                    if ("switchTo".equals(method.getName()))
+                    {
+                        return locator;
+                    }
+                    return null;
+                });
+
+        FrameContextManager.setActiveFramePath("#old-frame");
+        try
+        {
+            Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(fallbackRef[0]));
+            Assertions.assertEquals(List.of("main-window"), switchedHandles);
+            Assertions.assertNull(FrameContextManager.getActiveFramePath(), "Active frame path must be cleared after window recovery");
+        }
+        finally
+        {
+            FrameContextManager.resetActiveFramePath();
+        }
+
+        // 4. Dead session thrown from defaultContent() must return false (Stop Criterion 6)
+        final WebDriver[] deadDefaultRef = new WebDriver[1];
+        final WebDriver.TargetLocator deadDefaultLocator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.TargetLocator.class},
+                (proxy, method, args) ->
+                {
+                    if ("window".equals(method.getName()))
+                    {
+                        return deadDefaultRef[0];
+                    }
+                    if ("defaultContent".equals(method.getName()))
+                    {
+                        throw new NoSuchSessionException("Session died during defaultContent");
+                    }
+                    return null;
+                });
+        deadDefaultRef[0] = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        return Set.of("main-window");
+                    }
+                    if ("switchTo".equals(method.getName()))
+                    {
+                        return deadDefaultLocator;
+                    }
+                    return null;
+                });
+        Assertions.assertFalse(AgentToolLoopStep.recoverOpenWindow(deadDefaultRef[0]));
+
+        // 5. Window closing during defaultContent() must advance to the next open handle
+        final List<String> retrySwitchedHandles = new ArrayList<>();
+        final AtomicReference<String> activeHandle = new AtomicReference<>();
+        final WebDriver[] closingDefaultRef = new WebDriver[1];
+        final WebDriver.TargetLocator closingDefaultLocator = (WebDriver.TargetLocator) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.TargetLocator.class},
+                (proxy, method, args) ->
+                {
+                    if ("window".equals(method.getName()))
+                    {
+                        final String handle = String.valueOf(args[0]);
+                        activeHandle.set(handle);
+                        retrySwitchedHandles.add(handle);
+                        return closingDefaultRef[0];
+                    }
+                    if ("defaultContent".equals(method.getName()))
+                    {
+                        if ("closing-tab".equals(activeHandle.get()))
+                        {
+                            throw new NoSuchWindowException("Tab closed right before defaultContent");
+                        }
+                        return closingDefaultRef[0];
+                    }
+                    return null;
+                });
+        final Set<String> retryHandles = new LinkedHashSet<>(List.of("closing-tab", "surviving-main"));
+        closingDefaultRef[0] = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {WebDriver.class},
+                (proxy, method, args) ->
+                {
+                    if ("getWindowHandles".equals(method.getName()))
+                    {
+                        return retryHandles;
+                    }
+                    if ("switchTo".equals(method.getName()))
+                    {
+                        return closingDefaultLocator;
+                    }
+                    return null;
+                });
+        Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(closingDefaultRef[0]));
+        Assertions.assertEquals(List.of("closing-tab", "surviving-main"), retrySwitchedHandles);
+    }
 }
-
-

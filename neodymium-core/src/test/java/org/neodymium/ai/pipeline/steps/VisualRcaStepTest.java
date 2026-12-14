@@ -41,6 +41,7 @@ import org.neodymium.ai.client.MockLlmProvider;
 import org.neodymium.ai.client.SutAttachment;
 import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEvent;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.event.llm.LlmRequestSentEvent;
@@ -385,6 +386,68 @@ public class VisualRcaStepTest
             "Sensitive value in activeFormValidationState must be masked");
         Assertions.assertFalse(sentRequest.userMessage().contains("SuperSecretValidity999!"),
             "Raw sensitive value must never reach VisualRcaPrompt");
+    }
+
+    /**
+     * Goal: Verifies that {@link VisualRcaStep} skips capture and LLM calls by default when
+     * the session runs in {@link ExecutionMode#REPLAY_STRICT}.
+     */
+    @Test
+    public void testVisualRcaStepSkippedByDefaultInReplayStrict() throws Exception
+    {
+        System.clearProperty("neodymium.ai.visualRca.enabled");
+        AiConfiguration.resetInstance();
+
+        final SessionData sessionData = new SessionData();
+        final LlmRegistry registry = new LlmRegistry();
+        final MockLlmProvider strictMockProvider = new MockLlmProvider();
+        strictMockProvider.addResponse(new LlmResponse("Should not be called", new TokenUsage(10, 5, 15), "mock-model"));
+        registry.registerProvider(strictMockProvider);
+
+        final MockTargetExecutor executor = new MockTargetExecutor();
+        final AiSession strictSession = AiSession.mock(ExecutionMode.REPLAY_STRICT, sessionData, registry, eventBus, executor);
+        final ExecutionContext strictContext = strictSession.getExecutionContext();
+        strictContext.getTransientData().put(ExecutionContext.KEY_SESSION, strictSession);
+        strictContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, executor);
+        strictContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, new PlaybookStep("Click #checkout"));
+
+        new VisualRcaStep("Element not found").execute(strictContext);
+
+        Assertions.assertNull(strictContext.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
+        Assertions.assertNull(strictContext.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT));
+        Assertions.assertNull(strictMockProvider.getLastRequest());
+        Assertions.assertTrue(strictMockProvider.hasQueuedResponses());
+        Assertions.assertTrue(executor.getCapturedContextLevels().isEmpty());
+    }
+
+    /**
+     * Goal: Verifies that {@link VisualRcaStep} executes in {@link ExecutionMode#REPLAY_STRICT}
+     * when explicitly opted into via {@code neodymium.ai.visualRca.enabled=true}.
+     */
+    @Test
+    public void testVisualRcaStepRunsInReplayStrictWhenExplicitlyOptedIn() throws Exception
+    {
+        System.setProperty("neodymium.ai.visualRca.enabled", "true");
+        AiConfiguration.resetInstance();
+
+        final SessionData sessionData = new SessionData();
+        final LlmRegistry registry = new LlmRegistry();
+        final MockLlmProvider strictMockProvider = new MockLlmProvider();
+        strictMockProvider.addResponse(new LlmResponse("Opted-in strict RCA diagnosis.", new TokenUsage(15, 10, 25), "mock-model"));
+        registry.registerProvider(strictMockProvider);
+
+        final MockTargetExecutor executor = new MockTargetExecutor();
+        final AiSession strictSession = AiSession.mock(ExecutionMode.REPLAY_STRICT, sessionData, registry, eventBus, executor);
+        final ExecutionContext strictContext = strictSession.getExecutionContext();
+        strictContext.getTransientData().put(ExecutionContext.KEY_SESSION, strictSession);
+        strictContext.getTransientData().put(ExecutionContext.KEY_TARGET_EXECUTOR, executor);
+        strictContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, new PlaybookStep("Click #checkout"));
+
+        new VisualRcaStep("Element not found").execute(strictContext);
+
+        Assertions.assertEquals("Opted-in strict RCA diagnosis.",
+            strictContext.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
+        Assertions.assertEquals(1, strictContext.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT));
     }
 
     private interface MockJsDriver extends WebDriver, JavascriptExecutor

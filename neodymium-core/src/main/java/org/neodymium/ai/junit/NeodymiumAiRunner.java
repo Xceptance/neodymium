@@ -961,7 +961,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             
             final LlmRegistry registry = new LlmRegistry();
             final AiConfiguration config = AiConfiguration.getInstance();
-            LlmRegistry.bootstrap(registry, config);
+            LlmRegistry.bootstrap(registry, config, this.mode);
 
             final ExecutionEventBus eventBus = new ExecutionEventBus();
             final SelenideTargetExecutor executor = new SelenideTargetExecutor();
@@ -1018,8 +1018,10 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
 
             if (isInteractive || isManagerActive || isConsoleExecutionLogsEnabled)
             {
-                final String fallbackRunId = config.getProperty("neodymium.runId", InteractiveConsoleEngine.getRunFolder());
-                final String runId = config.getProperty("neodymium.managerRunId", fallbackRunId);
+                final String explicitRunId = InteractiveConsoleEngine.resolveExplicitRunFolder(
+                    key -> config.getProperty(key, "")
+                );
+                final String runId = explicitRunId != null ? explicitRunId : InteractiveConsoleEngine.getRunFolder();
                 final InteractiveConsoleEngine consoleEngine = new InteractiveConsoleEngine(runId);
                 activeConsoleEngine = consoleEngine;
                 final ExtensionContext rootContext = context.getRoot();
@@ -1045,8 +1047,8 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                     try
                     {
                         final InteractiveConsoleServer consoleServer = new InteractiveConsoleServer(consoleEngine);
-                        consoleServer.openBrowser();
                         executionContext.getTransientData().put("interactiveConsoleServer", consoleServer);
+                        consoleServer.openBrowser();
                     }
                     catch (final Exception e)
                     {
@@ -1911,16 +1913,6 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                             }
                         }
                     }
-                    if (execCtx != null && execCtx.getTransientData().get("interactiveConsoleServer") instanceof InteractiveConsoleServer consoleServer)
-                    {
-                        try
-                        {
-                            consoleServer.stop();
-                        }
-                        catch (final Exception ignored)
-                        {
-                        }
-                    }
                     try
                     {
                         this.session.close();
@@ -1945,6 +1937,18 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             }
             finally
             {
+                if (this.session != null && this.session.getExecutionContext() != null
+                    && this.session.getExecutionContext().getTransientData().remove("interactiveConsoleServer") instanceof InteractiveConsoleServer consoleServer)
+                {
+                    try
+                    {
+                        consoleServer.stop();
+                    }
+                    catch (final Exception e)
+                    {
+                        LOGGER.warn("⚠️ Failed to stop standalone InteractiveConsoleServer in afterEach: {}", e.getMessage());
+                    }
+                }
                 // Never leak the tracked iframe context into the next test running on this (pooled) thread
                 if (WebDriverRunner.hasWebDriverStarted() && FrameContextManager.getActiveFramePath() != null)
                 {
@@ -2112,14 +2116,13 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                 ? Math.max(1, System.currentTimeMillis() - startTime)
                 : 0;
 
-            @SuppressWarnings("unchecked")
-            final List<String> warnings = (List<String>) execCtx.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+            final List<String> warnings = StateMachineRunner.collectSessionWarnings(execCtx);
 
             final ExecutionContext prev = ExecutionContext.getActiveContext();
             try
             {
                 ExecutionContext.setActiveContext(execCtx);
-                this.session.getEventBus().dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warnings != null ? warnings : Collections.emptyList()));
+                this.session.getEventBus().dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warnings));
                 StateMachineRunner.logFinalStatsSummary(execCtx, totalDurationMs, overallSuccess, failure);
                 this.session.runPostHooks(overallSuccess);
             }
@@ -2192,7 +2195,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                 try
                 {
                     ExecutionContext.setActiveContext(execCtx);
-                    this.session.getEventBus().dispatch(new SessionFinishedEvent(0, false, Collections.emptyList()));
+                    this.session.getEventBus().dispatch(new SessionFinishedEvent(0, false, StateMachineRunner.collectSessionWarnings(execCtx)));
                 }
                 finally
                 {

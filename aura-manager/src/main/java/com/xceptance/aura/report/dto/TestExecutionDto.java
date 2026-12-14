@@ -230,6 +230,11 @@ public final class TestExecutionDto
     private final JsonNode llmCalls;
     private final String playbookContent;
     private List<ExecutionAttachmentDto> attachments;
+    private List<String> warnings = new ArrayList<>();
+    private int warningsCount;
+    private int verificationFailedStepsCount;
+    private int verifiedStepsCount;
+    private boolean verificationCountsComputed;
 
     public TestExecutionDto()
     {
@@ -463,30 +468,52 @@ public final class TestExecutionDto
         @JsonProperty("attachments") final List<ExecutionAttachmentDto> attachments)
     {
         final String effectiveTestClass;
-        if (testClass != null && !testClass.trim().isEmpty())
+        final String trimmedTestClass = testClass != null ? testClass.trim() : "";
+        if (!trimmedTestClass.isEmpty() && !"yaml".equalsIgnoreCase(trimmedTestClass))
         {
-            effectiveTestClass = testClass.trim();
+            effectiveTestClass = trimmedTestClass;
+        }
+        else if (playbookFile != null && !playbookFile.trim().isEmpty())
+        {
+            effectiveTestClass = playbookFile.trim();
         }
         else if (testFile != null && !testFile.trim().isEmpty())
         {
             String tf = testFile.trim();
             if (tf.contains("#"))
             {
-                tf = tf.substring(0, tf.indexOf('#'));
+                tf = tf.substring(0, tf.indexOf('#')).trim();
             }
-            if (tf.contains("."))
+            final String lowerTf = tf.toLowerCase(Locale.ROOT);
+            if (lowerTf.endsWith(".yaml") || lowerTf.endsWith(".yml") || lowerTf.endsWith(".steps"))
             {
-                tf = tf.substring(tf.lastIndexOf('.') + 1);
+                effectiveTestClass = tf;
             }
-            effectiveTestClass = !tf.trim().isEmpty() ? tf.trim() : "DefaultClass";
-        }
-        else if (junitTags != null && !junitTags.isEmpty() && !junitTags.get(0).trim().isEmpty())
-        {
-            effectiveTestClass = junitTags.get(0).trim();
+            else
+            {
+                if (tf.contains("."))
+                {
+                    tf = tf.substring(tf.lastIndexOf('.') + 1);
+                }
+                effectiveTestClass = !tf.trim().isEmpty() ? tf.trim() : "DefaultClass";
+            }
         }
         else
         {
-            effectiveTestClass = "DefaultClass";
+            final String yamlFromTestName = extractYamlFilePrefix(testName);
+            if (yamlFromTestName != null)
+            {
+                effectiveTestClass = yamlFromTestName;
+            }
+            else if (junitTags != null && !junitTags.isEmpty() && !junitTags.get(0).trim().isEmpty()
+                && !"yaml".equalsIgnoreCase(junitTags.get(0).trim()))
+            {
+                effectiveTestClass = junitTags.get(0).trim();
+            }
+            else
+            {
+                effectiveTestClass = !trimmedTestClass.isEmpty() ? trimmedTestClass : "DefaultClass";
+            }
         }
         this.testClass = effectiveTestClass;
 
@@ -616,6 +643,7 @@ public final class TestExecutionDto
         if (this.blocks != null)
         {
             getHealedStepsCount();
+            computeVerificationCountsIfNeeded();
         }
         this.steps = steps;
         this.executionMode = (executionMode != null && !executionMode.isBlank()) ? executionMode : ((mode != null && !mode.isBlank()) ? mode : null);
@@ -1013,7 +1041,8 @@ public final class TestExecutionDto
     }
 
     /**
-     * Returns the simple class name derived from the fully qualified {@link #testClass}.
+     * Returns the simple class name derived from the fully qualified {@link #testClass},
+     * while preserving YAML/playbook file extensions (e.g. {@code .yaml}, {@code .yml}, {@code .steps}).
      *
      * @return the simple class name without package prefix, or "DefaultClass" if empty
      */
@@ -1024,8 +1053,37 @@ public final class TestExecutionDto
             return "DefaultClass";
         }
         final String trimmed = testClass.trim();
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps"))
+        {
+            return trimmed;
+        }
         final int lastDot = trimmed.lastIndexOf('.');
         return (lastDot >= 0 && lastDot < trimmed.length() - 1) ? trimmed.substring(lastDot + 1) : trimmed;
+    }
+
+    private static String extractYamlFilePrefix(final String rawTestName)
+    {
+        if (rawTestName == null || rawTestName.isBlank())
+        {
+            return null;
+        }
+        String prefix = rawTestName.trim();
+        if (prefix.contains("#"))
+        {
+            prefix = prefix.substring(0, prefix.indexOf('#'));
+        }
+        if (prefix.contains(" · "))
+        {
+            prefix = prefix.substring(0, prefix.indexOf(" · "));
+        }
+        else if (prefix.contains(" "))
+        {
+            prefix = prefix.substring(0, prefix.indexOf(' '));
+        }
+        prefix = prefix.trim();
+        final String lower = prefix.toLowerCase(Locale.ROOT);
+        return (lower.endsWith(".yaml") || lower.endsWith(".yml") || lower.endsWith(".steps")) ? prefix : null;
     }
 
     public String getTestMethod()
@@ -1361,11 +1419,23 @@ public final class TestExecutionDto
 
     public void setBlocks(final JsonNode blocks)
     {
+        if (this.blocks != null)
+        {
+            computeVerificationCountsIfNeeded();
+        }
         if (blocks != null)
         {
             getHealedStepsCount();
         }
         this.blocks = blocks;
+        if (blocks != null)
+        {
+            this.verificationCountsComputed = false;
+            final int[] counts = countVerificationResults(blocks);
+            this.verifiedStepsCount = counts[0];
+            this.verificationFailedStepsCount = counts[1];
+            this.verificationCountsComputed = true;
+        }
     }
 
     public void setSteps(final JsonNode steps)
@@ -2132,6 +2202,194 @@ public final class TestExecutionDto
         {
             this.content = content;
         }
+    }
+
+    /**
+     * Counts verified (passed) and verification-failed steps across {@code before}, {@code steps},
+     * and {@code after} blocks, including nested {@code subSteps}.
+     *
+     * @param blocksNode the {@code blocks} JSON node
+     * @return two-element array {@code [verifiedCount, verificationFailedCount]}
+     */
+    public static int[] countVerificationResults(final JsonNode blocksNode)
+    {
+        final int[] counts = new int[2];
+        if (blocksNode == null || !blocksNode.isObject())
+        {
+            return counts;
+        }
+        for (final String key : List.of("before", "steps", "after"))
+        {
+            final JsonNode arr = blocksNode.path(key);
+            if (arr.isArray())
+            {
+                accumulateVerificationCounts(arr, counts);
+            }
+        }
+        return counts;
+    }
+
+    private static void accumulateVerificationCounts(final JsonNode stepsArray, final int[] counts)
+    {
+        for (final JsonNode stepNode : stepsArray)
+        {
+            if (stepNode == null || !stepNode.isObject())
+            {
+                continue;
+            }
+            final String stepStatus = stepNode.path("status").asText("");
+            final JsonNode vr = stepNode.path("verificationResult");
+            if (vr.isObject())
+            {
+                final boolean passed = vr.has("passed")
+                    ? vr.path("passed").asBoolean(false)
+                    : vr.path("overallVerdict").path("passed").asBoolean(false);
+                if (!"failed".equalsIgnoreCase(stepStatus) || !passed)
+                {
+                    if (passed)
+                    {
+                        counts[0]++;
+                    }
+                    else
+                    {
+                        counts[1]++;
+                    }
+                }
+            }
+            final JsonNode subSteps = stepNode.has("subSteps") ? stepNode.path("subSteps") : stepNode.path("sub_steps");
+            if (subSteps.isArray() && !subSteps.isEmpty())
+            {
+                accumulateVerificationCounts(subSteps, counts);
+            }
+        }
+    }
+
+    private void computeVerificationCountsIfNeeded()
+    {
+        if (this.verificationCountsComputed || this.blocks == null)
+        {
+            return;
+        }
+        final int[] counts = countVerificationResults(this.blocks);
+        this.verifiedStepsCount = Math.max(this.verifiedStepsCount, counts[0]);
+        this.verificationFailedStepsCount = Math.max(this.verificationFailedStepsCount, counts[1]);
+        this.verificationCountsComputed = true;
+    }
+
+    /**
+     * Returns the count of steps whose semantic outcome verification passed.
+     *
+     * @return verified step count
+     */
+    @JsonProperty("verifiedStepsCount")
+    public int getVerifiedStepsCount()
+    {
+        computeVerificationCountsIfNeeded();
+        return this.verifiedStepsCount;
+    }
+
+    /**
+     * Sets the cached count of verified steps.
+     *
+     * @param verifiedStepsCount verified step count
+     */
+    @JsonProperty("verifiedStepsCount")
+    public void setVerifiedStepsCount(final int verifiedStepsCount)
+    {
+        this.verifiedStepsCount = Math.max(0, verifiedStepsCount);
+    }
+
+    /**
+     * Returns the count of steps whose semantic outcome verification failed.
+     *
+     * @return verification-failed step count
+     */
+    @JsonProperty("verificationFailedStepsCount")
+    public int getVerificationFailedStepsCount()
+    {
+        computeVerificationCountsIfNeeded();
+        return this.verificationFailedStepsCount;
+    }
+
+    /**
+     * Sets the cached count of verification-failed steps.
+     *
+     * @param verificationFailedStepsCount verification-failed step count
+     */
+    @JsonProperty("verificationFailedStepsCount")
+    public void setVerificationFailedStepsCount(final int verificationFailedStepsCount)
+    {
+        this.verificationFailedStepsCount = Math.max(0, verificationFailedStepsCount);
+    }
+
+    /**
+     * Returns non-fatal execution and semantic verification warnings for this test execution.
+     *
+     * @return unmodifiable list of warning messages
+     */
+    @JsonProperty("warnings")
+    public List<String> getWarnings()
+    {
+        return this.warnings != null ? Collections.unmodifiableList(this.warnings) : Collections.emptyList();
+    }
+
+    /**
+     * Sets non-fatal execution and semantic verification warnings for this test execution.
+     *
+     * @param warnings list of warning strings
+     */
+    @JsonProperty("warnings")
+    public void setWarnings(final List<String> warnings)
+    {
+        final List<String> sanitized = new ArrayList<>();
+        if (warnings != null)
+        {
+            for (final String w : warnings)
+            {
+                if (w != null && !w.isBlank())
+                {
+                    sanitized.add(w.trim());
+                }
+            }
+        }
+        this.warnings = sanitized;
+        this.warningsCount = Math.max(this.warningsCount, sanitized.size());
+    }
+
+    /**
+     * Returns the execution warnings serialized as a JSON array string, or empty string when absent.
+     *
+     * @return JSON string of warnings or empty string
+     */
+    public String getWarningsJson()
+    {
+        if (this.warnings != null && !this.warnings.isEmpty())
+        {
+            return OBJECT_MAPPER.valueToTree(this.warnings).toString();
+        }
+        return "";
+    }
+
+    /**
+     * Returns the count of execution/verification warnings recorded for this execution.
+     *
+     * @return warnings count
+     */
+    @JsonProperty("warningsCount")
+    public int getWarningsCount()
+    {
+        return Math.max(this.warnings != null ? this.warnings.size() : 0, this.warningsCount);
+    }
+
+    /**
+     * Sets the cached count of execution/verification warnings.
+     *
+     * @param warningsCount warnings count
+     */
+    @JsonProperty("warningsCount")
+    public void setWarningsCount(final int warningsCount)
+    {
+        this.warningsCount = Math.max(0, warningsCount);
     }
 
     public String getEnvironment()

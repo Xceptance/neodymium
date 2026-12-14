@@ -32,29 +32,29 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Date;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.util.AtomicFileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,33 +74,25 @@ public final class HtmlIndexReportGenerator
         .setSerializationInclusion(JsonInclude.Include.NON_NULL)
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
-    private static final DecimalFormat NUMBER_FORMAT = new DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(Locale.US));
-    private static final DecimalFormat COST_FORMAT = new DecimalFormat("$#,##0.0000", DecimalFormatSymbols.getInstance(Locale.US));
-    private static final SimpleDateFormat DATE_FORMAT = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
-    private static final SimpleDateFormat DATE_PART_FORMAT = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-    private static final SimpleDateFormat TIME_PART_FORMAT = new SimpleDateFormat("HH:mm:ss", Locale.US);
+    private static final ThreadLocal<DecimalFormat> NUMBER_FORMAT = ThreadLocal.withInitial(
+        () -> new DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(Locale.US)));
+    private static final ThreadLocal<DecimalFormat> COST_FORMAT = ThreadLocal.withInitial(
+        () -> new DecimalFormat("$#,##0.0000", DecimalFormatSymbols.getInstance(Locale.US)));
+    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US);
+    private static final DateTimeFormatter DATE_PART_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US);
+    private static final DateTimeFormatter TIME_PART_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US);
 
     private static final String REGISTRY_FILE = "index-data.json";
     private static final String INDEX_HTML_FILE = "index.html";
     private static final String LOCK_FILE = ".index.lock";
-    private static final Map<Path, Object> DIRECTORY_LOCKS = new ConcurrentHashMap<>();
-    private static final ThreadLocal<Set<Path>> ACTIVE_LOCKS = ThreadLocal.withInitial(HashSet::new);
+    private static final int MAX_LOCK_RETRIES = 60;
+    private static final long LOCK_RETRY_DELAY_MS = 25L;
+    private static final ConcurrentHashMap<Path, ReentrantLock> DIRECTORY_LOCKS = new ConcurrentHashMap<>();
 
-    /**
-     * Functional interface representing a cross-process locked I/O operation.
-     *
-     * @param <T> the result type
-     */
     @FunctionalInterface
-    interface LockedAction<T>
+    private interface IoAction
     {
-        /**
-         * Executes the guarded operation while holding both the JVM monitor and OS file lock.
-         *
-         * @return operation result
-         * @throws IOException if an I/O error occurs
-         */
-        T execute() throws IOException;
+        void run() throws IOException;
     }
 
     /**
@@ -474,97 +466,13 @@ public final class HtmlIndexReportGenerator
     }
 
     /**
-     * Executes an I/O action while holding both an intra-JVM per-directory monitor and an OS-level
-     * {@link FileLock} on {@code .index.lock} inside {@code outputDirectory}.
-     * Reentrant on the same thread for the same normalized directory to avoid overlapping channel locks.
-     *
-     * @param <T> the result type
-     * @param outputDirectory the directory whose lock protects concurrent index/report updates
-     * @param action the critical-section operation
-     * @return the action's return value
-     * @throws IOException if directory creation, locking, or the action fails
-     */
-    static <T> T withDirectoryLock(final Path outputDirectory, final LockedAction<T> action) throws IOException
-    {
-        final Path normalizedDir = outputDirectory.toAbsolutePath().normalize();
-        Files.createDirectories(normalizedDir);
-
-        final Set<Path> heldLocks = ACTIVE_LOCKS.get();
-        if (heldLocks.contains(normalizedDir))
-        {
-            return action.execute();
-        }
-
-        final Object jvmLock = DIRECTORY_LOCKS.computeIfAbsent(normalizedDir, k -> new Object());
-        synchronized (jvmLock)
-        {
-            final Path lockFile = normalizedDir.resolve(LOCK_FILE);
-            heldLocks.add(normalizedDir);
-            try (final FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 final FileLock ignored = channel.lock())
-            {
-                return action.execute();
-            }
-            finally
-            {
-                heldLocks.remove(normalizedDir);
-                if (heldLocks.isEmpty())
-                {
-                    ACTIVE_LOCKS.remove();
-                }
-            }
-        }
-    }
-
-    /**
-     * Atomically writes bytes to {@code targetFile} via a sibling hidden temporary file and atomic move
-     * (falling back to standard replace move on filesystems without {@code ATOMIC_MOVE}).
-     *
-     * @param targetFile destination path
-     * @param bytes content bytes to write
-     * @throws IOException if writing or moving fails
-     */
-    static void writeBytesAtomically(final Path targetFile, final byte[] bytes) throws IOException
-    {
-        final Path parentDir = targetFile.toAbsolutePath().normalize().getParent();
-        if (parentDir != null)
-        {
-            Files.createDirectories(parentDir);
-        }
-
-        final String tmpName = "." + targetFile.getFileName() + "." + ProcessHandle.current().pid() + "." + UUID.randomUUID() + ".tmp";
-        final Path tempFile = (parentDir != null) ? parentDir.resolve(tmpName) : Path.of(tmpName);
-        boolean moved = false;
-        try
-        {
-            Files.write(tempFile, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-            try
-            {
-                Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            }
-            catch (final AtomicMoveNotSupportedException ignored)
-            {
-                Files.move(tempFile, targetFile, StandardCopyOption.REPLACE_EXISTING);
-            }
-            moved = true;
-        }
-        finally
-        {
-            if (!moved)
-            {
-                Files.deleteIfExists(tempFile);
-            }
-        }
-    }
-
-    /**
      * Updates the report index files ({@code index-data.json} and {@code index.html}) in the target directory.
      *
      * @param outputDirectory the target directory containing test reports
      * @param currentReport the newly finished test execution report
      * @param baseFileName the base filename of the report
      */
-    public synchronized void updateIndex(final Path outputDirectory, final TestExecutionReport currentReport, final String baseFileName)
+    public void updateIndex(final Path outputDirectory, final TestExecutionReport currentReport, final String baseFileName)
     {
         if (outputDirectory == null || currentReport == null || baseFileName == null || baseFileName.isBlank())
         {
@@ -573,11 +481,9 @@ public final class HtmlIndexReportGenerator
 
         try
         {
-            withDirectoryLock(outputDirectory, () ->
-            {
-                final IndexEntry currentEntry = IndexEntry.fromReport(currentReport, baseFileName);
-                rebuildIndexLocked(outputDirectory, baseFileName, currentEntry, "updated");
-                return null;
+            withDirectoryLock(outputDirectory, () -> {
+                final Path indexPath = rebuildAndWriteIndex(outputDirectory, currentReport, baseFileName);
+                LOGGER.info("📑 Test execution index updated: {}", indexPath.toAbsolutePath());
             });
         }
         catch (final Exception e)
@@ -592,7 +498,7 @@ public final class HtmlIndexReportGenerator
      *
      * @param outputDirectory the target directory containing test reports
      */
-    public synchronized void refreshIndex(final Path outputDirectory)
+    public void refreshIndex(final Path outputDirectory)
     {
         if (outputDirectory == null)
         {
@@ -606,10 +512,13 @@ public final class HtmlIndexReportGenerator
                 return;
             }
 
-            withDirectoryLock(outputDirectory, () ->
-            {
-                rebuildIndexLocked(outputDirectory, null, null, "refreshed");
-                return null;
+            withDirectoryLock(outputDirectory, () -> {
+                if (!Files.exists(outputDirectory))
+                {
+                    return;
+                }
+                final Path indexPath = rebuildAndWriteIndex(outputDirectory, null, null);
+                LOGGER.info("📑 Test execution index refreshed: {}", indexPath.toAbsolutePath());
             });
         }
         catch (final Exception e)
@@ -618,11 +527,10 @@ public final class HtmlIndexReportGenerator
         }
     }
 
-    private void rebuildIndexLocked(
+    private Path rebuildAndWriteIndex(
         final Path outputDirectory,
-        final String baseFileName,
-        final IndexEntry currentEntry,
-        final String actionVerb) throws IOException
+        final TestExecutionReport currentReport,
+        final String baseFileName) throws IOException
     {
         final Path registryPath = outputDirectory.resolve(REGISTRY_FILE);
         final Map<String, IndexEntry> entriesByBase = new LinkedHashMap<>();
@@ -653,26 +561,123 @@ public final class HtmlIndexReportGenerator
         // 2. Discover/scan any unindexed *.json reports in the output directory
         scanDirectoryForReports(outputDirectory, entriesByBase);
 
-        // 3. Put/replace current test run entry when called via updateIndex
-        if (baseFileName != null && currentEntry != null)
+        // 3. Put/replace current test run entry when invoked via updateIndex
+        if (currentReport != null && baseFileName != null && !baseFileName.isBlank())
         {
+            final IndexEntry currentEntry = IndexEntry.fromReport(currentReport, baseFileName);
             entriesByBase.put(baseFileName, currentEntry);
         }
 
-        // 4. Sort entries reverse-chronologically (newest on top)
+        // 4. Sort entries reverse-chronologically (newest on top, deterministic tie-breaker by baseFileName)
         final List<IndexEntry> sortedEntries = new ArrayList<>(entriesByBase.values());
-        sortedEntries.sort(Comparator.comparingLong(IndexEntry::getTimestamp).reversed());
+        sortedEntries.sort(
+            Comparator.comparingLong(IndexEntry::getTimestamp).reversed()
+                .thenComparing(IndexEntry::getBaseFileName, Comparator.nullsLast(String::compareTo))
+        );
 
         // 5. Persist registry JSON atomically
-        final byte[] registryBytes = OBJECT_MAPPER.writeValueAsBytes(sortedEntries);
-        writeBytesAtomically(registryPath, registryBytes);
+        final String registryJson = OBJECT_MAPPER.writeValueAsString(sortedEntries);
+        AtomicFileUtils.writeStringAtomic(registryPath, registryJson);
 
         // 6. Generate and write index.html atomically
         final String htmlContent = generateIndexHtml(sortedEntries);
         final Path indexPath = outputDirectory.resolve(INDEX_HTML_FILE);
-        writeBytesAtomically(indexPath, htmlContent.getBytes(StandardCharsets.UTF_8));
+        AtomicFileUtils.writeStringAtomic(indexPath, htmlContent);
+        return indexPath;
+    }
 
-        LOGGER.info("📑 Test execution index {}: {}", actionVerb, indexPath.toAbsolutePath());
+    private void withDirectoryLock(final Path outputDirectory, final IoAction action) throws IOException
+    {
+        final Path canonicalDir = outputDirectory.toAbsolutePath().normalize();
+        Files.createDirectories(canonicalDir);
+        final ReentrantLock jvmLock = DIRECTORY_LOCKS.computeIfAbsent(canonicalDir, k -> new ReentrantLock());
+        jvmLock.lock();
+        try
+        {
+            final Path lockPath = canonicalDir.resolve(LOCK_FILE);
+            FileChannel channel = null;
+            FileLock fileLock = null;
+            try
+            {
+                try
+                {
+                    channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                    fileLock = acquireFileLockWithRetry(channel, lockPath);
+                }
+                catch (final IOException lockEx)
+                {
+                    LOGGER.debug("FileChannel lock unavailable on {}, proceeding with JVM lock and atomic writes: {}", lockPath, lockEx.getMessage());
+                    if (channel != null)
+                    {
+                        try
+                        {
+                            channel.close();
+                        }
+                        catch (final IOException ignored)
+                        {
+                        }
+                        channel = null;
+                    }
+                }
+
+                action.run();
+            }
+            finally
+            {
+                if (fileLock != null && fileLock.isValid())
+                {
+                    try
+                    {
+                        fileLock.release();
+                    }
+                    catch (final IOException ignored)
+                    {
+                    }
+                }
+                if (channel != null)
+                {
+                    try
+                    {
+                        channel.close();
+                    }
+                    catch (final IOException ignored)
+                    {
+                    }
+                }
+            }
+        }
+        finally
+        {
+            jvmLock.unlock();
+        }
+    }
+
+    private static FileLock acquireFileLockWithRetry(final FileChannel channel, final Path lockPath) throws IOException
+    {
+        for (int attempt = 0; attempt < MAX_LOCK_RETRIES; attempt++)
+        {
+            try
+            {
+                return channel.lock();
+            }
+            catch (final OverlappingFileLockException e)
+            {
+                if (attempt == MAX_LOCK_RETRIES - 1)
+                {
+                    throw new IOException("Timed out waiting for file lock on " + lockPath, e);
+                }
+                try
+                {
+                    Thread.sleep(LOCK_RETRY_DELAY_MS);
+                }
+                catch (final InterruptedException ie)
+                {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting for file lock on " + lockPath, ie);
+                }
+            }
+        }
+        throw new IOException("Could not acquire file lock on " + lockPath);
     }
 
     /**
@@ -689,7 +694,7 @@ public final class HtmlIndexReportGenerator
     private static void scanDirectoryForReports(final Path outputDirectory, final Map<String, IndexEntry> targetMap)
     {
         final File dir = outputDirectory.toFile();
-        final File[] jsonFiles = dir.listFiles((d, name) -> name.endsWith(".json") && !name.equals(REGISTRY_FILE) && !name.startsWith("."));
+        final File[] jsonFiles = dir.listFiles((d, name) -> name.endsWith(".json") && !name.equals(REGISTRY_FILE));
         if (jsonFiles == null || jsonFiles.length == 0)
         {
             return;
@@ -770,7 +775,10 @@ public final class HtmlIndexReportGenerator
         }
 
         final int totalTests = safeEntries.size();
-        final String lastUpdatedStr = DATE_FORMAT.format(new Date());
+        final DecimalFormat numberFormat = NUMBER_FORMAT.get();
+        final DecimalFormat costFormat = COST_FORMAT.get();
+        final ZoneId zoneId = ZoneId.systemDefault();
+        final String lastUpdatedStr = DATE_FORMATTER.format(LocalDateTime.now(zoneId));
 
         final StringBuilder sb = new StringBuilder(100000);
         sb.append("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
@@ -801,25 +809,25 @@ public final class HtmlIndexReportGenerator
         sb.append("    <section class=\"kpi-grid\">\n");
         sb.append("      <div class=\"kpi-card\">\n");
         sb.append("        <div class=\"kpi-label\">Total Executions</div>\n");
-        sb.append("        <div class=\"kpi-value\">").append(NUMBER_FORMAT.format(totalTests)).append("</div>\n");
+        sb.append("        <div class=\"kpi-value\">").append(numberFormat.format(totalTests)).append("</div>\n");
         sb.append("        <div class=\"kpi-sub\">Completed test runs</div>\n");
         sb.append("      </div>\n");
 
         sb.append("      <div class=\"kpi-card card-passed\">\n");
         sb.append("        <div class=\"kpi-label\">Passed</div>\n");
-        sb.append("        <div class=\"kpi-value text-success\">").append(NUMBER_FORMAT.format(passed)).append("</div>\n");
+        sb.append("        <div class=\"kpi-value text-success\">").append(numberFormat.format(passed)).append("</div>\n");
         sb.append("        <div class=\"kpi-sub\">Direct passes</div>\n");
         sb.append("      </div>\n");
 
         sb.append("      <div class=\"kpi-card card-healed\">\n");
         sb.append("        <div class=\"kpi-label\">Healed</div>\n");
-        sb.append("        <div class=\"kpi-value text-healed\">").append(NUMBER_FORMAT.format(healed)).append("</div>\n");
+        sb.append("        <div class=\"kpi-value text-healed\">").append(numberFormat.format(healed)).append("</div>\n");
         sb.append("        <div class=\"kpi-sub\">Self-healed</div>\n");
         sb.append("      </div>\n");
 
         sb.append("      <div class=\"kpi-card card-failed\">\n");
         sb.append("        <div class=\"kpi-label\">Failed</div>\n");
-        sb.append("        <div class=\"kpi-value text-fail\">").append(NUMBER_FORMAT.format(failed)).append("</div>\n");
+        sb.append("        <div class=\"kpi-value text-fail\">").append(numberFormat.format(failed)).append("</div>\n");
         sb.append("        <div class=\"kpi-sub\">Broken tests</div>\n");
         sb.append("      </div>\n");
 
@@ -831,8 +839,8 @@ public final class HtmlIndexReportGenerator
 
         sb.append("      <div class=\"kpi-card\">\n");
         sb.append("        <div class=\"kpi-label\">Total LLM Cost</div>\n");
-        sb.append("        <div class=\"kpi-value\">").append(COST_FORMAT.format(totalCostUsd)).append("</div>\n");
-        sb.append("        <div class=\"kpi-sub\">").append(NUMBER_FORMAT.format(totalLlmCalls)).append(" calls (").append(NUMBER_FORMAT.format(totalTokens)).append(" tokens)</div>\n");
+        sb.append("        <div class=\"kpi-value\">").append(costFormat.format(totalCostUsd)).append("</div>\n");
+        sb.append("        <div class=\"kpi-sub\">").append(numberFormat.format(totalLlmCalls)).append(" calls (").append(numberFormat.format(totalTokens)).append(" tokens)</div>\n");
         sb.append("      </div>\n");
         sb.append("    </section>\n");
 
@@ -918,8 +926,9 @@ public final class HtmlIndexReportGenerator
                     : "SKIPPED".equals(statusCategory) ? "⏭️"
                     : "NOT RUN".equals(statusCategory) ? "⏹️" : "⏳";
 
-                final String formattedDate = DATE_PART_FORMAT.format(new Date(entry.getTimestamp()));
-                final String formattedTime = TIME_PART_FORMAT.format(new Date(entry.getTimestamp()));
+                final ZonedDateTime entryTime = Instant.ofEpochMilli(entry.getTimestamp()).atZone(zoneId);
+                final String formattedDate = DATE_PART_FORMATTER.format(entryTime);
+                final String formattedTime = TIME_PART_FORMATTER.format(entryTime);
                 final String testTitle = entry.getTestName() != null ? entry.getTestName()
                     : (entry.getTestClass() != null ? extractSimpleClassName(entry.getTestClass()) + "." + (entry.getTestMethod() != null ? entry.getTestMethod() : "test") : entry.getBaseFileName());
                 final String modeStr = entry.getExecutionMode() != null ? entry.getExecutionMode().trim() : "";
@@ -1019,7 +1028,7 @@ public final class HtmlIndexReportGenerator
                 if (entry.getLlmCalls() > 0 || entry.getTotalTokens() > 0)
                 {
                     sb.append("              <div class=\"llm-stat\">🤖 ").append(entry.getLlmCalls()).append(" call(s)</div>\n");
-                    sb.append("              <div class=\"llm-tokens\">").append(NUMBER_FORMAT.format(entry.getTotalTokens())).append(" toks <span class=\"llm-cost\">(").append(COST_FORMAT.format(entry.getEstimatedCostUsd())).append(")</span></div>\n");
+                    sb.append("              <div class=\"llm-tokens\">").append(numberFormat.format(entry.getTotalTokens())).append(" toks <span class=\"llm-cost\">(").append(costFormat.format(entry.getEstimatedCostUsd())).append(")</span></div>\n");
                 }
                 else
                 {

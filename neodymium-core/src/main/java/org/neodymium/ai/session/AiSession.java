@@ -26,7 +26,6 @@ package org.neodymium.ai.session;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -868,13 +867,12 @@ public abstract class AiSession implements AutoCloseable
                         this.executionContext.getTransientData().put(ExecutionContext.KEY_SESSION_FINISHED_HANDLED, true);
                         final boolean overallSuccess = (primaryFailure == null);
                         final long totalDurationMs = Math.max(1, System.currentTimeMillis() - sessionStartTime);
-                        @SuppressWarnings("unchecked")
-                        final List<String> warningsList = (List<String>) this.executionContext.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+                        final List<String> warningsList = StateMachineRunner.collectSessionWarnings(this.executionContext);
                         final ExecutionContext prev = ExecutionContext.getActiveContext();
                         try
                         {
                             ExecutionContext.setActiveContext(this.executionContext);
-                            this.eventBus.dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warningsList != null ? warningsList : Collections.emptyList()));
+                            this.eventBus.dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warningsList));
                             StateMachineRunner.logFinalStatsSummary(this.executionContext, totalDurationMs, overallSuccess, primaryFailure);
                             this.runPostHooks(overallSuccess);
                         }
@@ -1123,13 +1121,12 @@ public abstract class AiSession implements AutoCloseable
             ? Math.max(1, System.currentTimeMillis() - startTime)
             : 0;
 
-        @SuppressWarnings("unchecked")
-        final List<String> warningsList = (List<String>) this.executionContext.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+        final List<String> warningsList = StateMachineRunner.collectSessionWarnings(this.executionContext);
         final ExecutionContext prev = ExecutionContext.getActiveContext();
         try
         {
             ExecutionContext.setActiveContext(this.executionContext);
-            this.eventBus.dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warningsList != null ? warningsList : Collections.emptyList()));
+            this.eventBus.dispatch(new SessionFinishedEvent(totalDurationMs, overallSuccess, warningsList));
             StateMachineRunner.logFinalStatsSummary(this.executionContext, totalDurationMs, overallSuccess, failure);
             this.runPostHooks(overallSuccess);
         }

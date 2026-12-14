@@ -25,15 +25,15 @@ package org.neodymium.ai.report;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,6 +42,9 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.aeonbits.owner.Accessible;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.SutAttachment;
@@ -69,6 +72,7 @@ import org.neodymium.ai.prompt.VisualRcaResult;
 import org.neodymium.ai.telemetry.MetricsCollector;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolDefinition;
+import org.neodymium.ai.util.AtomicFileUtils;
 import org.neodymium.util.Neodymium;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,7 +90,31 @@ public final class PreliminaryReportListener implements ExecutionListener
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(PreliminaryReportListener.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final SimpleDateFormat FILE_TIMESTAMP_FORMAT = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US);
+    private static final DateTimeFormatter FILE_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US);
+    private static final Pattern NUMERIC_PATTERN = Pattern.compile("^\\d+$");
+    private static final Pattern SUREFIRE_JVM_RUN_FORK_PATTERN = Pattern.compile("-jvmRun(\\d+)(?:\\s|$)");
+    private static final AtomicLong REPORT_FILE_SEQUENCE = new AtomicLong(0);
+    private static final String PROCESS_TAG = computeProcessTag();
+
+    private static String computeProcessTag()
+    {
+        final long pid = ProcessHandle.current().pid();
+        final String rawFork = System.getProperty("surefire.forkNumber");
+        if (rawFork != null && NUMERIC_PATTERN.matcher(rawFork.trim()).matches())
+        {
+            return "f" + rawFork.trim() + "-p" + pid;
+        }
+        final String sunJavaCommand = System.getProperty("sun.java.command");
+        if (sunJavaCommand != null && !sunJavaCommand.isBlank())
+        {
+            final Matcher matcher = SUREFIRE_JVM_RUN_FORK_PATTERN.matcher(sunJavaCommand);
+            if (matcher.find())
+            {
+                return "f" + matcher.group(1) + "-p" + pid;
+            }
+        }
+        return "p" + pid;
+    }
 
     private final boolean isCustomOutputDirectory;
     private final Path outputDirectory;
@@ -541,7 +569,7 @@ public final class PreliminaryReportListener implements ExecutionListener
                     {
                         targetStep.setScreenshotHashDim(pbStep.getScreenshotHashDim());
                     }
-                    if (isStepSuccess && pbStep.getVerificationResult() != null)
+                    if (pbStep.getVerificationResult() != null && (isStepSuccess || !pbStep.getVerificationResult().passed()))
                     {
                         targetStep.setVerificationResult(pbStep.getVerificationResult());
                     }
@@ -571,6 +599,10 @@ public final class PreliminaryReportListener implements ExecutionListener
                                 if (act.getSubStepInstruction() != null)
                                 {
                                     actionEntry.setSubStepInstruction(act.getSubStepInstruction());
+                                }
+                                if (act.getFrame() != null && !act.getFrame().isBlank())
+                                {
+                                    actionEntry.setFrame(act.getFrame());
                                 }
                                 targetStep.addAction(actionEntry);
                             }
@@ -612,6 +644,11 @@ public final class PreliminaryReportListener implements ExecutionListener
                                         && pa.getSubStepInstruction() != null && !pa.getSubStepInstruction().isBlank())
                                     {
                                         ra.setSubStepInstruction(pa.getSubStepInstruction());
+                                    }
+                                    if ((ra.getFrame() == null || ra.getFrame().isBlank())
+                                        && pa.getFrame() != null && !pa.getFrame().isBlank())
+                                    {
+                                        ra.setFrame(pa.getFrame());
                                     }
                                 }
                             }
@@ -677,6 +714,10 @@ public final class PreliminaryReportListener implements ExecutionListener
                                     else
                                     {
                                         actionEntry.setSubStepInstruction(childEntry.getInstruction());
+                                    }
+                                    if (act.getFrame() != null && !act.getFrame().isBlank())
+                                    {
+                                        actionEntry.setFrame(act.getFrame());
                                     }
                                     childEntry.addAction(actionEntry);
                                 }
@@ -752,6 +793,10 @@ public final class PreliminaryReportListener implements ExecutionListener
                                     else
                                     {
                                         actionEntry.setSubStepInstruction(childEntry.getInstruction());
+                                    }
+                                    if (act.getFrame() != null && !act.getFrame().isBlank())
+                                    {
+                                        actionEntry.setFrame(act.getFrame());
                                     }
                                     childEntry.addAction(actionEntry);
                                 }
@@ -982,6 +1027,13 @@ public final class PreliminaryReportListener implements ExecutionListener
                 if (action.getSubStepInstruction() != null)
                 {
                     actionEntry.setSubStepInstruction(action.getSubStepInstruction());
+                }
+                final String effectiveFrame = (resolvedAction != null && resolvedAction.getFrame() != null && !resolvedAction.getFrame().isBlank())
+                    ? resolvedAction.getFrame()
+                    : action.getFrame();
+                if (effectiveFrame != null && !effectiveFrame.isBlank())
+                {
+                    actionEntry.setFrame(effectiveFrame);
                 }
                 if (actionExecuted.isHealed() && actionExecuted.isSuccess())
                 {
@@ -2520,64 +2572,50 @@ public final class PreliminaryReportListener implements ExecutionListener
             final Path rootOutputDir = (this.isCustomOutputDirectory && !this.outputDirectory.equals(configuredDiskReportDir))
                 ? this.outputDirectory
                 : Paths.get("target/ai-results");
+            if (!Files.exists(rootOutputDir))
+            {
+                Files.createDirectories(rootOutputDir);
+            }
             if (!Files.exists(this.outputDirectory))
             {
                 Files.createDirectories(this.outputDirectory);
             }
 
-            final Map<DiskReportFormat, byte[]> renderedReports = new LinkedHashMap<>();
+            final String baseFileName = (this.lastBaseFileName != null) ? this.lastBaseFileName : computeBaseFileName(rootOutputDir);
+            this.lastBaseFileName = baseFileName;
+
             for (final DiskReportFormat format : this.formats)
             {
                 switch (format)
                 {
-                    case HTML -> renderedReports.put(format, this.htmlGenerator.generate(this.report).getBytes(StandardCharsets.UTF_8));
-                    case MARKDOWN -> renderedReports.put(format, this.markdownGenerator.generate(this.report).getBytes(StandardCharsets.UTF_8));
-                    case JSON -> renderedReports.put(format, this.jsonGenerator.generate(this.report).getBytes(StandardCharsets.UTF_8));
-                    case ALL ->
-                    {
+                    case HTML -> {
+                        final String htmlContent = this.htmlGenerator.generate(this.report);
+                        final Path htmlFile = rootOutputDir.resolve(baseFileName + ".html");
+                        AtomicFileUtils.writeStringAtomic(htmlFile, htmlContent);
+                        LOGGER.info("📊 Preliminary HTML report written: {}", htmlFile.toAbsolutePath());
+                    }
+                    case MARKDOWN -> {
+                        final String mdContent = this.markdownGenerator.generate(this.report);
+                        final Path mdFile = rootOutputDir.resolve(baseFileName + ".md");
+                        AtomicFileUtils.writeStringAtomic(mdFile, mdContent);
+                        LOGGER.info("📝 Preliminary Markdown report written: {}", mdFile.toAbsolutePath());
+                    }
+                    case JSON -> {
+                        final String jsonContent = this.jsonGenerator.generate(this.report);
+                        final Path jsonFile = rootOutputDir.resolve(baseFileName + ".json");
+                        AtomicFileUtils.writeStringAtomic(jsonFile, jsonContent);
+                        LOGGER.info("💾 Preliminary JSON report written: {}", jsonFile.toAbsolutePath());
+                    }
+                    case ALL -> {
                         // Handled by parseFormats expanding to HTML, MARKDOWN, JSON
                     }
                 }
             }
 
-            HtmlIndexReportGenerator.withDirectoryLock(rootOutputDir, () ->
+            if (this.formats.contains(DiskReportFormat.HTML) || this.formats.contains(DiskReportFormat.ALL))
             {
-                final String baseFileName = (this.lastBaseFileName != null)
-                    ? this.lastBaseFileName
-                    : computeBaseFileName(rootOutputDir);
-                this.lastBaseFileName = baseFileName;
-
-                for (final Map.Entry<DiskReportFormat, byte[]> entry : renderedReports.entrySet())
-                {
-                    final DiskReportFormat format = entry.getKey();
-                    final Path targetFile = switch (format)
-                    {
-                        case HTML -> rootOutputDir.resolve(baseFileName + ".html");
-                        case MARKDOWN -> rootOutputDir.resolve(baseFileName + ".md");
-                        case JSON -> rootOutputDir.resolve(baseFileName + ".json");
-                        case ALL -> null;
-                    };
-                    if (targetFile != null)
-                    {
-                        HtmlIndexReportGenerator.writeBytesAtomically(targetFile, entry.getValue());
-                        switch (format)
-                        {
-                            case HTML -> LOGGER.info("📊 Preliminary HTML report written: {}", targetFile.toAbsolutePath());
-                            case MARKDOWN -> LOGGER.info("📝 Preliminary Markdown report written: {}", targetFile.toAbsolutePath());
-                            case JSON -> LOGGER.info("💾 Preliminary JSON report written: {}", targetFile.toAbsolutePath());
-                            case ALL ->
-                            {
-                            }
-                        }
-                    }
-                }
-
-                if (this.formats.contains(DiskReportFormat.HTML) || this.formats.contains(DiskReportFormat.ALL))
-                {
-                    this.indexGenerator.updateIndex(rootOutputDir, this.report, baseFileName);
-                }
-                return null;
-            });
+                this.indexGenerator.updateIndex(rootOutputDir, this.report, baseFileName);
+            }
         }
         catch (final Exception e)
         {
@@ -2585,7 +2623,7 @@ public final class PreliminaryReportListener implements ExecutionListener
         }
     }
 
-    private String computeBaseFileName(final Path targetDirectory)
+    private String computeBaseFileName(final Path targetDir)
     {
         final StringBuilder sb = new StringBuilder();
 
@@ -2609,20 +2647,19 @@ public final class PreliminaryReportListener implements ExecutionListener
         }
 
         final long startTs = this.report.getStartTimeMs() > 0 ? this.report.getStartTimeMs() : System.currentTimeMillis();
-        final String tsStr;
-        synchronized (FILE_TIMESTAMP_FORMAT)
-        {
-            tsStr = FILE_TIMESTAMP_FORMAT.format(new Date(startTs));
-        }
-        sb.append("_").append(tsStr);
+        final String tsStr = FILE_TIMESTAMP_FORMATTER.format(Instant.ofEpochMilli(startTs).atZone(ZoneId.systemDefault()));
+        sb.append("_").append(tsStr)
+            .append("_").append(PROCESS_TAG)
+            .append("_").append(REPORT_FILE_SEQUENCE.incrementAndGet());
 
         final String raw = sb.toString().replaceAll("[^a-zA-Z0-9._-]", "_");
+        final Path checkDir = targetDir != null ? targetDir : this.outputDirectory;
 
         String candidate = raw;
         int counter = 1;
-        while (Files.exists(targetDirectory.resolve(candidate + ".html"))
-            || Files.exists(targetDirectory.resolve(candidate + ".json"))
-            || Files.exists(targetDirectory.resolve(candidate + ".md")))
+        while (Files.exists(checkDir.resolve(candidate + ".html"))
+            || Files.exists(checkDir.resolve(candidate + ".json"))
+            || Files.exists(checkDir.resolve(candidate + ".md")))
         {
             candidate = raw + "_" + counter++;
         }

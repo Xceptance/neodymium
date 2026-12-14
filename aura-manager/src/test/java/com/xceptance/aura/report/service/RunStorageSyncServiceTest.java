@@ -2491,4 +2491,136 @@ public class RunStorageSyncServiceTest
             FileSystemUtils.deleteRecursively(runDir.toFile());
         }
     }
+
+    @Test
+    public void testBuildRunJsonContentExtractsVerificationMetricsAndWarningsCount() throws IOException
+    {
+        final String runId = "run_verif_metrics_test";
+        final Path runDir = Paths.get("storage", "runs", runId);
+        final Path classDir = runDir.resolve("VerifMetricsTest");
+        Files.createDirectories(classDir);
+
+        try
+        {
+            final String execJson = """
+                {
+                  "id": "exec-verif-metrics-1",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.VerifMetricsTest",
+                  "testMethod": "testVerificationMetrics",
+                  "title": "DS_VERIF",
+                  "status": "passed",
+                  "warnings": [
+                    "Step 2: Verify total — Mismatch",
+                    "Optional step warning"
+                  ],
+                  "blocks": {
+                    "before": [
+                      {
+                        "instruction": "Open app",
+                        "status": "passed",
+                        "verificationResult": { "passed": true }
+                      }
+                    ],
+                    "steps": [
+                      {
+                        "instruction": "Verify total",
+                        "status": "passed",
+                        "verificationResult": { "passed": false }
+                      },
+                      {
+                        "instruction": "Failed step stale pass",
+                        "status": "failed",
+                        "verificationResult": { "passed": true }
+                      },
+                      {
+                        "instruction": "Composite step",
+                        "status": "passed",
+                        "subSteps": [
+                          {
+                            "instruction": "Sub ok",
+                            "status": "passed",
+                            "verificationResult": { "passed": true }
+                          },
+                          {
+                            "instruction": "Sub warn",
+                            "status": "passed",
+                            "verificationResult": { "passed": false }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """.formatted(runId);
+
+            Files.writeString(classDir.resolve("console-execution-1.json"), execJson, StandardCharsets.UTF_8);
+
+            final Optional<String> runJsonOpt = storageService.buildRunJsonContent(runDir.toFile(), runId, true);
+            Assertions.assertTrue(runJsonOpt.isPresent(), "run.json content must be generated");
+
+            final JsonNode root = new ObjectMapper().readTree(runJsonOpt.get());
+            final JsonNode metricNodes = root.path("executionMetrics");
+            Assertions.assertTrue(metricNodes.isObject(), "executionMetrics object must exist");
+            Assertions.assertEquals(1, metricNodes.size());
+
+            final JsonNode metrics = metricNodes.elements().next();
+            Assertions.assertEquals("exec-verif-metrics-1", metrics.path("id").asText());
+            Assertions.assertEquals(2, metrics.path("verifiedStepsCount").asInt());
+            Assertions.assertEquals(2, metrics.path("verificationFailedStepsCount").asInt());
+            Assertions.assertEquals(2, metrics.path("warningsCount").asInt());
+
+            // Verify stale explicit zero counts still fall back to computing from blocks and warnings
+            final String staleZeroJson = """
+                {
+                  "id": "exec-verif-stale-zero",
+                  "runId": "%s",
+                  "testClass": "com.xceptance.VerifMetricsTest",
+                  "testMethod": "testVerificationMetricsStaleZero",
+                  "title": "DS_STALE_ZERO",
+                  "status": "passed",
+                  "verifiedStepsCount": 0,
+                  "verificationFailedStepsCount": 0,
+                  "warningsCount": 0,
+                  "warnings": [ "Fallback warning" ],
+                  "blocks": {
+                    "steps": [
+                      {
+                        "instruction": "Step 1",
+                        "status": "passed",
+                        "verificationResult": { "passed": true }
+                      },
+                      {
+                        "instruction": "Step 2",
+                        "status": "passed",
+                        "verificationResult": { "passed": false }
+                      }
+                    ]
+                  }
+                }
+                """.formatted(runId);
+            Files.writeString(classDir.resolve("console-execution-2.json"), staleZeroJson, StandardCharsets.UTF_8);
+
+            final Optional<String> runJsonOpt2 = storageService.buildRunJsonContent(runDir.toFile(), runId, true);
+            Assertions.assertTrue(runJsonOpt2.isPresent(), "run.json content must be generated with second execution");
+            final JsonNode metricNodes2 = new ObjectMapper().readTree(runJsonOpt2.get()).path("executionMetrics");
+            JsonNode staleMetrics = null;
+            for (final JsonNode entry : metricNodes2)
+            {
+                if ("exec-verif-stale-zero".equals(entry.path("id").asText()))
+                {
+                    staleMetrics = entry;
+                    break;
+                }
+            }
+            Assertions.assertNotNull(staleMetrics, "Metrics entry for exec-verif-stale-zero must exist");
+            Assertions.assertEquals(1, staleMetrics.path("verifiedStepsCount").asInt());
+            Assertions.assertEquals(1, staleMetrics.path("verificationFailedStepsCount").asInt());
+            Assertions.assertEquals(1, staleMetrics.path("warningsCount").asInt());
+        }
+        finally
+        {
+            FileSystemUtils.deleteRecursively(runDir.toFile());
+        }
+    }
 }

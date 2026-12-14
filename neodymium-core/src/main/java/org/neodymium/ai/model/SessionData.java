@@ -25,8 +25,10 @@ package org.neodymium.ai.model;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -67,6 +69,24 @@ public final class SessionData
      * History mapping step index to a snapshot copy of the dynamic data at the start of that step.
      */
     private final Map<Integer, Map<String, DataEntry>> dynamicHistory = new ConcurrentHashMap<>();
+
+    /**
+     * Tracks sensitive fallback keys (from Neodymium test data, JVM system properties, or Neodymium configuration)
+     * actually resolved via {@link #getEntry(String)} during this session so their exact referenced key names
+     * remain visible to sanitizers while still resolving live values dynamically.
+     */
+    private final Set<String> resolvedSensitiveFallbackKeys = ConcurrentHashMap.newKeySet();
+
+    private static final Set<String> NON_SECRET_LEAF_WORDS = Set.of(
+        "amount", "chars", "length", "count", "limit", "budget",
+        "timeout", "duration", "interval", "threshold", "enabled", "disabled", "policy", "tokens"
+    );
+
+    private static final String[] IGNORED_SYSTEM_PROPERTY_PREFIXES = {
+        "java.", "sun.", "jdk.", "user.", "os.", "file.", "path.", "line.", "awt."
+    };
+
+    private static final int MIN_AMBIENT_SECRET_LENGTH = 4;
 
     /**
      * Constructs a default empty SessionData instance.
@@ -192,7 +212,12 @@ public final class SessionData
             }
             else
             {
-                return new DataEntry(neoProp, staticSensitive);
+                final boolean sensitive = staticSensitive || isSensitivePropertyEntry(key, neoProp);
+                if (sensitive && !staticSensitive)
+                {
+                    this.resolvedSensitiveFallbackKeys.add(key);
+                }
+                return new DataEntry(neoProp, sensitive);
             }
         }
 
@@ -206,15 +231,25 @@ public final class SessionData
         final String sysProp = System.getProperty(key);
         if (sysProp != null)
         {
-            return new DataEntry(sysProp, false);
+            final boolean sensitive = isSensitivePropertyEntry(key, sysProp);
+            if (sensitive)
+            {
+                this.resolvedSensitiveFallbackKeys.add(key);
+            }
+            return new DataEntry(sysProp, sensitive);
         }
         // 5. Fallback to Neodymium configuration properties
         try
         {
-            final String configProp = org.neodymium.util.Neodymium.configuration().getProperty(key);
+            final String configProp = Neodymium.configuration().getProperty(key);
             if (configProp != null)
             {
-                return new DataEntry(configProp, false);
+                final boolean sensitive = isSensitivePropertyEntry(key, configProp);
+                if (sensitive)
+                {
+                    this.resolvedSensitiveFallbackKeys.add(key);
+                }
+                return new DataEntry(configProp, sensitive);
             }
         }
         catch (final Throwable t)
@@ -339,39 +374,350 @@ public final class SessionData
     }
 
     /**
+     * Determines whether a variable or configuration property key represents a sensitive secret
+     * (such as a password, API key, auth token, secret, private key, or explicitly sensitive field),
+     * while excluding non-secret tuning/policy settings (such as password generator character counts
+     * or LLM token budgets).
+     *
+     * @param key the variable or property key name
+     * @return true if the key denotes a sensitive credential/secret, false otherwise
+     */
+    public static boolean isSensitiveKey(final String key)
+    {
+        if (key == null || key.isBlank())
+        {
+            return false;
+        }
+        final String trimmedKey = key.trim();
+        final String lower = trimmedKey.toLowerCase(Locale.ROOT);
+        if (lower.contains("datautils.password.")
+            || lower.contains("testdata.password.")
+            || lower.contains("tokenbudget")
+            || lower.contains("token_budget")
+            || lower.contains("token-budget")
+            || lower.contains("tokenlimit")
+            || lower.contains("tokencount"))
+        {
+            return false;
+        }
+
+        final int lastDot = trimmedKey.lastIndexOf('.');
+        final String rawLeaf = lastDot >= 0 ? trimmedKey.substring(lastDot + 1) : trimmedKey;
+        final String leafLower = rawLeaf.toLowerCase(Locale.ROOT);
+        if (leafLower.endsWith("tokens"))
+        {
+            return false;
+        }
+        final String lastWord = extractLastWord(rawLeaf);
+        if (NON_SECRET_LEAF_WORDS.contains(lastWord))
+        {
+            return false;
+        }
+
+        if (lower.contains("password")
+            || lower.contains("passwd")
+            || lower.contains("passphrase")
+            || lower.contains("secret")
+            || lower.contains("private")
+            || lower.contains("sensitive")
+            || lower.contains("apikey")
+            || lower.contains("api_key")
+            || lower.contains("api-key")
+            || lower.contains("api.key"))
+        {
+            return true;
+        }
+
+        return containsSingularTokenTerm(lower);
+    }
+
+    /**
+     * Determines whether a configuration, system, or YAML property key-value pair represents an actual
+     * sensitive secret, rejecting blank values, boolean flag literals ({@code true}/{@code false}),
+     * and single unexpanded {@code ${...}} placeholder templates.
+     *
+     * @param key the property key name
+     * @param value the property value
+     * @return true if the entry is a non-blank, non-boolean, resolved sensitive property
+     */
+    public static boolean isSensitivePropertyEntry(final String key, final String value)
+    {
+        if (value == null || value.isBlank() || !isSensitiveKey(key))
+        {
+            return false;
+        }
+        final String trimmed = value.trim();
+        if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed))
+        {
+            return false;
+        }
+        if (trimmed.startsWith("${") && trimmed.endsWith("}") && trimmed.indexOf('}') == trimmed.length() - 1)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Extracts the last word of a property leaf segment using {@code _}, {@code -}, and camelCase boundaries,
+     * lowercased in {@link Locale#ROOT}. Prevents substring suffix collisions such as {@code "account"} or
+     * {@code "discount"} matching {@code "count"}.
+     */
+    private static String extractLastWord(final String rawLeaf)
+    {
+        int end = rawLeaf.length();
+        while (end > 0 && (rawLeaf.charAt(end - 1) == '_' || rawLeaf.charAt(end - 1) == '-'))
+        {
+            end--;
+        }
+        if (end == 0)
+        {
+            return "";
+        }
+
+        int start = end - 1;
+        while (start > 0)
+        {
+            final char current = rawLeaf.charAt(start);
+            final char prev = rawLeaf.charAt(start - 1);
+            if (prev == '_' || prev == '-')
+            {
+                break;
+            }
+            if (Character.isUpperCase(current))
+            {
+                if (Character.isLowerCase(prev))
+                {
+                    break;
+                }
+                if (start + 1 < end && Character.isLowerCase(rawLeaf.charAt(start + 1)) && Character.isUpperCase(prev))
+                {
+                    break;
+                }
+            }
+            start--;
+        }
+        return rawLeaf.substring(start, end).toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean containsSingularTokenTerm(final String lowerKey)
+    {
+        int idx = lowerKey.indexOf("token");
+        while (idx >= 0)
+        {
+            final int afterEnd = idx + "token".length();
+            if (afterEnd >= lowerKey.length() || lowerKey.charAt(afterEnd) != 's')
+            {
+                return true;
+            }
+            idx = lowerKey.indexOf("token", afterEnd);
+        }
+        return false;
+    }
+
+    private static boolean isIgnoredSystemProperty(final String key)
+    {
+        if (key == null)
+        {
+            return true;
+        }
+        final String lower = key.toLowerCase(Locale.ROOT);
+        for (final String prefix : IGNORED_SYSTEM_PROPERTY_PREFIXES)
+        {
+            if (lower.startsWith(prefix))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEligibleAmbientSensitiveProperty(final String key, final String value)
+    {
+        return isSensitivePropertyEntry(key, value) && value.trim().length() >= MIN_AMBIENT_SECRET_LENGTH;
+    }
+
+    private String lookupLiveFallbackValue(final String key)
+    {
+        final String neoProp = lookupNeodymiumDataOverride(key);
+        if (neoProp != null)
+        {
+            return neoProp;
+        }
+        final String sysProp = System.getProperty(key);
+        if (sysProp != null)
+        {
+            return sysProp;
+        }
+        try
+        {
+            return Neodymium.configuration().getProperty(key);
+        }
+        catch (final Throwable ignored)
+        {
+            return null;
+        }
+    }
+
+    private String resolveSensitivePlaceholderValue(final String value)
+    {
+        if (value != null && value.contains("${"))
+        {
+            return resolveAvailableVariables(value);
+        }
+        return value;
+    }
+
+    /**
      * Retrieves a map containing all raw sensitive variables and their actual secret values.
+     * Collects explicit dynamic/static sensitive variables first, followed by referenced fallback keys
+     * and ambient sensitive JVM system / Neodymium configuration properties (skipping ambient duplicates
+     * whose values are already mapped by higher-priority explicit variables).
      * Used strictly by sanitizers to identify and mask secrets in outbound payloads.
      *
      * @return the map of raw secret values mapped to their variable keys
      */
     public Map<String, String> getRawSensitiveData()
     {
-        final Map<String, String> sensitiveMap = new HashMap<>();
+        final Map<String, String> sensitiveMap = new LinkedHashMap<>();
+        final Set<String> knownSecrets = new HashSet<>();
 
-        for (final Map.Entry<String, DataEntry> entry : this.staticData.entrySet())
-        {
-            if (entry.getValue() != null && entry.getValue().sensitive() && entry.getValue().value() != null)
-            {
-                flattenObject(entry.getKey(), entry.getValue().value(), sensitiveMap);
-            }
-        }
-
-        // Reflect runtime Neodymium.getData() overrides for already-flattened sensitive static keys
-        for (final Map.Entry<String, String> entry : sensitiveMap.entrySet())
-        {
-            final String neoOverride = lookupNeodymiumDataOverride(entry.getKey());
-            if (neoOverride != null)
-            {
-                entry.setValue(neoOverride);
-            }
-        }
-
+        // 1. Explicit dynamic sensitive entries (highest priority)
+        final Map<String, String> dynamicSensitive = new LinkedHashMap<>();
         for (final Map.Entry<String, DataEntry> entry : this.dynamicData.entrySet())
         {
             if (entry.getValue() != null && entry.getValue().sensitive() && entry.getValue().value() != null)
             {
-                flattenObject(entry.getKey(), entry.getValue().value(), sensitiveMap);
+                flattenObject(entry.getKey(), entry.getValue().value(), dynamicSensitive);
             }
+        }
+        for (final Map.Entry<String, String> entry : dynamicSensitive.entrySet())
+        {
+            final String resolvedVal = resolveSensitivePlaceholderValue(entry.getValue());
+            if (resolvedVal != null && !resolvedVal.isEmpty())
+            {
+                sensitiveMap.put(entry.getKey(), resolvedVal);
+                knownSecrets.add(resolvedVal);
+            }
+        }
+
+        // 2. Explicit static sensitive entries (with runtime Neodymium.getData() overrides)
+        final Map<String, String> staticSensitive = new LinkedHashMap<>();
+        for (final Map.Entry<String, DataEntry> entry : this.staticData.entrySet())
+        {
+            if (entry.getValue() != null && entry.getValue().sensitive() && entry.getValue().value() != null)
+            {
+                flattenObject(entry.getKey(), entry.getValue().value(), staticSensitive);
+            }
+        }
+        for (final Map.Entry<String, String> entry : staticSensitive.entrySet())
+        {
+            final String neoOverride = lookupNeodymiumDataOverride(entry.getKey());
+            final String rawVal = neoOverride != null ? neoOverride : entry.getValue();
+            final String resolvedVal = resolveSensitivePlaceholderValue(rawVal);
+            if (resolvedVal != null && !resolvedVal.isEmpty() && !sensitiveMap.containsKey(entry.getKey()))
+            {
+                sensitiveMap.put(entry.getKey(), resolvedVal);
+                knownSecrets.add(resolvedVal);
+            }
+        }
+
+        // 3. Sensitive fallback keys explicitly resolved via getEntry(key) during this session
+        for (final String key : this.resolvedSensitiveFallbackKeys)
+        {
+            if (sensitiveMap.containsKey(key))
+            {
+                continue;
+            }
+            final String liveVal = lookupLiveFallbackValue(key);
+            if (isSensitivePropertyEntry(key, liveVal))
+            {
+                final String resolvedVal = resolveSensitivePlaceholderValue(liveVal);
+                if (resolvedVal != null && !resolvedVal.isBlank() && !knownSecrets.contains(resolvedVal))
+                {
+                    sensitiveMap.put(key, resolvedVal);
+                    knownSecrets.add(resolvedVal);
+                }
+            }
+        }
+
+        // 4. Runtime Neodymium.getData() sensitive entries not already declared in staticData
+        try
+        {
+            if (Neodymium.getData() != null)
+            {
+                for (final Map.Entry<String, String> entry : Neodymium.getData().entrySet())
+                {
+                    final String key = entry.getKey();
+                    final String val = entry.getValue();
+                    if (!sensitiveMap.containsKey(key) && isSensitivePropertyEntry(key, val))
+                    {
+                        final String resolvedVal = resolveSensitivePlaceholderValue(val);
+                        if (resolvedVal != null && !resolvedVal.isBlank() && !knownSecrets.contains(resolvedVal))
+                        {
+                            sensitiveMap.put(key, resolvedVal);
+                            knownSecrets.add(resolvedVal);
+                        }
+                    }
+                }
+            }
+        }
+        catch (final Throwable ignored)
+        {
+        }
+
+        // 5. Ambient sensitive JVM system properties
+        try
+        {
+            final Properties sysProps = System.getProperties();
+            if (sysProps != null)
+            {
+                for (final String key : sysProps.stringPropertyNames())
+                {
+                    if (sensitiveMap.containsKey(key) || isIgnoredSystemProperty(key))
+                    {
+                        continue;
+                    }
+                    final String val = sysProps.getProperty(key);
+                    if (isEligibleAmbientSensitiveProperty(key, val) && !knownSecrets.contains(val))
+                    {
+                        sensitiveMap.put(key, val);
+                        knownSecrets.add(val);
+                    }
+                }
+            }
+        }
+        catch (final Throwable ignored)
+        {
+        }
+
+        // 6. Ambient sensitive Neodymium configuration properties (excluding unreferenced raw OS env vars)
+        try
+        {
+            if (Neodymium.configuration() instanceof Accessible acc)
+            {
+                final Map<String, String> env = System.getenv();
+                for (final String propName : acc.propertyNames())
+                {
+                    if (sensitiveMap.containsKey(propName) || isIgnoredSystemProperty(propName))
+                    {
+                        continue;
+                    }
+                    if (!propName.contains(".") && env.containsKey(propName) && System.getProperty(propName) == null)
+                    {
+                        continue;
+                    }
+                    final String val = acc.getProperty(propName, null);
+                    if (isEligibleAmbientSensitiveProperty(propName, val) && !knownSecrets.contains(val))
+                    {
+                        sensitiveMap.put(propName, val);
+                        knownSecrets.add(val);
+                    }
+                }
+            }
+        }
+        catch (final Throwable ignored)
+        {
         }
 
         return sensitiveMap;

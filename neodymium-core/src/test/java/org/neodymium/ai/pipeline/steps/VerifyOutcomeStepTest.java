@@ -54,6 +54,8 @@ import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.VerificationFailureException;
+import org.neodymium.ai.prompt.VerificationIssue;
+import org.neodymium.ai.prompt.VerificationResult;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.util.ScreenshotHasher;
 
@@ -779,6 +781,81 @@ public class VerifyOutcomeStepTest
         Assertions.assertEquals(expectedFullPageHash, fullPageStep.getScreenshotHash(),
             "Baseline hash must match freshly captured full-page screenshot.");
         Assertions.assertTrue(fullPageStep.isFullPage(), "Step must be marked fullPage=true.");
+    }
+
+    /**
+     * Goal: Verifies that diagnostic warning mode masks sensitive dynamic variables in both the
+     * recorded {@link VerificationIssue} instruction and verdict summary without exposing raw secrets.
+     */
+    @Test
+    public void testFailedOutcomeVerificationDiagnosticModeMasksSensitiveVariables() throws Exception
+    {
+        System.setProperty("neodymium.ai.semanticVerificationEnabled", "true");
+        System.setProperty("neodymium.ai.semanticVerification.failOnError", "false");
+        try
+        {
+            context.getSessionData().putDynamic("api_key", "SecretKey999!", true);
+            context.getTransientData().put(ExecutionContext.KEY_EXECUTION_MODE, ExecutionMode.LLM_ONLY);
+
+            final PlaybookStep playbookStep = new PlaybookStep("Verify ${api_key} worked");
+            context.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+            context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify ${api_key} worked");
+
+            final String jsonResponse = """
+                {
+                  "rubrics": {
+                    "intentMatch": { "analysis": "Checked SecretKey999! in response", "score": "FAIL" },
+                    "visualDelta": { "analysis": "State unchanged for SecretKey999!", "score": "FAIL" },
+                    "absenceOfErrors": { "analysis": "Error visible: SecretKey999!", "score": "FAIL" }
+                  },
+                  "overallVerdict": { "passed": false, "summary": "Action for SecretKey999! failed" }
+                }
+                """;
+            mockLlmProvider.addResponse(new LlmResponse(jsonResponse, new TokenUsage(10, 10, 20), "mock-model"));
+
+            final VerifyOutcomeStep step = new VerifyOutcomeStep();
+            step.execute(context);
+
+            final Object rawWarnings = context.getTransientData().get(ExecutionContext.KEY_VERIFICATION_WARNINGS);
+            final List<?> warnings = Assertions.assertInstanceOf(List.class, rawWarnings);
+            Assertions.assertEquals(1, warnings.size());
+
+            final VerificationIssue issue = Assertions.assertInstanceOf(VerificationIssue.class, warnings.get(0));
+            Assertions.assertTrue(
+                issue.instruction().contains("${api_key}") || issue.instruction().contains("[MASKED_VAR_api_key]"),
+                "Recorded instruction must preserve masked variable placeholder rather than secret value");
+            Assertions.assertFalse(issue.instruction().contains("SecretKey999!"),
+                "Recorded instruction must not leak raw secret value");
+            Assertions.assertFalse(issue.summary().contains("SecretKey999!"),
+                "Recorded verdict summary must not leak raw secret value");
+            Assertions.assertTrue(issue.summary().contains("[MASKED_VAR_api_key]"),
+                "Recorded verdict summary must mask echoed secret values");
+            Assertions.assertFalse(issue.intentAnalysis().contains("SecretKey999!"),
+                "Recorded intent analysis must not leak raw secret value");
+            Assertions.assertFalse(issue.visualAnalysis().contains("SecretKey999!"),
+                "Recorded visual analysis must not leak raw secret value");
+            Assertions.assertFalse(issue.errorAnalysis().contains("SecretKey999!"),
+                "Recorded error analysis must not leak raw secret value");
+
+            final VerificationResult recordedResult = playbookStep.getVerificationResult();
+            Assertions.assertNotNull(recordedResult, "PlaybookStep must retain sanitized verificationResult");
+            Assertions.assertFalse(recordedResult.getOverallVerdict().summary().contains("SecretKey999!"),
+                "PlaybookStep verificationResult summary must not leak raw secret value");
+            Assertions.assertTrue(recordedResult.getOverallVerdict().summary().contains("[MASKED_VAR_api_key]"),
+                "PlaybookStep verificationResult summary must mask echoed secret values");
+            Assertions.assertFalse(recordedResult.getRubrics().intentMatch().analysis().contains("SecretKey999!"),
+                "PlaybookStep intentMatch analysis must not leak raw secret value");
+            Assertions.assertTrue(recordedResult.getRubrics().intentMatch().analysis().contains("[MASKED_VAR_api_key]"),
+                "PlaybookStep intentMatch analysis must mask echoed secret values");
+            Assertions.assertFalse(recordedResult.getRubrics().visualDelta().analysis().contains("SecretKey999!"),
+                "PlaybookStep visualDelta analysis must not leak raw secret value");
+            Assertions.assertFalse(recordedResult.getRubrics().absenceOfErrors().analysis().contains("SecretKey999!"),
+                "PlaybookStep absenceOfErrors analysis must not leak raw secret value");
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.semanticVerification.failOnError");
+        }
     }
 
     private static String renderPatternImageBase64(

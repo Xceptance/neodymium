@@ -25,6 +25,7 @@ package com.xceptance.aura.test.config;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import com.xceptance.aura.report.service.RunStorageSyncService;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
@@ -34,6 +35,7 @@ import com.xceptance.neodymium.aura.AuraQueueService;
 import com.xceptance.neodymium.aura.AuraReportingService;
 import com.xceptance.neodymium.aura.AuraSettingsService;
 import com.xceptance.neodymium.aura.QueueRunProgressListener;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,15 +58,20 @@ public class AuraServiceConfiguration
     private static final Logger LOGGER = LoggerFactory.getLogger(AuraServiceConfiguration.class);
 
     @Bean
-    public AuraFileService auraFileService()
+    public AuraFileService auraFileService(final AuraManagerProperties properties)
     {
+        if (properties != null && properties.hasExplicitTestsDirConfig())
+        {
+            return new AuraFileService(properties.resolveTestsDir().toFile(), true);
+        }
         return new AuraFileService();
     }
 
     @Bean
-    public AuraSettingsService auraSettingsService()
+    public AuraSettingsService auraSettingsService(final AuraManagerProperties properties)
     {
-        return new AuraSettingsService();
+        final AuraManagerProperties effectiveProps = properties != null ? properties : new AuraManagerProperties();
+        return new AuraSettingsService(effectiveProps.resolveConfigDir());
     }
 
     @Bean
@@ -84,11 +91,25 @@ public class AuraServiceConfiguration
     @Bean(destroyMethod = "shutdown")
     public AuraQueueService auraQueueService(final AuraReportingService reportingService, final AuraInteractiveService interactiveService,
                                               final AuraFileService fileService,
+                                              final AuraManagerProperties properties,
                                               final RunStorageSyncService runStorageSyncService, final AuraReportDataService reportDataService,
                                               final ConfigurableApplicationContext applicationContext)
     {
         final AuraQueueService queueService = new AuraQueueService(reportingService, interactiveService);
         queueService.setFileService(fileService);
+        if (properties != null)
+        {
+            final Path resolvedRunsDir = properties.resolveRunsDir().toAbsolutePath().normalize();
+            queueService.setWorkspaceRoot(properties.resolveWorkspaceRoot().toAbsolutePath().normalize());
+            queueService.setRunsBaseDir(resolvedRunsDir);
+            InteractiveConsoleEngine.registerManagerHost(resolvedRunsDir);
+            queueService.markRegisteredAsManagerHost();
+        }
+        else
+        {
+            InteractiveConsoleEngine.registerManagerHost(null);
+            queueService.markRegisteredAsManagerHost();
+        }
         queueService.setQueueRunProgressListener(new QueueRunProgressListener()
         {
             @Override

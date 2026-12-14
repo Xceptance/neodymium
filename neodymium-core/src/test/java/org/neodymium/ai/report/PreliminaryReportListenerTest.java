@@ -2209,6 +2209,48 @@ public class PreliminaryReportListenerTest
     }
 
     @Test
+    @DisplayName("Verify failed step retains failing verificationResult when failOnError fails verification")
+    public void testFailedStepRetainsFailingVerificationResult(@TempDir final Path tempDir)
+    {
+        final ExecutionContext ctx = new ExecutionContext(new SessionData());
+        ExecutionContext.setActiveContext(ctx);
+
+        try
+        {
+            final ExecutionEventBus bus = new ExecutionEventBus();
+            final PreliminaryReportListener listener = new PreliminaryReportListener(tempDir, EnumSet.of(DiskReportFormat.JSON), true);
+            bus.registerListener(listener);
+
+            final PlaybookStep failedVerifStep = new PlaybookStep("Verify order confirmation");
+            failedVerifStep.setStatus(PlaybookStepStatus.FAILED);
+            failedVerifStep.setFailed(true);
+            final VerificationResult.Rubrics rubrics = new VerificationResult.Rubrics(
+                new VerificationResult.RubricItem("Confirmation message missing", "FAIL"),
+                new VerificationResult.RubricItem("Page unchanged", "FAIL"),
+                new VerificationResult.RubricItem("No system alert", "PASS")
+            );
+            final VerificationResult.OverallVerdict verdict = new VerificationResult.OverallVerdict(false, "Order confirmation was not displayed");
+            failedVerifStep.setVerificationResult(new VerificationResult(rubrics, verdict));
+
+            bus.dispatch(new StepStartedEvent(failedVerifStep, 0));
+            bus.dispatch(new StepFinishedEvent(failedVerifStep, PlaybookStepStatus.FAILED));
+
+            final TestExecutionReport report = listener.getReport();
+            assertNotNull(report);
+            assertEquals(1, report.getSteps().size());
+            final TestExecutionReport.ReportStepEntry stepEntry = report.getSteps().get(0);
+            assertEquals("FAILED", stepEntry.getStatus());
+            assertNotNull(stepEntry.getVerificationResult(), "Failed step must retain failing verificationResult");
+            assertFalse(stepEntry.getVerificationResult().passed());
+            assertEquals("Order confirmation was not displayed", stepEntry.getVerificationResult().getOverallVerdict().summary());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
     @DisplayName("Verify HtmlIndexReportGenerator omits tag pills from table rows for compact layout while keeping them in search attribute")
     public void testHtmlIndexReportGeneratorRendersTags(@TempDir final Path testDir) throws Exception
     {
@@ -4114,5 +4156,212 @@ public class PreliminaryReportListenerTest
         assertEquals("CLICK", subEntry1.getActions().get(0).getType(), "Sub-step 1 must receive healed1 (CLICK), not misaligned healed0 (FILL)");
         assertEquals("#newSubmit", subEntry1.getActions().get(0).getResolvedTarget());
         assertEquals("#oldSubmit", subEntry1.getActions().get(0).getExpectedTarget());
+    }
+
+    @Test
+    @DisplayName("Verify concurrent multi-thread report flushes preserve every report file and index entry without races")
+    public void testConcurrentMultiThreadFlushPreservesAllReportFilesAndIndexEntries() throws Exception
+    {
+        final Path reportDir = this.tempFolder.resolve("concurrent-thread-reports");
+        final int threadCount = 16;
+        final long fixedTimestamp = 1765370000000L;
+        final ExecutorService pool = Executors.newFixedThreadPool(threadCount);
+        try
+        {
+            final List<Callable<String>> tasks = new ArrayList<>();
+            for (int i = 0; i < threadCount; i++)
+            {
+                final int idx = i;
+                tasks.add(() -> {
+                    final PreliminaryReportListener listener = new PreliminaryReportListener(
+                        reportDir,
+                        EnumSet.of(DiskReportFormat.HTML, DiskReportFormat.JSON),
+                        true
+                    );
+                    listener.getReport().setTestClass("org.neodymium.ai.ConcurrentThreadTest");
+                    listener.getReport().setTestMethod("verifyCheckout");
+                    listener.getReport().setDatasetId("ds-" + idx);
+                    listener.getReport().setStartTimeMs(fixedTimestamp);
+                    listener.getReport().setDurationMs(100L + idx);
+                    final ExecutionEventBus bus = new ExecutionEventBus();
+                    bus.registerListener(listener);
+                    final PlaybookStep step = new PlaybookStep("Step " + idx);
+                    bus.dispatch(new StepStartedEvent(step, 0));
+                    bus.dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
+                    bus.dispatch(new SessionFinishedEvent(100L + idx, true));
+                    return listener.getLastBaseFileName();
+                });
+            }
+
+            final List<Future<String>> futures = pool.invokeAll(tasks);
+            final Set<String> generatedBases = new HashSet<>();
+            for (final Future<String> f : futures)
+            {
+                final String base = f.get(15, TimeUnit.SECONDS);
+                assertNotNull(base);
+                assertTrue(generatedBases.add(base), "Each concurrent report flush must receive a unique base filename: " + base);
+                assertTrue(Files.exists(reportDir.resolve(base + ".html")));
+                assertTrue(Files.exists(reportDir.resolve(base + ".json")));
+            }
+            assertEquals(threadCount, generatedBases.size());
+
+            final JsonNode indexData = new ObjectMapper().readTree(Files.readString(reportDir.resolve("index-data.json")));
+            assertEquals(threadCount, indexData.size(), "index-data.json must retain all concurrent thread entries");
+            final String indexHtml = Files.readString(reportDir.resolve("index.html"));
+            for (final String base : generatedBases)
+            {
+                assertTrue(indexHtml.contains("href=\"" + base + ".html\""), "index.html missing link for " + base);
+            }
+        }
+        finally
+        {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Verify concurrent multi-JVM processes updating index.html and index-data.json preserve all entries")
+    public void testConcurrentMultiJvmReportIndexUpdatesPreserveAllEntries() throws Exception
+    {
+        final Path reportDir = this.tempFolder.resolve("concurrent-jvm-reports");
+        final int processCount = 4;
+        final int reportsPerProcess = 4;
+        final long fixedTimestamp = 1765370000000L;
+
+        final String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        final String classpath = System.getProperty("java.class.path");
+
+        final List<Process> processes = new ArrayList<>();
+        try
+        {
+            for (int pIdx = 0; pIdx < processCount; pIdx++)
+            {
+                final Process proc = new ProcessBuilder(
+                    javaBin,
+                    "-cp", classpath,
+                    "-Dsurefire.forkNumber=" + (pIdx + 1),
+                    MultiJvmReportWorker.class.getName(),
+                    reportDir.toString(),
+                    String.valueOf(fixedTimestamp),
+                    String.valueOf(pIdx),
+                    String.valueOf(reportsPerProcess)
+                ).redirectErrorStream(true).start();
+                processes.add(proc);
+            }
+
+            for (int pIdx = 0; pIdx < processes.size(); pIdx++)
+            {
+                final Process proc = processes.get(pIdx);
+                assertTrue(proc.waitFor(30, TimeUnit.SECONDS), "Child JVM " + pIdx + " timed out");
+                final String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                assertEquals(0, proc.exitValue(), "Child JVM " + pIdx + " failed: " + output);
+            }
+        }
+        finally
+        {
+            for (final Process proc : processes)
+            {
+                proc.destroyForcibly();
+            }
+        }
+
+        final int expectedTotal = processCount * reportsPerProcess;
+        final JsonNode indexData = new ObjectMapper().readTree(Files.readString(reportDir.resolve("index-data.json")));
+        assertEquals(expectedTotal, indexData.size(), "All multi-JVM report entries must be preserved in index-data.json");
+
+        final String indexHtml = Files.readString(reportDir.resolve("index.html"));
+        assertTrue(indexHtml.contains("All (" + expectedTotal + ")"), "index.html must show total execution count " + expectedTotal);
+        final Set<String> indexedBases = new HashSet<>();
+        for (final JsonNode entry : indexData)
+        {
+            final String base = entry.path("baseFileName").asText();
+            assertTrue(indexedBases.add(base), "Duplicate baseFileName in index-data.json: " + base);
+            assertTrue(Files.exists(reportDir.resolve(base + ".html")));
+            assertTrue(Files.exists(reportDir.resolve(base + ".json")));
+            assertTrue(indexHtml.contains("href=\"" + base + ".html\""), "index.html missing link for " + base);
+        }
+        assertEquals(expectedTotal, indexedBases.size());
+    }
+
+    @Test
+    @DisplayName("Verify ActionExecutedEvent preserves Action.frame in ReportActionEntry and InteractiveStateBuilder JSON")
+    public void testActionFramePropagatesToReportEntryAndConsoleJson() throws Exception
+    {
+        final PreliminaryReportListener listener = new PreliminaryReportListener(
+            this.tempFolder,
+            EnumSet.noneOf(DiskReportFormat.class),
+            true
+        );
+        final ExecutionEventBus bus = new ExecutionEventBus();
+        bus.registerListener(listener);
+
+        final ExecutionContext ctx = new ExecutionContext(new SessionData());
+        ExecutionContext.setActiveContext(ctx);
+
+        final PlaybookStep step = new PlaybookStep("Enter credit card number");
+        ctx.getTransientData().put("playbook.steps", List.of(step));
+        bus.dispatch(new StepStartedEvent(step, 0));
+
+        final Action action = new Action("TYPE", "input", List.of("4111111111111111"), "Type card number", "");
+        action.setFrame("span[data-cse=\"encryptedCardNumber\"] iframe");
+        bus.dispatch(new ActionExecutedEvent(action, action, true, null, false));
+        bus.dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
+
+        final List<TestExecutionReport.ReportStepEntry> steps = listener.getReport().getSteps();
+        assertEquals(1, steps.size());
+        assertEquals(1, steps.get(0).getActions().size());
+        assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", steps.get(0).getActions().get(0).getFrame(),
+            "ReportActionEntry must preserve Action.frame");
+
+        final String consoleJson = InteractiveStateBuilder.buildStateJson(
+            null, ctx, "run-frame-test", 0, "passed", null, listener.getReport());
+        final JsonNode root = new ObjectMapper().readTree(consoleJson);
+        final JsonNode actionsNode = root.path("blocks").path("steps").get(0).path("actions");
+        assertEquals(1, actionsNode.size());
+        assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", actionsNode.get(0).path("frame").asText(),
+            "InteractiveStateBuilder console JSON must serialize action frame from ReportActionEntry");
+
+        // Also verify direct PlaybookStep.getActions() serialization when no TestExecutionReport is supplied
+        step.setActions(List.of(action));
+        final String stepOnlyJson = InteractiveStateBuilder.buildStateJson(
+            null, ctx, "run-frame-test", 0, "passed", null, null);
+        final JsonNode stepOnlyActions = new ObjectMapper().readTree(stepOnlyJson).path("blocks").path("steps").get(0).path("actions");
+        assertEquals(1, stepOnlyActions.size());
+        assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", stepOnlyActions.get(0).path("frame").asText(),
+            "InteractiveStateBuilder console JSON must serialize action frame directly from PlaybookStep.getActions()");
+    }
+
+    /**
+     * Standalone child JVM entrypoint used by {@link #testConcurrentMultiJvmReportIndexUpdatesPreserveAllEntries}.
+     */
+    public static final class MultiJvmReportWorker
+    {
+        public static void main(final String[] args)
+        {
+            final Path reportDir = Path.of(args[0]);
+            final long startTs = Long.parseLong(args[1]);
+            final int workerIdx = Integer.parseInt(args[2]);
+            final int count = Integer.parseInt(args[3]);
+
+            for (int i = 0; i < count; i++)
+            {
+                final PreliminaryReportListener listener = new PreliminaryReportListener(
+                    reportDir,
+                    EnumSet.of(DiskReportFormat.HTML, DiskReportFormat.JSON),
+                    true
+                );
+                listener.getReport().setTestClass("org.neodymium.ai.MultiJvmIndexTest");
+                listener.getReport().setTestMethod("runCase");
+                listener.getReport().setDatasetId("worker" + workerIdx + "_case" + i);
+                listener.getReport().setStartTimeMs(startTs + i);
+                listener.getReport().setDurationMs(150L + i);
+                final ExecutionEventBus bus = new ExecutionEventBus();
+                bus.registerListener(listener);
+                final PlaybookStep step = new PlaybookStep("Worker " + workerIdx + " step " + i);
+                bus.dispatch(new StepStartedEvent(step, 0));
+                bus.dispatch(new StepFinishedEvent(step, PlaybookStepStatus.SUCCESS));
+                bus.dispatch(new SessionFinishedEvent(150L + i, true));
+            }
+        }
     }
 }

@@ -16,4 +16,11 @@ File runScript = new File(projectDir, "run-neodymium.sh")
 assert runScript.exists() : "run-neodymium.sh must exist"
 assert runScript.canExecute() : "run-neodymium.sh must be executable"
 
+File generatedPom = new File(projectDir, "pom.xml")
+assert generatedPom.exists() : "pom.xml must exist in generated project"
+String pomText = generatedPom.getText("UTF-8")
+assert pomText.contains("<maven.build.timestamp.format>yyyyMMdd_HHmmss</maven.build.timestamp.format>") : "Generated pom.xml must configure maven.build.timestamp.format"
+assert pomText.contains("<neodymium.defaultRunId>run_\${maven.build.timestamp}</neodymium.defaultRunId>") : "Generated pom.xml must configure neodymium.defaultRunId"
+assert pomText.contains("<surefire.forkNumber>\${surefire.forkNumber}</surefire.forkNumber>") : "Generated pom.xml must forward surefire.forkNumber"
+
 

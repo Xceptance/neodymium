@@ -26,6 +26,7 @@ package com.xceptance.aura.report.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.xceptance.aura.config.AuraManagerProperties;
 import com.xceptance.aura.report.controller.AuraReportViewController;
 import com.xceptance.aura.report.dto.widget.DashboardPageConfigDto;
 import com.xceptance.aura.report.dto.widget.DashboardWidgetConfigDto;
@@ -59,7 +60,6 @@ import org.neodymium.ai.util.AtomicFileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
@@ -115,7 +115,14 @@ public class ReportDashboardSettingService
     @Autowired
     public ReportDashboardSettingService(
         final ReportSettingRepository repository,
-        @Value("${aura.report.storage.settings.file:storage/report-settings.json}") final String settingsFilePath)
+        final AuraManagerProperties properties)
+    {
+        this(repository, (properties != null ? properties : new AuraManagerProperties()).resolveSettingsFile().toString());
+    }
+
+    public ReportDashboardSettingService(
+        final ReportSettingRepository repository,
+        final String settingsFilePath)
     {
         this.repository = repository;
         this.settingsFile = Paths.get(settingsFilePath);

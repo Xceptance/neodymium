@@ -29,12 +29,14 @@ import com.codeborne.selenide.WebDriverRunner;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.LlmCapability;
 import org.neodymium.ai.client.LlmProvider;
+import org.neodymium.ai.client.LlmRegistry;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
@@ -138,22 +140,31 @@ public final class StateMachineRunner
         if (LOGGER.isTraceEnabled())
         {
             final AiConfiguration config = AiConfiguration.getInstance();
+            final LlmRegistry llmRegistry = this.session != null ? this.session.getLlmRegistry() : null;
+            final boolean deferredBootstrap = llmRegistry != null && llmRegistry.hasPendingBootstrap();
             LOGGER.trace("   ┌─ [Configured LLM Capabilities & Providers] ──────────────────────────────");
             for (final LlmCapability cap : LlmCapability.values())
             {
                 final String roleKey = cap.name().toLowerCase();
                 String provName = "Unknown";
-                try
+                if (deferredBootstrap)
                 {
-                    final LlmProvider prov = this.session.getLlmRegistry().getProvider(cap);
-                    if (prov != null)
-                    {
-                        provName = prov.getClass().getSimpleName();
-                    }
+                    provName = config.getProvider(roleKey) + " (deferred)";
                 }
-                catch (final Exception ignored)
+                else
                 {
-                    provName = config.getProvider(roleKey);
+                    try
+                    {
+                        final LlmProvider prov = llmRegistry != null ? llmRegistry.getProvider(cap) : null;
+                        if (prov != null)
+                        {
+                            provName = prov.getClass().getSimpleName();
+                        }
+                    }
+                    catch (final Exception ignored)
+                    {
+                        provName = config.getProvider(roleKey);
+                    }
                 }
 
                 final String modelName = config.getModel(roleKey);
@@ -429,7 +440,7 @@ public final class StateMachineRunner
                         // Add failure to warnings/reporting list
                         @SuppressWarnings("unchecked")
                         final List<String> warnings = (List<String>) context.getTransientData()
-                            .computeIfAbsent("verificationWarnings", k -> new ArrayList<String>());
+                            .computeIfAbsent(ExecutionContext.KEY_VERIFICATION_WARNINGS, k -> new ArrayList<String>());
 
                         final String resolvedOptInstruction = maskSensitiveForDisplay(
                             (context.getSessionData() != null && playbookStep.getInstruction() != null)
@@ -696,13 +707,12 @@ public final class StateMachineRunner
             }
             else
             {
-                @SuppressWarnings("unchecked")
-                final List<String> warningsList = (List<String>) context.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+                final List<String> warningsList = collectSessionWarnings(context);
 
                 try
                 {
                     context.getTransientData().put(ExecutionContext.KEY_SESSION_FINISHED_HANDLED, true);
-                    this.session.getEventBus().dispatch(new SessionFinishedEvent(durationMs, success, warningsList != null ? warningsList : Collections.emptyList()));
+                    this.session.getEventBus().dispatch(new SessionFinishedEvent(durationMs, success, warningsList));
                     logFinalStatsSummary(context, durationMs, success, failureCause);
                     this.session.runPostHooks(success);
                 }
@@ -712,6 +722,110 @@ public final class StateMachineRunner
                 }
             }
         }
+    }
+
+    /**
+     * Collects and deduplicates execution warnings and formatted semantic verification warnings
+     * from the given execution context in deterministic insertion order.
+     *
+     * @param context the execution context, or {@code null}
+     * @return merged list of human-readable warning strings
+     */
+    public static List<String> collectSessionWarnings(final ExecutionContext context)
+    {
+        if (context == null || context.getTransientData() == null)
+        {
+            return Collections.emptyList();
+        }
+
+        final Set<String> merged = new LinkedHashSet<>();
+
+        final Object execWarningsObj = context.getTransientData().get(ExecutionContext.KEY_EXECUTION_WARNINGS);
+        if (execWarningsObj instanceof List<?> execWarnings)
+        {
+            for (final Object entry : execWarnings)
+            {
+                if (entry != null)
+                {
+                    final String text = entry.toString();
+                    if (text != null && !text.isBlank())
+                    {
+                        merged.add(text.trim());
+                    }
+                }
+            }
+        }
+
+        final Object verifWarningsObj = context.getTransientData().get(ExecutionContext.KEY_VERIFICATION_WARNINGS);
+        if (verifWarningsObj instanceof List<?> verifWarnings)
+        {
+            for (final Object warnObj : verifWarnings)
+            {
+                final String formatted = formatVerificationWarning(warnObj);
+                if (formatted != null && !formatted.isBlank())
+                {
+                    merged.add(formatted);
+                }
+            }
+        }
+
+        return new ArrayList<>(merged);
+    }
+
+    /**
+     * Formats a verification warning entry (such as a {@link VerificationIssue} or string message)
+     * into a concise single-line human-readable warning string.
+     *
+     * @param warnObj the raw warning entry from {@link ExecutionContext#KEY_VERIFICATION_WARNINGS}
+     * @return formatted warning message, or {@code null} if empty
+     */
+    public static String formatVerificationWarning(final Object warnObj)
+    {
+        if (warnObj == null)
+        {
+            return null;
+        }
+        if (warnObj instanceof VerificationIssue issue)
+        {
+            final StringBuilder sb = new StringBuilder("[Semantic Verification]");
+            if (issue.stepLocation() != null && !issue.stepLocation().isBlank())
+            {
+                sb.append(" Step ").append(issue.stepLocation().trim());
+            }
+            if (issue.instruction() != null && !issue.instruction().isBlank())
+            {
+                sb.append(" (\"").append(issue.instruction().trim()).append("\")");
+            }
+            final String detail = (issue.summary() != null && !issue.summary().isBlank())
+                ? issue.summary()
+                : issue.rawMessage();
+            if (detail != null && !detail.isBlank())
+            {
+                sb.append(": ").append(detail.trim());
+            }
+
+            final List<String> scoreParts = new ArrayList<>();
+            if (issue.intentScore() != null && !issue.intentScore().isBlank())
+            {
+                scoreParts.add("Intent: " + issue.intentScore().trim());
+            }
+            if (issue.visualScore() != null && !issue.visualScore().isBlank())
+            {
+                scoreParts.add("Visual: " + issue.visualScore().trim());
+            }
+            if (issue.errorScore() != null && !issue.errorScore().isBlank())
+            {
+                scoreParts.add("Error Check: " + issue.errorScore().trim());
+            }
+            if (!scoreParts.isEmpty())
+            {
+                sb.append(" [").append(String.join(", ", scoreParts)).append("]");
+            }
+            return sb.toString().trim();
+        }
+
+        final String text = warnObj.toString();
+        return (text != null && !text.isBlank()) ? text.trim() : null;
     }
 
     /**
@@ -854,7 +968,7 @@ public final class StateMachineRunner
                 String.format("%,d", rcaCalls), String.format("%,d", rcaTotal), String.format("%,d", rcaIn), String.format("%,d", rcaOut), String.format("%,d", rcaCached));
         LOGGER.debug("╚════════════════════════════════════════════════════════════════════════════════════");
         @SuppressWarnings("unchecked")
-        final List<Object> warnings = (List<Object>) context.getTransientData().get("verificationWarnings");
+        final List<Object> warnings = (List<Object>) context.getTransientData().get(ExecutionContext.KEY_VERIFICATION_WARNINGS);
         if (warnings != null && !warnings.isEmpty())
         {
             LOGGER.warn("════════════════════════════════════════════════════════════════════════════════");
@@ -918,6 +1032,25 @@ public final class StateMachineRunner
     }
 
     /**
+     * Resolves the effective {@link ExecutionMode} from the active {@link ExecutionContext} or session.
+     *
+     * @param context the execution context
+     * @return the resolved execution mode, or {@code null} if unavailable
+     */
+    private ExecutionMode resolveExecutionMode(final ExecutionContext context)
+    {
+        if (context != null)
+        {
+            final Object modeObj = context.getTransientData().get(ExecutionContext.KEY_EXECUTION_MODE);
+            if (modeObj instanceof ExecutionMode em)
+            {
+                return em;
+            }
+        }
+        return this.session != null ? this.session.getExecutionMode() : null;
+    }
+
+    /**
      * Captures SUT state and schedules Vision-based LLM query to analyze and document visual root causes.
      */
     private void runVisualRca(final ExecutionContext context, final Throwable exception)
@@ -931,9 +1064,17 @@ public final class StateMachineRunner
         try
         {
             ExecutionContext.setActiveContext(context);
-            if (!AiConfiguration.getInstance().isVisualRcaEnabled())
+            final ExecutionMode activeMode = resolveExecutionMode(context);
+            if (!AiConfiguration.getInstance().isVisualRcaEnabled(activeMode))
             {
-                LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+                if (activeMode == ExecutionMode.REPLAY_STRICT)
+                {
+                    LOGGER.debug("Visual RCA is disabled by default in REPLAY_STRICT mode (set neodymium.ai.visualRca.enabled=true to opt in). Skipping Visual RCA analysis.");
+                }
+                else
+                {
+                    LOGGER.debug("Visual RCA is disabled via configuration (neodymium.ai.visualRca.enabled=false). Skipping Visual RCA analysis.");
+                }
                 return;
             }
 
