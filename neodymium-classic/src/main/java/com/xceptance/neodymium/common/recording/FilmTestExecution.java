@@ -133,14 +133,29 @@ public class FilmTestExecution
      * @throws SecurityException
      * @throws NoSuchMethodException
      */
-    private static TakeScreenshotsThread createTakeScreenshotsThread(String testName, boolean isGif)
+    private static TakeScreenshotsThread createTakeScreenshotsThread(final String testName, final boolean isGif)
     {
-        RecordingConfigurations config = getContext((isGif ? GifRecordingConfigurations.class
+        final RecordingConfigurations config = getContext((isGif ? GifRecordingConfigurations.class
             : VideoRecordingConfigurations.class));
 
         if (!config.enableFilming() && !Neodymium.hasDriver())
         {
             return null;
+        }
+
+        if (!isGif)
+        {
+            final VideoRecordingConfigurations videoConfig = (VideoRecordingConfigurations) config;
+            if (!VideoWriter.isFfmpegAvailable(videoConfig))
+            {
+                if (videoConfig.failOnMissingFfmpeg())
+                {
+                    final FileNotFoundException fnfe = VideoWriter.createMissingFfmpegException(videoConfig);
+                    throw new RuntimeException(fnfe.getMessage(), fnfe);
+                }
+                VideoWriter.logMissingFfmpegWarningOnce(videoConfig);
+                return null;
+            }
         }
 
         try
@@ -160,9 +175,13 @@ public class FilmTestExecution
                            (0 < config.imageScaleFactor()) && (config.imageScaleFactor() <= 1.0));
             }
 
-            return new TakeScreenshotsThread(Neodymium.getDriver(), isGif ? GifSequenceWriter.class
-                : VideoWriter.class, getContext((isGif ? GifRecordingConfigurations.class
-                : VideoRecordingConfigurations.class)), testName);
+            final TakeScreenshotsThread thread = new TakeScreenshotsThread(Neodymium.getDriver(), isGif ? GifSequenceWriter.class
+                : VideoWriter.class, config, testName);
+            if (!thread.hasWriter())
+            {
+                return null;
+            }
+            return thread;
         }
         catch (IOException | InstantiationException | IllegalAccessException | IllegalArgumentException | InvocationTargetException | NoSuchMethodException
             | SecurityException e)

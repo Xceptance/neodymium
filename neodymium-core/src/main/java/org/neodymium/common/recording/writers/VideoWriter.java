@@ -34,7 +34,10 @@ import java.lang.ProcessBuilder.Redirect;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Date;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import javax.imageio.ImageIO;
@@ -58,6 +61,31 @@ public class VideoWriter implements Writer
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(VideoWriter.class);
 
+    private static final long FFMPEG_PROBE_TIMEOUT_SECONDS = 5L;
+
+    /**
+     * Caches FFmpeg availability probe results per normalized binary path to avoid spawning a probe process per test.
+     */
+    private static final Map<String, FfmpegProbeResult> AVAILABILITY_CACHE = new ConcurrentHashMap<>();
+
+    /**
+     * Tracks unavailable FFmpeg binary paths that have already logged a graceful degradation warning in this JVM run.
+     */
+    private static final Set<String> WARNED_UNAVAILABLE_BINARIES = ConcurrentHashMap.newKeySet();
+
+    private record FfmpegProbeResult(boolean available, String detail, Throwable cause)
+    {
+        private static FfmpegProbeResult availableResult()
+        {
+            return new FfmpegProbeResult(true, null, null);
+        }
+
+        private static FfmpegProbeResult unavailableResult(final String detail, final Throwable cause)
+        {
+            return new FfmpegProbeResult(false, detail, cause);
+        }
+    }
+
     private VideoRecordingConfigurations recordingConfigurations;
 
     private int screenshots;
@@ -71,6 +99,202 @@ public class VideoWriter implements Writer
     private OutputStream ffmpegInput;
 
     private Process p;
+
+    /**
+     * Normalizes an FFmpeg binary path string for cache keying and execution.
+     *
+     * @param ffmpegBinaryPath
+     *            configured FFmpeg binary path or command name
+     * @return trimmed path, or empty string when {@code null}
+     */
+    private static String normalizeBinaryPath(final String ffmpegBinaryPath)
+    {
+        return ffmpegBinaryPath == null ? "" : ffmpegBinaryPath.trim();
+    }
+
+    /**
+     * Resolves cached FFmpeg availability for the given binary path, probing once if not yet cached.
+     *
+     * @param ffmpegBinaryPath
+     *            configured FFmpeg binary path or command name
+     * @return probe result describing availability and optional failure details
+     */
+    private static FfmpegProbeResult resolveAvailability(final String ffmpegBinaryPath)
+    {
+        final String normalizedPath = normalizeBinaryPath(ffmpegBinaryPath);
+        final FfmpegProbeResult cached = AVAILABILITY_CACHE.computeIfAbsent(normalizedPath, VideoWriter::probeFfmpeg);
+        if (cached == null)
+        {
+            return FfmpegProbeResult.unavailableResult("FFmpeg availability probe was interrupted", null);
+        }
+        return cached;
+    }
+
+    /**
+     * Executes a bounded, output-discarding {@code -version} probe for the normalized FFmpeg binary path.
+     *
+     * @param normalizedPath
+     *            trimmed FFmpeg binary path or command name
+     * @return probe result, or {@code null} if the current thread was interrupted during probing
+     */
+    private static FfmpegProbeResult probeFfmpeg(final String normalizedPath)
+    {
+        if (normalizedPath.isEmpty())
+        {
+            return FfmpegProbeResult.unavailableResult("configured FFmpeg binary path is blank", null);
+        }
+
+        final ProcessBuilder probeBuilder = new ProcessBuilder(normalizedPath, "-version");
+        probeBuilder.redirectOutput(Redirect.DISCARD);
+        probeBuilder.redirectError(Redirect.DISCARD);
+
+        Process probeProcess = null;
+        try
+        {
+            probeProcess = probeBuilder.start();
+            final boolean finished = probeProcess.waitFor(FFMPEG_PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!finished)
+            {
+                probeProcess.destroyForcibly();
+                try
+                {
+                    probeProcess.waitFor(1, TimeUnit.SECONDS);
+                }
+                catch (final InterruptedException ignored)
+                {
+                    Thread.currentThread().interrupt();
+                }
+                return FfmpegProbeResult.unavailableResult("FFmpeg probe timed out after " + FFMPEG_PROBE_TIMEOUT_SECONDS + "s", null);
+            }
+
+            final int exitCode = probeProcess.exitValue();
+            if (exitCode == 0)
+            {
+                return FfmpegProbeResult.availableResult();
+            }
+            return FfmpegProbeResult.unavailableResult("FFmpeg binary exited with code " + exitCode, null);
+        }
+        catch (final InterruptedException e)
+        {
+            Thread.currentThread().interrupt();
+            if (probeProcess != null)
+            {
+                probeProcess.destroyForcibly();
+            }
+            // Return null so ConcurrentHashMap.computeIfAbsent does not cache an interrupted probe
+            return null;
+        }
+        catch (final Exception e)
+        {
+            final String detail = (e.getMessage() != null && !e.getMessage().isBlank()) ? e.getMessage() : e.getClass().getSimpleName();
+            return FfmpegProbeResult.unavailableResult(detail, e);
+        }
+    }
+
+    /**
+     * Checks whether the specified FFmpeg binary path is executable and responds cleanly to {@code -version}.
+     *
+     * @param ffmpegBinaryPath
+     *            configured FFmpeg binary path or command name
+     * @return {@code true} if FFmpeg is available, {@code false} otherwise
+     */
+    public static boolean isFfmpegAvailable(final String ffmpegBinaryPath)
+    {
+        return resolveAvailability(ffmpegBinaryPath).available();
+    }
+
+    /**
+     * Checks whether the FFmpeg binary referenced by the given video recording configuration is available.
+     *
+     * @param config
+     *            {@link VideoRecordingConfigurations} instance
+     * @return {@code true} if {@code config} is non-null and its FFmpeg binary is available, {@code false} otherwise
+     */
+    public static boolean isFfmpegAvailable(final VideoRecordingConfigurations config)
+    {
+        if (config == null)
+        {
+            return false;
+        }
+        return isFfmpegAvailable(config.ffmpegBinaryPath());
+    }
+
+    /**
+     * Builds the canonical actionable warning message for an unavailable FFmpeg binary.
+     *
+     * @param config
+     *            {@link VideoRecordingConfigurations} instance
+     * @return actionable warning message, or {@code null} when FFmpeg is available
+     */
+    public static String buildMissingFfmpegWarningMessage(final VideoRecordingConfigurations config)
+    {
+        final String configuredPath = config != null ? config.ffmpegBinaryPath() : null;
+        final String normalizedPath = normalizeBinaryPath(configuredPath);
+        final FfmpegProbeResult result = resolveAvailability(normalizedPath);
+        if (result.available())
+        {
+            return null;
+        }
+        final String displayPath = normalizedPath.isEmpty() ? "<blank>" : normalizedPath;
+        final String reason = result.detail() != null ? result.detail() : "binary not found";
+        return "MP4 video recording disabled for this test run: FFmpeg binary '" + displayPath
+               + "' is unavailable (" + reason + "). Install FFmpeg and add it to PATH, "
+               + "configure 'video.ffmpegBinaryPath', or set 'video.failOnMissingFfmpeg=true' "
+               + "to fail instead of degrading gracefully.";
+    }
+
+    /**
+     * Logs a single actionable warning per unavailable FFmpeg binary path indicating that video recording is disabled.
+     *
+     * @param config
+     *            {@link VideoRecordingConfigurations} instance
+     */
+    public static void logMissingFfmpegWarningOnce(final VideoRecordingConfigurations config)
+    {
+        final String configuredPath = config != null ? config.ffmpegBinaryPath() : null;
+        final String normalizedPath = normalizeBinaryPath(configuredPath);
+        final FfmpegProbeResult result = resolveAvailability(normalizedPath);
+        if (!result.available() && WARNED_UNAVAILABLE_BINARIES.add(normalizedPath))
+        {
+            final String message = buildMissingFfmpegWarningMessage(config);
+            if (message != null)
+            {
+                LOGGER.warn("{}", message);
+            }
+        }
+    }
+
+    /**
+     * Builds a {@link FileNotFoundException} describing the missing or failing FFmpeg binary, preserving the original cause when present.
+     *
+     * @param config
+     *            {@link VideoRecordingConfigurations} instance
+     * @return constructed {@link FileNotFoundException}
+     */
+    public static FileNotFoundException createMissingFfmpegException(final VideoRecordingConfigurations config)
+    {
+        final String configuredPath = config != null ? config.ffmpegBinaryPath() : null;
+        final String normalizedPath = normalizeBinaryPath(configuredPath);
+        final FfmpegProbeResult result = resolveAvailability(normalizedPath);
+        final String displayPath = normalizedPath.isEmpty() ? "<blank>" : normalizedPath;
+        final String detailSuffix = result.detail() != null ? " (" + result.detail() + ")" : "";
+        final FileNotFoundException exception = new FileNotFoundException("FFmpeg binary not found or unavailable at " + displayPath + detailSuffix
+                                                                          + ", please install FFmpeg and add it to the PATH or enter the correct FFmpeg binary location.");
+        if (result.cause() != null)
+        {
+            exception.initCause(result.cause());
+        }
+        return exception;
+    }
+
+    /**
+     * Clears cached FFmpeg probe results and warning-deduplication state. Intended for test isolation.
+     */
+    public static void resetFfmpegAvailabilityCache()
+    {
+        AVAILABILITY_CACHE.clear();
+        WARNED_UNAVAILABLE_BINARIES.clear();
+    }
 
     /**
      * Returns the underlying {@link ProcessBuilder} configured for FFmpeg execution.
@@ -94,26 +318,20 @@ public class VideoWriter implements Writer
      *            {@link String} video file name ( including the path)
      * @throws FileNotFoundException
      */
-    protected VideoWriter(RecordingConfigurations recordingConfigurations, String videoFileName) throws FileNotFoundException
+    protected VideoWriter(final RecordingConfigurations recordingConfigurations, final String videoFileName) throws FileNotFoundException
     {
-        // check if ffmpeg binary is found
-        this.recordingConfigurations = ((VideoRecordingConfigurations) recordingConfigurations);
-        String ffmpegBinary = this.recordingConfigurations.ffmpegBinaryPath();
-        try
+        this.recordingConfigurations = (VideoRecordingConfigurations) recordingConfigurations;
+        if (!isFfmpegAvailable(this.recordingConfigurations))
         {
-            p = new ProcessBuilder(ffmpegBinary, "-h").start();
+            throw createMissingFfmpegException(this.recordingConfigurations);
         }
-        catch (Exception e)
-        {
-            throw (FileNotFoundException) new FileNotFoundException("FFmpeg binary not found at " + ffmpegBinary
-                                                                    + ", please install FFmpeg and add it to the PATH or enter the correct FFmpeg binary location. ").initCause(e);
-        }
+        final String ffmpegBinary = normalizeBinaryPath(this.recordingConfigurations.ffmpegBinaryPath());
 
-        double framerate = 1 / ((double) recordingConfigurations.oneImagePerMilliseconds() / 1000);
+        final double framerate = 1 / ((double) recordingConfigurations.oneImagePerMilliseconds() / 1000);
 
         this.videoFileName = videoFileName;
-        pb = new ProcessBuilder(((VideoRecordingConfigurations) recordingConfigurations).ffmpegBinaryPath(), "-y", "-f", "image2pipe", "-r", Fraction.getFraction(framerate)
-                                                                                                                                                     .toString(), "-i", "pipe:0", "-c:v", "libx264", "-strict", "-2", "-preset", "slow", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart", "-f", "mp4", videoFileName);
+        pb = new ProcessBuilder(ffmpegBinary, "-y", "-f", "image2pipe", "-r", Fraction.getFraction(framerate)
+                                                                                      .toString(), "-i", "pipe:0", "-c:v", "libx264", "-strict", "-2", "-preset", "slow", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart", "-f", "mp4", videoFileName);
         pb.redirectErrorStream(true);
         pb.redirectOutput(Redirect.appendTo(new File((this.recordingConfigurations).ffmpegLogFile())));
     }
@@ -173,6 +391,11 @@ public class VideoWriter implements Writer
         catch (final IOException e)
         {
             LOGGER.warn("Exception closing FFmpeg output stream: {}", e.getMessage());
+        }
+
+        if (p == null)
+        {
+            return;
         }
 
         final long videoProcessingStart = new Date().getTime();
@@ -238,7 +461,7 @@ public class VideoWriter implements Writer
             }
 
             pb = new ProcessBuilder(
-                recordingConfigurations.ffmpegBinaryPath(),
+                normalizeBinaryPath(recordingConfigurations.ffmpegBinaryPath()),
                 "-y",
                 "-r", String.valueOf(actualFramerate),
                 "-i", tempFile.getPath(),
