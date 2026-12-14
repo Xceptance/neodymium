@@ -25,6 +25,8 @@ package org.neodymium.common.recording;
 
 import java.awt.image.BufferedImage;
 import org.neodymium.common.recording.config.RecordingConfigurations;
+import org.neodymium.common.recording.config.VideoRecordingConfigurations;
+import org.neodymium.common.recording.writers.VideoWriter;
 import org.neodymium.common.recording.writers.Writer;
 import org.neodymium.util.AllureAddons;
 import io.qameta.allure.Allure;
@@ -39,6 +41,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
@@ -76,13 +79,30 @@ public class TakeScreenshotsThread extends Thread
 
     private Writer writer;
 
-    public TakeScreenshotsThread(WebDriver driver, Class<? extends Writer> writerClass, RecordingConfigurations recordingConfigurations,
-        String testName)
+    public TakeScreenshotsThread(final WebDriver driver, final Class<? extends Writer> writerClass,
+        final RecordingConfigurations recordingConfigurations, final String testName)
         throws IOException, NoSuchMethodException, SecurityException, InstantiationException, IllegalAccessException, IllegalArgumentException,
         InvocationTargetException
     {
         this.recordingConfigurations = recordingConfigurations;
         this.testName = testName;
+        this.driver = driver;
+
+        final VideoRecordingConfigurations videoConfig = (writerClass != null
+            && VideoWriter.class.isAssignableFrom(writerClass)
+            && recordingConfigurations instanceof VideoRecordingConfigurations)
+                ? (VideoRecordingConfigurations) recordingConfigurations
+                : null;
+        if (videoConfig != null && !VideoWriter.isFfmpegAvailable(videoConfig))
+        {
+            if (videoConfig.failOnMissingFfmpeg())
+            {
+                throw VideoWriter.createMissingFfmpegException(videoConfig);
+            }
+            VideoWriter.logMissingFfmpegWarningOnce(videoConfig);
+            return;
+        }
+
         final File directory = new File(recordingConfigurations.tempFolderToStoreRecording());
         if (!directory.exists())
         {
@@ -90,8 +110,30 @@ public class TakeScreenshotsThread extends Thread
         }
         fileName = recordingConfigurations.tempFolderToStoreRecording()
                    + testName.replaceAll("\\s", "-").replaceAll(":", "-").replaceAll("/", "_") + "." + recordingConfigurations.format();
-        this.writer = Writer.instantiate(writerClass, recordingConfigurations, fileName);
-        this.driver = driver;
+        try
+        {
+            this.writer = Writer.instantiate(writerClass, recordingConfigurations, fileName);
+        }
+        catch (final FileNotFoundException e)
+        {
+            if (videoConfig != null && !videoConfig.failOnMissingFfmpeg())
+            {
+                VideoWriter.logMissingFfmpegWarningOnce(videoConfig);
+                this.writer = null;
+                return;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Checks whether this recording thread has an initialized {@link Writer}.
+     *
+     * @return {@code true} if a writer was created, {@code false} if recording was gracefully disabled
+     */
+    public boolean hasWriter()
+    {
+        return this.writer != null;
     }
 
     /**
@@ -140,7 +182,21 @@ public class TakeScreenshotsThread extends Thread
             {
                 // try to start writer
                 // in case writer start fails, the run method will exit
-                writer.start();
+                try
+                {
+                    writer.start();
+                }
+                catch (final IOException startException)
+                {
+                    if (writer instanceof VideoWriter
+                        && recordingConfigurations instanceof VideoRecordingConfigurations videoConfig
+                        && !videoConfig.failOnMissingFfmpeg())
+                    {
+                        LOGGER.warn("Failed to start FFmpeg video recording ({}). Disabling video recording for this test.", startException.getMessage());
+                        return;
+                    }
+                    throw startException;
+                }
 
                 long turns = 0;
                 long millis = 0;

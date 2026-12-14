@@ -74,12 +74,14 @@ import org.neodymium.ai.resources.PlaybookResourceManager;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.resources.InMemoryResourceManager;
+import org.neodymium.ai.runner.StateMachineRunner;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.telemetry.TokenBudgetGuard;
 import org.neodymium.common.browser.Browser;
 import org.neodymium.common.browser.WebDriverCache;
 import org.neodymium.common.browser.WebDriverStateContainer;
 import org.neodymium.common.recording.FilmTestExecution;
+import org.neodymium.common.recording.writers.VideoWriter;
 import org.neodymium.util.Neodymium;
 import org.openqa.selenium.Capabilities;
 import org.openqa.selenium.WebDriver;
@@ -91,6 +93,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.gson.JsonObject;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleEngine;
 import com.xceptance.neodymium.ai.console.InteractiveConsoleServer;
+import com.xceptance.neodymium.ai.console.InteractiveStateBuilder;
 import java.lang.reflect.InvocationHandler;
 
 /**
@@ -976,6 +979,182 @@ public class NeodymiumAiRunnerTest
         {
             FilmTestExecution.getContextVideo().setProperty("video.enableFilming", "false");
             FilmTestExecution.getContextVideo().setProperty("video.filmAutomatically", "false");
+            WebDriverRunner.closeWebDriver();
+            Neodymium.clearThreadContext();
+        }
+    }
+
+    /**
+     * Goal: Verifies that AiInvocationExtension surfaces a non-fatal execution warning into ExecutionContext
+     * and serialized state JSON (for Aura Manager) when video filming is enabled via BrowserRunner and FFmpeg is missing.
+     */
+    @Test
+    public void testAiInvocationExtensionRecordsExecutionWarningWhenFfmpegMissingWithBrowserRunner(@TempDir final Path tempDir) throws Exception
+    {
+        final String missingBinary = tempDir.resolve("missing-ffmpeg").toString();
+        try
+        {
+            FilmTestExecution.clearThreadContexts();
+            VideoWriter.resetFfmpegAvailabilityCache();
+
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final Method method = SampleBrowserAiTestClass.class.getMethod("sampleMethod");
+            final ExtensionContext extensionContext = createMockExtensionContext(SampleBrowserAiTestClass.class, method);
+
+            final List<TestTemplateInvocationContext> invocations =
+                runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertFalse(invocations.isEmpty());
+
+            final List<Extension> extensions = invocations.get(0).getAdditionalExtensions();
+            final List<BeforeEachCallback> beforeCallbacks = extensions.stream()
+                .filter(e -> e instanceof BeforeEachCallback)
+                .map(e -> (BeforeEachCallback) e)
+                .toList();
+            Assertions.assertEquals(2, beforeCallbacks.size());
+
+            // Configure after getAdditionalExtensions(), which resets thread contexts via Neodymium.clearThreadContext()
+            FilmTestExecution.getContextVideo().setProperty("video.enableFilming", "true");
+            FilmTestExecution.getContextVideo().setProperty("video.filmAutomatically", "true");
+            FilmTestExecution.getContextVideo().setProperty("video.ffmpegBinaryPath", missingBinary);
+            FilmTestExecution.getContextGif().setProperty("gif.enableFilming", "false");
+
+            beforeCallbacks.get(1).beforeEach(extensionContext);
+
+            final ExecutionContext execCtx = (ExecutionContext) extensionContext.getStore(null).get(ExecutionContext.class);
+            Assertions.assertNotNull(execCtx);
+            Assertions.assertNull(execCtx.getTransientData().get("recordingID"),
+                "recordingID must not be stored when FFmpeg is unavailable in graceful mode");
+
+            final List<String> warnings = StateMachineRunner.collectSessionWarnings(execCtx);
+            Assertions.assertEquals(1, warnings.size(),
+                "Expected exactly one execution warning when FFmpeg is missing");
+            Assertions.assertTrue(warnings.get(0).contains("MP4 video recording disabled"),
+                "Warning should state MP4 recording was disabled: " + warnings.get(0));
+            Assertions.assertTrue(warnings.get(0).contains(missingBinary),
+                "Warning should identify missing binary path: " + warnings.get(0));
+            Assertions.assertFalse(warnings.get(0).contains("Animated GIF fallback"),
+                "GIF fallback note must not be appended when gif.enableFilming is false");
+
+            final String stateJson = InteractiveStateBuilder.buildStateJson(null, execCtx, "test-run-missing-ffmpeg", 0, "passed");
+            final JsonNode root = new ObjectMapper().readTree(stateJson);
+            final JsonNode warningsNode = root.path("warnings");
+            Assertions.assertTrue(warningsNode.isArray() && warningsNode.size() == 1,
+                "Serialized execution JSON should contain 1 warning for Aura Manager, got: " + stateJson);
+            Assertions.assertEquals(warnings.get(0), warningsNode.get(0).asText());
+        }
+        finally
+        {
+            FilmTestExecution.clearThreadContexts();
+            VideoWriter.resetFfmpegAvailabilityCache();
+            WebDriverRunner.closeWebDriver();
+            Neodymium.clearThreadContext();
+        }
+    }
+
+    /**
+     * Goal: Verifies that AiInvocationExtension appends the GIF fallback notice when FFmpeg is missing
+     * and GIF recording is enabled (matching Aura Manager Queue UI 'Record Video').
+     */
+    @Test
+    public void testAiInvocationExtensionRecordsGifFallbackNoteWhenFfmpegMissingAndGifEnabled(@TempDir final Path tempDir) throws Exception
+    {
+        final String missingBinary = tempDir.resolve("missing-ffmpeg").toString();
+        try
+        {
+            FilmTestExecution.clearThreadContexts();
+            VideoWriter.resetFfmpegAvailabilityCache();
+
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final Method method = SampleStandaloneAiTestClass.class.getMethod("sampleMethod");
+            final ExtensionContext extensionContext = createMockExtensionContext(SampleStandaloneAiTestClass.class, method);
+
+            final List<TestTemplateInvocationContext> invocations =
+                runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertFalse(invocations.isEmpty());
+
+            final List<Extension> extensions = invocations.get(0).getAdditionalExtensions();
+            final List<BeforeEachCallback> beforeCallbacks = extensions.stream()
+                .filter(e -> e instanceof BeforeEachCallback)
+                .map(e -> (BeforeEachCallback) e)
+                .toList();
+            Assertions.assertEquals(1, beforeCallbacks.size());
+
+            // Configure after getAdditionalExtensions(), which resets thread contexts via Neodymium.clearThreadContext()
+            FilmTestExecution.getContextVideo().setProperty("video.enableFilming", "true");
+            FilmTestExecution.getContextVideo().setProperty("video.filmAutomatically", "false");
+            FilmTestExecution.getContextVideo().setProperty("video.ffmpegBinaryPath", missingBinary);
+            FilmTestExecution.getContextGif().setProperty("gif.enableFilming", "true");
+
+            beforeCallbacks.get(0).beforeEach(extensionContext);
+
+            final ExecutionContext execCtx = (ExecutionContext) extensionContext.getStore(null).get(ExecutionContext.class);
+            Assertions.assertNotNull(execCtx);
+            Assertions.assertNull(execCtx.getTransientData().get("recordingID"),
+                "recordingID must not be stored when FFmpeg is unavailable in graceful mode");
+
+            final List<String> warnings = StateMachineRunner.collectSessionWarnings(execCtx);
+            Assertions.assertEquals(1, warnings.size(),
+                "Expected exactly one execution warning when FFmpeg is missing");
+            Assertions.assertTrue(warnings.get(0).contains("Animated GIF fallback recording remains active."),
+                "Warning should mention active GIF fallback when gif.enableFilming is true: " + warnings.get(0));
+
+            final String stateJson = InteractiveStateBuilder.buildStateJson(null, execCtx, "test-run-missing-ffmpeg-gif", 0, "passed");
+            final JsonNode root = new ObjectMapper().readTree(stateJson);
+            final JsonNode warningsNode = root.path("warnings");
+            Assertions.assertTrue(warningsNode.isArray() && warningsNode.size() == 1,
+                "Serialized execution JSON should contain 1 warning for Aura Manager, got: " + stateJson);
+            Assertions.assertEquals(warnings.get(0), warningsNode.get(0).asText());
+        }
+        finally
+        {
+            FilmTestExecution.clearThreadContexts();
+            VideoWriter.resetFfmpegAvailabilityCache();
+            WebDriverRunner.closeWebDriver();
+            Neodymium.clearThreadContext();
+        }
+    }
+
+    /**
+     * Goal: Verifies that AiInvocationExtension does not record an FFmpeg warning when video.enableFilming is false.
+     */
+    @Test
+    public void testAiInvocationExtensionDoesNotRecordFfmpegWarningWhenVideoFilmingDisabled(@TempDir final Path tempDir) throws Exception
+    {
+        try
+        {
+            FilmTestExecution.clearThreadContexts();
+            VideoWriter.resetFfmpegAvailabilityCache();
+
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final Method method = SampleBrowserAiTestClass.class.getMethod("sampleMethod");
+            final ExtensionContext extensionContext = createMockExtensionContext(SampleBrowserAiTestClass.class, method);
+
+            final List<TestTemplateInvocationContext> invocations =
+                runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertFalse(invocations.isEmpty());
+
+            final List<Extension> extensions = invocations.get(0).getAdditionalExtensions();
+            final List<BeforeEachCallback> beforeCallbacks = extensions.stream()
+                .filter(e -> e instanceof BeforeEachCallback)
+                .map(e -> (BeforeEachCallback) e)
+                .toList();
+            Assertions.assertEquals(2, beforeCallbacks.size());
+
+            // Configure after getAdditionalExtensions(), which resets thread contexts via Neodymium.clearThreadContext()
+            FilmTestExecution.getContextVideo().setProperty("video.enableFilming", "false");
+            FilmTestExecution.getContextVideo().setProperty("video.ffmpegBinaryPath", tempDir.resolve("missing-ffmpeg").toString());
+
+            beforeCallbacks.get(1).beforeEach(extensionContext);
+
+            final ExecutionContext execCtx = (ExecutionContext) extensionContext.getStore(null).get(ExecutionContext.class);
+            Assertions.assertNotNull(execCtx);
+            Assertions.assertTrue(StateMachineRunner.collectSessionWarnings(execCtx).isEmpty(),
+                "No FFmpeg warning should be recorded when video.enableFilming is false");
+        }
+        finally
+        {
+            FilmTestExecution.clearThreadContexts();
+            VideoWriter.resetFfmpegAvailabilityCache();
             WebDriverRunner.closeWebDriver();
             Neodymium.clearThreadContext();
         }

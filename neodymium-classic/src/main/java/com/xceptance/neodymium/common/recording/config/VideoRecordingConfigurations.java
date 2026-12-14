@@ -101,6 +101,10 @@ public interface VideoRecordingConfigurations extends RecordingConfigurations
     @DefaultValue("target/ffmpeg_output_msg.txt")
     public String ffmpegLogFile();
 
+    @Key("video.failOnMissingFfmpeg")
+    @DefaultValue("false")
+    public boolean failOnMissingFfmpeg();
+
     @Override
     @Key("video.logInformationAboutRecording")
     @DefaultValue("false")

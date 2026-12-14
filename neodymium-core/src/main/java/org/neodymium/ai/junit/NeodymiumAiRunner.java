@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -86,6 +87,8 @@ import org.neodymium.common.browser.BrowserMethodData;
 import org.neodymium.common.browser.WebDriverCache;
 import org.neodymium.common.browser.WebDriverStateContainer;
 import org.neodymium.common.recording.FilmTestExecution;
+import org.neodymium.common.recording.config.VideoRecordingConfigurations;
+import org.neodymium.common.recording.writers.VideoWriter;
 import org.neodymium.common.testdata.DataFile;
 import org.neodymium.junit5.browser.BrowserExecutionCallback;
 import org.neodymium.util.Neodymium;
@@ -1089,12 +1092,37 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
             final PlaybookResourceManager manager = new HybridResourceManager(new ClasspathResourceManager());
             this.resourceManager = manager;
 
-            final boolean browserRunnerFilming = this.browser != null && FilmTestExecution.getContextVideo().filmAutomatically();
-            if (FilmTestExecution.getContextVideo().enableFilming() && !browserRunnerFilming)
+            final VideoRecordingConfigurations videoConfig = FilmTestExecution.getContextVideo();
+            final boolean browserRunnerFilming = this.browser != null && videoConfig.filmAutomatically();
+            if (videoConfig.enableFilming())
             {
-                final String recordingID = (testClass != null ? testClass.getSimpleName() + "_" : "") + java.util.UUID.randomUUID().toString();
-                executionContext.getTransientData().put("recordingID", recordingID);
-                FilmTestExecution.startVideoRecording(recordingID);
+                if (!VideoWriter.isFfmpegAvailable(videoConfig))
+                {
+                    if (videoConfig.failOnMissingFfmpeg() && !browserRunnerFilming)
+                    {
+                        final String recordingID = (testClass != null ? testClass.getSimpleName() + "_" : "") + UUID.randomUUID();
+                        executionContext.getTransientData().put("recordingID", recordingID);
+                        FilmTestExecution.startVideoRecording(recordingID);
+                    }
+                    else
+                    {
+                        VideoWriter.logMissingFfmpegWarningOnce(videoConfig);
+                        final String baseWarning = VideoWriter.buildMissingFfmpegWarningMessage(videoConfig);
+                        if (baseWarning != null)
+                        {
+                            final String reportWarning = FilmTestExecution.getContextGif().enableFilming()
+                                ? baseWarning + " Animated GIF fallback recording remains active."
+                                : baseWarning;
+                            addExecutionWarning(executionContext, reportWarning);
+                        }
+                    }
+                }
+                else if (!browserRunnerFilming)
+                {
+                    final String recordingID = (testClass != null ? testClass.getSimpleName() + "_" : "") + UUID.randomUUID();
+                    executionContext.getTransientData().put("recordingID", recordingID);
+                    FilmTestExecution.startVideoRecording(recordingID);
+                }
             }
 
             if (testClass != null)
