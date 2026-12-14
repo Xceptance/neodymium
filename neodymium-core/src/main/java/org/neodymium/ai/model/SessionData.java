@@ -71,6 +71,17 @@ public final class SessionData
     private final Map<Integer, Map<String, DataEntry>> dynamicHistory = new ConcurrentHashMap<>();
 
     /**
+     * Tracks variable names explicitly captured via {@code STORE} / {@code store} during execution
+     * so prompts and sanitizers distinguish runtime-captured variables from static dataset rows.
+     */
+    private final Set<String> storedVariableNames = ConcurrentHashMap.newKeySet();
+
+    /**
+     * History mapping step index to a snapshot copy of {@link #storedVariableNames} at the start of that step.
+     */
+    private final Map<Integer, Set<String>> storedHistory = new ConcurrentHashMap<>();
+
+    /**
      * Tracks sensitive fallback keys (from Neodymium test data, JVM system properties, or Neodymium configuration)
      * actually resolved via {@link #getEntry(String)} during this session so their exact referenced key names
      * remain visible to sanitizers while still resolving live values dynamically.
@@ -128,6 +139,55 @@ public final class SessionData
     public void putDynamic(final String key, final Object value, final boolean sensitive)
     {
         this.dynamicData.put(key, new DataEntry(value, sensitive));
+    }
+
+    /**
+     * Stores a variable explicitly captured at runtime (e.g. via {@code STORE} / {@code store})
+     * in the dynamic data layer and marks it as a tracked stored variable.
+     *
+     * @param key the variable key name
+     * @param value the captured variable value
+     * @param sensitive true if the value is sensitive and must be masked, false otherwise
+     */
+    public void putStored(final String key, final Object value, final boolean sensitive)
+    {
+        putDynamic(key, value, sensitive);
+        markStored(key);
+    }
+
+    /**
+     * Marks an existing variable name as explicitly captured via {@code STORE} / {@code store}
+     * during this session.
+     *
+     * @param key the variable key name
+     */
+    public void markStored(final String key)
+    {
+        if (key != null && !key.isBlank())
+        {
+            this.storedVariableNames.add(key.trim());
+        }
+    }
+
+    /**
+     * Returns an unmodifiable snapshot of variable names explicitly captured via {@code STORE} / {@code store}.
+     *
+     * @return unmodifiable set of tracked stored variable names
+     */
+    public Set<String> getStoredVariableNames()
+    {
+        return Collections.unmodifiableSet(new LinkedHashSet<>(this.storedVariableNames));
+    }
+
+    /**
+     * Checks whether the given key was explicitly captured via {@code STORE} / {@code store}.
+     *
+     * @param key the variable key name
+     * @return true if tracked as a stored variable, false otherwise
+     */
+    public boolean isStoredVariable(final String key)
+    {
+        return key != null && this.storedVariableNames.contains(key);
     }
 
     /**
@@ -311,6 +371,7 @@ public final class SessionData
     public void captureSnapshot(final int stepIndex)
     {
         this.dynamicHistory.put(stepIndex, new HashMap<>(this.dynamicData));
+        this.storedHistory.put(stepIndex, new HashSet<>(this.storedVariableNames));
     }
 
     /**
@@ -327,9 +388,17 @@ public final class SessionData
             this.dynamicData.clear();
             this.dynamicData.putAll(snapshot);
         }
-        
+
+        final Set<String> storedSnapshot = this.storedHistory.get(stepIndex);
+        if (storedSnapshot != null)
+        {
+            this.storedVariableNames.clear();
+            this.storedVariableNames.addAll(storedSnapshot);
+        }
+
         // Remove history for steps after the rollback target
         this.dynamicHistory.keySet().removeIf(idx -> idx > stepIndex);
+        this.storedHistory.keySet().removeIf(idx -> idx > stepIndex);
     }
 
     /**

@@ -461,7 +461,7 @@ public final class PlaybookToolReplayer
             : baseCall;
         final Action mappedCanonical = AgentToolLoopStep.mapToolCallToAction(normalizedCanonical);
         final Action canonicalAction = effectiveSessionData != null
-            ? sanitizer.sanitize(mappedCanonical, effectiveSessionData)
+            ? sanitizer.sanitizeSensitiveOnly(mappedCanonical, effectiveSessionData)
             : mappedCanonical;
 
         ToolCall safeResolvedCall = baseCall;

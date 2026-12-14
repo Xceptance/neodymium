@@ -41,6 +41,8 @@ import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
+import org.neodymium.ai.prompt.DefaultActionSanitizer.FieldKind;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.resources.PlaybookResourceManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -234,16 +236,17 @@ public final class PlaybookRecorder implements ExecutionListener
             {
                 continue;
             }
+            final SanitizationContext stepCtx = SanitizationContext.forStep(step, sessionData);
             if (step.getReasoning() != null)
             {
-                step.setReasoning(sanitizer.sanitizeText(step.getReasoning(), sessionData));
+                step.setReasoning(sanitizer.sanitizeText(step.getReasoning(), stepCtx, FieldKind.PROSE));
             }
             if (!step.getReasonings().isEmpty())
             {
                 final List<String> sanitizedReasonings = new ArrayList<>();
                 for (final String r : step.getReasonings())
                 {
-                    sanitizedReasonings.add(r != null ? sanitizer.sanitizeText(r, sessionData) : null);
+                    sanitizedReasonings.add(r != null ? sanitizer.sanitizeText(r, stepCtx, FieldKind.PROSE) : null);
                 }
                 step.setReasonings(sanitizedReasonings);
             }

@@ -23,14 +23,24 @@
  */
 package org.neodymium.ai.unit;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
+import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
+import org.neodymium.ai.prompt.DefaultActionSanitizer.FieldKind;
+import org.neodymium.ai.prompt.SanitizationContext;
+import org.neodymium.ai.tool.ToolCall;
+import org.neodymium.util.Neodymium;
 
 /**
  * Unit tests for {@link DefaultActionSanitizer} verifying environment variable and
@@ -380,5 +390,142 @@ public class DefaultActionSanitizerTest
         Assertions.assertTrue(scrubbed.isHealed(), "Healed flag must be preserved");
         Assertions.assertEquals("#old-pwd", scrubbed.getExpectedTarget(), "ExpectedTarget must be preserved");
         Assertions.assertEquals(2, scrubbed.getSubStepIndex(), "SubStepIndex must be preserved");
+    }
+
+    @Test
+    public void testStepScopedSanitizationFixesIssue487OverEagerReplacements()
+    {
+        final Map<String, DataEntry> staticData = new HashMap<>();
+        staticData.put("searchTerm", new DataEntry("table", false));
+        staticData.put("shortCode", new DataEntry("1", false));
+        staticData.put("secret.pin", new DataEntry("9017", true));
+        staticData.put("unreferencedSecret", new DataEntry("HiddenPass!88", true));
+        staticData.put("random", new DataEntry("3000", false));
+        staticData.put("verla.url", new DataEntry("https://shop.example", false));
+        staticData.put("quality", new DataEntry("hq", false));
+        staticData.put("stepVerbatimSecret", new DataEntry("9017", true));
+
+        final SessionData sessionData = new SessionData(staticData);
+        sessionData.putStored("storedOrderId", "ORD-55", false);
+
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        // 1. Referenced template variable parameterizes primary value, NOT bare CSS tags or mid-word substrings
+        final PlaybookStep searchStep = new PlaybookStep("Search \"${searchTerm}\" and verify \"Editable\" count ${shortCode}");
+        final SanitizationContext searchCtx = SanitizationContext.forStep(searchStep, sessionData);
+
+        final Action fillSearch = new Action("TYPE", ".products table", List.of("table"), "Type Editable or table", "Typed Editable");
+        final Action sanitizedSearch = sanitizer.sanitize(fillSearch, searchCtx);
+        Assertions.assertEquals(".products table", sanitizedSearch.getTarget(), "Bare CSS tag 'table' must remain untouched");
+        Assertions.assertEquals("${searchTerm}", sanitizedSearch.getValue(), "Primary data value must be parameterized");
+        Assertions.assertEquals("Type Editable or ${searchTerm}", sanitizedSearch.getDescription());
+        Assertions.assertEquals("Typed Editable", sanitizedSearch.getReasoning());
+
+        // Short 1-char Tier 1 template variable must still be parameterized without length >= 4 restriction
+        final Action shortCount = new Action("ASSERT_COUNT", ".cart-row", List.of("1"), "Verify count 1", "");
+        Assertions.assertEquals("${shortCode}", sanitizer.sanitize(shortCount, searchCtx).getValue());
+
+        // Pre-existing ${searchTerm} in DATA_VALUE debits budget so coincident 'table' in :has-text is NOT replaced
+        final Action preTokenized = new Action("TYPE", "button:has-text('table')", List.of("${searchTerm}"), "", "");
+        final Action preTokenizedOut = sanitizer.sanitize(preTokenized, searchCtx);
+        Assertions.assertEquals("button:has-text('table')", preTokenizedOut.getTarget());
+        Assertions.assertEquals("${searchTerm}", preTokenizedOut.getValue());
+
+        // 2. Numeric secrets & config/random values must NOT match mid-number inside unrelated IDs
+        final PlaybookStep verifyIdsStep = new PlaybookStep("Verify order \"82901749\" and code \"82743000\"");
+        final SanitizationContext idsCtx = SanitizationContext.forStep(verifyIdsStep, sessionData);
+        final Action verifyIds = new Action("ASSERT_TEXT", "#summary", List.of("Order 82901749 code 82743000"), "", "");
+        Assertions.assertEquals("Order 82901749 code 82743000", sanitizer.sanitize(verifyIds, idsCtx).getValue());
+
+        // 3. Tier 0 composite URL template + Tier 2 named STORE var + Tier 3 unreferenced secret handling
+        final PlaybookStep navStep = new PlaybookStep("Open ${verla.url}/verla-${quality}/index.html with storedOrderId and code \"9017\"");
+        final SanitizationContext navCtx = SanitizationContext.forStep(navStep, sessionData);
+
+        final Action navAction = new Action("NAVIGATE", "", List.of("https://shop.example/verla-hq/index.html"), "", "");
+        final Action sanitizedNav = sanitizer.sanitize(navAction, navCtx);
+        Assertions.assertEquals("${verla.url}/verla-${quality}/index.html", sanitizedNav.getValue());
+
+        final Action orderAction = new Action("TYPE", "#order", List.of("ORD-55"), "", "");
+        Assertions.assertEquals("${storedOrderId}", sanitizer.sanitize(orderAction, navCtx).getValue());
+
+        // Unreferenced secret whole-value scrub on DATA_VALUE, [REDACTED] in PROSE, untouched on SELECTOR, skipped if verbatim in template
+        final Action unrefData = new Action("TYPE", "#HiddenPass!88", List.of("HiddenPass!88"), "Entered HiddenPass!88", "");
+        final Action sanitizedUnref = sanitizer.sanitize(unrefData, navCtx);
+        Assertions.assertEquals("${unreferencedSecret}", sanitizedUnref.getValue());
+        Assertions.assertEquals("#HiddenPass!88", sanitizedUnref.getTarget());
+        Assertions.assertEquals("Entered [REDACTED]", sanitizedUnref.getDescription());
+
+        final Action verbatimSecretData = new Action("TYPE", "#pin", List.of("9017"), "", "");
+        Assertions.assertEquals("9017", sanitizer.sanitize(verbatimSecretData, navCtx).getValue());
+        Assertions.assertEquals("Secret [REDACTED] appeared", sanitizer.sanitizeText("Secret HiddenPass!88 appeared", navCtx, FieldKind.PROSE));
+    }
+
+    @Test
+    public void testUnscopedSanitizationExcludesNeodymiumConfigAndPropertyPrefixes()
+    {
+        final String propKey = "neodymium.test.actionSanitizerPrefixCheck";
+        final String prev = System.getProperty(propKey);
+        Neodymium.clearThreadContext();
+        try
+        {
+            System.setProperty(propKey, "3000");
+            Neodymium.configuration().setProperty("neodymium.selenide.timeout", "3000");
+
+            final SessionData sessionData = new SessionData();
+            final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+            final Action action = new Action("TYPE", "#code", List.of("82743000"), "Timeout 3000", "");
+
+            final Action sanitized = sanitizer.sanitize(action, sessionData);
+            Assertions.assertEquals("82743000", sanitized.getValue());
+            Assertions.assertEquals("Timeout 3000", sanitized.getDescription());
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+            if (prev == null)
+            {
+                System.clearProperty(propKey);
+            }
+            else
+            {
+                System.setProperty(propKey, prev);
+            }
+        }
+    }
+
+    @Test
+    public void testSanitizeToolCallTreatsNavigateAndAssertUrlLocatorAndSelectorSynonymsAsUrl()
+    {
+        final SessionData sessionData = new SessionData();
+        final String testUrl = "http://localhost:8542/BranchActionTest/testBranchHappyPath.html";
+        sessionData.putDynamic("branch.test.url", testUrl, false);
+
+        final PlaybookStep step = new PlaybookStep("Open ${branch.test.url} in the browser");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final ObjectMapper mapper = new ObjectMapper();
+        for (final String toolName : List.of("navigate", "assert_url"))
+        {
+            final ObjectNode args = mapper.createObjectNode()
+                .put("locator", testUrl)
+                .put("selector", testUrl)
+                .put("target", testUrl)
+                .put("url", testUrl)
+                .put("value", testUrl)
+                .put("text", testUrl)
+                .put("expectedText", testUrl)
+                .put("filePath", testUrl);
+            final ToolCall sanitized = sanitizer.sanitizeToolCall(new ToolCall("c-url-" + toolName, toolName, args), ctx);
+
+            Assertions.assertEquals("${branch.test.url}", sanitized.arguments().path("locator").asText());
+            Assertions.assertEquals("${branch.test.url}", sanitized.arguments().path("selector").asText());
+            Assertions.assertEquals("${branch.test.url}", sanitized.arguments().path("target").asText());
+            Assertions.assertEquals("${branch.test.url}", sanitized.arguments().path("url").asText());
+            Assertions.assertEquals("${branch.test.url}", sanitized.arguments().path("value").asText());
+            Assertions.assertEquals("${branch.test.url}", sanitized.arguments().path("filePath").asText());
+            Assertions.assertFalse(sanitized.arguments().toString().contains("http://localhost:"),
+                "URL synonym fields on " + toolName + " must all parameterize to ${branch.test.url}");
+        }
     }
 }

@@ -41,6 +41,8 @@ import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
+import org.neodymium.ai.prompt.DefaultActionSanitizer.FieldKind;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolCallVariableResolver;
 import org.neodymium.ai.tool.ToolContext;
@@ -169,6 +171,10 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
         final ExecutionContext execContext = resolveExecutionContext(context);
         final SessionData sessionData = execContext != null ? execContext.getSessionData() : null;
+        final PlaybookStep currentStep = (execContext != null
+                && execContext.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP) instanceof final PlaybookStep ps)
+                ? ps
+                : null;
 
         final String rawArg = extractRawUrl(call.arguments()).trim();
         final String resolvedTarget = (sessionData != null && rawArg.contains("${"))
@@ -177,7 +183,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
         if (resolvedTarget.isEmpty())
         {
-            return blockOrEscalate(call, context, sessionData,
+            return blockOrEscalate(call, context, sessionData, currentStep,
                     "Navigation target URL is empty.",
                     MALFORMED_URL_RECOMMENDATION);
         }
@@ -191,7 +197,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 || targetLower.startsWith("file:")
                 || targetLower.startsWith("/\\"))
         {
-            final String safeTarget = sanitizeForMessage(resolvedTarget, sessionData);
+            final String safeTarget = sanitizeForMessage(resolvedTarget, sessionData, currentStep);
             return InterceptionVerdict.reject(call.callId(),
                     "Navigation to unsafe scheme or path '" + safeTarget + "' is prohibited.");
         }
@@ -209,7 +215,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
         // Credential provenance guard: never allow Basic Auth parameters when the step has no credentials
         final InterceptionVerdict credentialVerdict =
-                validateBasicAuthProvenance(call, context, sessionData, rawInstructionLower);
+                validateBasicAuthProvenance(call, context, sessionData, currentStep, rawInstructionLower);
         if (credentialVerdict != null)
         {
             return credentialVerdict;
@@ -222,7 +228,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             {
                 return InterceptionVerdict.allow("Blank page navigation permitted");
             }
-            return blockOrEscalate(call, context, sessionData,
+            return blockOrEscalate(call, context, sessionData, currentStep,
                     "Uncommanded navigation to 'about:blank' blocked on active page.",
                     PROVENANCE_RECOMMENDATION);
         }
@@ -242,8 +248,8 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         final ParsedTarget parsed = parseCandidateTarget(resolvedTarget);
         if (parsed == null)
         {
-            return blockOrEscalate(call, context, sessionData,
-                    "Malformed navigation URL '" + sanitizeForMessage(resolvedTarget, sessionData) + "' blocked.",
+            return blockOrEscalate(call, context, sessionData, currentStep,
+                    "Malformed navigation URL '" + sanitizeForMessage(resolvedTarget, sessionData, currentStep) + "' blocked.",
                     MALFORMED_URL_RECOMMENDATION);
         }
 
@@ -272,11 +278,12 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             return InterceptionVerdict.allow("Rule C: Relative path/query provenance matched step instruction");
         }
 
-        final String safeTarget = sanitizeForMessage(resolvedTarget, sessionData);
+        final String safeTarget = sanitizeForMessage(resolvedTarget, sessionData, currentStep);
         return blockOrEscalate(
                 call,
                 context,
                 sessionData,
+                currentStep,
                 "Navigation to '" + safeTarget
                         + "' was blocked because that exact URL, host, or path does not match the current step instruction.",
                 PROVENANCE_RECOMMENDATION);
@@ -286,6 +293,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             final ToolCall call,
             final ToolContext context,
             final SessionData sessionData,
+            final PlaybookStep currentStep,
             final String rawInstructionLower)
     {
         final JsonNode args = call.arguments();
@@ -334,6 +342,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 call,
                 context,
                 sessionData,
+                currentStep,
                 "HTTP Basic Auth parameters ('username'/'password') were supplied even though the current step "
                         + "instruction does not specify any credentials.",
                 UNCOMMANDED_AUTH_RECOMMENDATION);
@@ -509,10 +518,11 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             final ToolCall call,
             final ToolContext context,
             final SessionData sessionData,
+            final PlaybookStep currentStep,
             final String baseReason,
             final String recommendation)
     {
-        final String sanitizedReason = sanitizeForMessage(baseReason, sessionData);
+        final String sanitizedReason = sanitizeForMessage(baseReason, sessionData, currentStep);
         final int attempt = incrementBlockedAttempts(context);
         if (attempt >= 2)
         {
@@ -1426,13 +1436,13 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         return name;
     }
 
-    private static String sanitizeForMessage(final String text, final SessionData sessionData)
+    private static String sanitizeForMessage(final String text, final SessionData sessionData, final PlaybookStep step)
     {
         if (text == null || sessionData == null)
         {
             return text;
         }
-        return new DefaultActionSanitizer().sanitizeText(text, sessionData);
+        return new DefaultActionSanitizer().sanitizeText(text, SanitizationContext.forStep(step, sessionData), FieldKind.PROSE);
     }
 
     private record ParsedTarget(

@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.executor.MockSutState;
 import org.neodymium.ai.model.SessionData;
@@ -135,5 +137,35 @@ public class DefaultContextSanitizerTest
         {
             Neodymium.clearThreadContext();
         }
+    }
+
+    @Test
+    public void testStepScopedContextRedactsUnreferencedSecretsInDomAndEmbeddedPromptState()
+    {
+        final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefSecret-111!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-222!", true);
+
+        final String prompt = "Login using ${refSecret}\n\n"
+            + "### Current Page State & Interactive Elements:\n"
+            + "<div data-leaked='UnrefSecret-222!' data-ref='RefSecret-111!'></div>";
+        final MockSutState sutState = new MockSutState("<input value='UnrefSecret-222!'/>", "hash-dom");
+
+        final Set<String> matchedPromptKeys = new LinkedHashSet<>();
+        final SanitizedPayload payload = sanitizer.sanitize(
+            prompt, sutState, sessionData, Set.of("refSecret"), matchedPromptKeys);
+
+        assertFalse(payload.sanitizedPrompt().contains("UnrefSecret-222!"));
+        assertTrue(payload.sanitizedPrompt().contains("data-leaked='[REDACTED]'"),
+            "Unreferenced secret in embedded DOM must redact to [REDACTED]");
+        assertTrue(payload.sanitizedPrompt().contains("data-ref='[MASKED_VAR_refSecret]'"),
+            "Referenced secret keeps reversible mask");
+        assertTrue(payload.sanitizedStateText().contains("[REDACTED]"));
+        assertFalse(payload.sanitizedStateText().contains("UnrefSecret-222!"));
+        assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"),
+            "Unreferenced secret must not enter reverse map");
+        assertEquals("${refSecret}", payload.maskToVariableMap().get("[MASKED_VAR_refSecret]"));
+        assertFalse(matchedPromptKeys.contains("unrefSecret"));
     }
 }
