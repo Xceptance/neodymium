@@ -404,4 +404,187 @@ public final class ToolCallPlaceholderGuardTest
         assertTrue(SelectorSyntaxHelper.isIllegalPlaceholderPosition(shadowChain, 24, 30));
         assertTrue(SelectorSyntaxHelper.isAutoParameterizableRegion(shadowChain, 58, 63));
     }
+
+    @Test
+    public void testLiteralSentinelsBlockedAcrossArgsWithAndWithoutPlaceholdersAndVerbatimExemption()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("basicAuth.protectedUrl", "http://localhost:8542/basic-auth/protected", false);
+        sessionData.putDynamic("basicAuth.user", "neodymium", false);
+        sessionData.putDynamic("basicAuth.password", "s3cr3tPass!", true);
+
+        final PlaybookStep basicAuthStep = new PlaybookStep(
+            "Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final SanitizationContext basicAuthCtx = SanitizationContext.forStep(basicAuthStep, sessionData);
+
+        // 1. [SENSITIVE_VALUE] when ${...} is completely absent in all args
+        final ToolCall literalNoVars = new ToolCall(
+            "c-sent-1",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "http://localhost:8542/basic-auth/protected")
+                .put("username", "neodymium")
+                .put("password", "[SENSITIVE_VALUE]")
+        );
+        final GuardResult res1 = ToolCallPlaceholderGuard.validateAndSanitize(literalNoVars, basicAuthCtx, sessionData, Set.of());
+        assertFalse(res1.allowed());
+        assertNotNull(res1.rejectionResult());
+        assertTrue(res1.rejectionResult().content().contains("${basicAuth.password}"),
+            "Sentinel rejection must guide LLM to exact sensitive placeholder");
+        assertFalse(res1.rejectionResult().content().contains("s3cr3tPass!"));
+
+        // 2. [REDACTED] in password when ${...} IS present in url
+        final ToolCall redactedWithUrlVar = new ToolCall(
+            "c-sent-2",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "${basicAuth.user}")
+                .put("password", "[REDACTED]")
+        );
+        final GuardResult res2 = ToolCallPlaceholderGuard.validateAndSanitize(redactedWithUrlVar, basicAuthCtx, sessionData, Set.of());
+        assertFalse(res2.allowed());
+        assertTrue(res2.rejectionResult().content().contains("${basicAuth.password}"));
+
+        // 3. URL-encoded %5BSENSITIVE_VALUE%5D and %5BREDACTED%5D in url authority
+        final ToolCall encodedUrlSentinel = new ToolCall(
+            "c-sent-3",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "http://neodymium:%5BSENSITIVE_VALUE%5D@localhost:8542/basic-auth/protected")
+        );
+        final GuardResult res3 = ToolCallPlaceholderGuard.validateAndSanitize(encodedUrlSentinel, basicAuthCtx, sessionData, Set.of());
+        assertFalse(res3.allowed());
+        assertTrue(res3.rejectionResult().content().contains("${basicAuth.password}"));
+        assertTrue(res3.rejectionResult().content().contains("dedicated credential argument"),
+            "URL sentinel feedback should tell LLM to use dedicated credential field instead of embedding in url");
+
+        final ToolCall encodedRedacted = new ToolCall(
+            "c-sent-3b",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "http://neodymium:%5BREDACTED%5D@localhost:8542/basic-auth/protected")
+        );
+        assertFalse(ToolCallPlaceholderGuard.validateAndSanitize(encodedRedacted, basicAuthCtx, sessionData, Set.of()).allowed());
+
+        // 4. Unmapped [MASKED_VAR_*] / [MASKED_URL_PASSWORD_*] in fill and fill_form
+        final ToolCall maskedFill = new ToolCall(
+            "c-sent-4",
+            "fill",
+            MAPPER.createObjectNode().put("selector", "#pw").put("text", "[MASKED_VAR_basicAuth.password]")
+        );
+        assertFalse(ToolCallPlaceholderGuard.validateAndSanitize(maskedFill, basicAuthCtx, sessionData, Set.of()).allowed());
+
+        final ArrayNode ffFields = MAPPER.createArrayNode();
+        ffFields.add(MAPPER.createObjectNode().put("selector", "#pw").put("value", "[SENSITIVE_VALUE]"));
+        final ObjectNode ffArgs = MAPPER.createObjectNode();
+        ffArgs.set("fields", ffFields);
+        final ToolCall maskedFillForm = new ToolCall("c-sent-5", "fill_form", ffArgs);
+        assertFalse(ToolCallPlaceholderGuard.validateAndSanitize(maskedFillForm, basicAuthCtx, sessionData, Set.of()).allowed());
+
+        // 5. Verbatim exemption: literal "[REDACTED]" authored in step instruction must pass
+        final PlaybookStep verbatimStep = new PlaybookStep("Verify #log displays \"[REDACTED]\"");
+        final SanitizationContext verbatimCtx = SanitizationContext.forStep(verbatimStep, sessionData);
+        final ToolCall verbatimAssert = new ToolCall(
+            "c-verbatim",
+            "assert_text",
+            MAPPER.createObjectNode().put("selector", "#log").put("expectedText", "[REDACTED]")
+        );
+        assertTrue(ToolCallPlaceholderGuard.validateAndSanitize(verbatimAssert, verbatimCtx, sessionData, Set.of()).allowed());
+    }
+
+    @Test
+    public void testBareSensitiveVarNamesAndQuotedCredentialPlaceholdersBlocked()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("basicAuth.protectedUrl", "http://localhost:8542/basic-auth/protected", false);
+        sessionData.putDynamic("basicAuth.user", "neodymium", false);
+        sessionData.putDynamic("basicAuth.password", "s3cr3tPass!", true);
+        sessionData.putDynamic("label", "Welcome", false);
+
+        final PlaybookStep basicAuthStep = new PlaybookStep(
+            "Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final SanitizationContext basicAuthCtx = SanitizationContext.forStep(basicAuthStep, sessionData);
+
+        // 1. Bare sensitive variable name (unquoted and quoted) without ${...}
+        final ToolCall bareVarCall = new ToolCall(
+            "c-bare-1",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "${basicAuth.user}")
+                .put("password", "basicAuth.password")
+        );
+        final GuardResult bareRes1 = ToolCallPlaceholderGuard.validateAndSanitize(bareVarCall, basicAuthCtx, sessionData, Set.of());
+        assertFalse(bareRes1.allowed());
+        assertTrue(bareRes1.rejectionResult().content().contains("${basicAuth.password}"));
+
+        final ToolCall quotedBareVarCall = new ToolCall(
+            "c-bare-2",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "${basicAuth.user}")
+                .put("password", "'basicAuth.password'")
+        );
+        assertFalse(ToolCallPlaceholderGuard.validateAndSanitize(quotedBareVarCall, basicAuthCtx, sessionData, Set.of()).allowed());
+
+        // 2. Quoted sensitive placeholder in password ('${...}' and "${...}")
+        final ToolCall singleQuotedPass = new ToolCall(
+            "c-q-pass-1",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "${basicAuth.user}")
+                .put("password", "'${basicAuth.password}'")
+        );
+        final GuardResult qPassRes1 = ToolCallPlaceholderGuard.validateAndSanitize(singleQuotedPass, basicAuthCtx, sessionData, Set.of());
+        assertFalse(qPassRes1.allowed());
+        assertTrue(qPassRes1.rejectionResult().content().contains("without surrounding quotes"));
+        assertTrue(qPassRes1.rejectionResult().content().contains("${basicAuth.password}"));
+
+        final ToolCall doubleQuotedPass = new ToolCall(
+            "c-q-pass-2",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "${basicAuth.user}")
+                .put("password", "\"${basicAuth.password}\"")
+        );
+        assertFalse(ToolCallPlaceholderGuard.validateAndSanitize(doubleQuotedPass, basicAuthCtx, sessionData, Set.of()).allowed());
+
+        // 3. Quoted non-sensitive navigate username credential placeholder
+        final ToolCall quotedUser = new ToolCall(
+            "c-q-user",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "'${basicAuth.user}'")
+                .put("password", "${basicAuth.password}")
+        );
+        final GuardResult qUserRes = ToolCallPlaceholderGuard.validateAndSanitize(quotedUser, basicAuthCtx, sessionData, Set.of());
+        assertFalse(qUserRes.allowed());
+        assertTrue(qUserRes.rejectionResult().content().contains("${basicAuth.user}"));
+
+        // 4. Clean unquoted placeholders pass
+        final ToolCall validNav = new ToolCall(
+            "c-valid-nav",
+            "navigate",
+            MAPPER.createObjectNode()
+                .put("url", "${basicAuth.protectedUrl}")
+                .put("username", "${basicAuth.user}")
+                .put("password", "${basicAuth.password}")
+        );
+        assertTrue(ToolCallPlaceholderGuard.validateAndSanitize(validNav, basicAuthCtx, sessionData, Set.of()).allowed());
+
+        // 5. Quoted non-sensitive placeholder in assert_text remains allowed (literal quotes in UI text)
+        final PlaybookStep quoteAssertStep = new PlaybookStep("Verify #banner shows \"${label}\"");
+        final ToolCall quoteAssertCall = new ToolCall(
+            "c-q-assert",
+            "assert_text",
+            MAPPER.createObjectNode().put("selector", "#banner").put("expectedText", "\"${label}\"")
+        );
+        assertTrue(ToolCallPlaceholderGuard.validateAndSanitize(
+            quoteAssertCall, SanitizationContext.forStep(quoteAssertStep, sessionData), sessionData, Set.of()).allowed());
+    }
 }

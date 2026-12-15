@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.model.SessionData;
@@ -63,6 +64,14 @@ import org.neodymium.ai.tool.guard.InterceptionVerdict;
 public final class ToolCallPlaceholderGuard
 {
     private static final Pattern VARIABLE_PATTERN = Pattern.compile("\\$\\{([^}]+)\\}");
+
+    private static final Pattern SENTINEL_TOKEN_PATTERN = Pattern.compile(
+        "(?i)\\[(?:SENSITIVE_VALUE|REDACTED|MASKED_VAR_[^\\]]+|MASKED_URL_PASSWORD_[^\\]]+)\\]|%5B(?:SENSITIVE_VALUE|REDACTED)%5D"
+    );
+
+    private static final Pattern QUOTED_PURE_PLACEHOLDER_PATTERN = Pattern.compile(
+        "^(['\"])(\\$\\{([^}]+)\\})\\1$"
+    );
 
     private static final Set<String> TOOL_SKIP_ENUM_FIELDS = Set.of(
         "state", "expectedState", "states", "operator", "mode",
@@ -153,6 +162,7 @@ public final class ToolCallPlaceholderGuard
 
         final ObjectNode originalArgs = (ObjectNode) call.arguments();
         final String cleanTool = stripNamespacePrefix(call.toolName());
+        final boolean isControlTool = "complete_step".equals(cleanTool) || "fail_step".equals(cleanTool);
         final boolean isStoreTool = "store".equals(cleanTool);
         final boolean isAssertCount = "assert_count".equals(cleanTool);
         final boolean isAssertAttribute = "assert_attribute".equals(cleanTool) || "assert_attr".equals(cleanTool);
@@ -163,10 +173,6 @@ public final class ToolCallPlaceholderGuard
         final String argsString = originalArgs.toString();
         final boolean hasAssertCountVar = isAssertCount && originalArgs.hasNonNull("compareToVariable")
             && !originalArgs.path("compareToVariable").asText().isBlank();
-        if (!argsString.contains("${") && !hasAssertCountVar)
-        {
-            return GuardResult.allow(call);
-        }
 
         final String storeKeyField = isStoreTool ? findStoreTargetField(originalArgs) : null;
         final String storeTargetVar = storeKeyField != null ? originalArgs.path(storeKeyField).asText().trim() : null;
@@ -184,6 +190,54 @@ public final class ToolCallPlaceholderGuard
         if (promptMaskedSensitiveVars != null)
         {
             allowlist.addAll(promptMaskedSensitiveVars);
+        }
+
+        final Set<String> sensitiveAllowlist = collectSensitiveAllowlist(
+            context, sessionData, allowlist, promptMaskedSensitiveVars);
+
+        // Pre-check A: Block literal placeholder/redaction sentinels (even when ${...} is absent)
+        if (!isControlTool && (argsString.indexOf('[') >= 0 || argsString.indexOf('%') >= 0))
+        {
+            final GuardResult sentinelFailure = checkSentinelTokensRecursively(
+                call.callId(),
+                originalArgs,
+                null,
+                storeKeyField,
+                isAssertCount,
+                isUrlTool,
+                context,
+                allowlist,
+                sensitiveAllowlist
+            );
+            if (sentinelFailure != null)
+            {
+                return sentinelFailure;
+            }
+        }
+
+        // Pre-check B: Block bare sensitive variable names passed without ${...} wrapper
+        if (!isControlTool && stepScoped && !sensitiveAllowlist.isEmpty())
+        {
+            final GuardResult bareSensitiveFailure = visitPrimaryDataFieldStrings(
+                originalArgs,
+                storeKeyField,
+                isAssertCount,
+                isScriptTool,
+                isUrlTool,
+                isAssertAttribute,
+                isFillForm,
+                (fieldName, text) -> validateBareSensitiveVarName(
+                    call.callId(), fieldName, text, context, sensitiveAllowlist)
+            );
+            if (bareSensitiveFailure != null)
+            {
+                return bareSensitiveFailure;
+            }
+        }
+
+        if (!argsString.contains("${") && !hasAssertCountVar)
+        {
+            return GuardResult.allow(call);
         }
 
         // 0. Validate assert_count.compareToVariable against step allowlist and SessionData
@@ -234,6 +288,26 @@ public final class ToolCallPlaceholderGuard
             if (allowlistFailure != null)
             {
                 return allowlistFailure;
+            }
+        }
+
+        // Pre-check C: Block sensitive or navigate-credential placeholders wrapped in literal quotes ('${var}' / "${var}")
+        if (!isControlTool && argsString.contains("${"))
+        {
+            final GuardResult quotedPlaceholderFailure = visitPrimaryDataFieldStrings(
+                originalArgs,
+                storeKeyField,
+                isAssertCount,
+                isScriptTool,
+                isUrlTool,
+                isAssertAttribute,
+                isFillForm,
+                (fieldName, text) -> validateQuotedPlaceholder(
+                    call.callId(), fieldName, text, isUrlTool, sensitiveAllowlist, sessionData)
+            );
+            if (quotedPlaceholderFailure != null)
+            {
+                return quotedPlaceholderFailure;
             }
         }
 
@@ -765,15 +839,310 @@ public final class ToolCallPlaceholderGuard
         return leftAlnum || rightAlnum;
     }
 
-    private static String buildUnallowlistedMessage(final String invalidVar, final Set<String> allowlist)
+    private static Set<String> collectSensitiveAllowlist(
+            final SanitizationContext context,
+            final SessionData sessionData,
+            final Set<String> allowlist,
+            final Set<String> promptMaskedSensitiveVars)
     {
-        if (allowlist.isEmpty())
+        final Set<String> sensitive = new LinkedHashSet<>();
+        if (context != null)
         {
-            return "Placeholder '${" + invalidVar
-                + "}' is not allowed because this step defines no session variables. "
-                + "Use the concrete literal values from the page or instruction instead.";
+            sensitive.addAll(context.getReferencedSensitiveKeys());
         }
-        final List<String> sorted = new ArrayList<>(allowlist);
+        if (promptMaskedSensitiveVars != null)
+        {
+            sensitive.addAll(promptMaskedSensitiveVars);
+        }
+        if (sessionData != null && allowlist != null)
+        {
+            for (final String key : allowlist)
+            {
+                final DataEntry entry = sessionData.getEntry(key);
+                if ((entry != null && entry.sensitive()) || sessionData.getRawSensitiveData().containsKey(key))
+                {
+                    sensitive.add(key);
+                }
+            }
+        }
+        return sensitive;
+    }
+
+    private static GuardResult checkSentinelTokensRecursively(
+            final String callId,
+            final JsonNode node,
+            final String fieldName,
+            final String storeKeyField,
+            final boolean isAssertCount,
+            final boolean isUrlTool,
+            final SanitizationContext context,
+            final Set<String> allowlist,
+            final Set<String> sensitiveAllowlist)
+    {
+        if (node == null)
+        {
+            return null;
+        }
+        if (node.isTextual())
+        {
+            final String text = node.asText();
+            final Matcher matcher = SENTINEL_TOKEN_PATTERN.matcher(text);
+            while (matcher.find())
+            {
+                final String token = matcher.group();
+                final String decoded = token.replaceAll("(?i)%5B", "[").replaceAll("(?i)%5D", "]");
+                if (context != null && (context.containsVerbatimInTemplates(token)
+                        || context.containsVerbatimInTemplates(decoded)))
+                {
+                    continue;
+                }
+                return buildSentinelRejection(callId, fieldName, token, isUrlTool, allowlist, sensitiveAllowlist);
+            }
+            return null;
+        }
+        if (node.isObject())
+        {
+            final Iterator<Map.Entry<String, JsonNode>> fields = ((ObjectNode) node).fields();
+            while (fields.hasNext())
+            {
+                final Map.Entry<String, JsonNode> entry = fields.next();
+                final String childField = entry.getKey();
+                if (storeKeyField != null && storeKeyField.equals(childField))
+                {
+                    continue;
+                }
+                if (isAssertCount && "compareToVariable".equals(childField))
+                {
+                    continue;
+                }
+                final GuardResult res = checkSentinelTokensRecursively(
+                    callId, entry.getValue(), childField, null, false, isUrlTool, context, allowlist, sensitiveAllowlist);
+                if (res != null)
+                {
+                    return res;
+                }
+            }
+            return null;
+        }
+        if (node.isArray())
+        {
+            for (final JsonNode elem : node)
+            {
+                final GuardResult res = checkSentinelTokensRecursively(
+                    callId, elem, fieldName, null, false, isUrlTool, context, allowlist, sensitiveAllowlist);
+                if (res != null)
+                {
+                    return res;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static GuardResult buildSentinelRejection(
+            final String callId,
+            final String fieldName,
+            final String token,
+            final boolean isUrlTool,
+            final Set<String> allowlist,
+            final Set<String> sensitiveAllowlist)
+    {
+        final String safeField = fieldName != null ? fieldName : "argument";
+        if (!sensitiveAllowlist.isEmpty())
+        {
+            final String placeholderList = formatPlaceholderList(sensitiveAllowlist);
+            final String recommendation;
+            if (isUrlTool && ("url".equals(safeField) || URL_SYNONYM_FIELDS.contains(safeField)))
+            {
+                recommendation = "Pass the exact unquoted placeholder " + placeholderList
+                    + " in the dedicated credential argument (e.g. 'password') rather than embedding credentials or '"
+                    + token + "' in '" + safeField
+                    + "'; Neodymium resolves sensitive placeholders automatically at execution time.";
+            }
+            else
+            {
+                recommendation = "Pass the exact unquoted placeholder " + placeholderList
+                    + " verbatim in '" + safeField + "' (do NOT substitute '" + token + "'"
+                    + (isUrlTool ? " or embed credentials in 'url'" : "")
+                    + "); Neodymium resolves sensitive placeholders automatically at execution time.";
+            }
+            return GuardResult.retryWithFeedback(
+                callId,
+                "Tool argument '" + safeField + "' contains the literal placeholder sentinel '" + token
+                    + "' instead of a valid variable placeholder.",
+                recommendation
+            );
+        }
+        if (!allowlist.isEmpty())
+        {
+            return GuardResult.retryWithFeedback(
+                callId,
+                "Tool argument '" + safeField + "' contains the literal redaction sentinel '" + token
+                    + "' instead of a valid runtime value.",
+                "Pass the exact step placeholder (" + formatPlaceholderList(allowlist)
+                    + ") or concrete literal value instead of '" + token + "'."
+            );
+        }
+        return GuardResult.retryWithFeedback(
+            callId,
+            "Tool argument '" + safeField + "' contains the literal redaction sentinel '" + token
+                + "', which is not a valid runtime value.",
+            "Provide the concrete literal value from the instruction or page instead of '" + token + "'."
+        );
+    }
+
+    private static GuardResult visitPrimaryDataFieldStrings(
+            final ObjectNode args,
+            final String storeKeyField,
+            final boolean isAssertCount,
+            final boolean isScriptTool,
+            final boolean isUrlTool,
+            final boolean isAssertAttribute,
+            final boolean isFillForm,
+            final BiFunction<String, String, GuardResult> validator)
+    {
+        final Iterator<Map.Entry<String, JsonNode>> fields = args.fields();
+        while (fields.hasNext())
+        {
+            final Map.Entry<String, JsonNode> entry = fields.next();
+            final String fieldName = entry.getKey();
+            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool))
+            {
+                continue;
+            }
+            final JsonNode node = entry.getValue();
+            if (isFillForm && "fields".equals(fieldName) && node != null && node.isArray())
+            {
+                for (final JsonNode elem : node)
+                {
+                    if (elem instanceof final ObjectNode entryObj)
+                    {
+                        for (final String dataKey : List.of("value", "text", "label", "option"))
+                        {
+                            final GuardResult err = visitStringValues(dataKey, entryObj.get(dataKey), validator);
+                            if (err != null)
+                            {
+                                return err;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (classifyPass1Field(fieldName, isUrlTool, isAssertAttribute) != null)
+            {
+                final GuardResult err = visitStringValues(fieldName, node, validator);
+                if (err != null)
+                {
+                    return err;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static GuardResult visitStringValues(
+            final String fieldName,
+            final JsonNode node,
+            final BiFunction<String, String, GuardResult> validator)
+    {
+        if (node == null)
+        {
+            return null;
+        }
+        if (node.isTextual())
+        {
+            return validator.apply(fieldName, node.asText());
+        }
+        if (node.isArray())
+        {
+            for (final JsonNode elem : node)
+            {
+                if (elem.isTextual())
+                {
+                    final GuardResult err = validator.apply(fieldName, elem.asText());
+                    if (err != null)
+                    {
+                        return err;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static GuardResult validateBareSensitiveVarName(
+            final String callId,
+            final String fieldName,
+            final String text,
+            final SanitizationContext context,
+            final Set<String> sensitiveAllowlist)
+    {
+        final String unwrapped = stripMatchingOuterQuotes(text.trim()).trim();
+        if (unwrapped.isEmpty() || unwrapped.contains("${") || !sensitiveAllowlist.contains(unwrapped))
+        {
+            return null;
+        }
+        if (context != null && context.containsVerbatimInTemplates(unwrapped))
+        {
+            return null;
+        }
+        return GuardResult.retryWithFeedback(
+            callId,
+            "Tool argument '" + fieldName + "' contains the bare sensitive variable name '" + unwrapped
+                + "' without '${...}' placeholder syntax.",
+            "Pass the exact placeholder '${" + unwrapped
+                + "}' verbatim without surrounding quotes so Neodymium resolves the sensitive value at execution time."
+        );
+    }
+
+    private static GuardResult validateQuotedPlaceholder(
+            final String callId,
+            final String fieldName,
+            final String text,
+            final boolean isUrlTool,
+            final Set<String> sensitiveAllowlist,
+            final SessionData sessionData)
+    {
+        final String trimmed = text.trim();
+        final Matcher matcher = QUOTED_PURE_PLACEHOLDER_PATTERN.matcher(trimmed);
+        if (!matcher.matches())
+        {
+            return null;
+        }
+        final String var = matcher.group(3).trim();
+        final DataEntry entry = sessionData != null ? sessionData.getEntry(var) : null;
+        final boolean isSensitiveVar = sensitiveAllowlist.contains(var)
+            || (sessionData != null && ((entry != null && entry.sensitive()) || sessionData.getRawSensitiveData().containsKey(var)));
+        final boolean isNavCredentialField = isUrlTool && ("username".equals(fieldName) || "password".equals(fieldName));
+        if (!isSensitiveVar && !isNavCredentialField)
+        {
+            return null;
+        }
+        return GuardResult.retryWithFeedback(
+            callId,
+            "Tool argument '" + fieldName + "' wraps placeholder '${" + var + "}' in literal quotes (" + trimmed + ").",
+            "Pass '${" + var + "}' directly without surrounding quotes (e.g. \"" + fieldName + "\": \"${" + var + "}\")."
+        );
+    }
+
+    private static String stripMatchingOuterQuotes(final String text)
+    {
+        if (text.length() >= 2)
+        {
+            final char first = text.charAt(0);
+            final char last = text.charAt(text.length() - 1);
+            if ((first == '\'' || first == '"') && last == first)
+            {
+                return text.substring(1, text.length() - 1);
+            }
+        }
+        return text;
+    }
+
+    private static String formatPlaceholderList(final Set<String> variables)
+    {
+        final List<String> sorted = new ArrayList<>(variables);
         Collections.sort(sorted);
         final StringBuilder listSb = new StringBuilder();
         for (int i = 0; i < sorted.size(); i++)
@@ -784,8 +1153,19 @@ public final class ToolCallPlaceholderGuard
             }
             listSb.append("${").append(sorted.get(i)).append("}");
         }
+        return listSb.toString();
+    }
+
+    private static String buildUnallowlistedMessage(final String invalidVar, final Set<String> allowlist)
+    {
+        if (allowlist.isEmpty())
+        {
+            return "Placeholder '${" + invalidVar
+                + "}' is not allowed because this step defines no session variables. "
+                + "Use the concrete literal values from the page or instruction instead.";
+        }
         return "Placeholder '${" + invalidVar + "}' is not referenced in this step. "
-            + "Valid variable(s) for this step: " + listSb + ".";
+            + "Valid variable(s) for this step: " + formatPlaceholderList(allowlist) + ".";
     }
 
     private static String buildAllowlistRecommendation(final Set<String> allowlist)

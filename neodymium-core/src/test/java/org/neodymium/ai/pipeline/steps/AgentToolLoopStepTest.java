@@ -8321,4 +8321,194 @@ public class AgentToolLoopStepTest
         Assertions.assertEquals("table Editable", parent.getActions().get(1).getValue(),
             "Sub-step 2 without ${searchTerm} must not replace 'table' in its action value");
     }
+
+    @Test
+    public void testSensitiveStepParameterAnnotationAndActiveSessionVariablesOmitBaitToken() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("basicAuth.protectedUrl", "http://localhost:8542/basic-auth/protected", false);
+        sessionData.putDynamic("basicAuth.user", "neodymium", false);
+        sessionData.putDynamic("basicAuth.password", "s3cr3tPass!", true);
+        sessionData.putStored("apiSecret", "topSecret99", true);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final PlaybookStep mixedStep = new PlaybookStep(
+            "Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, mixedStep);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION,
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username 'neodymium' and password '${basicAuth.password}'");
+
+        final AtomicReference<String> capturedMixedPrompt = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            capturedMixedPrompt.set(req.userMessage());
+            return new LlmResponse(
+                "Done",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Done")))
+            );
+        };
+
+        final AgentToolLoopStep loopStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5);
+        loopStep.execute(ctx);
+
+        final String mixedPrompt = capturedMixedPrompt.get();
+        Assertions.assertNotNull(mixedPrompt);
+        Assertions.assertFalse(mixedPrompt.contains("[SENSITIVE_VALUE]"),
+            "Prompt must never contain [SENSITIVE_VALUE] bait token");
+        Assertions.assertFalse(mixedPrompt.contains("s3cr3tPass!"),
+            "Prompt must never leak plaintext sensitive variable value");
+        Assertions.assertFalse(mixedPrompt.contains("topSecret99"),
+            "Prompt must never leak plaintext stored secret");
+        Assertions.assertTrue(mixedPrompt.contains(
+            "(Step parameters: ${basicAuth.protectedUrl}=\"http://localhost:8542/basic-auth/protected\", ${basicAuth.user}=\"neodymium\")"),
+            "Non-sensitive step parameters must keep key=\"value\" annotation");
+        Assertions.assertTrue(mixedPrompt.contains(
+            "(Sensitive step parameter(s): ${basicAuth.password} — value is hidden; pass the exact ${...} placeholder verbatim without surrounding quotes in the tool argument; resolved automatically at execution time.)"),
+            "Sensitive step parameters must emit explicit verbatim placeholder directive");
+        Assertions.assertTrue(mixedPrompt.contains(
+            "- apiSecret: (sensitive value hidden; pass ${apiSecret} verbatim without surrounding quotes in tool arguments)"),
+            "Active Session Variables must instruct verbatim placeholder usage without [SENSITIVE_VALUE]");
+
+        // Sensitive-only step must omit empty Step parameters list and still emit sensitive directive
+        final SessionData sensitiveOnlyData = new SessionData();
+        sensitiveOnlyData.putDynamic("secretPin", "9876", true);
+        final PlaybookStep sensitiveOnlyStep = new PlaybookStep("Enter ${secretPin} into #pin");
+        final ExecutionContext sensitiveOnlyCtx = new ExecutionContext(sensitiveOnlyData);
+        sensitiveOnlyCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, sensitiveOnlyStep);
+        sensitiveOnlyCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Enter ${secretPin} into #pin");
+
+        final AtomicReference<String> capturedOnlyPrompt = new AtomicReference<>();
+        final AgentLoopLlmCaller onlyCaller = (req, c) -> {
+            capturedOnlyPrompt.set(req.userMessage());
+            return new LlmResponse(
+                "Done",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(new ToolCall("c-done-2", "complete_step", MAPPER.createObjectNode().put("summary", "Done")))
+            );
+        };
+        final AgentToolLoopStep onlyLoopStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), onlyCaller, 5);
+        onlyLoopStep.execute(sensitiveOnlyCtx);
+
+        final String onlyPrompt = capturedOnlyPrompt.get();
+        Assertions.assertNotNull(onlyPrompt);
+        Assertions.assertFalse(onlyPrompt.contains("(Step parameters:"));
+        Assertions.assertFalse(onlyPrompt.contains("[SENSITIVE_VALUE]"));
+        Assertions.assertTrue(onlyPrompt.contains("(Sensitive step parameter(s): ${secretPin}"));
+    }
+
+    @Test
+    public void testSingleShotPlaceholderGuardRetryForwardsRecommendationAndResolvesSensitiveCredential() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("basicAuth.protectedUrl", "http://localhost:8542/basic-auth/protected", false);
+        sessionData.putDynamic("basicAuth.user", "neodymium", false);
+        sessionData.putDynamic("basicAuth.password", "s3cr3tPass!", true);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        final List<ToolCall> executedNavigateCalls = new ArrayList<>();
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("navigate", "Navigates browser", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                executedNavigateCalls.add(call);
+                return ToolResult.success(call.callId(), "Navigated");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final PlaybookStep playbookStep = new PlaybookStep(
+            "Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, playbookStep);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION,
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username 'neodymium' and password '${basicAuth.password}'");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AtomicReference<String> fallbackFeedback = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse(
+                    "{\"actions\":[{\"action\":\"navigate\",\"url\":\"${basicAuth.protectedUrl}\",\"username\":\"${basicAuth.user}\",\"password\":\"[SENSITIVE_VALUE]\"}]}",
+                    new TokenUsage(10, 10, 20),
+                    "mock"
+                );
+            }
+            fallbackFeedback.set(req.messages().get(req.messages().size() - 1).content());
+            return new LlmResponse(
+                "Retrying navigate with unquoted placeholder",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(
+                    new ToolCall("c-nav", "navigate", MAPPER.createObjectNode()
+                        .put("url", "${basicAuth.protectedUrl}")
+                        .put("username", "${basicAuth.user}")
+                        .put("password", "${basicAuth.password}")),
+                    new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Authenticated"))
+                )
+            );
+        };
+
+        final AgentToolLoopStep loopStep = new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5);
+        loopStep.execute(ctx);
+
+        Assertions.assertEquals(2, turn.get());
+        Assertions.assertNotNull(fallbackFeedback.get());
+        Assertions.assertTrue(fallbackFeedback.get().contains("blocked by placeholder guard"),
+            "Single-shot fallback must note placeholder guard rejection");
+        Assertions.assertTrue(fallbackFeedback.get().contains("${basicAuth.password}"),
+            "Single-shot fallback must propagate full recommendation naming ${basicAuth.password}");
+        Assertions.assertFalse(fallbackFeedback.get().contains("s3cr3tPass!"),
+            "Feedback must never leak plaintext password");
+        Assertions.assertEquals(1, executedNavigateCalls.size());
+        Assertions.assertEquals("s3cr3tPass!", executedNavigateCalls.get(0).arguments().path("password").asText());
+        Assertions.assertEquals(1, playbookStep.getToolCalls().size());
+        Assertions.assertEquals("${basicAuth.password}",
+            playbookStep.getToolCalls().get(0).arguments().path("password").asText());
+    }
 }

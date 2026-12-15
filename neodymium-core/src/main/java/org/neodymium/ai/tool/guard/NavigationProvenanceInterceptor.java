@@ -30,8 +30,12 @@ import java.io.ByteArrayOutputStream;
 import java.net.IDN;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -39,6 +43,7 @@ import java.util.regex.Pattern;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.prompt.DefaultActionSanitizer.FieldKind;
@@ -112,6 +117,11 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
     private static final Pattern URL_AUTHORITY_USERINFO_PATTERN = Pattern.compile(
             "^https?://([^/?#\\s]+)@.*",
             Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern PLACEHOLDER_PATTERN = Pattern.compile("\\$\\{([^}]+)\\}");
+
+    private static final Pattern QUOTED_PLACEHOLDER_PATTERN = Pattern.compile(
+            "^(['\"])((?:\\$\\{[^}]+\\})+)\\1$");
 
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
@@ -214,8 +224,8 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         final String instructionLower = decodePercentEncoded(rawInstructionLower);
 
         // Credential provenance guard: never allow Basic Auth parameters when the step has no credentials
-        final InterceptionVerdict credentialVerdict =
-                validateBasicAuthProvenance(call, context, sessionData, currentStep, rawInstructionLower);
+        final InterceptionVerdict credentialVerdict = validateBasicAuthProvenance(
+                call, context, execContext, sessionData, currentStep, rawArg, resolvedTarget, rawInstructionLower);
         if (credentialVerdict != null)
         {
             return credentialVerdict;
@@ -292,8 +302,11 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
     private static InterceptionVerdict validateBasicAuthProvenance(
             final ToolCall call,
             final ToolContext context,
+            final ExecutionContext execContext,
             final SessionData sessionData,
             final PlaybookStep currentStep,
+            final String rawUrlArg,
+            final String resolvedTarget,
             final String rawInstructionLower)
     {
         final JsonNode args = call.arguments();
@@ -314,14 +327,52 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
 
         // Strip URLs before percent-decoding so %20 inside authority userInfo (https://u:p%20w@host) is preserved
         final String nonUrlInstructionLower = decodePercentEncoded(stripUrls(rawInstructionLower));
-        if (BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find()
-                && !NEGATED_BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find())
+        final String nonPlaceholderInstructionLower = stripPlaceholders(nonUrlInstructionLower);
+        final boolean hasNegatedBasicAuthCue = NEGATED_BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find();
+        final boolean hasPositiveBasicAuthCue =
+                BASIC_AUTH_CUE_PATTERN.matcher(nonUrlInstructionLower).find() && !hasNegatedBasicAuthCue;
+
+        final Set<String> stepCredentialPlaceholders =
+                extractStepCredentialPlaceholders(execContext, sessionData, rawUrlArg, resolvedTarget);
+
+        final String quotedUser = unwrapQuotedPlaceholder(rawUsername, sessionData);
+        final String quotedPass = unwrapQuotedPlaceholder(rawPassword, sessionData);
+        final boolean quotedMatchesStep =
+                matchesQuotedPlaceholderInStep(quotedUser, stepCredentialPlaceholders, nonUrlInstructionLower)
+                || matchesQuotedPlaceholderInStep(quotedPass, stepCredentialPlaceholders, nonUrlInstructionLower);
+        if ((quotedUser != null || quotedPass != null)
+                && (hasPositiveBasicAuthCue || (!hasNegatedBasicAuthCue && quotedMatchesStep)))
+        {
+            final List<String> quotedList = new ArrayList<>(2);
+            if (quotedUser != null)
+            {
+                quotedList.add(quotedUser);
+            }
+            if (quotedPass != null && !quotedPass.equals(quotedUser))
+            {
+                quotedList.add(quotedPass);
+            }
+            final String quotedFormatted = String.join(", ", quotedList);
+            return blockOrEscalate(
+                    call,
+                    context,
+                    sessionData,
+                    currentStep,
+                    "HTTP Basic Auth parameter wraps placeholder " + quotedFormatted
+                            + " in literal quotes instead of passing the bare '${...}' placeholder.",
+                    "Keep calling 'navigate' with 'username' and 'password', passing " + quotedFormatted
+                            + " directly without surrounding quotes — do NOT omit credentials.");
+        }
+
+        if (hasPositiveBasicAuthCue)
         {
             final boolean cueUserOk = rawUsername.isEmpty()
-                    || credentialMentionedInInstruction(rawUsername, sessionData, nonUrlInstructionLower)
+                    || credentialMentionedInInstruction(
+                            rawUsername, sessionData, nonUrlInstructionLower, nonPlaceholderInstructionLower)
                     || credentialKnownInSessionData(rawUsername, sessionData);
             final boolean cuePassOk = rawPassword.isEmpty()
-                    || credentialMentionedInInstruction(rawPassword, sessionData, nonUrlInstructionLower)
+                    || credentialMentionedInInstruction(
+                            rawPassword, sessionData, nonUrlInstructionLower, nonPlaceholderInstructionLower)
                     || credentialKnownInSessionData(rawPassword, sessionData);
             if (cueUserOk && cuePassOk)
             {
@@ -330,12 +381,57 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         }
 
         final boolean usernameOk = rawUsername.isEmpty()
-                || credentialMentionedInInstruction(rawUsername, sessionData, nonUrlInstructionLower);
+                || credentialMentionedInInstruction(
+                        rawUsername, sessionData, nonUrlInstructionLower, nonPlaceholderInstructionLower);
         final boolean passwordOk = rawPassword.isEmpty()
-                || credentialMentionedInInstruction(rawPassword, sessionData, nonUrlInstructionLower);
+                || credentialMentionedInInstruction(
+                        rawPassword, sessionData, nonUrlInstructionLower, nonPlaceholderInstructionLower);
         if (usernameOk && passwordOk)
         {
             return null;
+        }
+
+        final boolean hasSensitiveStepPlaceholder = hasSensitivePlaceholder(stepCredentialPlaceholders, sessionData);
+        final boolean oneCredentialMatched =
+                (!rawUsername.isEmpty() && usernameOk) || (!rawPassword.isEmpty() && passwordOk);
+        final boolean stepSpecifiesCredentials = hasPositiveBasicAuthCue
+                || (!hasNegatedBasicAuthCue && (hasSensitiveStepPlaceholder || oneCredentialMatched));
+
+        if (stepSpecifiesCredentials)
+        {
+            final String recommendation;
+            if (!stepCredentialPlaceholders.isEmpty())
+            {
+                final StringBuilder formatted = new StringBuilder();
+                int idx = 0;
+                for (final String key : stepCredentialPlaceholders)
+                {
+                    if (idx > 0)
+                    {
+                        formatted.append(", ");
+                    }
+                    formatted.append("${").append(key).append("}");
+                    idx++;
+                }
+                recommendation = "Keep calling 'navigate' with 'username' and 'password', passing the exact unquoted "
+                        + "placeholder(s) from the step instruction (" + formatted
+                        + ") — do NOT omit credentials, substitute redaction tokens like "
+                        + "'[SENSITIVE_VALUE]'/'[REDACTED]', or embed credentials in 'url'.";
+            }
+            else
+            {
+                recommendation = "Keep calling 'navigate' with the exact 'username' and 'password' credentials "
+                        + "specified in the step instruction or active session placeholders — do NOT omit credentials "
+                        + "or invent unknown values.";
+            }
+            return blockOrEscalate(
+                    call,
+                    context,
+                    sessionData,
+                    currentStep,
+                    "HTTP Basic Auth parameter(s) ('username'/'password') do not match the credentials specified by "
+                            + "the current step instruction.",
+                    recommendation);
         }
 
         return blockOrEscalate(
@@ -346,6 +442,167 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 "HTTP Basic Auth parameters ('username'/'password') were supplied even though the current step "
                         + "instruction does not specify any credentials.",
                 UNCOMMANDED_AUTH_RECOMMENDATION);
+    }
+
+    private static String unwrapQuotedPlaceholder(final String rawCredential, final SessionData sessionData)
+    {
+        if (rawCredential == null || rawCredential.isBlank())
+        {
+            return null;
+        }
+        final String trimmed = rawCredential.trim();
+        final String normalized = sessionData != null
+                ? ToolCallVariableResolver.normalizeUnbracketedVariables(trimmed, sessionData).trim()
+                : trimmed;
+        final Matcher matcher = QUOTED_PLACEHOLDER_PATTERN.matcher(normalized);
+        return matcher.matches() ? matcher.group(2) : null;
+    }
+
+    private static String stripPlaceholders(final String text)
+    {
+        if (text == null || !text.contains("${"))
+        {
+            return text;
+        }
+        return PLACEHOLDER_PATTERN.matcher(text).replaceAll(" ");
+    }
+
+    private static boolean matchesQuotedPlaceholderInStep(
+            final String quotedPlaceholder,
+            final Set<String> stepCredentialPlaceholders,
+            final String nonUrlInstructionLower)
+    {
+        if (quotedPlaceholder == null)
+        {
+            return false;
+        }
+        if (nonUrlInstructionLower.contains(quotedPlaceholder.toLowerCase(Locale.ROOT)))
+        {
+            return true;
+        }
+        for (final String key : stepCredentialPlaceholders)
+        {
+            if (("${" + key + "}").equalsIgnoreCase(quotedPlaceholder))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasSensitivePlaceholder(
+            final Set<String> stepCredentialPlaceholders,
+            final SessionData sessionData)
+    {
+        if (stepCredentialPlaceholders == null || stepCredentialPlaceholders.isEmpty() || sessionData == null)
+        {
+            return false;
+        }
+        final Map<String, String> rawSensitive = sessionData.getRawSensitiveData();
+        for (final String key : stepCredentialPlaceholders)
+        {
+            final DataEntry entry = sessionData.getEntry(key);
+            if ((entry != null && entry.sensitive()) || (rawSensitive != null && rawSensitive.containsKey(key)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> extractStepCredentialPlaceholders(
+            final ExecutionContext execContext,
+            final SessionData sessionData,
+            final String rawUrlArg,
+            final String resolvedTarget)
+    {
+        if (execContext == null)
+        {
+            return Collections.emptySet();
+        }
+        final List<String> rawTexts = new ArrayList<>();
+        collectRawText(rawTexts, (String) execContext.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION));
+        collectRawText(rawTexts, (String) execContext.getTransientData().get("KEY_CURRENT_STEP_RAW_INSTRUCTION"));
+        final Object stepObj = execContext.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
+        if (stepObj instanceof final PlaybookStep step)
+        {
+            collectRawText(rawTexts, step.getInstruction());
+            if (step.getParent() != null)
+            {
+                collectRawText(rawTexts, step.getParent().getInstruction());
+            }
+        }
+        @SuppressWarnings("unchecked")
+        final List<String> milestones = (List<String>) execContext.getTransientData().get(ExecutionContext.KEY_INTERNAL_MILESTONES);
+        if (milestones != null)
+        {
+            for (final String m : milestones)
+            {
+                collectRawText(rawTexts, m);
+            }
+        }
+
+        final Set<String> placeholders = new LinkedHashSet<>();
+        for (final String text : rawTexts)
+        {
+            if (!text.contains("${"))
+            {
+                continue;
+            }
+            final Matcher matcher = PLACEHOLDER_PATTERN.matcher(text);
+            while (matcher.find())
+            {
+                final String key = matcher.group(1);
+                if (key == null || key.isEmpty())
+                {
+                    continue;
+                }
+                if (isUrlPlaceholder(key, sessionData, rawUrlArg, resolvedTarget))
+                {
+                    continue;
+                }
+                placeholders.add(key);
+            }
+        }
+        return placeholders;
+    }
+
+    private static void collectRawText(final List<String> out, final String text)
+    {
+        if (text != null && !text.isBlank())
+        {
+            out.add(text);
+        }
+    }
+
+    private static boolean isUrlPlaceholder(
+            final String key,
+            final SessionData sessionData,
+            final String rawUrlArg,
+            final String resolvedTarget)
+    {
+        if (rawUrlArg != null && rawUrlArg.contains("${" + key + "}"))
+        {
+            return true;
+        }
+        if (sessionData != null)
+        {
+            final Object val = sessionData.get(key);
+            if (val != null)
+            {
+                final String valStr = String.valueOf(val).trim();
+                final String valLower = valStr.toLowerCase(Locale.ROOT);
+                if (valLower.startsWith("http://") || valLower.startsWith("https://"))
+                {
+                    return true;
+                }
+                if (resolvedTarget != null && !resolvedTarget.isEmpty() && valStr.equals(resolvedTarget))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static String stripUrls(final String instructionLower)
@@ -375,6 +632,10 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             final SessionData sessionData)
     {
         if (rawCredential == null || rawCredential.isBlank() || sessionData == null)
+        {
+            return false;
+        }
+        if (unwrapQuotedPlaceholder(rawCredential, sessionData) != null)
         {
             return false;
         }
@@ -421,9 +682,14 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
     private static boolean credentialMentionedInInstruction(
             final String rawCredential,
             final SessionData sessionData,
-            final String nonUrlInstructionLower)
+            final String nonUrlInstructionLower,
+            final String nonPlaceholderInstructionLower)
     {
         if (rawCredential == null || rawCredential.isBlank())
+        {
+            return false;
+        }
+        if (unwrapQuotedPlaceholder(rawCredential, sessionData) != null)
         {
             return false;
         }
@@ -442,20 +708,20 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             return true;
         }
         if (!normalizedCred.equals(trimmedRaw) && trimmedRaw.contains("$")
-                && containsBoundedToken(nonUrlInstructionLower, trimmedRaw.toLowerCase(Locale.ROOT)))
+                && containsBoundedToken(nonPlaceholderInstructionLower, trimmedRaw.toLowerCase(Locale.ROOT)))
         {
             return true;
         }
         if (!normalizedCred.contains("${"))
         {
-            if (containsBoundedToken(nonUrlInstructionLower, normalizedCred.toLowerCase(Locale.ROOT)))
+            if (containsBoundedToken(nonPlaceholderInstructionLower, normalizedCred.toLowerCase(Locale.ROOT)))
             {
                 return true;
             }
             if (normalizedCred.contains("%"))
             {
                 final String decodedLower = decodePercentEncoded(normalizedCred).toLowerCase(Locale.ROOT);
-                if (containsBoundedToken(nonUrlInstructionLower, decodedLower))
+                if (containsBoundedToken(nonPlaceholderInstructionLower, decodedLower))
                 {
                     return true;
                 }
@@ -466,14 +732,14 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             final String resolved = sessionData.resolveAvailableVariables(normalizedCred).trim();
             if (!resolved.isEmpty() && !resolved.equals(normalizedCred))
             {
-                if (containsBoundedToken(nonUrlInstructionLower, resolved.toLowerCase(Locale.ROOT)))
+                if (containsBoundedToken(nonPlaceholderInstructionLower, resolved.toLowerCase(Locale.ROOT)))
                 {
                     return true;
                 }
                 if (resolved.contains("%"))
                 {
                     final String decodedResolvedLower = decodePercentEncoded(resolved).toLowerCase(Locale.ROOT);
-                    if (containsBoundedToken(nonUrlInstructionLower, decodedResolvedLower))
+                    if (containsBoundedToken(nonPlaceholderInstructionLower, decodedResolvedLower))
                     {
                         return true;
                     }

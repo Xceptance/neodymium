@@ -697,4 +697,113 @@ public class NavigationProvenanceInterceptorTest
         Assertions.assertTrue(verdict.reason().contains("[REDACTED]"),
             "Unreferenced secret in provenance message should be redacted one-way");
     }
+
+    @Test
+    public void testBasicAuthRejectionOnCredentialStepGuidesPlaceholderRetentionAndRejectsQuotedOrBareVars()
+    {
+        this.activeBrowserUrl.set(null);
+        this.executionContext.getSessionData().putDynamic("basicAuth.protectedUrl", "http://localhost:8542/basic-auth/protected", false);
+        this.executionContext.getSessionData().putDynamic("basicAuth.user", "neodymium", false);
+        this.executionContext.getSessionData().putDynamic("basicAuth.password", "s3cr3tPass!", true);
+        this.executionContext.getSessionData().putDynamic("searchTerm", "table", false);
+
+        final PlaybookStep basicAuthStep = new PlaybookStep(
+            "Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, basicAuthStep);
+
+        // 1. Sentinel [SENSITIVE_VALUE] or wrong password on Basic Auth step must NOT tell LLM to omit credentials
+        final ToolContext sentinelCtx = newStepContext(
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username 'neodymium' and password '${basicAuth.password}'");
+        final InterceptionVerdict sentinelVerdict = this.interceptor.intercept(
+            navAuthCall("${basicAuth.protectedUrl}", "${basicAuth.user}", "[SENSITIVE_VALUE]"),
+            sentinelCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, sentinelVerdict.decision());
+        Assertions.assertNotNull(sentinelVerdict.rejectionResult());
+        final String sentinelContent = sentinelVerdict.rejectionResult().content();
+        Assertions.assertFalse(sentinelContent.contains("omit 'username' and 'password'"),
+            "Basic Auth step must never instruct LLM to omit credentials");
+        Assertions.assertTrue(sentinelContent.contains("${basicAuth.password}"),
+            "Feedback must identify exact credential placeholder(s)");
+        Assertions.assertFalse(sentinelContent.contains("s3cr3tPass!"),
+            "Feedback must never leak plaintext secret");
+
+        final ToolContext wrongGuessCtx = newStepContext(
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username 'neodymium' and password '${basicAuth.password}'");
+        final InterceptionVerdict wrongGuessVerdict = this.interceptor.intercept(
+            navAuthCall("http://localhost:8542/basic-auth/protected", "neodymium", "wrongGuess"),
+            wrongGuessCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, wrongGuessVerdict.decision());
+        Assertions.assertFalse(wrongGuessVerdict.rejectionResult().content().contains("omit 'username' and 'password'"));
+        Assertions.assertTrue(wrongGuessVerdict.rejectionResult().content().contains("${basicAuth.password}"));
+
+        // 2. Quoted placeholders ('${basicAuth.user}', '${basicAuth.password}') must be rejected (no Loophole A bypass)
+        final ToolContext quotedCtx = newStepContext(
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final InterceptionVerdict quotedPassVerdict = this.interceptor.intercept(
+            navAuthCall("${basicAuth.protectedUrl}", "${basicAuth.user}", "'${basicAuth.password}'"),
+            quotedCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, quotedPassVerdict.decision());
+        Assertions.assertTrue(quotedPassVerdict.rejectionResult().content().contains("${basicAuth.password}"));
+        Assertions.assertTrue(quotedPassVerdict.rejectionResult().content().contains("without surrounding quotes"));
+        Assertions.assertFalse(quotedPassVerdict.rejectionResult().content().contains("omit 'username' and 'password'"));
+
+        final ToolContext quotedUserCtx = newStepContext(
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final InterceptionVerdict quotedUserVerdict = this.interceptor.intercept(
+            navAuthCall("${basicAuth.protectedUrl}", "'${basicAuth.user}'", "${basicAuth.password}"),
+            quotedUserCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, quotedUserVerdict.decision());
+        Assertions.assertTrue(quotedUserVerdict.rejectionResult().content().contains("${basicAuth.user}"));
+
+        // 3. Bare variable name ("basicAuth.password") must NOT match inside ${basicAuth.password} (no Loophole B bypass)
+        final ToolContext bareCtx = newStepContext(
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        final InterceptionVerdict bareVerdict = this.interceptor.intercept(
+            navAuthCall("${basicAuth.protectedUrl}", "${basicAuth.user}", "basicAuth.password"),
+            bareCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, bareVerdict.decision());
+        Assertions.assertTrue(bareVerdict.rejectionResult().content().contains("${basicAuth.password}"));
+        Assertions.assertFalse(bareVerdict.rejectionResult().content().contains("omit 'username' and 'password'"));
+
+        // 4. Non-English credential step without Basic Auth English cue still gives placeholder guidance
+        final PlaybookStep germanStep = new PlaybookStep(
+            "Öffne ${basicAuth.protectedUrl} mit '${basicAuth.user}' und '${basicAuth.password}'");
+        this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, germanStep);
+        final ToolContext germanCtx = newStepContext(
+            "Öffne http://localhost:8542/basic-auth/protected mit 'neodymium' und '${basicAuth.password}'");
+        final InterceptionVerdict germanVerdict = this.interceptor.intercept(
+            navAuthCall("http://localhost:8542/basic-auth/protected", "neodymium", "[SENSITIVE_VALUE]"),
+            germanCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, germanVerdict.decision());
+        Assertions.assertFalse(germanVerdict.rejectionResult().content().contains("omit 'username' and 'password'"));
+        Assertions.assertTrue(germanVerdict.rejectionResult().content().contains("${basicAuth.password}"));
+
+        // 5. Non-auth compound step with non-sensitive variable still returns UNCOMMANDED_AUTH_RECOMMENDATION
+        final PlaybookStep nonAuthCompoundStep = new PlaybookStep("Open https://example.com and search for ${searchTerm}");
+        this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, nonAuthCompoundStep);
+        final InterceptionVerdict nonAuthVerdict = this.interceptor.intercept(
+            navAuthCall("https://example.com", "admin", "secret"),
+            newStepContext("Open https://example.com and search for table")
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, nonAuthVerdict.decision());
+        Assertions.assertTrue(nonAuthVerdict.rejectionResult().content().contains("omit 'username' and 'password'"),
+            "Non-auth compound step must retain UNCOMMANDED_AUTH_RECOMMENDATION");
+
+        // 6. Negated Basic Auth cue still returns UNCOMMANDED_AUTH_RECOMMENDATION
+        final PlaybookStep negatedStep = new PlaybookStep("Open ${basicAuth.protectedUrl} without HTTP Basic Auth and verify 401");
+        this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, negatedStep);
+        final InterceptionVerdict negatedVerdict = this.interceptor.intercept(
+            navAuthCall("http://localhost:8542/basic-auth/protected", "neodymium", "${basicAuth.password}"),
+            newStepContext("Open http://localhost:8542/basic-auth/protected without HTTP Basic Auth and verify 401")
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, negatedVerdict.decision());
+        Assertions.assertTrue(negatedVerdict.rejectionResult().content().contains("omit 'username' and 'password'"),
+            "Negated Basic Auth step must retain UNCOMMANDED_AUTH_RECOMMENDATION");
+    }
 }

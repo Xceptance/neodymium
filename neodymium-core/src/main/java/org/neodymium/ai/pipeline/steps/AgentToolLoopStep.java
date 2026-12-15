@@ -406,8 +406,17 @@ public final class AgentToolLoopStep implements PipelineStep
                     {
                         final DataEntry entry = activeSessionData.getEntry(key);
                         final boolean sensitive = entry.sensitive() || activeSessionData.getRawSensitiveData().containsKey(key);
-                        final Object valObj = sensitive ? "[SENSITIVE_VALUE]" : activeSessionData.get(key);
-                        userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(valObj)).append("\"\n");
+                        if (sensitive)
+                        {
+                            userPrompt.append("- ").append(key)
+                                    .append(": (sensitive value hidden; pass ${").append(key)
+                                    .append("} verbatim without surrounding quotes in tool arguments)\n");
+                        }
+                        else
+                        {
+                            final Object valObj = activeSessionData.get(key);
+                            userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(valObj)).append("\"\n");
+                        }
                     }
                     userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n");
                     if (!stepTemplateRefs.isEmpty())
@@ -1160,7 +1169,10 @@ public final class AgentToolLoopStep implements PipelineStep
                             getPromptMaskedSensitiveVars(context));
                     if (!placeholderGuard.allowed())
                     {
-                        final String feedback = placeholderGuard.feedbackMessage();
+                        final ToolResult rejResult = placeholderGuard.rejectionResult();
+                        final String feedback = (rejResult != null && rejResult.content() != null && !rejResult.content().isBlank())
+                                ? rejResult.content()
+                                : placeholderGuard.feedbackMessage();
                         LOGGER.info("⚖️ Placeholder guard requested retry with feedback for single-shot action '{}'; falling back to interactive agent loop",
                                 singleShotCall.toolName());
                         conversation.add(ChatMessage.assistant(response != null && response.content() != null ? response.content() : ""));
@@ -5939,8 +5951,8 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             return null;
         }
-        final StringBuilder paramsSb = new StringBuilder();
-        int added = 0;
+        final List<String> nonSensitiveParams = new ArrayList<>();
+        final List<String> sensitivePlaceholders = new ArrayList<>();
         for (final String key : stepTemplateRefs)
         {
             final DataEntry entry = sessionData.getEntry(key);
@@ -5948,27 +5960,36 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 continue;
             }
-            if (added > 0)
-            {
-                paramsSb.append(", ");
-            }
             final boolean sensitive = entry.sensitive() || sessionData.getRawSensitiveData().containsKey(key);
-            paramsSb.append("${").append(key).append("}=");
             if (sensitive)
             {
-                paramsSb.append("[SENSITIVE_VALUE]");
+                sensitivePlaceholders.add("${" + key + "}");
             }
             else
             {
-                paramsSb.append("\"").append(escapeSessionVariableValue(sessionData.get(key))).append("\"");
+                nonSensitiveParams.add("${" + key + "}=\"" + escapeSessionVariableValue(sessionData.get(key)) + "\"");
             }
-            added++;
         }
-        if (added == 0)
+        if (nonSensitiveParams.isEmpty() && sensitivePlaceholders.isEmpty())
         {
             return null;
         }
-        return "(Step parameters: " + paramsSb + ")";
+        final StringBuilder result = new StringBuilder();
+        if (!nonSensitiveParams.isEmpty())
+        {
+            result.append("(Step parameters: ").append(String.join(", ", nonSensitiveParams)).append(")");
+        }
+        if (!sensitivePlaceholders.isEmpty())
+        {
+            if (!nonSensitiveParams.isEmpty())
+            {
+                result.append("\n");
+            }
+            result.append("(Sensitive step parameter(s): ")
+                    .append(String.join(", ", sensitivePlaceholders))
+                    .append(" — value is hidden; pass the exact ${...} placeholder verbatim without surrounding quotes in the tool argument; resolved automatically at execution time.)");
+        }
+        return result.toString();
     }
 
     private static Set<String> getPromptMaskedSensitiveVars(final ExecutionContext context)
