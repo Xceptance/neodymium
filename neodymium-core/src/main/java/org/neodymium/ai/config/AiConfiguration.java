@@ -972,6 +972,45 @@ public final class AiConfiguration
         final boolean defaultCapture = mode != null && !mode.isReplay();
         return getBoolean("neodymium.ai.replay.captureScreenshots", defaultCapture);
     }
+
+    /**
+     * Returns the maximum duration in milliseconds to wait on-demand for SPA hydration when a
+     * recorded selector is not immediately found during replay.
+     * <p>
+     * A value {@code <= 0} disables the on-demand hydration wait.
+     * </p>
+     *
+     * @return hydration wait timeout in milliseconds (default: {@code 30000})
+     */
+    public long getReplayHydrationTimeoutMs()
+    {
+        return getLong("neodymium.ai.replay.hydrationTimeoutMs", 30_000L);
+    }
+
+    /**
+     * Returns the polling interval in milliseconds used while waiting on-demand for SPA hydration
+     * during replay. Clamped to {@code [50, 2000]} ms.
+     *
+     * @return hydration poll interval in milliseconds (default: {@code 250})
+     */
+    public long getReplayHydrationPollIntervalMs()
+    {
+        final long raw = getLong("neodymium.ai.replay.hydrationPollIntervalMs", 250L);
+        return Math.max(50L, Math.min(2_000L, raw));
+    }
+
+    /**
+     * Returns the maximum duration in milliseconds to wait for an element that has mounted during
+     * SPA hydration to become visible and enabled (interactive readiness) before declaring replay
+     * failed.
+     *
+     * @return interactive readiness grace timeout in milliseconds (default: {@code 5000})
+     */
+    public long getReplayHydrationReadinessTimeoutMs()
+    {
+        return Math.max(0L, getLong("neodymium.ai.replay.hydrationReadinessTimeoutMs", 5_000L));
+    }
+
     /**
      * Attempts to resolve and parse a {@code double} configuration value from the active
      * {@link ExecutionContext}'s {@link SessionData} across an ordered list of key aliases.

@@ -27,6 +27,7 @@ import com.codeborne.selenide.Selenide;
 import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.WebDriverRunner;
 import com.codeborne.selenide.ex.ElementNotFound;
+import com.codeborne.selenide.ex.UIAssertionError;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -60,8 +61,10 @@ import org.neodymium.ai.tool.ToolResult;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import org.neodymium.ai.tool.browser.ReanchoringBridge;
 import org.neodymium.ai.util.DomQuiescenceWatcher;
+import org.neodymium.ai.util.DomQuiescenceWatcher.HydrationState;
 import org.neodymium.ai.util.ScreenshotHasher;
 import org.openqa.selenium.ElementNotInteractableException;
+import org.openqa.selenium.InvalidElementStateException;
 import org.openqa.selenium.NoSuchElementException;
 import org.openqa.selenium.OutputType;
 import org.openqa.selenium.StaleElementReferenceException;
@@ -79,6 +82,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -201,6 +208,7 @@ public final class PlaybookToolReplayer
         {
             final ToolCall rawCall = toolCalls.get(i);
             final ToolCall variableResolvedCall = resolveVariables(rawCall, sessionData);
+            final HydrationWaitOutcome[] lastHydrationOutcome = new HydrationWaitOutcome[] { null };
 
             // Attempt locator self-healing if candidates or DomFeatureVector are available,
             // strictly bypassing in REPLAY_STRICT or when healing is unsupported
@@ -209,7 +217,7 @@ public final class PlaybookToolReplayer
             {
                 try
                 {
-                    healedCall = attemptHealing(variableResolvedCall, step, i, effectiveContext);
+                    healedCall = attemptHealing(variableResolvedCall, step, i, effectiveContext, lastHydrationOutcome);
                 }
                 catch (final AssertionError | Exception e)
                 {
@@ -247,75 +255,71 @@ public final class PlaybookToolReplayer
             ToolResult result;
             if (toolOpt.isPresent())
             {
+                final AiTool activeTool = toolOpt.get();
                 try
                 {
-                    result = toolOpt.get().execute(finalCall, effectiveContext);
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, true);
-                    syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed);
-                }
-                catch (final AssertionError e)
-                {
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
-                    step.setStatus(PlaybookStepStatus.FAILED);
-                    step.setFailed(true);
-                    step.setFailureReason(e.getMessage());
-                    if (PlaybookStep.isAssertionToolName(finalCall.toolName()) || (step != null && step.isAssertionStep()))
+                    result = activeTool.execute(finalCall, effectiveContext);
+                    if (result != null && result.status() == ToolResult.Status.ERROR
+                            && !isToolHealed
+                            && lastHydrationOutcome[0] == null
+                            && isRecoverableToolErrorResult(finalCall, result))
                     {
-                        throw new ConclusiveFailureException("Assertion failed during replay: " + e.getMessage(), e);
-                    }
-                    throw e;
-                }
-                catch (final Exception e)
-                {
-                    ToolResult retryResult = null;
-                    if (!isToolHealed && executionMode != ExecutionMode.REPLAY_STRICT
-                            && (executionMode == null || executionMode.supportsHealing())
-                            && isRecoverableElementFailure(e))
-                    {
-                        LOGGER.info("⚠️ Replay tool call '{}' failed with {}. Attempting reactive fallback self-healing...", finalCall.toolName(), e.getClass().getSimpleName());
-                        DomQuiescenceWatcher.waitForDomQuiet(Duration.ofMillis(1200), Duration.ofMillis(100));
-                        ToolCall reactiveHealedCall = null;
-                        try
+                        lastHydrationOutcome[0] = waitForHydrationAndTarget(finalCall, step);
+                        if (lastHydrationOutcome[0] == HydrationWaitOutcome.BECAME_READY)
                         {
-                            reactiveHealedCall = attemptHealing(variableResolvedCall, step, i, effectiveContext);
-                        }
-                        catch (final AssertionError | Exception healEx)
-                        {
-                            LOGGER.debug("Reactive fallback self-healing evaluation skipped due to exception: {}", healEx.getMessage());
-                        }
-
-                        if (reactiveHealedCall != null && !reactiveHealedCall.equals(finalCall))
-                        {
-                            LOGGER.info("🧬 Reactive fallback healed locator to: {}", reactiveHealedCall.arguments());
-                            try
-                            {
-                                retryResult = toolOpt.get().execute(reactiveHealedCall, effectiveContext);
-                                dispatchActionEvent(session, sessionData, rawCall, reactiveHealedCall, true, true);
-                                syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, reactiveHealedCall, true);
-                                anyHealed = true;
-                            }
-                            catch (final Exception retryEx)
-                            {
-                                LOGGER.warn("Reactive fallback healed execution failed: {}", retryEx.getMessage());
-                            }
+                            LOGGER.info("🔄 Retrying recorded tool call '{}' after SPA hydration completed.", finalCall.toolName());
+                            result = activeTool.execute(finalCall, effectiveContext);
                         }
                     }
-
-                    if (retryResult != null)
+                    if (result == null || result.status() != ToolResult.Status.ERROR)
                     {
-                        result = retryResult;
+                        dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, true);
+                        syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed);
+                    }
+                }
+                catch (final AssertionError | Exception e)
+                {
+                    final Throwable[] latestFailure = new Throwable[] { e };
+                    final RecoveryOutcome recovered = attemptReactiveRecovery(
+                            e,
+                            latestFailure,
+                            isToolHealed,
+                            lastHydrationOutcome,
+                            executionMode,
+                            rawCall,
+                            variableResolvedCall,
+                            finalCall,
+                            step,
+                            i,
+                            effectiveContext,
+                            session,
+                            sessionData,
+                            callToRun -> activeTool.execute(callToRun, effectiveContext));
+
+                    if (recovered != null)
+                    {
+                        result = recovered.result();
+                        if (recovered.healed())
+                        {
+                            anyHealed = true;
+                        }
                     }
                     else
                     {
+                        final Throwable effectiveFailure = latestFailure[0];
                         dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
                         step.setStatus(PlaybookStepStatus.FAILED);
                         step.setFailed(true);
-                        step.setFailureReason(e.getMessage());
+                        step.setFailureReason(effectiveFailure.getMessage());
                         if (PlaybookStep.isAssertionToolName(finalCall.toolName()) || (step != null && step.isAssertionStep()))
                         {
-                            throw new ConclusiveFailureException("Assertion failed during replay: " + e.getMessage(), e);
+                            throw new ConclusiveFailureException("Assertion failed during replay: " + effectiveFailure.getMessage(), effectiveFailure);
                         }
-                        throw e;
+                        if (effectiveFailure instanceof final AssertionError assertionError)
+                        {
+                            throw assertionError;
+                        }
+                        throw (Exception) effectiveFailure;
                     }
                 }
             }
@@ -329,70 +333,53 @@ public final class PlaybookToolReplayer
                     dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, true);
                     syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed);
                 }
-                catch (final AssertionError e)
+                catch (final AssertionError | Exception e)
                 {
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
-                    step.setStatus(PlaybookStepStatus.FAILED);
-                    step.setFailed(true);
-                    step.setFailureReason(e.getMessage());
-                    if (PlaybookStep.isAssertionToolName(finalCall.toolName()) || (step != null && step.isAssertionStep()))
-                    {
-                        throw new ConclusiveFailureException("Assertion failed during replay: " + e.getMessage(), e);
-                    }
-                    throw e;
-                }
-                catch (final Exception e)
-                {
-                    ToolResult retryResult = null;
-                    if (!isToolHealed && executionMode != ExecutionMode.REPLAY_STRICT
-                            && (executionMode == null || executionMode.supportsHealing())
-                            && isRecoverableElementFailure(e))
-                    {
-                        LOGGER.info("⚠️ Replay executor action failed with {}. Attempting reactive fallback self-healing...", e.getClass().getSimpleName());
-                        DomQuiescenceWatcher.waitForDomQuiet(Duration.ofMillis(1200), Duration.ofMillis(100));
-                        ToolCall reactiveHealedCall = null;
-                        try
-                        {
-                            reactiveHealedCall = attemptHealing(variableResolvedCall, step, i, effectiveContext);
-                        }
-                        catch (final AssertionError | Exception healEx)
-                        {
-                            LOGGER.debug("Reactive fallback self-healing evaluation skipped due to exception: {}", healEx.getMessage());
-                        }
+                    final Throwable[] latestFailure = new Throwable[] { e };
+                    final RecoveryOutcome recovered = attemptReactiveRecovery(
+                            e,
+                            latestFailure,
+                            isToolHealed,
+                            lastHydrationOutcome,
+                            executionMode,
+                            rawCall,
+                            variableResolvedCall,
+                            finalCall,
+                            step,
+                            i,
+                            effectiveContext,
+                            session,
+                            sessionData,
+                            callToRun -> {
+                                final Action retryMapped = AgentToolLoopStep.mapToolCallToAction(callToRun);
+                                effectiveExecutor.execute(retryMapped);
+                                return ToolResult.success(callToRun.callId(), "Action executed via TargetExecutor after recovery");
+                            });
 
-                        if (reactiveHealedCall != null && !reactiveHealedCall.equals(finalCall))
-                        {
-                            final Action reactiveMapped = AgentToolLoopStep.mapToolCallToAction(reactiveHealedCall);
-                            try
-                            {
-                                effectiveExecutor.execute(reactiveMapped);
-                                retryResult = ToolResult.success(reactiveHealedCall.callId(), "Action executed via TargetExecutor after reactive self-healing");
-                                dispatchActionEvent(session, sessionData, rawCall, reactiveHealedCall, true, true);
-                                syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, reactiveHealedCall, true);
-                                anyHealed = true;
-                            }
-                            catch (final Exception retryEx)
-                            {
-                                LOGGER.warn("Reactive fallback executor execution failed: {}", retryEx.getMessage());
-                            }
-                        }
-                    }
-
-                    if (retryResult != null)
+                    if (recovered != null)
                     {
-                        result = retryResult;
+                        result = recovered.result();
+                        if (recovered.healed())
+                        {
+                            anyHealed = true;
+                        }
                     }
                     else
                     {
+                        final Throwable effectiveFailure = latestFailure[0];
                         dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
                         step.setStatus(PlaybookStepStatus.FAILED);
                         step.setFailed(true);
-                        step.setFailureReason(e.getMessage());
+                        step.setFailureReason(effectiveFailure.getMessage());
                         if (PlaybookStep.isAssertionToolName(finalCall.toolName()) || (step != null && step.isAssertionStep()))
                         {
-                            throw new ConclusiveFailureException("Assertion failed during replay: " + e.getMessage(), e);
+                            throw new ConclusiveFailureException("Assertion failed during replay: " + effectiveFailure.getMessage(), effectiveFailure);
                         }
-                        throw e;
+                        if (effectiveFailure instanceof final AssertionError assertionError)
+                        {
+                            throw assertionError;
+                        }
+                        throw (Exception) effectiveFailure;
                     }
                 }
             }
@@ -403,6 +390,7 @@ public final class PlaybookToolReplayer
 
             if (result != null && result.status() == ToolResult.Status.ERROR)
             {
+                dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
                 step.setStatus(PlaybookStepStatus.FAILED);
                 step.setFailed(true);
                 step.setFailureReason(result.content());
@@ -682,7 +670,8 @@ public final class PlaybookToolReplayer
             final ToolCall call,
             final PlaybookStep step,
             final int callIndex,
-            final ToolContext context)
+            final ToolContext context,
+            final HydrationWaitOutcome[] lastHydrationOutcome)
     {
         final JsonNode args = call.arguments();
         if (args == null || (!args.hasNonNull("target") && !args.hasNonNull("selector")))
@@ -767,11 +756,23 @@ public final class PlaybookToolReplayer
         else
         {
             // If the current target is already directly available on the live page for the required
-            // visibility contract, no healing is needed. Never overwrite or corrupt a working locator.
+            // visibility contract, never heal it onto a different element. If interactive readiness
+            // (enabled) is required and the element is currently disabled, wait briefly for enablement
+            // before returning null so the original recorded selector executes cleanly.
             try
             {
                 if (WebDriverRunner.hasWebDriverStarted() && isTargetDirectlyAvailable(currentTarget, requireVisible))
                 {
+                    if (requiresInteractiveReadiness(call)
+                            && !SelenideElementFinder.isDirectlyEnabled(currentTarget, requireVisible)
+                            && (lastHydrationOutcome == null || lastHydrationOutcome[0] == null))
+                    {
+                        final HydrationWaitOutcome outcome = waitForHydrationAndTarget(call, step);
+                        if (lastHydrationOutcome != null)
+                        {
+                            lastHydrationOutcome[0] = outcome;
+                        }
+                    }
                     return null;
                 }
             }
@@ -798,6 +799,27 @@ public final class PlaybookToolReplayer
         }
         else if (WebDriverRunner.hasWebDriverStarted())
         {
+            // On-demand SPA hydration wait: if the page is actively hydrating, wait for the
+            // recorded selector to mount and become ready before running PageAnalyzer scans.
+            if (!isCoordinateTarget && (lastHydrationOutcome == null || lastHydrationOutcome[0] == null))
+            {
+                final HydrationWaitOutcome outcome = waitForHydrationAndTarget(call, step);
+                if (lastHydrationOutcome != null)
+                {
+                    lastHydrationOutcome[0] = outcome;
+                }
+                if (outcome == HydrationWaitOutcome.ALREADY_READY || outcome == HydrationWaitOutcome.BECAME_READY)
+                {
+                    return null;
+                }
+                // If the recorded target mounted during hydration (even if still disabled),
+                // never heal it onto a different element via PageAnalyzer.
+                if (isTargetDirectlyAvailable(currentTarget, requireVisible))
+                {
+                    return null;
+                }
+            }
+
             // For standard CSS or ID locators, wait for in-flight DOM mutations and network requests to settle cleanly
             if (!currentTarget.contains("data-ai=") && !currentTarget.contains("#xc"))
             {
@@ -1795,12 +1817,584 @@ public final class PlaybookToolReplayer
         return resolvedStates.stream().anyMatch(s -> "visible".equals(s) || "editable".equals(s) || "focused".equals(s));
     }
 
+    @FunctionalInterface
+    private interface ToolCallInvoker
+    {
+        ToolResult execute(ToolCall call) throws Exception;
+    }
+
+    private record RecoveryOutcome(ToolResult result, boolean healed)
+    {
+    }
+
+    /**
+     * Outcome of an on-demand SPA hydration wait check.
+     */
+    enum HydrationWaitOutcome
+    {
+        /** Target was already ready before any waiting occurred. */
+        ALREADY_READY,
+        /** Actively waited for SPA hydration and/or interactive readiness and the target became ready. */
+        BECAME_READY,
+        /** Target did not become ready (page idle/not hydrating, timed out, or thread interrupted). */
+        NOT_READY
+    }
+
+    private static RecoveryOutcome attemptReactiveRecovery(
+            final Throwable failure,
+            final Throwable[] latestFailure,
+            final boolean isToolHealed,
+            final HydrationWaitOutcome[] lastHydrationOutcome,
+            final ExecutionMode executionMode,
+            final ToolCall rawCall,
+            final ToolCall variableResolvedCall,
+            final ToolCall finalCall,
+            final PlaybookStep step,
+            final int callIndex,
+            final ToolContext effectiveContext,
+            final AiSession session,
+            final SessionData sessionData,
+            final ToolCallInvoker invoker)
+    {
+        if (isToolHealed || !isRecoverableElementFailure(failure))
+        {
+            return null;
+        }
+
+        // Phase 1: On-demand SPA hydration wait and direct retry of the original recorded selector
+        // (safe in both REPLAY_WITH_HEALING and REPLAY_STRICT since no selector mutation occurs).
+        // Only retries when we actively waited and the selector BECAME_READY (never on ALREADY_READY).
+        HydrationWaitOutcome hydrationOutcome = (lastHydrationOutcome != null && lastHydrationOutcome[0] != null)
+                ? lastHydrationOutcome[0]
+                : HydrationWaitOutcome.NOT_READY;
+        if (lastHydrationOutcome == null || lastHydrationOutcome[0] == null)
+        {
+            hydrationOutcome = waitForHydrationAndTarget(finalCall, step);
+            if (lastHydrationOutcome != null)
+            {
+                lastHydrationOutcome[0] = hydrationOutcome;
+            }
+            if (hydrationOutcome == HydrationWaitOutcome.BECAME_READY)
+            {
+                LOGGER.info("🔄 Retrying recorded tool call '{}' after SPA hydration completed.", finalCall.toolName());
+                try
+                {
+                    final ToolResult retryResult = invoker.execute(finalCall);
+                    if (retryResult != null && retryResult.status() != ToolResult.Status.ERROR)
+                    {
+                        dispatchActionEvent(session, sessionData, rawCall, finalCall, false, true);
+                        syncStepActionOnSuccess(step, callIndex, rawCall, variableResolvedCall, finalCall, false);
+                        return new RecoveryOutcome(retryResult, false);
+                    }
+                    if (retryResult != null && retryResult.status() == ToolResult.Status.ERROR)
+                    {
+                        // Propagate the real post-hydration ToolResult.ERROR to replayStep's terminal
+                        // error handler instead of silently dropping it and falling into Phase 2.
+                        return new RecoveryOutcome(retryResult, false);
+                    }
+                }
+                catch (final AssertionError | Exception retryEx)
+                {
+                    if (latestFailure != null && latestFailure.length > 0)
+                    {
+                        latestFailure[0] = retryEx;
+                    }
+                    LOGGER.debug("Direct retry of '{}' after hydration wait failed: {}", finalCall.toolName(), retryEx.getMessage());
+                    if (!isRecoverableElementFailure(retryEx))
+                    {
+                        return null;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Reactive DOM settle + offline similarity healing fallback (non-strict modes only).
+        // Never mutate locators on AssertionError failures for assertion steps.
+        final Throwable currentFailure = (latestFailure != null && latestFailure.length > 0 && latestFailure[0] != null)
+                ? latestFailure[0]
+                : failure;
+        final boolean isAssertionFailure = currentFailure instanceof AssertionError
+                && (PlaybookStep.isAssertionToolName(finalCall.toolName()) || (step != null && step.isAssertionStep()));
+        if (isAssertionFailure
+                || executionMode == ExecutionMode.REPLAY_STRICT
+                || (executionMode != null && !executionMode.supportsHealing()))
+        {
+            return null;
+        }
+
+        LOGGER.info("⚠️ Replay tool call '{}' failed with {}. Attempting reactive fallback self-healing...",
+                finalCall.toolName(), currentFailure.getClass().getSimpleName());
+        DomQuiescenceWatcher.waitForDomQuiet(Duration.ofMillis(1200), Duration.ofMillis(100));
+
+        // If the original selector became ready during DOM quiescence (and was not already ready or
+        // already retried after BECAME_READY in Phase 1), retry it directly without healing.
+        if (hydrationOutcome == HydrationWaitOutcome.NOT_READY && isCallTargetDirectlyReady(finalCall))
+        {
+            try
+            {
+                final ToolResult directRetry = invoker.execute(finalCall);
+                if (directRetry != null && directRetry.status() != ToolResult.Status.ERROR)
+                {
+                    dispatchActionEvent(session, sessionData, rawCall, finalCall, false, true);
+                    syncStepActionOnSuccess(step, callIndex, rawCall, variableResolvedCall, finalCall, false);
+                    return new RecoveryOutcome(directRetry, false);
+                }
+                if (directRetry != null && directRetry.status() == ToolResult.Status.ERROR
+                        && !isRecoverableToolErrorResult(finalCall, directRetry))
+                {
+                    return new RecoveryOutcome(directRetry, false);
+                }
+            }
+            catch (final AssertionError | Exception retryEx)
+            {
+                if (latestFailure != null && latestFailure.length > 0)
+                {
+                    latestFailure[0] = retryEx;
+                }
+                LOGGER.debug("Direct retry of '{}' after DOM quiescence failed: {}", finalCall.toolName(), retryEx.getMessage());
+                if (!isRecoverableElementFailure(retryEx))
+                {
+                    return null;
+                }
+            }
+        }
+
+        ToolCall reactiveHealedCall = null;
+        try
+        {
+            reactiveHealedCall = attemptHealing(variableResolvedCall, step, callIndex, effectiveContext, lastHydrationOutcome);
+        }
+        catch (final AssertionError | Exception healEx)
+        {
+            LOGGER.debug("Reactive fallback self-healing evaluation skipped due to exception: {}", healEx.getMessage());
+        }
+
+        if (reactiveHealedCall != null && !reactiveHealedCall.equals(finalCall))
+        {
+            LOGGER.info("🧬 Reactive fallback healed locator to: {}", reactiveHealedCall.arguments());
+            try
+            {
+                final ToolResult healedRetry = invoker.execute(reactiveHealedCall);
+                if (healedRetry != null && healedRetry.status() != ToolResult.Status.ERROR)
+                {
+                    dispatchActionEvent(session, sessionData, rawCall, reactiveHealedCall, true, true);
+                    syncStepActionOnSuccess(step, callIndex, rawCall, variableResolvedCall, reactiveHealedCall, true);
+                    return new RecoveryOutcome(healedRetry, true);
+                }
+            }
+            catch (final AssertionError | Exception retryEx)
+            {
+                LOGGER.warn("Reactive fallback healed execution failed: {}", retryEx.getMessage());
+            }
+        }
+
+        return null;
+    }
+
+    private static HydrationWaitOutcome waitForHydrationAndTarget(final ToolCall call, final PlaybookStep step)
+    {
+        if (call == null || !WebDriverRunner.hasWebDriverStarted() || (step != null && step.isOptional()))
+        {
+            return HydrationWaitOutcome.NOT_READY;
+        }
+        final String target = extractTargetForHydration(call);
+        if (target == null)
+        {
+            return HydrationWaitOutcome.NOT_READY;
+        }
+        final AiConfiguration config = AiConfiguration.getInstance();
+        final long timeoutMs = config.getReplayHydrationTimeoutMs();
+        if (timeoutMs <= 0L)
+        {
+            return HydrationWaitOutcome.NOT_READY;
+        }
+        final long pollIntervalMs = config.getReplayHydrationPollIntervalMs();
+        final long readinessTimeoutMs = config.getReplayHydrationReadinessTimeoutMs();
+        final boolean requireVisible = requiresVisibleTarget(call);
+        final boolean requireEnabled = requiresInteractiveReadiness(call);
+
+        return waitForHydrationAndTarget(
+                target,
+                requireEnabled,
+                DomQuiescenceWatcher::probeHydrationState,
+                () -> isTargetReady(target, requireVisible, requireEnabled),
+                () -> isTargetDirectlyAvailable(target, requireVisible),
+                timeoutMs,
+                pollIntervalMs,
+                readinessTimeoutMs,
+                () -> System.nanoTime() / 1_000_000L,
+                PlaybookToolReplayer::sleepQuietly);
+    }
+
+    /**
+     * On-demand SPA hydration wait loop. Returns immediately when the target is already ready
+     * ({@link HydrationWaitOutcome#ALREADY_READY}) or when the page has no active hydration signals
+     * and the target is not mounted-but-disabled ({@link HydrationWaitOutcome#NOT_READY}).
+     *
+     * @param target              recorded selector being awaited (for logging)
+     * @param requireEnabled      {@code true} for interactive actions requiring visible + enabled readiness
+     * @param hydrationProbe      supplier probing current framework-agnostic {@link HydrationState}
+     * @param targetReadyCheck    non-blocking check for full target readiness
+     * @param targetPresentCheck  non-blocking check for target mount/visibility (used for readiness grace)
+     * @param timeoutMs           maximum overall hydration wait budget in milliseconds
+     * @param pollIntervalMs      polling interval in milliseconds
+     * @param readinessTimeoutMs  grace period in milliseconds once mounted for element to become enabled
+     * @param clockMs             monotonic/wall-clock millisecond supplier
+     * @param sleeper             sleep callback receiving milliseconds to pause
+     * @return {@link HydrationWaitOutcome} distinguishing already-ready, became-ready, and not-ready
+     */
+    static HydrationWaitOutcome waitForHydrationAndTarget(
+            final String target,
+            final boolean requireEnabled,
+            final Supplier<HydrationState> hydrationProbe,
+            final BooleanSupplier targetReadyCheck,
+            final BooleanSupplier targetPresentCheck,
+            final long timeoutMs,
+            final long pollIntervalMs,
+            final long readinessTimeoutMs,
+            final LongSupplier clockMs,
+            final LongConsumer sleeper)
+    {
+        if (timeoutMs <= 0L || Thread.currentThread().isInterrupted())
+        {
+            return HydrationWaitOutcome.NOT_READY;
+        }
+        if (targetReadyCheck.getAsBoolean())
+        {
+            return HydrationWaitOutcome.ALREADY_READY;
+        }
+
+        final long effectivePollMs = Math.max(10L, pollIntervalMs);
+        final long effectiveReadinessMs = Math.max(0L, readinessTimeoutMs);
+        final HydrationState initialState = hydrationProbe.get();
+
+        // Fast path: page is already hydrated. Only wait briefly if the element is already mounted
+        // and visible but temporarily disabled (interactive readiness transition).
+        if (initialState == null || !initialState.hydrating())
+        {
+            if (requireEnabled && effectiveReadinessMs > 0L && targetPresentCheck.getAsBoolean())
+            {
+                final long start = clockMs.getAsLong();
+                final long readinessDeadline = start + Math.min(timeoutMs, effectiveReadinessMs);
+                LOGGER.info("⏳ Recorded selector '{}' is mounted but not yet enabled. Waiting up to {}ms for interactive readiness...",
+                        target, readinessDeadline - start);
+                while (!Thread.currentThread().isInterrupted() && clockMs.getAsLong() < readinessDeadline)
+                {
+                    final long remaining = readinessDeadline - clockMs.getAsLong();
+                    sleeper.accept(Math.min(effectivePollMs, Math.max(1L, remaining)));
+                    if (Thread.currentThread().isInterrupted())
+                    {
+                        return HydrationWaitOutcome.NOT_READY;
+                    }
+                    if (targetReadyCheck.getAsBoolean())
+                    {
+                        LOGGER.info("✅ Recorded selector '{}' became interactable after {}ms.",
+                                target, clockMs.getAsLong() - start);
+                        return HydrationWaitOutcome.BECAME_READY;
+                    }
+                    if (!targetPresentCheck.getAsBoolean())
+                    {
+                        break;
+                    }
+                }
+                return !Thread.currentThread().isInterrupted() && targetReadyCheck.getAsBoolean()
+                        ? HydrationWaitOutcome.BECAME_READY
+                        : HydrationWaitOutcome.NOT_READY;
+            }
+            return HydrationWaitOutcome.NOT_READY;
+        }
+
+        final long start = clockMs.getAsLong();
+        final long deadline = start + timeoutMs;
+        final long postHydrationGraceMs = Math.min(500L, Math.max(effectivePollMs * 2L, 250L));
+        long hydrationClearedAt = -1L;
+        long mountedNoNetworkAt = -1L;
+        long disabledAfterHydrationAt = -1L;
+
+        LOGGER.info(
+                "⏳ Recorded selector '{}' not yet ready while page is hydrating "
+                        + "(sameOriginActive={}, loadingIndicator={}, mainUnpopulated={}, docLoading={}). "
+                        + "Waiting up to {}ms before escalating...",
+                target,
+                initialState.sameOriginActiveRequests(),
+                initialState.loadingIndicatorVisible(),
+                initialState.mainLandmarkUnpopulated(),
+                initialState.documentLoading(),
+                timeoutMs);
+
+        while (!Thread.currentThread().isInterrupted() && clockMs.getAsLong() < deadline)
+        {
+            final long remaining = deadline - clockMs.getAsLong();
+            sleeper.accept(Math.min(effectivePollMs, Math.max(1L, remaining)));
+            if (Thread.currentThread().isInterrupted())
+            {
+                return HydrationWaitOutcome.NOT_READY;
+            }
+
+            if (targetReadyCheck.getAsBoolean())
+            {
+                LOGGER.info("✅ Recorded selector '{}' became ready after {}ms of SPA hydration.",
+                        target, clockMs.getAsLong() - start);
+                return HydrationWaitOutcome.BECAME_READY;
+            }
+
+            final long now = clockMs.getAsLong();
+            final HydrationState state = hydrationProbe.get();
+            final boolean stillHydrating = state != null && state.hydrating();
+
+            if (requireEnabled && targetPresentCheck.getAsBoolean())
+            {
+                if (!stillHydrating)
+                {
+                    mountedNoNetworkAt = -1L;
+                    if (disabledAfterHydrationAt < 0L)
+                    {
+                        disabledAfterHydrationAt = now;
+                    }
+                    if ((now - disabledAfterHydrationAt) >= effectiveReadinessMs)
+                    {
+                        LOGGER.debug("Recorded selector '{}' mounted but remained disabled for {}ms after hydration settled.",
+                                target, now - disabledAfterHydrationAt);
+                        return HydrationWaitOutcome.NOT_READY;
+                    }
+                }
+                else
+                {
+                    disabledAfterHydrationAt = -1L;
+                    if (state.sameOriginActiveRequests() == 0)
+                    {
+                        if (mountedNoNetworkAt < 0L)
+                        {
+                            mountedNoNetworkAt = now;
+                        }
+                        if ((now - mountedNoNetworkAt) >= effectiveReadinessMs)
+                        {
+                            LOGGER.debug("Recorded selector '{}' remained disabled for {}ms with no active same-origin requests.",
+                                    target, now - mountedNoNetworkAt);
+                            return HydrationWaitOutcome.NOT_READY;
+                        }
+                    }
+                    else
+                    {
+                        mountedNoNetworkAt = -1L;
+                    }
+                }
+                hydrationClearedAt = -1L;
+                continue;
+            }
+
+            mountedNoNetworkAt = -1L;
+            disabledAfterHydrationAt = -1L;
+            if (!stillHydrating)
+            {
+                if (hydrationClearedAt < 0L)
+                {
+                    hydrationClearedAt = now;
+                }
+                else if ((now - hydrationClearedAt) >= postHydrationGraceMs)
+                {
+                    LOGGER.debug("SPA hydration settled after {}ms but recorded selector '{}' is still absent.",
+                            now - start, target);
+                    return HydrationWaitOutcome.NOT_READY;
+                }
+            }
+            else
+            {
+                hydrationClearedAt = -1L;
+            }
+        }
+
+        if (!Thread.currentThread().isInterrupted() && targetReadyCheck.getAsBoolean())
+        {
+            LOGGER.info("✅ Recorded selector '{}' became ready after {}ms of SPA hydration.",
+                    target, clockMs.getAsLong() - start);
+            return HydrationWaitOutcome.BECAME_READY;
+        }
+
+        LOGGER.info("⏳ SPA hydration wait timed out after {}ms for recorded selector '{}'.",
+                clockMs.getAsLong() - start, target);
+        return HydrationWaitOutcome.NOT_READY;
+    }
+
+    private static void sleepQuietly(final long millis)
+    {
+        try
+        {
+            Thread.sleep(millis);
+        }
+        catch (final InterruptedException e)
+        {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String extractTargetForHydration(final ToolCall call)
+    {
+        if (call == null || call.arguments() == null || !call.arguments().isObject())
+        {
+            return null;
+        }
+        final String toolName = call.toolName() != null ? call.toolName().trim().toLowerCase(Locale.ROOT) : "";
+        final String cleanTool = stripNamespacePrefix(toolName);
+        final JsonNode args = call.arguments();
+        if ("query_dom".equals(cleanTool) || "inspect_element".equals(cleanTool) || "execute_script".equals(cleanTool)
+                || "take_screenshot".equals(cleanTool) || "screenshot".equals(cleanTool) || "navigate".equals(cleanTool)
+                || "browser_navigate".equals(cleanTool) || "get_page_source".equals(cleanTool)
+                || "assert_url".equals(cleanTool) || "browser_assert_url".equals(cleanTool)
+                || "assert_title".equals(cleanTool) || "browser_assert_title".equals(cleanTool)
+                || "assert_count".equals(cleanTool) || "browser_assert_count".equals(cleanTool)
+                || "complete_step".equals(cleanTool)
+                || (("store".equals(cleanTool) || "browser_store".equals(cleanTool))
+                        && "count".equalsIgnoreCase(args.path("mode").asText("").trim())))
+        {
+            return null;
+        }
+        if (isAssertElementStateTool(cleanTool))
+        {
+            final List<String> resolvedStates = resolveAssertElementStates(args);
+            if (shouldSkipProactiveHealingForElementState(resolvedStates))
+            {
+                return null;
+            }
+        }
+
+        final String target = args.hasNonNull("target") ? args.path("target").asText().trim() : args.path("selector").asText().trim();
+        final boolean isCoordinateTarget = target.startsWith("coord:")
+                || (args.hasNonNull("x") && args.hasNonNull("y") && (!args.hasNonNull("selector") || args.path("selector").asText().isBlank()));
+        if (target.isBlank() || isCoordinateTarget)
+        {
+            return null;
+        }
+        return target;
+    }
+
+    private static boolean requiresVisibleTarget(final ToolCall call)
+    {
+        if (call == null || call.arguments() == null)
+        {
+            return true;
+        }
+        final String toolName = call.toolName() != null ? call.toolName().trim().toLowerCase(Locale.ROOT) : "";
+        final String cleanTool = stripNamespacePrefix(toolName);
+        if ("upload_file".equals(cleanTool) || "browser_upload_file".equals(cleanTool))
+        {
+            return false;
+        }
+        if (isAssertElementStateTool(cleanTool))
+        {
+            return requiresVisibleTargetForElementState(resolveAssertElementStates(call.arguments()));
+        }
+        return true;
+    }
+
+    private static boolean requiresInteractiveReadiness(final ToolCall call)
+    {
+        if (call == null || call.toolName() == null)
+        {
+            return false;
+        }
+        final String toolName = call.toolName().trim().toLowerCase(Locale.ROOT);
+        final String cleanTool = stripNamespacePrefix(toolName);
+        if (isAssertElementStateTool(cleanTool))
+        {
+            final List<String> resolvedStates = resolveAssertElementStates(call.arguments());
+            return resolvedStates.contains("enabled") || resolvedStates.contains("editable");
+        }
+        if (PlaybookStep.isAssertionToolName(toolName))
+        {
+            return false;
+        }
+        return !"upload_file".equals(cleanTool) && !"browser_upload_file".equals(cleanTool)
+                && !"hover".equals(cleanTool) && !"browser_hover".equals(cleanTool)
+                && !"scroll".equals(cleanTool) && !"browser_scroll".equals(cleanTool)
+                && !"scroll_to".equals(cleanTool) && !"browser_scroll_to".equals(cleanTool)
+                && !"store".equals(cleanTool) && !"browser_store".equals(cleanTool)
+                && !"get_text".equals(cleanTool) && !"browser_get_text".equals(cleanTool)
+                && !"extract".equals(cleanTool);
+    }
+
+    private static boolean isTargetReady(final String target, final boolean requireVisible, final boolean requireEnabled)
+    {
+        if (requireEnabled)
+        {
+            return SelenideElementFinder.isDirectlyEnabled(target, requireVisible);
+        }
+        return isTargetDirectlyAvailable(target, requireVisible);
+    }
+
+    private static boolean isCallTargetDirectlyReady(final ToolCall call)
+    {
+        final String target = extractTargetForHydration(call);
+        if (target == null || !WebDriverRunner.hasWebDriverStarted())
+        {
+            return false;
+        }
+        return isTargetReady(target, requiresVisibleTarget(call), requiresInteractiveReadiness(call));
+    }
+
+    static boolean isRecoverableToolErrorResult(final ToolCall call, final ToolResult result)
+    {
+        if (result == null || result.status() != ToolResult.Status.ERROR || extractTargetForHydration(call) == null)
+        {
+            return false;
+        }
+        final String content = result.content();
+        if (content == null || content.isBlank())
+        {
+            return false;
+        }
+        final String errorText = extractToolErrorText(content);
+        final int nl = errorText.indexOf('\n');
+        final String firstLine = (nl >= 0 ? errorText.substring(0, nl) : errorText).trim().toLowerCase(Locale.ROOT);
+        if (firstLine.startsWith("element should have") || firstLine.startsWith("element should not"))
+        {
+            return false;
+        }
+        return firstLine.contains("element not found")
+                || firstLine.contains("nosuchelement")
+                || firstLine.contains("not interactable")
+                || firstLine.contains("stale element")
+                || firstLine.contains("cannot locate")
+                || firstLine.contains("element is disabled")
+                || firstLine.contains("element should be visible")
+                || firstLine.contains("element should be enabled")
+                || firstLine.contains("element should be editable")
+                || firstLine.contains("element should be clickable")
+                || firstLine.contains("element should be interactable")
+                || firstLine.contains("element should exist")
+                || firstLine.contains("invalid element state");
+    }
+
+    private static String extractToolErrorText(final String content)
+    {
+        final String trimmed = content.trim();
+        if (trimmed.startsWith("{"))
+        {
+            try
+            {
+                final JsonNode node = MAPPER.readTree(trimmed);
+                if (node.hasNonNull("error"))
+                {
+                    return node.path("error").asText();
+                }
+                if (node.hasNonNull("message"))
+                {
+                    return node.path("message").asText();
+                }
+            }
+            catch (final Exception ignored)
+            {
+            }
+        }
+        return trimmed;
+    }
+
     private static boolean isTargetDirectlyAvailable(final String target, final boolean requireVisible)
     {
         return requireVisible ? SelenideElementFinder.isDirectlyPresent(target) : SelenideElementFinder.isDirectlyAttached(target);
     }
 
-    private static boolean isRecoverableElementFailure(final Throwable t)
+    static boolean isRecoverableElementFailure(final Throwable t)
     {
         if (t == null)
         {
@@ -1810,9 +2404,22 @@ public final class PlaybookToolReplayer
                 || t instanceof NoSuchElementException
                 || t instanceof StaleElementReferenceException
                 || t instanceof ElementNotInteractableException
+                || t instanceof InvalidElementStateException
                 || t instanceof TimeoutException)
         {
             return true;
+        }
+        if (t instanceof UIAssertionError)
+        {
+            if (hasRecoverableUiAssertionHeader(t.getMessage()))
+            {
+                return true;
+            }
+            return t.getCause() != null && isRecoverableElementFailure(t.getCause());
+        }
+        if (t instanceof AssertionError)
+        {
+            return false;
         }
         if (t.getCause() != null && isRecoverableElementFailure(t.getCause()))
         {
@@ -1829,6 +2436,24 @@ public final class PlaybookToolReplayer
                     || lower.contains("cannot locate");
         }
         return false;
+    }
+
+    private static boolean hasRecoverableUiAssertionHeader(final String message)
+    {
+        if (message == null || message.isBlank())
+        {
+            return false;
+        }
+        final int nl = message.indexOf('\n');
+        final String firstLine = (nl >= 0 ? message.substring(0, nl) : message).trim().toLowerCase(Locale.ROOT);
+        return firstLine.startsWith("element not found")
+                || firstLine.startsWith("element should be visible")
+                || firstLine.startsWith("element should be enabled")
+                || firstLine.startsWith("element should be editable")
+                || firstLine.startsWith("element should be clickable")
+                || firstLine.startsWith("element should be interactable")
+                || firstLine.startsWith("element should exist")
+                || firstLine.startsWith("invalid element state");
     }
 
     private static String stripNamespacePrefix(final String toolName)

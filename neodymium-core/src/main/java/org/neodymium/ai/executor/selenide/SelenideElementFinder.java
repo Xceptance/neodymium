@@ -393,6 +393,61 @@ public final class SelenideElementFinder
         return isDirectlyAvailable(target, false);
     }
 
+    /**
+     * Checks whether the given target locator is directly present, visible, and enabled
+     * (neither natively {@code disabled} nor {@code aria-disabled="true"}) without blocking
+     * or waiting for timeouts.
+     *
+     * @param target the target locator (CSS, XPath, Playwright pseudo, etc.)
+     * @return true if the element is currently attached, visible, and enabled
+     */
+    public static boolean isDirectlyInteractable(final String target)
+    {
+        return isDirectlyEnabled(target, true);
+    }
+
+    /**
+     * Checks whether the given target locator is directly attached (and visible when
+     * {@code requireVisible} is {@code true}) and enabled (neither natively {@code disabled}
+     * nor {@code aria-disabled="true"}) without blocking or waiting for timeouts.
+     *
+     * @param target         the target locator (CSS, XPath, Playwright pseudo, etc.)
+     * @param requireVisible whether the element must also be visible
+     * @return true if the element satisfies the visibility contract and is currently enabled
+     */
+    public static boolean isDirectlyEnabled(final String target, final boolean requireVisible)
+    {
+        if (target == null || target.isBlank() || !WebDriverRunner.hasWebDriverStarted())
+        {
+            return false;
+        }
+        try
+        {
+            final SelenideElement element = findDirect(target, requireVisible);
+            if (element == null)
+            {
+                return false;
+            }
+            final WebElement webElement = element.toWebElement();
+            if (webElement == null || !webElement.isEnabled())
+            {
+                return false;
+            }
+            return Boolean.TRUE.equals(Selenide.executeJavaScript(
+                    "var el = arguments[0];"
+                            + " if (!el || !el.isConnected) return false;"
+                            + " if (el.disabled === true) return false;"
+                            + " if (el.getAttribute && String(el.getAttribute('aria-disabled')).toLowerCase() === 'true') return false;"
+                            + " if (el.closest && el.closest('[disabled], [aria-disabled=\"true\"]')) return false;"
+                            + " return true;",
+                    webElement));
+        }
+        catch (final AssertionError | Exception ignored)
+        {
+            return false;
+        }
+    }
+
     private static boolean isDirectlyAvailable(final String target, final boolean requireVisible)
     {
         if (target == null || target.isBlank() || !WebDriverRunner.hasWebDriverStarted())
