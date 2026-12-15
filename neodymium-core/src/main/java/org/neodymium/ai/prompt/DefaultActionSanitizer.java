@@ -111,7 +111,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
     );
 
     private static final Set<String> TOOL_SELECTOR_FIELDS = Set.of(
-        "selector", "target", "locator", "frame", "frameSelector"
+        "selector", "target", "locator", "frame", "frameSelector", "frameId"
     );
 
     /**
@@ -483,12 +483,14 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         {
             return rawAction;
         }
-        return sanitizeActionSensitiveOnlyRecursive(rawAction, sortedSensitive);
+        final Set<String> knownPlaceholderKeys = LlmSanitizerHelper.collectKnownPlaceholderKeys(data, null);
+        return sanitizeActionSensitiveOnlyRecursive(rawAction, sortedSensitive, knownPlaceholderKeys);
     }
 
     private Action sanitizeActionSensitiveOnlyRecursive(
             final Action rawAction,
-            final List<Map.Entry<String, String>> sortedSensitive)
+            final List<Map.Entry<String, String>> sortedSensitive,
+            final Set<String> knownPlaceholderKeys)
     {
         if (rawAction == null)
         {
@@ -498,12 +500,12 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         final List<String> sanitizedValues = new ArrayList<>();
         for (final String val : rawAction.getValues())
         {
-            sanitizedValues.add(replaceSensitiveWithBoundaries(val, sortedSensitive));
+            sanitizedValues.add(replaceSensitiveWithBoundaries(val, sortedSensitive, knownPlaceholderKeys));
         }
 
-        final String sanitizedTarget = replaceSensitiveWithBoundaries(rawAction.getTarget(), sortedSensitive);
-        final String sanitizedDesc = replaceSensitiveWithBoundaries(rawAction.getDescription(), sortedSensitive);
-        final String sanitizedReasoning = replaceSensitiveWithBoundaries(rawAction.getReasoning(), sortedSensitive);
+        final String sanitizedTarget = replaceSensitiveWithBoundaries(rawAction.getTarget(), sortedSensitive, knownPlaceholderKeys);
+        final String sanitizedDesc = replaceSensitiveWithBoundaries(rawAction.getDescription(), sortedSensitive, knownPlaceholderKeys);
+        final String sanitizedReasoning = replaceSensitiveWithBoundaries(rawAction.getReasoning(), sortedSensitive, knownPlaceholderKeys);
 
         final Action sanitizedAction = new Action(
             rawAction.getType(),
@@ -515,7 +517,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             rawAction.isNegated()
         );
 
-        sanitizedAction.setStepInstruction(replaceSensitiveWithBoundaries(rawAction.getStepInstruction(), sortedSensitive));
+        sanitizedAction.setStepInstruction(replaceSensitiveWithBoundaries(rawAction.getStepInstruction(), sortedSensitive, knownPlaceholderKeys));
         sanitizedAction.setStepLine(rawAction.getStepLine());
         sanitizedAction.setStepFile(rawAction.getStepFile());
         sanitizedAction.setStepScreenshotHash(rawAction.getStepScreenshotHash());
@@ -529,7 +531,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 if (candidate != null)
                 {
-                    final String cleanLoc = replaceSensitiveWithBoundaries(candidate.getLocator(), sortedSensitive);
+                    final String cleanLoc = replaceSensitiveWithBoundaries(candidate.getLocator(), sortedSensitive, knownPlaceholderKeys);
                     sanitizedCandidates.add(new LocatorCandidate(
                         cleanLoc, candidate.getStrategy(), candidate.getScore(), candidate.getReasoning()));
                 }
@@ -542,27 +544,27 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         sanitizedAction.setHasElse(rawAction.getHasElse());
         if (rawAction.getFrame() != null)
         {
-            sanitizedAction.setFrame(replaceSensitiveWithBoundaries(rawAction.getFrame(), sortedSensitive));
+            sanitizedAction.setFrame(replaceSensitiveWithBoundaries(rawAction.getFrame(), sortedSensitive, knownPlaceholderKeys));
         }
         sanitizedAction.setSubStepIndex(rawAction.getSubStepIndex());
         if (rawAction.getSubStepInstruction() != null)
         {
-            sanitizedAction.setSubStepInstruction(replaceSensitiveWithBoundaries(rawAction.getSubStepInstruction(), sortedSensitive));
+            sanitizedAction.setSubStepInstruction(replaceSensitiveWithBoundaries(rawAction.getSubStepInstruction(), sortedSensitive, knownPlaceholderKeys));
         }
         sanitizedAction.setHealed(rawAction.isHealed());
         if (rawAction.getExpectedTarget() != null)
         {
-            sanitizedAction.setExpectedTarget(replaceSensitiveWithBoundaries(rawAction.getExpectedTarget(), sortedSensitive));
+            sanitizedAction.setExpectedTarget(replaceSensitiveWithBoundaries(rawAction.getExpectedTarget(), sortedSensitive, knownPlaceholderKeys));
         }
 
-        sanitizeActionParametersSensitiveOnly(rawAction.getParameters(), sanitizedAction.getParameters(), sortedSensitive);
+        sanitizeActionParametersSensitiveOnly(rawAction.getParameters(), sanitizedAction.getParameters(), sortedSensitive, knownPlaceholderKeys);
 
         if (rawAction.getCondition() != null)
         {
             final List<Action> sanitizedCondition = new ArrayList<>();
             for (final Action condAct : rawAction.getCondition())
             {
-                sanitizedCondition.add(sanitizeActionSensitiveOnlyRecursive(condAct, sortedSensitive));
+                sanitizedCondition.add(sanitizeActionSensitiveOnlyRecursive(condAct, sortedSensitive, knownPlaceholderKeys));
             }
             sanitizedAction.setCondition(sanitizedCondition);
         }
@@ -572,7 +574,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final List<Action> sanitizedThen = new ArrayList<>();
             for (final Action thenAct : rawAction.getThen())
             {
-                sanitizedThen.add(sanitizeActionSensitiveOnlyRecursive(thenAct, sortedSensitive));
+                sanitizedThen.add(sanitizeActionSensitiveOnlyRecursive(thenAct, sortedSensitive, knownPlaceholderKeys));
             }
             sanitizedAction.setThen(sanitizedThen);
         }
@@ -582,7 +584,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final List<Action> sanitizedElse = new ArrayList<>();
             for (final Action elseAct : rawAction.getElseActions())
             {
-                sanitizedElse.add(sanitizeActionSensitiveOnlyRecursive(elseAct, sortedSensitive));
+                sanitizedElse.add(sanitizeActionSensitiveOnlyRecursive(elseAct, sortedSensitive, knownPlaceholderKeys));
             }
             sanitizedAction.setElseActions(sanitizedElse);
         }
@@ -957,7 +959,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
     private static void sanitizeActionParametersSensitiveOnly(
             final Map<String, Object> sourceParams,
             final Map<String, Object> targetParams,
-            final List<Map.Entry<String, String>> sortedSensitive)
+            final List<Map.Entry<String, String>> sortedSensitive,
+            final Set<String> knownPlaceholderKeys)
     {
         if (sourceParams == null || sourceParams.isEmpty())
         {
@@ -965,13 +968,14 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         for (final Map.Entry<String, Object> entry : sourceParams.entrySet())
         {
-            targetParams.put(entry.getKey(), scrubParameterValueSensitiveOnly(entry.getValue(), sortedSensitive));
+            targetParams.put(entry.getKey(), scrubParameterValueSensitiveOnly(entry.getValue(), sortedSensitive, knownPlaceholderKeys));
         }
     }
 
     private static Object scrubParameterValueSensitiveOnly(
             final Object value,
-            final List<Map.Entry<String, String>> sortedSensitive)
+            final List<Map.Entry<String, String>> sortedSensitive,
+            final Set<String> knownPlaceholderKeys)
     {
         if (value == null)
         {
@@ -979,11 +983,11 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         if (value instanceof final String str)
         {
-            return replaceSensitiveWithBoundaries(str, sortedSensitive);
+            return replaceSensitiveWithBoundaries(str, sortedSensitive, knownPlaceholderKeys);
         }
         if (value instanceof final JsonNode node)
         {
-            return scrubJsonNodeSensitiveOnly(node.deepCopy(), sortedSensitive);
+            return scrubJsonNodeSensitiveOnly(node.deepCopy(), sortedSensitive, knownPlaceholderKeys);
         }
         if (value instanceof final Map<?, ?> map)
         {
@@ -992,7 +996,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 if (e.getKey() != null)
                 {
-                    copyMap.put(String.valueOf(e.getKey()), scrubParameterValueSensitiveOnly(e.getValue(), sortedSensitive));
+                    copyMap.put(String.valueOf(e.getKey()), scrubParameterValueSensitiveOnly(e.getValue(), sortedSensitive, knownPlaceholderKeys));
                 }
             }
             return copyMap;
@@ -1002,7 +1006,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final List<Object> copyList = new ArrayList<>(list.size());
             for (final Object elem : list)
             {
-                copyList.add(scrubParameterValueSensitiveOnly(elem, sortedSensitive));
+                copyList.add(scrubParameterValueSensitiveOnly(elem, sortedSensitive, knownPlaceholderKeys));
             }
             return copyList;
         }
@@ -1011,7 +1015,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
 
     private static JsonNode scrubJsonNodeSensitiveOnly(
             final JsonNode node,
-            final List<Map.Entry<String, String>> sortedSensitive)
+            final List<Map.Entry<String, String>> sortedSensitive,
+            final Set<String> knownPlaceholderKeys)
     {
         if (node == null || node.isNull())
         {
@@ -1020,7 +1025,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         if (node.isTextual())
         {
             final String raw = node.asText();
-            final String cleaned = replaceSensitiveWithBoundaries(raw, sortedSensitive);
+            final String cleaned = replaceSensitiveWithBoundaries(raw, sortedSensitive, knownPlaceholderKeys);
             return cleaned.equals(raw) ? node : TextNode.valueOf(cleaned);
         }
         if (node instanceof final ObjectNode obj)
@@ -1029,7 +1034,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             for (final String k : keys)
             {
                 final JsonNode child = obj.get(k);
-                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive);
+                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive, knownPlaceholderKeys);
                 if (scrubbedChild != child)
                 {
                     obj.set(k, scrubbedChild);
@@ -1042,7 +1047,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             for (int i = 0; i < arr.size(); i++)
             {
                 final JsonNode child = arr.get(i);
-                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive);
+                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive, knownPlaceholderKeys);
                 if (scrubbedChild != child)
                 {
                     arr.set(i, scrubbedChild);
@@ -1083,7 +1088,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     }
                 }
             }
-            for (final String selKey : List.of("selector", "target", "locator", "frame"))
+            for (final String selKey : List.of("selector", "target", "locator", "frame", "frameSelector", "frameId"))
             {
                 final JsonNode selNode = entry.get(selKey);
                 if (selNode != null && selNode.isTextual())
@@ -1316,9 +1321,28 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         {
             if (text.startsWith("${", i))
             {
-                final int closeIdx = text.indexOf('}', i + 2);
+                final int closeIdx = findSimplePlaceholderEnd(text, i);
                 if (closeIdx != -1)
                 {
+                    final String innerKey = text.substring(i + 2, closeIdx);
+                    if (!candidate.sensitive() || isKnownPlaceholderKey(innerKey, context))
+                    {
+                        result.append(text, i, closeIdx + 1);
+                        i = closeIdx + 1;
+                        continue;
+                    }
+                    if (innerKey.contains(target) && !context.containsVerbatimInTemplates(target))
+                    {
+                        final String scrubbedInner = replaceCandidateOutsideTokens(
+                            innerKey, candidate, REDACTED_TOKEN, FieldKind.PROSE, context, null, true);
+                        if (!scrubbedInner.equals(innerKey))
+                        {
+                            result.append("${").append(scrubbedInner).append('}');
+                            modified = true;
+                            i = closeIdx + 1;
+                            continue;
+                        }
+                    }
                     result.append(text, i, closeIdx + 1);
                     i = closeIdx + 1;
                     continue;
@@ -1384,6 +1408,16 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                             && !context.containsVerbatimInTemplates(target)
                             && (nonTrivialSecret || (fieldKind != FieldKind.SELECTOR && hasEncodingBoundaries(text, matchStart, matchEnd))))
                     {
+                        if (fieldKind == FieldKind.SELECTOR)
+                        {
+                            final RegionKind regionKind = SelectorSyntaxHelper.classifySpan(text, matchStart, matchEnd);
+                            if (regionKind == RegionKind.BARE_STRUCTURAL || regionKind == RegionKind.ENUM_ATTR_VALUE)
+                            {
+                                result.append(text.charAt(i));
+                                i++;
+                                continue;
+                            }
+                        }
                         result.append(REDACTED_TOKEN);
                         modified = true;
                         i = matchEnd;
@@ -1512,7 +1546,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
 
     private static String replaceSensitiveWithBoundaries(
             final String input,
-            final List<Map.Entry<String, String>> sortedSensitive)
+            final List<Map.Entry<String, String>> sortedSensitive,
+            final Set<String> knownPlaceholderKeys)
     {
         if (input == null || input.isEmpty() || sortedSensitive.isEmpty())
         {
@@ -1527,7 +1562,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 continue;
             }
-            clean = replaceSensitiveOccurrences(clean, target, "${" + entry.getKey() + "}", true, false);
+            clean = replaceSensitiveOccurrences(clean, target, "${" + entry.getKey() + "}", true, false, knownPlaceholderKeys);
         }
         // Pass 2: One-way [REDACTED] fallback for non-trivial or encoding-delimited secrets touching alphanumerics
         for (final Map.Entry<String, String> entry : sortedSensitive)
@@ -1538,7 +1573,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 continue;
             }
             final boolean nonTrivial = LlmSanitizerHelper.isNonTrivialSecret(target);
-            clean = replaceSensitiveOccurrences(clean, target, REDACTED_TOKEN, false, nonTrivial);
+            clean = replaceSensitiveOccurrences(clean, target, REDACTED_TOKEN, false, nonTrivial, knownPlaceholderKeys);
         }
         return clean;
     }
@@ -1548,7 +1583,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final String target,
             final String replacement,
             final boolean requireStrictAlnumBoundary,
-            final boolean allowUnconditionalNonTrivial)
+            final boolean allowUnconditionalNonTrivial,
+            final Set<String> knownPlaceholderKeys)
     {
         final StringBuilder result = new StringBuilder(clean.length());
         int i = 0;
@@ -1560,9 +1596,28 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         {
             if (clean.startsWith("${", i))
             {
-                final int closeIdx = clean.indexOf('}', i + 2);
+                final int closeIdx = findSimplePlaceholderEnd(clean, i);
                 if (closeIdx != -1)
                 {
+                    final String innerKey = clean.substring(i + 2, closeIdx);
+                    if (knownPlaceholderKeys != null && knownPlaceholderKeys.contains(innerKey))
+                    {
+                        result.append(clean, i, closeIdx + 1);
+                        i = closeIdx + 1;
+                        continue;
+                    }
+                    if (innerKey.contains(target))
+                    {
+                        final String scrubbedInner = replaceSensitiveOccurrences(
+                            innerKey, target, REDACTED_TOKEN, requireStrictAlnumBoundary, allowUnconditionalNonTrivial, knownPlaceholderKeys);
+                        if (!scrubbedInner.equals(innerKey))
+                        {
+                            result.append("${").append(scrubbedInner).append('}');
+                            modified = true;
+                            i = closeIdx + 1;
+                            continue;
+                        }
+                    }
                     result.append(clean, i, closeIdx + 1);
                     i = closeIdx + 1;
                     continue;
@@ -1602,6 +1657,52 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             i++;
         }
         return modified ? result.toString() : clean;
+    }
+
+    private static int findSimplePlaceholderEnd(final String text, final int start)
+    {
+        final int len = text.length();
+        for (int j = start + 2; j < len; j++)
+        {
+            final char c = text.charAt(j);
+            if (c == '}')
+            {
+                return j > start + 2 ? j : -1;
+            }
+            if (c == '{' || Character.isWhitespace(c))
+            {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isKnownPlaceholderKey(final String key, final SanitizationContext context)
+    {
+        if (key == null || key.isEmpty())
+        {
+            return false;
+        }
+        if (context == null)
+        {
+            return true;
+        }
+        if (context.getAllowlistedVariables().contains(key))
+        {
+            return true;
+        }
+        final SessionData data = context.getSessionData();
+        if (data != null)
+        {
+            if (data.getStaticEntries().containsKey(key)
+                    || data.getDynamicEntries().containsKey(key)
+                    || data.getRawSensitiveData().containsKey(key)
+                    || data.getEntry(key) != null)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasAlphanumericOrEncodingBoundaries(final String text, final int start, final int end)

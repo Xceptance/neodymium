@@ -526,9 +526,12 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         final Object stepObj = execContext.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
         if (stepObj instanceof final PlaybookStep step)
         {
-            collectRawText(rawTexts, step.getRawInstruction());
-            collectRawText(rawTexts, step.getInstruction());
-            if (step.getParent() != null)
+            if (!SanitizationContext.isSyntheticSubstepsParentTitle(step))
+            {
+                collectRawText(rawTexts, step.getRawInstruction());
+                collectRawText(rawTexts, step.getInstruction());
+            }
+            if (step.getParent() != null && !SanitizationContext.isSyntheticSubstepsParentTitle(step.getParent()))
             {
                 collectRawText(rawTexts, step.getParent().getRawInstruction());
                 collectRawText(rawTexts, step.getParent().getInstruction());

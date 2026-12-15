@@ -248,4 +248,64 @@ public class DefaultContextSanitizerTest
         );
         assertEquals("${user.password}", payload.maskToVariableMap().get("[MASKED_VAR_user.password]"));
     }
+
+    @Test
+    public void testJudgeVisualRcaAndInteractiveEditDomMarkersRedactOneWayWithoutPrefixPromotion()
+    {
+        final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefSecret-111!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-222!", true);
+
+        final String judgePrompt = "## Execution Instruction\nLogin using ${refSecret}\n\n"
+            + "## Proposed Action\nAction Value: \"UnrefSecret-222!\"\n\n"
+            + "## Live SUT Probe Telemetry (Turn 1 of 3)\nCandidate 1: text=\"UnrefSecret-222!\"\n\n"
+            + "## Current DOM Context\n<input value=\"UnrefSecret-222!\" data-ref=\"RefSecret-111!\"/>";
+        final Set<String> judgeMatched = new LinkedHashSet<>();
+        final SanitizedPayload judgePayload = sanitizer.sanitize(
+            judgePrompt,
+            null,
+            sessionData,
+            Set.of("refSecret"),
+            judgeMatched,
+            LlmSanitizerHelper.collectKnownPlaceholderKeys(sessionData, null),
+            false
+        );
+
+        assertFalse(judgePayload.sanitizedPrompt().contains("UnrefSecret-222!"));
+        assertFalse(judgePayload.sanitizedPrompt().contains("[MASKED_VAR_unrefSecret]"),
+            "Non-agent JUDGE prompt must never emit reversible tokens for unreferenced secrets");
+        assertTrue(judgePayload.sanitizedPrompt().contains("Action Value: \"[REDACTED]\""));
+        assertTrue(judgePayload.sanitizedPrompt().contains("Candidate 1: text=\"[REDACTED]\""));
+        assertTrue(judgePayload.sanitizedPrompt().contains("<input value=\"[REDACTED]\" data-ref=\"[MASKED_VAR_refSecret]\"/>"));
+        assertTrue(judgeMatched.isEmpty());
+        assertFalse(judgePayload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"));
+
+        // Even with allowPrefixSecretPromotion=true, untrusted VisualRca & Judge markers must redact one-way
+        final String visualRcaPrompt = "Failed Instruction: Check RefSecret-111!\n"
+            + "Current Page URL: https://u:UrlPass!99@app.example/cb?s=UnrefSecret-222!\n"
+            + "Current Page Title: Profile UnrefSecret-222!\n\n"
+            + "## Active Form Validation State\n- field validationMessage=\"UnrefSecret-222!\"";
+        final Set<String> rcaMatched = new LinkedHashSet<>();
+        final SanitizedPayload rcaPayload = sanitizer.sanitize(
+            visualRcaPrompt, null, sessionData, Set.of("refSecret"), rcaMatched);
+        assertFalse(rcaPayload.sanitizedPrompt().contains("UnrefSecret-222!"));
+        assertFalse(rcaPayload.sanitizedPrompt().contains("UrlPass!99"));
+        assertFalse(rcaPayload.sanitizedPrompt().contains("[MASKED_VAR_unrefSecret]"));
+        assertFalse(rcaPayload.sanitizedPrompt().contains("[MASKED_URL_PASSWORD_"));
+        assertTrue(rcaPayload.sanitizedPrompt().contains("https://u:[REDACTED]@app.example/cb?s=[REDACTED]"));
+        assertTrue(rcaPayload.sanitizedPrompt().contains("validationMessage=\"[REDACTED]\""));
+        assertFalse(rcaMatched.contains("unrefSecret"));
+        assertFalse(rcaPayload.maskToVariableMap().containsValue("UrlPass!99"));
+
+        final String interactiveEditPrompt = "Original failed instruction: \"Enter RefSecret-111!\"\n"
+            + "Current simplified DOM state:\n```html\n<input value=\"UnrefSecret-222!\"/>\n```";
+        final Set<String> editMatched = new LinkedHashSet<>();
+        final SanitizedPayload editPayload = sanitizer.sanitize(
+            interactiveEditPrompt, null, sessionData, Set.of("refSecret"), editMatched);
+        assertFalse(editPayload.sanitizedPrompt().contains("UnrefSecret-222!"));
+        assertFalse(editPayload.sanitizedPrompt().contains("[MASKED_VAR_unrefSecret]"));
+        assertTrue(editPayload.sanitizedPrompt().contains("<input value=\"[REDACTED]\"/>"));
+        assertFalse(editMatched.contains("unrefSecret"));
+    }
 }

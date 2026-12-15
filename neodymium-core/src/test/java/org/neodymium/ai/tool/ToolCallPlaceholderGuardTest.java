@@ -762,5 +762,24 @@ public final class ToolCallPlaceholderGuardTest
         final GuardResult xpathRes = ToolCallPlaceholderGuard.validateAndSanitize(xpathCall, ctx, sessionData, Set.of());
         assertTrue(xpathRes.allowed());
         assertEquals(parentXpath, xpathRes.effectiveCall().arguments().path("selector").asText());
+
+        // 4. frameId validated under FieldKind.SELECTOR (unwinds bare structural class, keeps iframe[name=...])
+        final ToolCall bareFrameId = new ToolCall(
+            "c-fid-bare",
+            "click",
+            MAPPER.createObjectNode().put("frameId", "iframe.${searchTerm}").put("selector", "#ok")
+        );
+        final GuardResult bareFrameRes = ToolCallPlaceholderGuard.validateAndSanitize(bareFrameId, ctx, sessionData, Set.of());
+        assertTrue(bareFrameRes.allowed());
+        assertEquals("iframe.table", bareFrameRes.effectiveCall().arguments().path("frameId").asText());
+
+        final ToolCall namedFrameId = new ToolCall(
+            "c-fid-name",
+            "click",
+            MAPPER.createObjectNode().put("frameId", "iframe[name='${searchTerm}']").put("selector", "#ok")
+        );
+        final GuardResult namedFrameRes = ToolCallPlaceholderGuard.validateAndSanitize(namedFrameId, ctx, sessionData, Set.of());
+        assertTrue(namedFrameRes.allowed());
+        assertEquals("iframe[name='${searchTerm}']", namedFrameRes.effectiveCall().arguments().path("frameId").asText());
     }
 }

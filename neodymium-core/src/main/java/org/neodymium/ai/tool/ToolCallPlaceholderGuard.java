@@ -94,7 +94,7 @@ public final class ToolCallPlaceholderGuard
     );
 
     private static final Set<String> TOOL_SELECTOR_FIELDS = Set.of(
-        "selector", "target", "locator", "frame", "frameSelector"
+        "selector", "target", "locator", "frame", "frameSelector", "frameId"
     );
 
     /**
@@ -613,7 +613,7 @@ public final class ToolCallPlaceholderGuard
                     }
                 }
             }
-            for (final String selKey : List.of("selector", "target", "locator", "frame"))
+            for (final String selKey : List.of("selector", "target", "locator", "frame", "frameSelector", "frameId"))
             {
                 if (entry.has(selKey))
                 {

@@ -364,24 +364,27 @@ public final class AgentToolLoopStep implements PipelineStep
             : Collections.emptySet();
 
         final StringBuilder userPrompt = new StringBuilder();
-        if (step != null && step.getParent() != null && step.getParent().getInstruction() != null)
+        if (step != null && step.getParent() != null && !SanitizationContext.isSyntheticSubstepsParentTitle(step.getParent()))
         {
-            final String parentRaw = step.getParent().getInstruction();
-            final String parentDisplay;
-            if (useTemplateInPrompt && parentRaw.contains("${"))
+            final String parentRaw = getPrimaryTemplate(step.getParent());
+            if (parentRaw != null && !parentRaw.isBlank())
             {
-                parentDisplay = ExecuteActionsStep.prepareInstruction(parentRaw);
+                final String parentDisplay;
+                if (useTemplateInPrompt && parentRaw.contains("${"))
+                {
+                    parentDisplay = ExecuteActionsStep.prepareInstruction(parentRaw);
+                }
+                else
+                {
+                    parentDisplay = activeSessionData != null
+                        ? activeSessionData.resolveAvailableNonSensitiveVariables(parentRaw)
+                        : parentRaw;
+                }
+                userPrompt.append("### Scoping Context:\n")
+                    .append(parentDisplay)
+                    .append(" (Note: Scoping defines context for actions/assertions targeting this element or pronouns like 'it' / 'its'. Global page elements such as the header cart, page title, or notifications remain global and should be verified globally.)")
+                    .append("\n\n");
             }
-            else
-            {
-                parentDisplay = activeSessionData != null
-                    ? activeSessionData.resolveAvailableNonSensitiveVariables(parentRaw)
-                    : parentRaw;
-            }
-            userPrompt.append("### Scoping Context:\n")
-                .append(parentDisplay)
-                .append(" (Note: Scoping defines context for actions/assertions targeting this element or pronouns like 'it' / 'its'. Global page elements such as the header cart, page title, or notifications remain global and should be verified globally.)")
-                .append("\n\n");
         }
 
         if (activeSessionData != null)
@@ -2184,9 +2187,10 @@ public final class AgentToolLoopStep implements PipelineStep
                 final SessionData sessionData = context.getSessionData();
                 final Map<String, String> sensitiveMap = sessionData != null ? sessionData.getRawSensitiveData() : null;
                 final Set<String> reversibleKeys = LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(context);
+                final Set<String> knownPlaceholderKeys = LlmSanitizerHelper.collectKnownPlaceholderKeys(sessionData, step);
                 if (sensitiveMap != null && !sensitiveMap.isEmpty())
                 {
-                    toolContent = LlmSanitizerHelper.maskJsonOrTextContent(toolContent, sensitiveMap, reversibleKeys);
+                    toolContent = LlmSanitizerHelper.maskJsonOrTextContent(toolContent, sensitiveMap, reversibleKeys, knownPlaceholderKeys);
                 }
                 if (result == null || result.status() != ToolResult.Status.SUCCESS)
                 {
@@ -2197,7 +2201,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     if (alert != null)
                     {
                         final String sanitizedAlert = (sensitiveMap != null && !sensitiveMap.isEmpty())
-                            ? LlmSanitizerHelper.maskSensitiveValues(alert, sensitiveMap, reversibleKeys)
+                            ? LlmSanitizerHelper.maskSensitiveValues(alert, sensitiveMap, reversibleKeys, null, knownPlaceholderKeys)
                             : alert;
                         toolContent = toolContent + "\n\n" + sanitizedAlert;
                     }
@@ -2580,6 +2584,7 @@ public final class AgentToolLoopStep implements PipelineStep
     finally
     {
         HoverStateManager.clear();
+        context.getTransientData().remove(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS);
         finalizeStepExecution(context, executedCalls, null);
     }
     }

@@ -573,7 +573,9 @@ public final class SanitizationContext
             return false;
         }
         final String trimmedLower = primary.trim().toLowerCase(Locale.ROOT);
-        return trimmedLower.startsWith("substeps begining with ")
+        return trimmedLower.equals("substeps begining with")
+            || trimmedLower.equals("substeps beginning with")
+            || trimmedLower.startsWith("substeps begining with ")
             || trimmedLower.startsWith("substeps beginning with ");
     }
 

@@ -904,4 +904,133 @@ public class DefaultActionSanitizerTest
         Assertions.assertEquals("Bearer SecretPass123", callArgs.path("headers").path("Authorization").asText(),
             "Original call arguments must remain unmutated");
     }
+
+    @Test
+    public void testTier1AndTier2SecretsPreserveStructuralAndEnumCssSelectors()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.email", "user@example.com", false);
+        sessionData.putDynamic("user.password", "password", true);
+
+        final PlaybookStep step = new PlaybookStep("Log in with \"${user.email}\" and \"${user.password}\"");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final Action action = new Action("TYPE", "input[type='password']", List.of("password"), "Entered password", "");
+        action.setCandidateLocators(List.of(
+            new LocatorCandidate("#password", "CSS", 0.9, ""),
+            new LocatorCandidate("input[value='password']", "CSS", 0.7, "")
+        ));
+        final Action sanitized = sanitizer.sanitize(action, ctx);
+
+        Assertions.assertEquals("input[type='password']", sanitized.getTarget(),
+            "Enum attribute [type='password'] must never be redacted to [REDACTED]");
+        Assertions.assertEquals("#password", sanitized.getCandidateLocators().get(0).getLocator(),
+            "Bare structural ID #password must never be redacted to #[REDACTED]");
+        Assertions.assertEquals("input[value='[REDACTED]']", sanitized.getCandidateLocators().get(1).getLocator(),
+            "General attribute [value='password'] containing secret must still redact");
+        Assertions.assertEquals("${user.password}", sanitized.getValue());
+
+        final ToolCall sanitizedCall = sanitizer.sanitizeToolCall(
+            new ToolCall("c-pwd", "fill", mapper.createObjectNode().put("selector", "#password").put("text", "password")),
+            ctx
+        );
+        Assertions.assertEquals("#password", sanitizedCall.arguments().path("selector").asText());
+        Assertions.assertEquals("${user.password}", sanitizedCall.arguments().path("text").asText());
+
+        // Tier 2 stored secret matching "password" must also preserve [type='password']
+        sessionData.putStored("storedPass", "password", true);
+        final PlaybookStep tier2Step = new PlaybookStep("Fill storedPass");
+        final SanitizationContext tier2Ctx = SanitizationContext.forStep(tier2Step, sessionData);
+        final Action tier2Action = new Action("TYPE", "input[type='password']", List.of("password"), "", "");
+        final Action tier2Sanitized = sanitizer.sanitize(tier2Action, tier2Ctx);
+        Assertions.assertEquals("input[type='password']", tier2Sanitized.getTarget());
+        Assertions.assertEquals("${storedPass}", tier2Sanitized.getValue());
+    }
+
+    @Test
+    public void testUnknownAndUnclosedPlaceholdersScrubPlaintextSecretsWithoutCorruptingKnownKeys()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("api.secret", "SecretPass123", true);
+        sessionData.putDynamic("login.passwordHint", "Use hint", false);
+
+        final PlaybookStep step = new PlaybookStep("Submit ${user.password} with ${login.passwordHint}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final Action raw = new Action(
+            "TYPE",
+            "#pwd",
+            List.of("password"),
+            "Unclosed ${ then SecretPass123 before }",
+            "Tried ${SecretPass123} and ${prefix_SecretPass123} alongside ${user.password} and ${login.passwordHint}"
+        );
+
+        final Action sanitized = sanitizer.sanitize(raw, ctx);
+        Assertions.assertEquals("${user.password}", sanitized.getValue());
+        Assertions.assertEquals("Unclosed ${ then [REDACTED] before }", sanitized.getDescription(),
+            "Unclosed ${ must not allow trailing plaintext secrets to skip redaction");
+        Assertions.assertEquals(
+            "Tried ${[REDACTED]} and ${prefix_[REDACTED]} alongside ${user.password} and ${login.passwordHint}",
+            sanitized.getReasoning(),
+            "Unknown ${...} secret spans must redact without nested ${${...}} or corrupting known placeholders"
+        );
+
+        final Action replaySanitized = sanitizer.sanitizeSensitiveOnly(raw, sessionData);
+        Assertions.assertEquals("Unclosed ${ then ${api.secret} before }", replaySanitized.getDescription());
+        Assertions.assertEquals(
+            "Tried ${[REDACTED]} and ${prefix_[REDACTED]} alongside ${user.password} and ${login.passwordHint}",
+            replaySanitized.getReasoning()
+        );
+
+        final Action concatenatedUnclosed = new Action(
+            "TYPE",
+            "#pwd",
+            List.of("password"),
+            "Unclosed ${ then oldSecretPass123 before }",
+            ""
+        );
+        Assertions.assertEquals(
+            "Unclosed ${ then old[REDACTED] before }",
+            sanitizer.sanitize(concatenatedUnclosed, ctx).getDescription()
+        );
+        Assertions.assertEquals(
+            "Unclosed ${ then old[REDACTED] before }",
+            sanitizer.sanitizeSensitiveOnly(concatenatedUnclosed, sessionData).getDescription()
+        );
+    }
+
+    @Test
+    public void testFrameIdFieldKindAndEmptySyntheticSubstepsParentTitle()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "checkout", false);
+
+        final PlaybookStep step = new PlaybookStep("Click button inside ${searchTerm}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final ToolCall bareFrameCall = sanitizer.sanitizeToolCall(
+            new ToolCall("c-fid-1", "click", mapper.createObjectNode().put("frameId", "iframe.checkout").put("selector", "#ok")),
+            ctx
+        );
+        Assertions.assertEquals("iframe.checkout", bareFrameCall.arguments().path("frameId").asText(),
+            "frameId must follow FieldKind.SELECTOR rules and preserve bare structural classes");
+
+        final ToolCall namedFrameCall = sanitizer.sanitizeToolCall(
+            new ToolCall("c-fid-2", "click", mapper.createObjectNode().put("frameId", "iframe[name='checkout']").put("selector", "#ok")),
+            ctx
+        );
+        Assertions.assertEquals("iframe[name='${searchTerm}']", namedFrameCall.arguments().path("frameId").asText(),
+            "frameId must parameterize safe iframe[name=...] selector attributes");
+
+        final PlaybookStep emptySynthParent = new PlaybookStep("Substeps begining with ");
+        emptySynthParent.getSubSteps().add(new PlaybookStep("Click #ok"));
+        Assertions.assertTrue(SanitizationContext.isSyntheticSubstepsParentTitle(emptySynthParent),
+            "Synthetic parent title with empty suffix must still be recognized after trimming");
+    }
 }

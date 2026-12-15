@@ -47,7 +47,13 @@ public final class DefaultContextSanitizer implements ContextSanitizer
     private static final List<String> EMBEDDED_UNTRUSTED_PAGE_MARKERS = List.of(
         EMBEDDED_DOM_MARKER,
         "### Current Page State:",
-        "### Current Page:"
+        "### Current Page:",
+        "## Live SUT Probe Telemetry",
+        "## Current DOM Context",
+        "Current Page URL:",
+        "Current Page Title:",
+        "## Active Form Validation State",
+        "Current simplified DOM state:"
     );
 
     /**
@@ -114,6 +120,26 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             final Set<String> matchedPromptKeysOut,
             final Set<String> knownPlaceholderKeys)
     {
+        return sanitize(
+            rawPrompt,
+            rawState,
+            data,
+            reversibleKeys,
+            matchedPromptKeysOut,
+            knownPlaceholderKeys,
+            true
+        );
+    }
+
+    SanitizedPayload sanitize(
+            final String rawPrompt,
+            final SutState rawState,
+            final SessionData data,
+            final Set<String> reversibleKeys,
+            final Set<String> matchedPromptKeysOut,
+            final Set<String> knownPlaceholderKeys,
+            final boolean allowPrefixSecretPromotion)
+    {
         String cleanPrompt = rawPrompt == null ? "" : rawPrompt;
         String cleanStateText = (rawState == null || rawState.getTextContent() == null) ? "" : rawState.getTextContent();
         final Map<String, String> maskToVariableMap = new HashMap<>();
@@ -141,7 +167,7 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             {
                 final Set<String> matchedInPrompt = new LinkedHashSet<>();
                 cleanPrompt = maskPromptPreservingEmbeddedDomRedaction(
-                    cleanPrompt, sensitiveMap, effectiveReversible, matchedInPrompt, knownPlaceholderKeys);
+                    cleanPrompt, sensitiveMap, effectiveReversible, matchedInPrompt, knownPlaceholderKeys, allowPrefixSecretPromotion);
                 effectiveReversible.addAll(matchedInPrompt);
                 if (matchedPromptKeysOut != null)
                 {
@@ -174,7 +200,9 @@ public final class DefaultContextSanitizer implements ContextSanitizer
         // Defense-in-depth for inline URL credentials (scheme://user:password@host):
         // - Trusted user prompts get reversible [MASKED_URL_PASSWORD_N] tokens so navigate(...) execution succeeds.
         // - Untrusted embedded page sections and SUT DOM state get one-way [REDACTED] redaction so DOM cannot inject unmask entries.
-        cleanPrompt = maskPromptUrlCredentialsPreservingUntrustedRedaction(cleanPrompt, maskToVariableMap);
+        cleanPrompt = allowPrefixSecretPromotion
+            ? maskPromptUrlCredentialsPreservingUntrustedRedaction(cleanPrompt, maskToVariableMap)
+            : LlmSanitizerHelper.redactUrlCredentials(cleanPrompt);
         cleanStateText = LlmSanitizerHelper.redactUrlCredentials(cleanStateText);
 
         return new SanitizedPayload(cleanPrompt, cleanStateText, maskToVariableMap);
@@ -214,6 +242,18 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             final Set<String> matchedPromptKeysOut,
             final Set<String> knownPlaceholderKeys)
     {
+        return maskPromptPreservingEmbeddedDomRedaction(
+            prompt, sensitiveMap, reversibleKeys, matchedPromptKeysOut, knownPlaceholderKeys, true);
+    }
+
+    static String maskPromptPreservingEmbeddedDomRedaction(
+            final String prompt,
+            final Map<String, String> sensitiveMap,
+            final Set<String> reversibleKeys,
+            final Set<String> matchedPromptKeysOut,
+            final Set<String> knownPlaceholderKeys,
+            final boolean allowPrefixSecretPromotion)
+    {
         if (prompt == null || prompt.isEmpty() || sensitiveMap == null || sensitiveMap.isEmpty())
         {
             return prompt;
@@ -222,6 +262,11 @@ public final class DefaultContextSanitizer implements ContextSanitizer
         {
             return LlmSanitizerHelper.maskSensitiveValues(
                 prompt, sensitiveMap, null, matchedPromptKeysOut, knownPlaceholderKeys);
+        }
+        if (!allowPrefixSecretPromotion)
+        {
+            return LlmSanitizerHelper.maskSensitiveValues(
+                prompt, sensitiveMap, reversibleKeys, null, knownPlaceholderKeys);
         }
         final int untrustedIdx = findEmbeddedUntrustedPageIndex(prompt);
         if (untrustedIdx == 0)

@@ -1123,5 +1123,85 @@ public class LlmSanitizerHelperTest
             ExecutionContext.setActiveContext(null);
         }
     }
+
+    @Test
+    public void testAuxiliaryJudgeAssertionAndLinterSchemasNeverPromoteDomOrPromptSecrets()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefPass-555!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-999!", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${refSecret}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            for (final ResponseSchema schema : List.of(ResponseSchema.JUDGE, ResponseSchema.ASSERTION, ResponseSchema.LINTER))
+            {
+                final String userMsg = "## Execution Instruction\nEnter RefPass-555!\n\n"
+                    + "## Proposed Action\nValue: UnrefSecret-999!\n\n"
+                    + "## Live SUT Probe Telemetry (Turn 1 of 2)\nCandidate 1: text=\"UnrefSecret-999!\"\n\n"
+                    + "## Current DOM Context\n<input value=\"UnrefSecret-999!\"/>";
+                final LlmRequest req = new LlmRequest(
+                    List.of(ChatMessage.system("sys"), ChatMessage.user(userMsg)),
+                    List.of(),
+                    null,
+                    schema,
+                    0.0,
+                    30,
+                    null
+                );
+
+                final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(req);
+                final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(req, payload);
+                final String wireMsg = wireReq.userMessage();
+
+                assertFalse(wireMsg.contains("UnrefSecret-999!"), schema + " must redact unreferenced secret");
+                assertFalse(wireMsg.contains("[MASKED_VAR_unrefSecret]"), schema + " must not leak unreferenced var name");
+                assertTrue(wireMsg.contains("[REDACTED]"));
+                assertTrue(wireMsg.contains("[MASKED_VAR_refSecret]"));
+                assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"));
+                assertNull(ctx.getTransientData().get(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS),
+                    schema + " must never populate KEY_PROMPT_MASKED_SENSITIVE_VARS");
+                assertEquals(Set.of("refSecret"), LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(ctx));
+            }
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testToolResultHelpersWithKnownPlaceholderKeysPreserveNonSensitiveKeyCollidingPlaceholder()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("login.passwordHint", "Use your passphrase", false);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${user.password} using ${login.passwordHint}");
+        final Set<String> knownKeys = LlmSanitizerHelper.collectKnownPlaceholderKeys(sessionData, step);
+
+        final String maskedJson = LlmSanitizerHelper.maskJsonOrTextContent(
+            "{\"error\":\"Valid variable(s): ${login.passwordHint}, ${user.password}; raw password\"}",
+            sessionData.getRawSensitiveData(),
+            Set.of("user.password"),
+            knownKeys
+        );
+        assertEquals(
+            "{\"error\":\"Valid variable(s): ${login.passwordHint}, ${user.password}; raw [MASKED_VAR_user.password]\"}",
+            maskedJson
+        );
+
+        final String maskedAlert = LlmSanitizerHelper.maskSensitiveValues(
+            "Alert ${login.passwordHint} raw password",
+            sessionData.getRawSensitiveData(),
+            Set.of("user.password"),
+            null,
+            knownKeys
+        );
+        assertEquals("Alert ${login.passwordHint} raw [MASKED_VAR_user.password]", maskedAlert);
+    }
 }
 

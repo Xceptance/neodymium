@@ -8923,4 +8923,113 @@ public class AgentToolLoopStepTest
             "Placeholder-guard rejection on assert_text must not poison hasUnresolvedAssertion or block complete_step");
         Assertions.assertEquals("Verified", ctx.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
     }
+
+    @Test
+    public void testPromptMaskedVarsClearedOnExitToolFeedbackPreservesNonSensitiveKeyCollisionAndSkipsSyntheticParent() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("login.passwordHint", "Use your passphrase", false);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fill input", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final PlaybookStep synthParent = new PlaybookStep("Substeps begining with Enter \"${user.password}\"");
+        final PlaybookStep child = new PlaybookStep("Enter \"${user.password}\" using \"${login.passwordHint}\"");
+        child.setParent(synthParent);
+        synthParent.getSubSteps().add(child);
+
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, child);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Enter \"password\" using \"Use your passphrase\"");
+        final Set<String> preSeededPromptMasked = new LinkedHashSet<>(Set.of("staleSecret"));
+        ctx.getTransientData().put(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS, preSeededPromptMasked);
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AtomicReference<String> turn1Prompt = new AtomicReference<>();
+        final AtomicReference<String> turn2ToolFeedback = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                Assertions.assertNull(c.getTransientData().get(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS),
+                    "Entry cleanup must clear stale KEY_PROMPT_MASKED_SENSITIVE_VARS");
+                c.getTransientData().put(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS,
+                    new LinkedHashSet<>(Set.of("midStepMaskedSecret")));
+                turn1Prompt.set(req.userMessage());
+                return new LlmResponse(
+                    "Trying hallucinated variable",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(new ToolCall("c-bad", "fill", MAPPER.createObjectNode()
+                        .put("selector", "#pwd")
+                        .put("text", "${unknownVar}")))
+                );
+            }
+            if (t == 2)
+            {
+                for (final ChatMessage msg : req.messages())
+                {
+                    if (msg.role() == Role.TOOL)
+                    {
+                        turn2ToolFeedback.set(msg.content());
+                    }
+                }
+                return new LlmResponse(
+                    "Fixed",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(
+                        new ToolCall("c-ok", "fill", MAPPER.createObjectNode().put("selector", "#pwd").put("text", "${user.password}")),
+                        new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Completed"))
+                    )
+                );
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5).execute(ctx);
+
+        Assertions.assertFalse(turn1Prompt.get().contains("### Scoping Context:"),
+            "Synthetic 'Substeps begining with ...' parent must not appear in Scoping Context");
+        final String feedback = turn2ToolFeedback.get();
+        Assertions.assertNotNull(feedback);
+        Assertions.assertTrue(feedback.contains("${login.passwordHint}"),
+            "ToolResult masking must preserve non-sensitive ${login.passwordHint} even when user.password='password'");
+        Assertions.assertFalse(feedback.contains("${login.[REDACTED]Hint}"),
+            "ToolResult masking must not corrupt ${login.passwordHint} into ${login.[REDACTED]Hint}");
+        Assertions.assertNull(ctx.getTransientData().get(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS),
+            "KEY_PROMPT_MASKED_SENSITIVE_VARS must be cleared in finally after step exits");
+    }
 }

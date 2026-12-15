@@ -1414,7 +1414,7 @@ public abstract class AiSession implements AutoCloseable
             }
             else
             {
-                target.putDynamic(k, entry.value(), entry.sensitive());
+                target.putDatasetVariable(k, entry.value(), entry.sensitive());
             }
         });
     }

@@ -1159,6 +1159,36 @@ public class AiSessionTest
         }
     }
 
+    @Test
+    @DisplayName("execute(playbook, otherSessionData) clears stale runtime flag when copying non-runtime dynamic entry")
+    public void testExecuteWithDifferentSessionDataClearsStaleRuntimeFlagForNonRuntimeDynamicEntry() throws Exception
+    {
+        try (final AiSession session = AiSession.mock(ExecutionMode.LLM_ONLY, new SessionData()))
+        {
+            session.data().putRuntime("datasetCol", "staleRuntimeVal", false);
+
+            final SessionData sourceData = new SessionData();
+            sourceData.putDatasetVariable("datasetCol", "rowVal", false);
+            sourceData.putRuntime("runtimeKey", "rtVal", false);
+
+            final Playbook playbook = new Playbook(
+                Collections.emptyList(),
+                List.of(new PlaybookStep("Step 1")),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptyMap(),
+                null
+            );
+
+            session.execute(playbook, sourceData);
+
+            Assertions.assertEquals("rowVal", session.data().get("datasetCol"));
+            Assertions.assertFalse(session.data().isRuntimeVariable("datasetCol"),
+                "Copying non-runtime dynamic entry must clear stale runtime tracking in target SessionData");
+            Assertions.assertTrue(session.data().isRuntimeVariable("runtimeKey"));
+        }
+    }
+
     private static class LegacyCustomSession extends AiSession
     {
         LegacyCustomSession()
