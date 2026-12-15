@@ -1,0 +1,35 @@
+# [DEF-20261215-1111] Unconditional `assert_count` `compareToVariable` Prompt Directive Breaking Text-Stored Counters and Transient Hidden Cart Dropdown Assertions
+
+- **Status:** `Resolved`
+- **Opened:** 2026-12-14 18:30
+- **Closed:** 2026-12-15 11:11
+- **Component:** `neodymium-core` (`AgentToolLoopStep`, `BrowserToolProvider`), `neodymium-e2e-tests` (`verla/AddToCartTest.yaml`)
+- **Scope:** `Framework` (`AI/Prompting`, `AI/Tools`), `Test Harness` (`Verla Playbooks`)
+- **Issue:** [GitLab #226](https://gitlab.xceptance.de/testautomation/test-automation-team-tasks/-/work_items/226)
+- **Symptom:**
+  After merging GL `#207` (PR `#614`, `303b07c4b`), three live Verla cart runs (`CartAllDataSetsTest.liveAllDataSets()[1]` (`perfect`), `CartTest.livePerfect()[1]`, and `CartTest.liveNormal()[1]`) failed identically in Jenkins Build `#324` on Step 3 of `verla/AddToCartTest.yaml` (causing three cascading `REPLAY_STRICT` `FileNotFoundException` errors):
+  `AssertionError: Element count assertion failed for '.cart-dropdown-item': expected more than 0 elements (from variable 'lineItemCount'), but found 0 (visible: 0, total in DOM: 1) within 3000ms`
+- **Root Cause:**
+  1. **Unconditional System Prompt Rule 4 `compareToVariable` directive (`AgentToolLoopStep`):** System Prompt Rule 4 unconditionally instructed agents to use `store(mode: 'count')` and `assert_count(..., compareToVariable)` for relative/dynamic count checks without distinguishing repeated DOM element counts (cards, rows, list items) from single-element numeric text/badges (`store(mode: 'text')` + `assert_text`) or warning against collapsed/auto-closing overlays/dropdowns.
+  2. **Unconditional user-prompt `compareToVariable` hint (`AgentToolLoopStep`):** The Active Session Variables section unconditionally emitted `For count assertions against a stored variable, pass compareToVariable: "<variableName>" in 'assert_count' instead of hardcoding its numeric value in 'count'.` whenever any session variable appeared in the step template—even non-integer text/string/URL values (e.g., `"CART\n0"`, `"perfect"`, `${verla.url}`), negative integers, or sensitive values—while also failing to inspect sub-step templates on compound steps.
+  3. **Insufficient corrective feedback in `BrowserToolProvider`:** Neither `assert_count` / `store` tool schema descriptions nor the non-integer `compareToVariable` error message explained that `assert_count` counts visible matching DOM elements against `store(mode='count')` whereas text-stored badges should use `assert_text`. When `assert_count(".cart-dropdown-item", GT, compareToVariable="lineItemCount")` rejected `"CART\n0"`, the LLM overwrote `lineItemCount` with literal `"0"` and retried `assert_count(".cart-dropdown-item")` after Verla's 6-second `.cart-dropdown.show-temp` timer in `layout.html` expired (`visible: 0, total in DOM: 1`), triggering non-retryable Stop Criterion 2 (`AssertionError`).
+  4. **Ambiguous playbook wording (`verla/AddToCartTest.yaml`):** Steps 3–4 referred to `"cart line item count"` / `"cart item count"` rather than the always-visible header cart count badge, inviting assertions against `.cart-dropdown-item` inside the transient hover/auto-closing mini-cart dropdown.
+- **Detection Gap ("What did we miss?"):**
+  PR `#614`'s unit tests in `AgentToolLoopStepTest` and `BrowserToolProviderStabilityTest` only exercised positive integer-count workflows (`storedPreviousCount = "12"`) and generic non-integer error status, without testing (a) suppression of the `compareToVariable` prompt nudge when referenced variables hold non-integer text, strings, negative numbers, or sensitive entries, (b) System Prompt Rule 4 and tool-schema/error guidance separating DOM element counts from single-element text badges and transient overlays, or (c) live `CartTest` execution alongside `SearchTest`.
+- **Resolution:**
+  1. **Integer-gated `compareToVariable` user prompt & qualified Rule 4 (`AgentToolLoopStep`):**
+     - Added `collectStepTemplateVariableReferences(...)` (inspecting parent and nested sub-step raw templates), `formatVariablePlaceholders(...)`, and `isNonNegativeIntegerCountValue(...)` (strictly accepting non-negative `Integer`/`Long`/`Short`/`Byte` in `[0, Integer.MAX_VALUE]` and digit-only trimmed strings, rejecting `null`, signs, negative numbers, decimals, label text like `"CART\n0"`, and sensitive values).
+     - Kept listing all referenced session variables in `Current step references session variable(s): ...`, while gating the `compareToVariable` hint exclusively to non-sensitive non-negative integer referenced variables and explicitly qualifying it for DOM element counts rather than single-element text badges.
+     - Updated System Prompt Rule 4 to restrict `store(mode: 'count')` + `assert_count` to repeated matching DOM elements, direct single-element numeric text/badges to `store(mode: 'text')` + `assert_text`, and warn against asserting counts inside collapsed or auto-closing overlays/dropdowns without ensuring the container remains visibly open (and closing temporary containers afterward).
+  2. **Tool schema & error guidance alignment (`BrowserToolProvider`):**
+     - Clarified `assert_count` description, `compareToVariable` parameter description, and `store` `mode` parameter description to distinguish visible matching DOM elements (`store(mode='count')`) from single-element text/numeric badges (`store(mode='text')` + `assert_text`) and hidden overlay children (`0` when hidden).
+     - Enriched the non-integer `compareToVariable` tool error message with corrective guidance toward `assert_text` and open-overlay checks while preserving the existing prefix and `[REDACTED]` sensitivity masking.
+  3. **Playbook disambiguation (`neodymium-e2e-tests/src/test/resources/verla/AddToCartTest.yaml`):**
+     - Updated Steps 3 and 4 to target the visible `"header cart count badge"` instead of `"cart line item count"` / `"cart item count"`.
+- **Safety Net Added:**
+  - `neodymium-core`:
+    - Added `AgentToolLoopStepTest#testIsNonNegativeIntegerCountValueBoundaries` and `AgentToolLoopStepTest#testCompareToVariablePromptHintGatedToNonNegativeIntegerVarsAndRule4Guidance` covering non-integer text (`"CART\n0"`), string (`"perfect"`), negative (`"-5"`), sensitive, mixed, and compound sub-step variables plus Rule 4 guidance.
+    - Extended `BrowserToolProviderStabilityTest#testAssertCountAndStoreSchemaExposeStrictOperatorsAndCountMode` and `BrowserToolProviderStabilityTest#testAssertCountCompareToVariableErrorCases` verifying updated schema descriptions and `"CART\n0"` corrective error feedback (with `[REDACTED]` secret masking preserved).
+    - Verified targeted core suite after final edit: `mvn test -pl neodymium-core -Dtest="AgentToolLoopStepTest,BrowserToolProviderStabilityTest"` (`213` tests run: `AgentToolLoopStepTest` `143`, `BrowserToolProviderStabilityTest` `70`; `0` failures, `0` errors, `0` skipped).
+  - `neodymium-e2e-tests`:
+    - Verified tool-schema suite against reactor `neodymium-core`: `mvn test -pl neodymium-e2e-tests -am -Dtest="BrowserToolsTest"` (`75` tests run, `0` failures, `0` errors, `0` skipped).

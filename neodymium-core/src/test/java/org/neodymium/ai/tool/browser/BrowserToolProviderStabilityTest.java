@@ -4757,6 +4757,20 @@ public class BrowserToolProviderStabilityTest
         }
         Assertions.assertTrue(storeModes.containsAll(List.of("text", "count")), "Expected text and count modes, got: " + storeModes);
         Assertions.assertEquals("boolean", storeProps.path("visibleOnly").path("type").asText());
+
+        final ToolDefinition assertCountDef = this.registry.getTool("assert_count").orElseThrow().getDefinition();
+        final String assertDesc = assertCountDef.description();
+        Assertions.assertTrue(assertDesc.contains("assert_text"), assertDesc);
+        Assertions.assertTrue(assertDesc.contains("collapsed or auto-closing overlays/dropdowns"), assertDesc);
+        Assertions.assertTrue(assertDesc.contains("visibleOnly=true"), assertDesc);
+
+        final String compareDesc = assertProps.path("compareToVariable").path("description").asText();
+        Assertions.assertTrue(compareDesc.contains("store(mode='count')"), compareDesc);
+        Assertions.assertTrue(compareDesc.contains("store(mode='text')"), compareDesc);
+
+        final String storeModeDesc = storeProps.path("mode").path("description").asText();
+        Assertions.assertTrue(storeModeDesc.contains("badges"), storeModeDesc);
+        Assertions.assertTrue(storeModeDesc.contains("compareToVariable"), storeModeDesc);
     }
 
     @Test
@@ -5090,6 +5104,7 @@ public class BrowserToolProviderStabilityTest
 
         final SessionData sessionData = new SessionData();
         sessionData.putDynamic("plainNonNumeric", "abc", false);
+        sessionData.putDynamic("lineItemCount", "CART\n0", false);
         sessionData.putDynamic("secretToken", "super-secret-value", true);
         final SimpleToolContext toolContext = new SimpleToolContext(this.registry);
         toolContext.setVariable("neodymium.sessionData", sessionData);
@@ -5111,6 +5126,20 @@ public class BrowserToolProviderStabilityTest
         final ToolResult plainErrRes = assertCountTool.execute(new ToolCall("call-err-plain", "assert_count", plainErrArgs), toolContext);
         Assertions.assertEquals(ToolResult.Status.ERROR, plainErrRes.status());
         Assertions.assertTrue(plainErrRes.content().contains("abc"), plainErrRes.content());
+
+        // 3b. Text-stored cart badge value ("CART\n0") provides corrective guidance
+        final ObjectNode badgeErrArgs = MAPPER.createObjectNode();
+        badgeErrArgs.put("selector", ".cart-dropdown-item");
+        badgeErrArgs.put("operator", "GT");
+        badgeErrArgs.put("compareToVariable", "lineItemCount");
+        final ToolResult badgeErrRes = assertCountTool.execute(new ToolCall("call-err-badge", "assert_count", badgeErrArgs), toolContext);
+        Assertions.assertEquals(ToolResult.Status.ERROR, badgeErrRes.status());
+        final String badgeErrMsg = MAPPER.readTree(badgeErrRes.content()).path("message").asText();
+        Assertions.assertTrue(badgeErrMsg.contains("Session variable 'lineItemCount' has non-integer value 'CART\n0' and cannot be used with 'compareToVariable' in assert_count."),
+                badgeErrMsg);
+        Assertions.assertTrue(badgeErrMsg.contains("assert_text"), badgeErrMsg);
+        Assertions.assertTrue(badgeErrMsg.contains("store(mode='count')"), badgeErrMsg);
+        Assertions.assertTrue(badgeErrMsg.contains("collapsed or auto-closing"), badgeErrMsg);
 
         // 4. Sensitive non-integer value redacted
         final ObjectNode sensErrArgs = MAPPER.createObjectNode();

@@ -3448,8 +3448,8 @@ public final class BrowserToolProvider
         props.putObject("count").put("type", "integer").put("description", "Expected count of matching elements (required unless 'compareToVariable' is provided)");
         props.putObject("compareToVariable").put("type", "string").put(
                 "description",
-                "Name of a session variable holding an integer count to compare against (e.g. 'storedPreviousCount' or '${storedPreviousCount}'). "
-                        + "Resolved dynamically at runtime; takes precedence over 'count' when provided.");
+                "Name of a session variable holding an integer DOM element count (e.g. captured via store(mode='count'), such as 'storedPreviousCount' or '${storedPreviousCount}'). "
+                        + "Resolved dynamically at runtime; takes precedence over 'count' when provided. Do not pass non-integer text captured via store(mode='text').");
         final ArrayNode operatorEnum = props.putObject("operator")
                 .put("type", "string")
                 .put("description", "Comparison operator ('EXACT', 'MIN' (>=), 'MAX' (<=), 'GT' (>), 'LT' (<), 'NOT_EQUALS' (!=), default: 'EXACT')")
@@ -3468,9 +3468,11 @@ public final class BrowserToolProvider
 
         final ToolDefinition def = new ToolDefinition(
                 "assert_count",
-                "Asserts that the count of elements matching a selector satisfies expected criteria "
+                "Asserts that the count of matching DOM elements (default visibleOnly=true) satisfies expected criteria "
                         + "(EXACT, MIN (>=), MAX (<=), GT (>), LT (<), or NOT_EQUALS (!=)), "
-                        + "against either a static 'count' or a dynamic session variable via 'compareToVariable'",
+                        + "against either a static 'count' or an integer session variable via 'compareToVariable'. "
+                        + "Counts matching DOM elements, not numeric text displayed inside a single badge/label (use 'assert_text' for text counters); "
+                        + "elements inside collapsed or auto-closing overlays/dropdowns count as 0 when hidden.",
                 schema);
         return new AiTool()
         {
@@ -3547,7 +3549,10 @@ public final class BrowserToolProvider
                         return ToolResult.error(
                                 call.callId(),
                                 errorNode("Session variable '" + compareVarName + "' has non-integer value '" + safeVal
-                                        + "' and cannot be used with 'compareToVariable' in assert_count.").toString());
+                                        + "' and cannot be used with 'compareToVariable' in assert_count. "
+                                        + "'assert_count' counts visible matching DOM elements (default visibleOnly=true) against an integer baseline captured via store(mode='count'); "
+                                        + "if you captured single-element text or a numeric badge via store(mode='text'), verify the visible element text with 'assert_text' instead of 'assert_count' "
+                                        + "(and avoid asserting counts inside collapsed or auto-closing overlays/dropdowns without ensuring they remain visibly open).").toString());
                     }
                 }
                 else if (hasCount)
@@ -6584,7 +6589,7 @@ public final class BrowserToolProvider
         props.putObject("value").put("type", "string").put("description", "Literal value to store directly instead of reading element text");
         final ArrayNode modeEnum = props.putObject("mode")
                 .put("type", "string")
-                .put("description", "Capture mode: 'text' (default, captures text/value of a single element) or 'count' (captures the number of elements matching 'selector')")
+                .put("description", "Capture mode: 'text' (default, captures text/value of a single element such as labels, prices, or numeric counter badges) or 'count' (captures the integer number of matching DOM elements for use with assert_count 'compareToVariable')")
                 .putArray("enum");
         modeEnum.add("text");
         modeEnum.add("count");

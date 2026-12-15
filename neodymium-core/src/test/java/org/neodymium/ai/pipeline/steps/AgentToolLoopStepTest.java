@@ -8061,4 +8061,177 @@ public class AgentToolLoopStepTest
         Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(closingDefaultRef[0]));
         Assertions.assertEquals(List.of("closing-tab", "surviving-main"), retrySwitchedHandles);
     }
+
+    @Test
+    public void testIsNonNegativeIntegerCountValueBoundaries()
+    {
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue(0));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue(12));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue(0L));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue((long) Integer.MAX_VALUE));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue((short) 3));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue((byte) 1));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue("0"));
+        Assertions.assertTrue(AgentToolLoopStep.isNonNegativeIntegerCountValue(" 42 "));
+
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue(null));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue(-1));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue(-1L));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue((long) Integer.MAX_VALUE + 1L));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue((short) -1));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue((byte) -1));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue(""));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("   "));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("+1"));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("-5"));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("1.5"));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("CART\n0"));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("perfect"));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("[SENSITIVE_VALUE]"));
+        Assertions.assertFalse(AgentToolLoopStep.isNonNegativeIntegerCountValue("999999999999"));
+    }
+
+    @Test
+    public void testCompareToVariablePromptHintGatedToNonNegativeIntegerVarsAndRule4Guidance() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Completed");
+            }
+        });
+
+        // 1. Non-integer text-stored counter ("CART\n0") + string dataset variable ("perfect")
+        final SessionData nonIntData = new SessionData();
+        nonIntData.putDynamic("lineItemCount", "CART\n0", false);
+        nonIntData.putDynamic("testId", "perfect", false);
+        final ExecutionContext nonIntCtx = new ExecutionContext(nonIntData);
+        final PlaybookStep nonIntStep = new PlaybookStep("Verify that the cart item count is higher than ${lineItemCount} on ${testId}.");
+        nonIntStep.setRawInstruction("Verify that the cart item count is higher than ${lineItemCount} on ${testId}.");
+        nonIntCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, nonIntStep);
+        nonIntCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify that the cart item count is higher than CART\n0 on perfect.");
+
+        final AtomicReference<String> nonIntUserPrompt = new AtomicReference<>();
+        final AtomicReference<String> observedSystemPrompt = new AtomicReference<>();
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), (req, ctx) ->
+        {
+            observedSystemPrompt.set(req.messages().get(0).content());
+            nonIntUserPrompt.set(req.messages().get(req.messages().size() - 1).content());
+            return new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-nonint", "complete_step", MAPPER.createObjectNode().put("summary", "ok"))));
+        }, 5).execute(nonIntCtx);
+
+        Assertions.assertTrue(nonIntUserPrompt.get().contains("Current step references session variable(s): ${lineItemCount}, ${testId}."),
+                nonIntUserPrompt.get());
+        Assertions.assertFalse(nonIntUserPrompt.get().contains("compareToVariable"), nonIntUserPrompt.get());
+        Assertions.assertFalse(nonIntUserPrompt.get().contains("assert_count"), nonIntUserPrompt.get());
+
+        // Verify System Prompt Rule 4 boundary guidance
+        Assertions.assertTrue(observedSystemPrompt.get().contains("do NOT use 'assert_count' or store(mode: 'count') to compare numeric text/badges displayed inside a single element"),
+                observedSystemPrompt.get());
+        Assertions.assertTrue(observedSystemPrompt.get().contains("assert_text"), observedSystemPrompt.get());
+        Assertions.assertTrue(observedSystemPrompt.get().contains("collapsed or auto-closing overlays/dropdowns"),
+                observedSystemPrompt.get());
+
+        // 2. Negative integer and sensitive integer variables must NOT emit compareToVariable hint
+        final SessionData negSensData = new SessionData();
+        negSensData.putDynamic("delta", "-5", false);
+        negSensData.putDynamic("pin", "1234", true);
+        final ExecutionContext negSensCtx = new ExecutionContext(negSensData);
+        final PlaybookStep negSensStep = new PlaybookStep("Verify ${delta} and ${pin}.");
+        negSensStep.setRawInstruction("Verify ${delta} and ${pin}.");
+        negSensCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, negSensStep);
+        negSensCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify -5 and [SENSITIVE_VALUE].");
+
+        final AtomicReference<String> negSensUserPrompt = new AtomicReference<>();
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), (req, ctx) ->
+        {
+            negSensUserPrompt.set(req.messages().get(req.messages().size() - 1).content());
+            return new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-negsens", "complete_step", MAPPER.createObjectNode().put("summary", "ok"))));
+        }, 5).execute(negSensCtx);
+
+        Assertions.assertTrue(negSensUserPrompt.get().contains("Current step references session variable(s): ${delta}, ${pin}."),
+                negSensUserPrompt.get());
+        Assertions.assertFalse(negSensUserPrompt.get().contains("compareToVariable"), negSensUserPrompt.get());
+
+        // 3. Mixed referenced variables (integer + string): emit qualified hint naming ONLY the integer variable
+        final SessionData mixedData = new SessionData();
+        mixedData.putDynamic("storedPreviousCount", "12", false);
+        mixedData.putDynamic("testId", "perfect", false);
+        final ExecutionContext mixedCtx = new ExecutionContext(mixedData);
+        final PlaybookStep mixedStep = new PlaybookStep("Verify more than ${storedPreviousCount} cards on ${testId}.");
+        mixedStep.setRawInstruction("Verify more than ${storedPreviousCount} cards on ${testId}.");
+        mixedCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, mixedStep);
+        mixedCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify more than 12 cards on perfect.");
+
+        final AtomicReference<String> mixedUserPrompt = new AtomicReference<>();
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), (req, ctx) ->
+        {
+            mixedUserPrompt.set(req.messages().get(req.messages().size() - 1).content());
+            return new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-mixed", "complete_step", MAPPER.createObjectNode().put("summary", "ok"))));
+        }, 5).execute(mixedCtx);
+
+        Assertions.assertTrue(mixedUserPrompt.get().contains("Current step references session variable(s): ${storedPreviousCount}, ${testId}."),
+                mixedUserPrompt.get());
+        Assertions.assertTrue(mixedUserPrompt.get().contains("against ${storedPreviousCount}, pass compareToVariable"),
+                mixedUserPrompt.get());
+        Assertions.assertTrue(mixedUserPrompt.get().contains("not numeric text inside a single badge/label"),
+                mixedUserPrompt.get());
+
+        // 4. Compound step with sub-steps: sub-step referencing integer emits hint; sub-step referencing text-stored value suppresses it
+        final PlaybookStep compoundIntParent = new PlaybookStep("Locate product grid");
+        final PlaybookStep compoundIntSub = new PlaybookStep("Verify more than ${storedPreviousCount} items are shown");
+        compoundIntSub.setRawInstruction("Verify more than ${storedPreviousCount} items are shown");
+        compoundIntParent.getSubSteps().add(compoundIntSub);
+        final ExecutionContext compoundIntCtx = new ExecutionContext(mixedData);
+        compoundIntCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, compoundIntParent);
+        compoundIntCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, compoundIntParent.getFullInstruction());
+
+        final AtomicReference<String> compoundIntPrompt = new AtomicReference<>();
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), (req, ctx) ->
+        {
+            compoundIntPrompt.set(req.messages().get(req.messages().size() - 1).content());
+            return new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-compint", "complete_step", MAPPER.createObjectNode().put("summary", "ok"))));
+        }, 5).execute(compoundIntCtx);
+
+        Assertions.assertTrue(compoundIntPrompt.get().contains("Current step references session variable(s): ${storedPreviousCount}."),
+                compoundIntPrompt.get());
+        Assertions.assertTrue(compoundIntPrompt.get().contains("against ${storedPreviousCount}, pass compareToVariable"),
+                compoundIntPrompt.get());
+
+        final PlaybookStep compoundNonIntParent = new PlaybookStep("Locate the first product card");
+        final PlaybookStep compoundNonIntSub = new PlaybookStep("Verify that the cart item count is higher than ${lineItemCount}.");
+        compoundNonIntSub.setRawInstruction("Verify that the cart item count is higher than ${lineItemCount}.");
+        compoundNonIntParent.getSubSteps().add(compoundNonIntSub);
+        final ExecutionContext compoundNonIntCtx = new ExecutionContext(nonIntData);
+        compoundNonIntCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, compoundNonIntParent);
+        compoundNonIntCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, compoundNonIntParent.getFullInstruction());
+
+        final AtomicReference<String> compoundNonIntPrompt = new AtomicReference<>();
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), (req, ctx) ->
+        {
+            compoundNonIntPrompt.set(req.messages().get(req.messages().size() - 1).content());
+            return new LlmResponse("Done", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-compnonint", "complete_step", MAPPER.createObjectNode().put("summary", "ok"))));
+        }, 5).execute(compoundNonIntCtx);
+
+        Assertions.assertTrue(compoundNonIntPrompt.get().contains("Current step references session variable(s): ${lineItemCount}."),
+                compoundNonIntPrompt.get());
+        Assertions.assertFalse(compoundNonIntPrompt.get().contains("compareToVariable"), compoundNonIntPrompt.get());
+    }
 }
