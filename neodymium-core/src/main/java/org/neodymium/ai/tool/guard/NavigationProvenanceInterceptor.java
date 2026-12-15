@@ -35,7 +35,6 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -43,7 +42,6 @@ import java.util.regex.Pattern;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
-import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.prompt.DefaultActionSanitizer.FieldKind;
@@ -498,11 +496,9 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         {
             return false;
         }
-        final Map<String, String> rawSensitive = sessionData.getRawSensitiveData();
         for (final String key : stepCredentialPlaceholders)
         {
-            final DataEntry entry = sessionData.getEntry(key);
-            if ((entry != null && entry.sensitive()) || (rawSensitive != null && rawSensitive.containsKey(key)))
+            if (sessionData.isTransitivelySensitive(key))
             {
                 return true;
             }

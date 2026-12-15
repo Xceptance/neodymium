@@ -932,4 +932,35 @@ public final class SessionDataTest
         assertTrue(sessionData.isRuntimeVariable("expectedCount"));
         assertFalse(sessionData.isRuntimeVariable("laterRuntime"));
     }
+
+    @Test
+    public void testIsTransitivelySensitiveTracksNestedSensitivePlaceholdersSafely()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secret.pin", "9017", true);
+        sessionData.putDynamic("api.token", "tok-999", true);
+        sessionData.putDynamic("pinCode", "PIN${secret.pin}", false);
+        sessionData.putDynamic("authHeader", "Bearer ${api.token}", false);
+        sessionData.putDynamic("nestedHeader", "X-Auth: ${authHeader}", false);
+        sessionData.putDynamic("plainLabel", "Order #${orderNum}", false);
+        sessionData.putDynamic("orderNum", "12345", false);
+        sessionData.putDynamic("cycA", "${cycB}", false);
+        sessionData.putDynamic("cycB", "${cycA}", false);
+
+        assertTrue(sessionData.isTransitivelySensitive("secret.pin"));
+        assertTrue(sessionData.isTransitivelySensitive("pinCode"),
+            "Composite variable referencing sensitive key must be transitively sensitive");
+        assertTrue(sessionData.isTransitivelySensitive("authHeader"),
+            "Composite header referencing sensitive token must be transitively sensitive");
+        assertTrue(sessionData.isTransitivelySensitive("nestedHeader"),
+            "Multi-hop transitive reference to sensitive variable must be detected");
+        assertFalse(sessionData.isTransitivelySensitive("plainLabel"),
+            "Composite variable referencing only non-sensitive variables must not be sensitive");
+        assertFalse(sessionData.isTransitivelySensitive("cycA"),
+            "Circular variable references must terminate cleanly as non-sensitive");
+        assertEquals("Bearer ${api.token}", sessionData.resolveNonSensitiveVariables("${authHeader}"),
+            "resolveNonSensitiveVariables contract must stay intact");
+        assertFalse(sessionData.getRawSensitiveData().containsKey("authHeader"),
+            "Composite non-sensitive key must not pollute getRawSensitiveData and shadow shorter secrets");
+    }
 }

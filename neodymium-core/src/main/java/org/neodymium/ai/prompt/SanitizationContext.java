@@ -247,7 +247,6 @@ public final class SanitizationContext
             extractCompositeCandidates(
                 template,
                 data,
-                rawSensitiveMap,
                 templateOrderMap,
                 hintReferencedVars,
                 seenCompositeTokens,
@@ -264,8 +263,7 @@ public final class SanitizationContext
             {
                 continue;
             }
-            final DataEntry entry = data.getEntry(key);
-            final boolean isSensitive = (entry != null && entry.sensitive()) || rawSensitiveMap.containsKey(key);
+            final boolean isSensitive = data.isTransitivelySensitive(key);
             if (isSensitive)
             {
                 referencedSensitiveKeys.add(key);
@@ -296,14 +294,13 @@ public final class SanitizationContext
             for (final String runtimeKey : runtimeKeys)
             {
                 allowlistedVars.add(runtimeKey);
-                final DataEntry entry = data.getEntry(runtimeKey);
-                final boolean isSensitive = (entry != null && entry.sensitive()) || rawSensitiveMap.containsKey(runtimeKey);
                 if (coveredExplicitKeys.contains(runtimeKey))
                 {
                     continue;
                 }
                 if (isNamedAsWordInTemplates(runtimeKey, rawTemplates))
                 {
+                    final boolean isSensitive = data.isTransitivelySensitive(runtimeKey);
                     if (isSensitive)
                     {
                         referencedSensitiveKeys.add(runtimeKey);
@@ -625,7 +622,6 @@ public final class SanitizationContext
     private static void extractCompositeCandidates(
             final String template,
             final SessionData data,
-            final Map<String, String> rawSensitiveMap,
             final Map<String, Integer> templateOrderMap,
             final Set<String> hintReferencedVars,
             final Set<String> seenCompositeTokens,
@@ -697,8 +693,7 @@ public final class SanitizationContext
                     allResolvable = false;
                     break;
                 }
-                final DataEntry entry = data.getEntry(k);
-                if ((entry != null && entry.sensitive()) || rawSensitiveMap.containsKey(k))
+                if (data.isTransitivelySensitive(k))
                 {
                     anySensitive = true;
                 }

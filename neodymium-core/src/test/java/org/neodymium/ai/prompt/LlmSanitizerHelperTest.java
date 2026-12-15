@@ -1203,5 +1203,49 @@ public class LlmSanitizerHelperTest
         );
         assertEquals("Alert ${login.passwordHint} raw [MASKED_VAR_user.password]", maskedAlert);
     }
+
+    @Test
+    public void testOutboundMaskingRedactsBraceContainingSecretsInsideUnknownPlaceholderSpans()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("api.secret", "Pass}1234", true);
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("login.passwordHint", "Use your passphrase", false);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${user.password} with ${login.passwordHint}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final String dom = "### Current Page State & Interactive Elements:\n"
+                + "<script>const a='${a Pass}1234', b='${Pass}1234', c='${oldPass}1234';</script>\n"
+                + "<span>Known: ${user.password} / ${login.passwordHint}</span>";
+            final LlmRequest req = new LlmRequest(
+                List.of(ChatMessage.system("sys"), ChatMessage.user(dom)),
+                List.of(),
+                null,
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(req);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(req, payload);
+            final String out = wireReq.userMessage();
+
+            assertFalse(out.contains("Pass}1234"),
+                "Secret containing '}' after an unclosed '${' must never leak in plaintext");
+            assertTrue(out.contains("const a='${a [REDACTED]', b='${[REDACTED]', c='${old[REDACTED]';"),
+                "All unknown '${...}' spans splitting a '}'-containing secret must redact cleanly");
+            assertTrue(out.contains("Known: ${user.password} / ${login.passwordHint}"),
+                "Known placeholders must remain preserved verbatim");
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
 }
 

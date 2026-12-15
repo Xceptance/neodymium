@@ -159,6 +159,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         final boolean isStore = "STORE".equals(actionType);
         final boolean isAssertUrl = "ASSERT_URL".equals(actionType);
         final boolean isAssertAttribute = "ASSERT_ATTRIBUTE".equals(actionType);
+        final boolean isTextAssertion = "ASSERT_TEXT".equals(actionType) || "ASSERT".equals(actionType);
         final boolean isFillForm = "FILL_FORM".equals(actionType);
         final boolean isStructuralEnum = STRUCTURAL_ENUM_ACTIONS.contains(actionType);
 
@@ -232,9 +233,19 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 }
             }
 
-            // Pass 2: Selector and frame fields (conservative rules, respects remaining budget)
+            // Pass 2: Selector and frame fields (conservative rules, respects remaining budget + whole-region text-matcher allowance for text assertions)
             final Map<String, Integer> postDataBudget = new HashMap<>(remainingBudget);
-            sanitizedTarget = sanitizeTextInternal(rawAction.getTarget(), context, FieldKind.SELECTOR, excludedVars, new HashMap<>(postDataBudget));
+            final Map<String, Integer> targetWholeRegionAllowance = isTextAssertion
+                ? buildSelectorWholeRegionBudget(prePass1Budget, postDataBudget)
+                : null;
+            sanitizedTarget = sanitizeTextInternal(
+                rawAction.getTarget(),
+                context,
+                FieldKind.SELECTOR,
+                excludedVars,
+                new HashMap<>(postDataBudget),
+                prepareSelectorWholeRegionBudget(rawAction.getTarget(), targetWholeRegionAllowance)
+            );
         }
 
         // Pass 3: Prose fields (does not fail due to primary data/selector budget)
@@ -258,6 +269,10 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         sanitizedAction.setAdjust(rawAction.getAdjust());
         sanitizedAction.setSelfCritique(rawAction.getSelfCritique());
 
+        final Map<String, Integer> selectorBudgetBase = new HashMap<>(remainingBudget);
+        final Map<String, Integer> selectorWholeRegionAllowance = isTextAssertion
+            ? buildSelectorWholeRegionBudget(prePass1Budget, selectorBudgetBase)
+            : null;
         final List<LocatorCandidate> sanitizedCandidates = new ArrayList<>();
         if (rawAction.getCandidateLocators() != null)
         {
@@ -266,7 +281,13 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 if (candidate != null)
                 {
                     final String sanitizedCandidateTarget = sanitizeTextInternal(
-                        candidate.getLocator(), context, FieldKind.SELECTOR, excludedVars, new HashMap<>(remainingBudget));
+                        candidate.getLocator(),
+                        context,
+                        FieldKind.SELECTOR,
+                        excludedVars,
+                        new HashMap<>(selectorBudgetBase),
+                        prepareSelectorWholeRegionBudget(candidate.getLocator(), selectorWholeRegionAllowance)
+                    );
                     sanitizedCandidates.add(new LocatorCandidate(
                         sanitizedCandidateTarget, candidate.getStrategy(), candidate.getScore(), candidate.getReasoning()));
                 }
@@ -279,7 +300,14 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         sanitizedAction.setHasElse(rawAction.getHasElse());
         if (rawAction.getFrame() != null)
         {
-            sanitizedAction.setFrame(sanitizeTextInternal(rawAction.getFrame(), context, FieldKind.SELECTOR, excludedVars, new HashMap<>(remainingBudget)));
+            sanitizedAction.setFrame(sanitizeTextInternal(
+                rawAction.getFrame(),
+                context,
+                FieldKind.SELECTOR,
+                excludedVars,
+                new HashMap<>(selectorBudgetBase),
+                prepareSelectorWholeRegionBudget(rawAction.getFrame(), selectorWholeRegionAllowance)
+            ));
         }
         sanitizedAction.setSubStepIndex(rawAction.getSubStepIndex());
         if (rawAction.getSubStepInstruction() != null)
@@ -289,7 +317,14 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         sanitizedAction.setHealed(rawAction.isHealed());
         if (rawAction.getExpectedTarget() != null)
         {
-            sanitizedAction.setExpectedTarget(sanitizeTextInternal(rawAction.getExpectedTarget(), context, FieldKind.SELECTOR, excludedVars, new HashMap<>(remainingBudget)));
+            sanitizedAction.setExpectedTarget(sanitizeTextInternal(
+                rawAction.getExpectedTarget(),
+                context,
+                FieldKind.SELECTOR,
+                excludedVars,
+                new HashMap<>(selectorBudgetBase),
+                prepareSelectorWholeRegionBudget(rawAction.getExpectedTarget(), selectorWholeRegionAllowance)
+            ));
         }
 
         sanitizeActionParameters(
@@ -354,6 +389,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         final boolean isStoreTool = "store".equals(cleanTool);
         final boolean isAssertCount = "assert_count".equals(cleanTool);
         final boolean isAssertAttribute = "assert_attribute".equals(cleanTool) || "assert_attr".equals(cleanTool);
+        final boolean isTextAssertion = "assert_text".equals(cleanTool);
         final boolean isUrlTool = "navigate".equals(cleanTool) || "goto".equals(cleanTool) || "assert_url".equals(cleanTool);
         final boolean isScriptTool = "execute_script".equals(cleanTool);
         final boolean isFillForm = "fill_form".equals(cleanTool);
@@ -372,6 +408,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
 
         final ObjectNode sanitizedArgs = args.deepCopy();
         final Map<String, Integer> remainingBudget = new HashMap<>(context.getOccurrenceBudget());
+        final Map<String, Integer> prePass1Budget = new HashMap<>(remainingBudget);
         final List<String> fieldNames = collectFieldNames(args);
 
         if (isBranch)
@@ -410,12 +447,15 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final FieldKind kind = classifyToolFieldPass1(fieldName, isUrlTool);
             if (kind == FieldKind.DATA_VALUE || kind == FieldKind.URL)
             {
-                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, kind, context, excludedVars, remainingBudget, true);
+                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, kind, context, excludedVars, remainingBudget, true, null);
             }
         }
 
-        // Pass 2: Selector & frame fields (conservative rules, respects remaining budget)
+        // Pass 2: Selector & frame fields (conservative rules, respects remaining budget + whole-region text-matcher allowance for assert_text)
         final Map<String, Integer> postDataBudget = new HashMap<>(remainingBudget);
+        final Map<String, Integer> selectorWholeRegionAllowance = isTextAssertion
+            ? buildSelectorWholeRegionBudget(prePass1Budget, postDataBudget)
+            : null;
         for (final String fieldName : fieldNames)
         {
             if (isSkippedToolField(fieldName, storeKeyField, isAssertCount, isAssertAttribute, isScriptTool, isBranch))
@@ -429,7 +469,17 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             }
             if (isSelectorToolField(fieldName, isUrlTool))
             {
-                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, FieldKind.SELECTOR, context, excludedVars, new HashMap<>(postDataBudget), false);
+                sanitizeJsonFieldValue(
+                    sanitizedArgs,
+                    fieldName,
+                    valueNode,
+                    FieldKind.SELECTOR,
+                    context,
+                    excludedVars,
+                    new HashMap<>(postDataBudget),
+                    false,
+                    selectorWholeRegionAllowance
+                );
             }
         }
 
@@ -451,7 +501,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             }
             if (classifyToolFieldPass1(fieldName, isUrlTool) == null && !isSelectorToolField(fieldName, isUrlTool))
             {
-                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, FieldKind.PROSE, context, excludedVars, null, false);
+                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, FieldKind.PROSE, context, excludedVars, null, false, null);
             }
         }
 
@@ -497,15 +547,26 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             return null;
         }
 
+        final String actionType = rawAction.getType() != null ? rawAction.getType().trim().toUpperCase(Locale.ROOT) : "";
+        final boolean isUrlTarget = "NAVIGATE".equals(actionType) || "GOTO".equals(actionType) || "ASSERT_URL".equals(actionType);
+        final boolean isFillForm = "FILL_FORM".equals(actionType);
+
         final List<String> sanitizedValues = new ArrayList<>();
         for (final String val : rawAction.getValues())
         {
-            sanitizedValues.add(replaceSensitiveWithBoundaries(val, sortedSensitive, knownPlaceholderKeys));
+            if (isFillForm)
+            {
+                sanitizedValues.add(scrubFillFormValueSensitiveOnly(val, sortedSensitive, knownPlaceholderKeys));
+            }
+            else
+            {
+                sanitizedValues.add(replaceSensitiveWithBoundaries(val, sortedSensitive, knownPlaceholderKeys, false));
+            }
         }
 
-        final String sanitizedTarget = replaceSensitiveWithBoundaries(rawAction.getTarget(), sortedSensitive, knownPlaceholderKeys);
-        final String sanitizedDesc = replaceSensitiveWithBoundaries(rawAction.getDescription(), sortedSensitive, knownPlaceholderKeys);
-        final String sanitizedReasoning = replaceSensitiveWithBoundaries(rawAction.getReasoning(), sortedSensitive, knownPlaceholderKeys);
+        final String sanitizedTarget = replaceSensitiveWithBoundaries(rawAction.getTarget(), sortedSensitive, knownPlaceholderKeys, !isUrlTarget);
+        final String sanitizedDesc = replaceSensitiveWithBoundaries(rawAction.getDescription(), sortedSensitive, knownPlaceholderKeys, false);
+        final String sanitizedReasoning = replaceSensitiveWithBoundaries(rawAction.getReasoning(), sortedSensitive, knownPlaceholderKeys, false);
 
         final Action sanitizedAction = new Action(
             rawAction.getType(),
@@ -517,7 +578,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             rawAction.isNegated()
         );
 
-        sanitizedAction.setStepInstruction(replaceSensitiveWithBoundaries(rawAction.getStepInstruction(), sortedSensitive, knownPlaceholderKeys));
+        sanitizedAction.setStepInstruction(replaceSensitiveWithBoundaries(rawAction.getStepInstruction(), sortedSensitive, knownPlaceholderKeys, false));
         sanitizedAction.setStepLine(rawAction.getStepLine());
         sanitizedAction.setStepFile(rawAction.getStepFile());
         sanitizedAction.setStepScreenshotHash(rawAction.getStepScreenshotHash());
@@ -531,7 +592,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 if (candidate != null)
                 {
-                    final String cleanLoc = replaceSensitiveWithBoundaries(candidate.getLocator(), sortedSensitive, knownPlaceholderKeys);
+                    final String cleanLoc = replaceSensitiveWithBoundaries(candidate.getLocator(), sortedSensitive, knownPlaceholderKeys, true);
                     sanitizedCandidates.add(new LocatorCandidate(
                         cleanLoc, candidate.getStrategy(), candidate.getScore(), candidate.getReasoning()));
                 }
@@ -544,17 +605,17 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         sanitizedAction.setHasElse(rawAction.getHasElse());
         if (rawAction.getFrame() != null)
         {
-            sanitizedAction.setFrame(replaceSensitiveWithBoundaries(rawAction.getFrame(), sortedSensitive, knownPlaceholderKeys));
+            sanitizedAction.setFrame(replaceSensitiveWithBoundaries(rawAction.getFrame(), sortedSensitive, knownPlaceholderKeys, true));
         }
         sanitizedAction.setSubStepIndex(rawAction.getSubStepIndex());
         if (rawAction.getSubStepInstruction() != null)
         {
-            sanitizedAction.setSubStepInstruction(replaceSensitiveWithBoundaries(rawAction.getSubStepInstruction(), sortedSensitive, knownPlaceholderKeys));
+            sanitizedAction.setSubStepInstruction(replaceSensitiveWithBoundaries(rawAction.getSubStepInstruction(), sortedSensitive, knownPlaceholderKeys, false));
         }
         sanitizedAction.setHealed(rawAction.isHealed());
         if (rawAction.getExpectedTarget() != null)
         {
-            sanitizedAction.setExpectedTarget(replaceSensitiveWithBoundaries(rawAction.getExpectedTarget(), sortedSensitive, knownPlaceholderKeys));
+            sanitizedAction.setExpectedTarget(replaceSensitiveWithBoundaries(rawAction.getExpectedTarget(), sortedSensitive, knownPlaceholderKeys, true));
         }
 
         sanitizeActionParametersSensitiveOnly(rawAction.getParameters(), sanitizedAction.getParameters(), sortedSensitive, knownPlaceholderKeys);
@@ -737,7 +798,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final SanitizationContext context,
             final Set<String> excludedVars,
             final Map<String, Integer> budgetMap,
-            final boolean debitExisting)
+            final boolean debitExisting,
+            final Map<String, Integer> selectorWholeRegionAllowance)
     {
         if (valueNode.isTextual())
         {
@@ -746,7 +808,10 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 debitExistingPlaceholders(raw, budgetMap);
             }
-            final String cleaned = sanitizeTextInternal(raw, context, fieldKind, excludedVars, budgetMap);
+            final Map<String, Integer> wholeRegionBudget = fieldKind == FieldKind.SELECTOR
+                ? prepareSelectorWholeRegionBudget(raw, selectorWholeRegionAllowance)
+                : null;
+            final String cleaned = sanitizeTextInternal(raw, context, fieldKind, excludedVars, budgetMap, wholeRegionBudget);
             if (!cleaned.equals(raw))
             {
                 parent.put(fieldName, cleaned);
@@ -754,11 +819,11 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         else if (valueNode instanceof final ArrayNode arr)
         {
-            sanitizeJsonArray(arr, fieldKind, context, excludedVars, budgetMap, debitExisting);
+            sanitizeJsonArray(arr, fieldKind, context, excludedVars, budgetMap, debitExisting, selectorWholeRegionAllowance);
         }
         else if (valueNode instanceof final ObjectNode obj)
         {
-            sanitizeJsonObject(obj, fieldKind, context, excludedVars, budgetMap, debitExisting);
+            sanitizeJsonObject(obj, fieldKind, context, excludedVars, budgetMap, debitExisting, selectorWholeRegionAllowance);
         }
     }
 
@@ -768,7 +833,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final SanitizationContext context,
             final Set<String> excludedVars,
             final Map<String, Integer> budgetMap,
-            final boolean debitExisting)
+            final boolean debitExisting,
+            final Map<String, Integer> selectorWholeRegionAllowance)
     {
         for (final String childKey : collectFieldNames(obj))
         {
@@ -779,7 +845,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final JsonNode child = obj.get(childKey);
             if (child != null)
             {
-                sanitizeJsonFieldValue(obj, childKey, child, fieldKind, context, excludedVars, budgetMap, debitExisting);
+                sanitizeJsonFieldValue(
+                    obj, childKey, child, fieldKind, context, excludedVars, budgetMap, debitExisting, selectorWholeRegionAllowance);
             }
         }
     }
@@ -790,7 +857,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final SanitizationContext context,
             final Set<String> excludedVars,
             final Map<String, Integer> budgetMap,
-            final boolean debitExisting)
+            final boolean debitExisting,
+            final Map<String, Integer> selectorWholeRegionAllowance)
     {
         for (int i = 0; i < arr.size(); i++)
         {
@@ -806,7 +874,10 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 {
                     debitExistingPlaceholders(raw, budgetMap);
                 }
-                final String cleaned = sanitizeTextInternal(raw, context, fieldKind, excludedVars, budgetMap);
+                final Map<String, Integer> wholeRegionBudget = fieldKind == FieldKind.SELECTOR
+                    ? prepareSelectorWholeRegionBudget(raw, selectorWholeRegionAllowance)
+                    : null;
+                final String cleaned = sanitizeTextInternal(raw, context, fieldKind, excludedVars, budgetMap, wholeRegionBudget);
                 if (!cleaned.equals(raw))
                 {
                     arr.set(i, TextNode.valueOf(cleaned));
@@ -814,11 +885,11 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             }
             else if (elem instanceof final ObjectNode childObj)
             {
-                sanitizeJsonObject(childObj, fieldKind, context, excludedVars, budgetMap, debitExisting);
+                sanitizeJsonObject(childObj, fieldKind, context, excludedVars, budgetMap, debitExisting, selectorWholeRegionAllowance);
             }
             else if (elem instanceof final ArrayNode childArr)
             {
-                sanitizeJsonArray(childArr, fieldKind, context, excludedVars, budgetMap, debitExisting);
+                sanitizeJsonArray(childArr, fieldKind, context, excludedVars, budgetMap, debitExisting, selectorWholeRegionAllowance);
             }
         }
     }
@@ -956,6 +1027,35 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         return node;
     }
 
+    private static String scrubFillFormValueSensitiveOnly(
+            final String rawVal,
+            final List<Map.Entry<String, String>> sortedSensitive,
+            final Set<String> knownPlaceholderKeys)
+    {
+        if (rawVal == null || rawVal.isBlank())
+        {
+            return rawVal;
+        }
+        final String trimmed = rawVal.trim();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]"))
+        {
+            try
+            {
+                final JsonNode tree = MAPPER.readTree(rawVal);
+                if (tree instanceof final ArrayNode arr)
+                {
+                    final JsonNode snapshot = arr.deepCopy();
+                    final JsonNode scrubbed = scrubJsonNodeSensitiveOnly(arr, sortedSensitive, knownPlaceholderKeys, false);
+                    return snapshot.equals(scrubbed) ? rawVal : MAPPER.writeValueAsString(scrubbed);
+                }
+            }
+            catch (final Exception ignored)
+            {
+            }
+        }
+        return replaceSensitiveWithBoundaries(rawVal, sortedSensitive, knownPlaceholderKeys, false);
+    }
+
     private static void sanitizeActionParametersSensitiveOnly(
             final Map<String, Object> sourceParams,
             final Map<String, Object> targetParams,
@@ -968,14 +1068,17 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         for (final Map.Entry<String, Object> entry : sourceParams.entrySet())
         {
-            targetParams.put(entry.getKey(), scrubParameterValueSensitiveOnly(entry.getValue(), sortedSensitive, knownPlaceholderKeys));
+            final String key = entry.getKey();
+            final boolean isSelector = key != null && TOOL_SELECTOR_FIELDS.contains(key);
+            targetParams.put(key, scrubParameterValueSensitiveOnly(entry.getValue(), sortedSensitive, knownPlaceholderKeys, isSelector));
         }
     }
 
     private static Object scrubParameterValueSensitiveOnly(
             final Object value,
             final List<Map.Entry<String, String>> sortedSensitive,
-            final Set<String> knownPlaceholderKeys)
+            final Set<String> knownPlaceholderKeys,
+            final boolean isSelector)
     {
         if (value == null)
         {
@@ -983,11 +1086,11 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         if (value instanceof final String str)
         {
-            return replaceSensitiveWithBoundaries(str, sortedSensitive, knownPlaceholderKeys);
+            return replaceSensitiveWithBoundaries(str, sortedSensitive, knownPlaceholderKeys, isSelector);
         }
         if (value instanceof final JsonNode node)
         {
-            return scrubJsonNodeSensitiveOnly(node.deepCopy(), sortedSensitive, knownPlaceholderKeys);
+            return scrubJsonNodeSensitiveOnly(node.deepCopy(), sortedSensitive, knownPlaceholderKeys, isSelector);
         }
         if (value instanceof final Map<?, ?> map)
         {
@@ -996,7 +1099,9 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 if (e.getKey() != null)
                 {
-                    copyMap.put(String.valueOf(e.getKey()), scrubParameterValueSensitiveOnly(e.getValue(), sortedSensitive, knownPlaceholderKeys));
+                    final String keyStr = String.valueOf(e.getKey());
+                    final boolean childIsSelector = isSelector || TOOL_SELECTOR_FIELDS.contains(keyStr);
+                    copyMap.put(keyStr, scrubParameterValueSensitiveOnly(e.getValue(), sortedSensitive, knownPlaceholderKeys, childIsSelector));
                 }
             }
             return copyMap;
@@ -1006,7 +1111,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final List<Object> copyList = new ArrayList<>(list.size());
             for (final Object elem : list)
             {
-                copyList.add(scrubParameterValueSensitiveOnly(elem, sortedSensitive, knownPlaceholderKeys));
+                copyList.add(scrubParameterValueSensitiveOnly(elem, sortedSensitive, knownPlaceholderKeys, isSelector));
             }
             return copyList;
         }
@@ -1016,7 +1121,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
     private static JsonNode scrubJsonNodeSensitiveOnly(
             final JsonNode node,
             final List<Map.Entry<String, String>> sortedSensitive,
-            final Set<String> knownPlaceholderKeys)
+            final Set<String> knownPlaceholderKeys,
+            final boolean isSelector)
     {
         if (node == null || node.isNull())
         {
@@ -1025,7 +1131,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         if (node.isTextual())
         {
             final String raw = node.asText();
-            final String cleaned = replaceSensitiveWithBoundaries(raw, sortedSensitive, knownPlaceholderKeys);
+            final String cleaned = replaceSensitiveWithBoundaries(raw, sortedSensitive, knownPlaceholderKeys, isSelector);
             return cleaned.equals(raw) ? node : TextNode.valueOf(cleaned);
         }
         if (node instanceof final ObjectNode obj)
@@ -1034,7 +1140,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             for (final String k : keys)
             {
                 final JsonNode child = obj.get(k);
-                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive, knownPlaceholderKeys);
+                final boolean childIsSelector = isSelector || TOOL_SELECTOR_FIELDS.contains(k);
+                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive, knownPlaceholderKeys, childIsSelector);
                 if (scrubbedChild != child)
                 {
                     obj.set(k, scrubbedChild);
@@ -1047,7 +1154,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             for (int i = 0; i < arr.size(); i++)
             {
                 final JsonNode child = arr.get(i);
-                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive, knownPlaceholderKeys);
+                final JsonNode scrubbedChild = scrubJsonNodeSensitiveOnly(child, sortedSensitive, knownPlaceholderKeys, isSelector);
                 if (scrubbedChild != child)
                 {
                     arr.set(i, scrubbedChild);
@@ -1113,6 +1220,17 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final Set<String> excludedVars,
             final Map<String, Integer> budgetMap)
     {
+        return sanitizeTextInternal(input, context, fieldKind, excludedVars, budgetMap, null);
+    }
+
+    private static String sanitizeTextInternal(
+            final String input,
+            final SanitizationContext context,
+            final FieldKind fieldKind,
+            final Set<String> excludedVars,
+            final Map<String, Integer> budgetMap,
+            final Map<String, Integer> selectorWholeRegionBudget)
+    {
         if (input == null || input.isEmpty() || context == null || fieldKind == FieldKind.SKIP || context.getCandidates().isEmpty())
         {
             return input;
@@ -1145,7 +1263,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     {
                         continue;
                     }
-                    clean = replaceCandidateOutsideTokens(clean, candidate, REDACTED_TOKEN, fieldKind, context, null, true);
+                    clean = replaceCandidateOutsideTokens(clean, candidate, REDACTED_TOKEN, fieldKind, context, null, true, null);
                     continue;
                 }
                 if (fieldKind != FieldKind.PROSE && LlmSanitizerHelper.isNonTrivialSecret(rawVal) && clean.equals(rawVal))
@@ -1153,7 +1271,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     clean = candidate.replacement();
                     continue;
                 }
-                clean = replaceCandidateOutsideTokens(clean, candidate, REDACTED_TOKEN, fieldKind, context, null, true);
+                clean = replaceCandidateOutsideTokens(clean, candidate, REDACTED_TOKEN, fieldKind, context, null, true, null);
                 continue;
             }
 
@@ -1164,13 +1282,20 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             }
 
             // Occurrence budget enforcement for SELECTOR or short Tier 1 fields on Tier 0/1 template variables
-            // (Sensitive secrets must never be left in plaintext inside selectors due to budget exhaustion)
-            if (!candidate.sensitive()
-                    && (fieldKind == FieldKind.SELECTOR || isShortNonSensitiveTier1(candidate))
-                    && !candidate.inHint()
-                    && budgetMap != null
-                    && candidate.tier() <= SanitizationContext.TIER_EXPLICIT_TEMPLATE
-                    && !hasAvailableBudget(candidate, budgetMap))
+            // (Sensitive secrets must never be left in plaintext inside selectors due to budget exhaustion;
+            // non-short Tier 1 whole-region TEXT_MATCHER/IFRAME_NAME_ATTR matches retain replay parity via selectorWholeRegionBudget.)
+            final boolean budgetExhausted = !candidate.sensitive()
+                && (fieldKind == FieldKind.SELECTOR || isShortNonSensitiveTier1(candidate))
+                && !candidate.inHint()
+                && budgetMap != null
+                && candidate.tier() <= SanitizationContext.TIER_EXPLICIT_TEMPLATE
+                && !hasAvailableBudget(candidate, budgetMap);
+            final boolean allowWholeRegionFallback = budgetExhausted
+                && fieldKind == FieldKind.SELECTOR
+                && !isShortNonSensitiveTier1(candidate)
+                && selectorWholeRegionBudget != null
+                && hasAvailableBudget(candidate, selectorWholeRegionBudget);
+            if (budgetExhausted && !allowWholeRegionFallback)
             {
                 continue;
             }
@@ -1186,7 +1311,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 fieldKind,
                 context,
                 activeBudget,
-                false
+                false,
+                fieldKind == FieldKind.SELECTOR ? selectorWholeRegionBudget : null
             );
         }
 
@@ -1295,6 +1421,59 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
     }
 
+    private static Map<String, Integer> buildSelectorWholeRegionBudget(
+            final Map<String, Integer> prePass1Budget,
+            final Map<String, Integer> postPass1Budget)
+    {
+        if (prePass1Budget == null || prePass1Budget.isEmpty() || postPass1Budget == null)
+        {
+            return null;
+        }
+        Map<String, Integer> allowance = null;
+        for (final Map.Entry<String, Integer> entry : prePass1Budget.entrySet())
+        {
+            final int preCount = entry.getValue() != null ? entry.getValue() : 0;
+            final int postCount = postPass1Budget.getOrDefault(entry.getKey(), 0);
+            if (preCount > 0 && postCount <= 0)
+            {
+                if (allowance == null)
+                {
+                    allowance = new HashMap<>();
+                }
+                allowance.put(entry.getKey(), preCount);
+            }
+        }
+        return allowance;
+    }
+
+    private static Map<String, Integer> prepareSelectorWholeRegionBudget(
+            final String selectorText,
+            final Map<String, Integer> baseAllowance)
+    {
+        if (baseAllowance == null || baseAllowance.isEmpty())
+        {
+            return null;
+        }
+        final Map<String, Integer> copy = new HashMap<>(baseAllowance);
+        debitExistingPlaceholders(selectorText, copy);
+        return copy;
+    }
+
+    private static boolean isWholeAutoParameterizableRegionMatch(
+            final String text,
+            final int matchStart,
+            final int matchEnd,
+            final SanitizationCandidate candidate)
+    {
+        final Region region = SelectorSyntaxHelper.findInnermostRegion(text, matchStart, matchEnd);
+        if (region == null || (region.kind() != RegionKind.TEXT_MATCHER && region.kind() != RegionKind.IFRAME_NAME_ATTR))
+        {
+            return false;
+        }
+        final String unquoted = stripOuterMatchingQuotes(text.substring(region.start(), region.end()).trim());
+        return unquoted.equals(candidate.rawValue());
+    }
+
     private static String replaceCandidateOutsideTokens(
             final String text,
             final SanitizationCandidate candidate,
@@ -1302,7 +1481,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final FieldKind fieldKind,
             final SanitizationContext context,
             final Map<String, Integer> budgetToConsume,
-            final boolean redactedOnlyFallback)
+            final boolean redactedOnlyFallback,
+            final Map<String, Integer> selectorWholeRegionBudget)
     {
         final String target = candidate.rawValue();
         final int targetLen = target.length();
@@ -1334,7 +1514,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     if (innerKey.contains(target) && !context.containsVerbatimInTemplates(target))
                     {
                         final String scrubbedInner = replaceCandidateOutsideTokens(
-                            innerKey, candidate, REDACTED_TOKEN, FieldKind.PROSE, context, null, true);
+                            innerKey, candidate, REDACTED_TOKEN, FieldKind.PROSE, context, null, true, null);
                         if (!scrubbedInner.equals(innerKey))
                         {
                             result.append("${").append(scrubbedInner).append('}');
@@ -1394,11 +1574,19 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 }
                 else
                 {
-                    final boolean budgetOk = !enforcePerMatchBudget || hasAvailableBudget(candidate, budgetToConsume);
-                    if (budgetOk && isMatchPermitted(text, matchStart, matchEnd, candidate, fieldKind, context))
+                    final boolean primaryBudgetOk = !enforcePerMatchBudget || hasAvailableBudget(candidate, budgetToConsume);
+                    final boolean useWholeRegionAllowance = !primaryBudgetOk
+                        && enforcePerMatchBudget
+                        && fieldKind == FieldKind.SELECTOR
+                        && !isShortNonSensitiveTier1(candidate)
+                        && selectorWholeRegionBudget != null
+                        && hasAvailableBudget(candidate, selectorWholeRegionBudget)
+                        && isWholeAutoParameterizableRegionMatch(text, matchStart, matchEnd, candidate);
+                    if ((primaryBudgetOk || useWholeRegionAllowance)
+                            && isMatchPermitted(text, matchStart, matchEnd, candidate, fieldKind, context))
                     {
                         result.append(replacement);
-                        consumeBudget(candidate, budgetToConsume);
+                        consumeBudget(candidate, useWholeRegionAllowance ? selectorWholeRegionBudget : budgetToConsume);
                         modified = true;
                         i = matchEnd;
                         continue;
@@ -1547,7 +1735,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
     private static String replaceSensitiveWithBoundaries(
             final String input,
             final List<Map.Entry<String, String>> sortedSensitive,
-            final Set<String> knownPlaceholderKeys)
+            final Set<String> knownPlaceholderKeys,
+            final boolean isSelector)
     {
         if (input == null || input.isEmpty() || sortedSensitive.isEmpty())
         {
@@ -1562,7 +1751,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             {
                 continue;
             }
-            clean = replaceSensitiveOccurrences(clean, target, "${" + entry.getKey() + "}", true, false, knownPlaceholderKeys);
+            clean = replaceSensitiveOccurrences(clean, target, "${" + entry.getKey() + "}", true, false, knownPlaceholderKeys, isSelector);
         }
         // Pass 2: One-way [REDACTED] fallback for non-trivial or encoding-delimited secrets touching alphanumerics
         for (final Map.Entry<String, String> entry : sortedSensitive)
@@ -1573,7 +1762,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 continue;
             }
             final boolean nonTrivial = LlmSanitizerHelper.isNonTrivialSecret(target);
-            clean = replaceSensitiveOccurrences(clean, target, REDACTED_TOKEN, false, nonTrivial, knownPlaceholderKeys);
+            clean = replaceSensitiveOccurrences(clean, target, REDACTED_TOKEN, false, nonTrivial, knownPlaceholderKeys, isSelector);
         }
         return clean;
     }
@@ -1584,7 +1773,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final String replacement,
             final boolean requireStrictAlnumBoundary,
             final boolean allowUnconditionalNonTrivial,
-            final Set<String> knownPlaceholderKeys)
+            final Set<String> knownPlaceholderKeys,
+            final boolean isSelector)
     {
         final StringBuilder result = new StringBuilder(clean.length());
         int i = 0;
@@ -1609,7 +1799,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     if (innerKey.contains(target))
                     {
                         final String scrubbedInner = replaceSensitiveOccurrences(
-                            innerKey, target, REDACTED_TOKEN, requireStrictAlnumBoundary, allowUnconditionalNonTrivial, knownPlaceholderKeys);
+                            innerKey, target, REDACTED_TOKEN, requireStrictAlnumBoundary, allowUnconditionalNonTrivial, knownPlaceholderKeys, false);
                         if (!scrubbedInner.equals(innerKey))
                         {
                             result.append("${").append(scrubbedInner).append('}');
@@ -1647,6 +1837,16 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     : (allowUnconditionalNonTrivial || hasEncodingBoundaries(clean, i, matchEnd));
                 if (matches)
                 {
+                    if (isSelector)
+                    {
+                        final RegionKind regionKind = SelectorSyntaxHelper.classifySpan(clean, i, matchEnd);
+                        if (regionKind == RegionKind.BARE_STRUCTURAL || regionKind == RegionKind.ENUM_ATTR_VALUE)
+                        {
+                            result.append(clean.charAt(i));
+                            i++;
+                            continue;
+                        }
+                    }
                     result.append(replacement);
                     modified = true;
                     i = matchEnd;

@@ -767,7 +767,7 @@ public final class ToolCallPlaceholderGuard
                 continue;
             }
 
-            final boolean isSensitive = entry.sensitive() || sessionData.getRawSensitiveData().containsKey(var);
+            final boolean isSensitive = sessionData.isTransitivelySensitive(var);
             final boolean inHint = context.isHintReferenced(var);
             final boolean allowMidWord = context.isMidWordAllowed(var);
 
@@ -924,8 +924,7 @@ public final class ToolCallPlaceholderGuard
         {
             for (final String key : allowlist)
             {
-                final DataEntry entry = sessionData.getEntry(key);
-                if ((entry != null && entry.sensitive()) || sessionData.getRawSensitiveData().containsKey(key))
+                if (sessionData.isTransitivelySensitive(key))
                 {
                     sensitive.add(key);
                 }
@@ -1183,9 +1182,8 @@ public final class ToolCallPlaceholderGuard
             return null;
         }
         final String var = matcher.group(3).trim();
-        final DataEntry entry = sessionData != null ? sessionData.getEntry(var) : null;
         final boolean isSensitiveVar = sensitiveAllowlist.contains(var)
-            || (sessionData != null && ((entry != null && entry.sensitive()) || sessionData.getRawSensitiveData().containsKey(var)));
+            || (sessionData != null && sessionData.isTransitivelySensitive(var));
         final boolean isNavCredentialField = isUrlTool && ("username".equals(fieldName) || "password".equals(fieldName));
         if (!isSensitiveVar && !isNavCredentialField)
         {

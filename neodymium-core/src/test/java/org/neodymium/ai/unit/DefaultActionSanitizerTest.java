@@ -380,7 +380,7 @@ public class DefaultActionSanitizerTest
         action.setExpectedTarget("#old-pwd");
         action.setSubStepIndex(2);
         action.setSubStepInstruction("Enter Neodymium and secretPassword123");
-        action.setFrame("iframe[name='Neodymium'] >>> #secretPassword123");
+        action.setFrame("iframe[name='Neodymium'] >>> iframe[name='secretPassword123']");
 
         final Action scrubbed = sanitizer.sanitizeSensitiveOnly(action, sessionData);
 
@@ -388,7 +388,7 @@ public class DefaultActionSanitizerTest
         Assertions.assertEquals("Type Neodymium and ${user.password}", scrubbed.getDescription());
         Assertions.assertEquals("Reasoning with ${user.password}", scrubbed.getReasoning());
         Assertions.assertEquals("Enter Neodymium and ${user.password}", scrubbed.getSubStepInstruction());
-        Assertions.assertEquals("iframe[name='Neodymium'] >>> #${user.password}", scrubbed.getFrame());
+        Assertions.assertEquals("iframe[name='Neodymium'] >>> iframe[name='${user.password}']", scrubbed.getFrame());
         Assertions.assertTrue(scrubbed.isRegex(), "Regex flag must be preserved");
         Assertions.assertTrue(scrubbed.isNegated(), "Negated flag must be preserved");
         Assertions.assertTrue(scrubbed.isHealed(), "Healed flag must be preserved");
@@ -1032,5 +1032,186 @@ public class DefaultActionSanitizerTest
         emptySynthParent.getSubSteps().add(new PlaybookStep("Click #ok"));
         Assertions.assertTrue(SanitizationContext.isSyntheticSubstepsParentTitle(emptySynthParent),
             "Synthetic parent title with empty suffix must still be recognized after trimming");
+    }
+
+    @Test
+    public void testSanitizeSensitiveOnlyPreservesStructuralAndEnumCssSelectorsIncludingFillForm() throws Exception
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        // 1. TYPE action with structural/enum selectors matching secret value "password"
+        final Action typeAction = new Action(
+            "TYPE",
+            "input[type='password']",
+            List.of("password"),
+            "Entered password",
+            ""
+        );
+        typeAction.setFrame("iframe[name='auth'] >>> #password-reset");
+        typeAction.setExpectedTarget("#password");
+        typeAction.setCandidateLocators(List.of(
+            new LocatorCandidate("#password", "CSS", 0.95, ""),
+            new LocatorCandidate("#mypasswordinput", "CSS", 0.85, ""),
+            new LocatorCandidate("input[value='password']", "CSS", 0.70, ""),
+            new LocatorCandidate("button:has-text('password')", "CSS", 0.60, "")
+        ));
+
+        final Action scrubbedType = sanitizer.sanitizeSensitiveOnly(typeAction, sessionData);
+        Assertions.assertEquals("input[type='password']", scrubbedType.getTarget(),
+            "sanitizeSensitiveOnly must preserve enum attribute [type='password']");
+        Assertions.assertEquals("${user.password}", scrubbedType.getValue());
+        Assertions.assertEquals("iframe[name='auth'] >>> #password-reset", scrubbedType.getFrame(),
+            "sanitizeSensitiveOnly must preserve structural ID inside frame");
+        Assertions.assertEquals("#password", scrubbedType.getExpectedTarget(),
+            "sanitizeSensitiveOnly must preserve structural ID in expectedTarget");
+        Assertions.assertEquals("#password", scrubbedType.getCandidateLocators().get(0).getLocator());
+        Assertions.assertEquals("#mypasswordinput", scrubbedType.getCandidateLocators().get(1).getLocator(),
+            "sanitizeSensitiveOnly must not redact structural CSS IDs containing secret substring");
+        Assertions.assertEquals("input[value='${user.password}']", scrubbedType.getCandidateLocators().get(2).getLocator());
+        Assertions.assertEquals("button:has-text('${user.password}')", scrubbedType.getCandidateLocators().get(3).getLocator());
+
+        // 2. FILL_FORM action with selector and value in both values[0] and Action.parameters.fields
+        final ArrayNode rawFields = mapper.createArrayNode();
+        rawFields.add(mapper.createObjectNode().put("selector", "input[type='password']").put("value", "password"));
+        rawFields.add(mapper.createObjectNode().put("selector", "#password").put("value", "oldpassword"));
+        final Action fillFormAction = new Action(
+            "FILL_FORM",
+            "",
+            List.of(mapper.writeValueAsString(rawFields)),
+            "Fill credentials",
+            ""
+        );
+        fillFormAction.getParameters().put("fields", rawFields.deepCopy());
+
+        final Action scrubbedForm = sanitizer.sanitizeSensitiveOnly(fillFormAction, sessionData);
+        final JsonNode outValuesFields = mapper.readTree(scrubbedForm.getValue());
+        Assertions.assertEquals("input[type='password']", outValuesFields.get(0).path("selector").asText());
+        Assertions.assertEquals("${user.password}", outValuesFields.get(0).path("value").asText());
+        Assertions.assertEquals("#password", outValuesFields.get(1).path("selector").asText());
+        Assertions.assertEquals("old[REDACTED]", outValuesFields.get(1).path("value").asText());
+
+        final JsonNode outParamFields = (JsonNode) scrubbedForm.getParameters().get("fields");
+        Assertions.assertEquals("input[type='password']", outParamFields.get(0).path("selector").asText());
+        Assertions.assertEquals("${user.password}", outParamFields.get(0).path("value").asText());
+        Assertions.assertEquals("#password", outParamFields.get(1).path("selector").asText());
+        Assertions.assertEquals("old[REDACTED]", outParamFields.get(1).path("value").asText());
+
+        // 3. NAVIGATE target remains non-selector so URL credentials still scrub
+        final Action navAction = new Action(
+            "NAVIGATE",
+            "https://alice:password@example.com/login",
+            List.of("https://alice:password@example.com/login"),
+            "",
+            ""
+        );
+        final Action scrubbedNav = sanitizer.sanitizeSensitiveOnly(navAction, sessionData);
+        Assertions.assertEquals("https://alice:${user.password}@example.com/login", scrubbedNav.getTarget());
+        Assertions.assertEquals("https://alice:${user.password}@example.com/login", scrubbedNav.getValue());
+    }
+
+    @Test
+    public void testLiteralFallbackParameterizesWholeRegionTextMatcherAfterDataValueConsumesBudget()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("productName", "Running Shoes", false);
+        sessionData.putDynamic("searchTerm", "table", false);
+
+        final PlaybookStep cartStep = new PlaybookStep("Verify \"${productName}\" is listed in the cart");
+        final SanitizationContext cartCtx = SanitizationContext.forStep(cartStep, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        // 1. Both Action and ToolCall with literal TEXT_MATCHER + expectedText under budget=1
+        final Action literalCartAction = new Action(
+            "ASSERT_TEXT",
+            ".cart-item:has-text('Running Shoes')",
+            List.of("Running Shoes"),
+            "Verified Running Shoes",
+            ""
+        );
+        final Action sanitizedCartAction = sanitizer.sanitize(literalCartAction, cartCtx);
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", sanitizedCartAction.getTarget(),
+            "Whole-region TEXT_MATCHER selector must stay parameterized for replay when DATA_VALUE consumed budget=1");
+        Assertions.assertEquals("${productName}", sanitizedCartAction.getValue());
+
+        final ToolCall literalCartCall = new ToolCall(
+            "c-cart-lit",
+            "assert_text",
+            mapper.createObjectNode()
+                .put("selector", ".cart-item:has-text('Running Shoes')")
+                .put("expectedText", "Running Shoes")
+        );
+        final ToolCall sanitizedCartCall = sanitizer.sanitizeToolCall(literalCartCall, cartCtx);
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", sanitizedCartCall.arguments().path("selector").asText());
+        Assertions.assertEquals("${productName}", sanitizedCartCall.arguments().path("expectedText").asText());
+
+        // 2. Mixed: expectedText already parameterized, selector literal
+        final ToolCall mixedCall = new ToolCall(
+            "c-cart-mix",
+            "assert_text",
+            mapper.createObjectNode()
+                .put("selector", ".cart-item:has-text('Running Shoes')")
+                .put("expectedText", "${productName}")
+        );
+        final ToolCall sanitizedMixed = sanitizer.sanitizeToolCall(mixedCall, cartCtx);
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", sanitizedMixed.arguments().path("selector").asText());
+
+        // 3. Double matcher inside single selector still allows at most 1 replacement
+        final ToolCall doubleMatcherCall = new ToolCall(
+            "c-cart-dup",
+            "assert_text",
+            mapper.createObjectNode()
+                .put("selector", "div:has-text('Running Shoes') span:has-text('Running Shoes')")
+                .put("expectedText", "Running Shoes")
+        );
+        final ToolCall sanitizedDouble = sanitizer.sanitizeToolCall(doubleMatcherCall, cartCtx);
+        Assertions.assertEquals(
+            "div:has-text('${productName}') span:has-text('Running Shoes')",
+            sanitizedDouble.arguments().path("selector").asText(),
+            "Whole-region allowance must permit at most 1 match per budget unit inside a selector"
+        );
+
+        // 4. Selector already containing ${productName} must not parameterize an additional literal matcher
+        final ToolCall alreadyParamSelector = new ToolCall(
+            "c-cart-already",
+            "assert_text",
+            mapper.createObjectNode()
+                .put("selector", "div:has-text('${productName}') span:has-text('Running Shoes')")
+                .put("expectedText", "${productName}")
+        );
+        Assertions.assertEquals(
+            "div:has-text('${productName}') span:has-text('Running Shoes')",
+            sanitizer.sanitizeToolCall(alreadyParamSelector, cartCtx).arguments().path("selector").asText()
+        );
+
+        // 5. Partial label inside TEXT_MATCHER must stay literal after budget is consumed
+        final PlaybookStep fillStep = new PlaybookStep("Enter \"${searchTerm}\"");
+        final SanitizationContext fillCtx = SanitizationContext.forStep(fillStep, sessionData);
+        final ToolCall partialLabelCall = new ToolCall(
+            "c-partial",
+            "fill",
+            mapper.createObjectNode()
+                .put("selector", ".card:has-text('Data table') input")
+                .put("text", "table")
+        );
+        final ToolCall sanitizedPartial = sanitizer.sanitizeToolCall(partialLabelCall, fillCtx);
+        Assertions.assertEquals(".card:has-text('Data table') input", sanitizedPartial.arguments().path("selector").asText());
+        Assertions.assertEquals("${searchTerm}", sanitizedPartial.arguments().path("text").asText());
+
+        // 6. Non-text-assertion tool calls (e.g., fill) must NOT use whole-region selector fallback after data budget is consumed
+        final ToolCall exactFillCall = new ToolCall(
+            "c-fill-exact",
+            "fill",
+            mapper.createObjectNode()
+                .put("selector", "button:has-text('table')")
+                .put("text", "table")
+        );
+        final ToolCall sanitizedExactFill = sanitizer.sanitizeToolCall(exactFillCall, fillCtx);
+        Assertions.assertEquals("button:has-text('table')", sanitizedExactFill.arguments().path("selector").asText());
+        Assertions.assertEquals("${searchTerm}", sanitizedExactFill.arguments().path("text").asText());
     }
 }

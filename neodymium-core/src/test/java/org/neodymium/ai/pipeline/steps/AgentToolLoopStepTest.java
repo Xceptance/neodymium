@@ -9032,4 +9032,83 @@ public class AgentToolLoopStepTest
         Assertions.assertNull(ctx.getTransientData().get(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS),
             "KEY_PROMPT_MASKED_SENSITIVE_VARS must be cleared in finally after step exits");
     }
+
+    @Test
+    public void testTransitivelySensitiveCompositeVariablesHideSecretsInPromptsAndActiveSessionVariables() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secret.pin", "9017", true);
+        sessionData.putDynamic("api.token", "SuperSecretTok-99", true);
+        sessionData.putDynamic("pinCode", "PIN${secret.pin}", false);
+        sessionData.putStored("authHeader", "Bearer ${api.token}", false);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        final List<String> executedValues = new ArrayList<>();
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fill input", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                executedValues.add(call.arguments().path("text").asText());
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final PlaybookStep step = new PlaybookStep("Enter \"${pinCode}\" into #pin");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Enter \"PIN${secret.pin}\" into #pin");
+
+        final AtomicReference<String> capturedPrompt = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            capturedPrompt.set(req.userMessage());
+            return new LlmResponse(
+                "Filling pinCode",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(
+                    new ToolCall("c-fill", "fill", MAPPER.createObjectNode().put("selector", "#pin").put("text", "${pinCode}")),
+                    new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Done"))
+                )
+            );
+        };
+
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5).execute(ctx);
+
+        final String prompt = capturedPrompt.get();
+        Assertions.assertNotNull(prompt);
+        Assertions.assertFalse(prompt.contains("9017"), "Transitively sensitive PIN must never leak into outbound prompt");
+        Assertions.assertFalse(prompt.contains("PIN9017"), "Composite transitively sensitive value must never expand into Step parameters");
+        Assertions.assertFalse(prompt.contains("SuperSecretTok-99"), "Stored transitively sensitive header must not expand into Active Session Variables");
+        Assertions.assertTrue(prompt.contains("- authHeader: (sensitive value hidden; pass ${authHeader}"),
+            "Active Session Variables must hide transitively sensitive stored variable");
+        Assertions.assertTrue(prompt.contains("(Sensitive step parameter(s): ${pinCode}"),
+            "Step parameters must treat transitively sensitive ${pinCode} as sensitive");
+        Assertions.assertEquals(List.of("PIN9017"), executedValues,
+            "Tool execution must still resolve transitive secret just-in-time");
+    }
 }

@@ -407,8 +407,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     Collections.sort(eligibleKeys);
                     for (final String key : eligibleKeys)
                     {
-                        final DataEntry entry = activeSessionData.getEntry(key);
-                        final boolean sensitive = entry.sensitive() || activeSessionData.getRawSensitiveData().containsKey(key);
+                        final boolean sensitive = activeSessionData.isTransitivelySensitive(key);
                         if (sensitive)
                         {
                             userPrompt.append("- ").append(key)
@@ -5999,7 +5998,7 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 continue;
             }
-            final boolean sensitive = entry.sensitive() || sessionData.getRawSensitiveData().containsKey(key);
+            final boolean sensitive = sessionData.isTransitivelySensitive(key);
             if (sensitive)
             {
                 sensitivePlaceholders.add("${" + key + "}");
@@ -6178,8 +6177,7 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 for (final String key : placeholders)
                 {
-                    final DataEntry entry = sessionData.getEntry(key);
-                    final boolean sensitive = (entry != null && entry.sensitive()) || sessionData.getRawSensitiveData().containsKey(key);
+                    final boolean sensitive = sessionData.isTransitivelySensitive(key);
                     if (!sensitive)
                     {
                         final Object valObj = sessionData.get(key);

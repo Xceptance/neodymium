@@ -46,6 +46,7 @@ import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.junit.AiMode;
 import org.neodymium.ai.junit.AiPlaybook;
 import org.neodymium.ai.junit.NeodymiumAiTest;
+import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.common.browser.Browser;
@@ -412,5 +413,87 @@ public class ActionSanitizerScopingMockTest extends BaseAiTest
             "Recorded toolCall value must stay parameterized");
         Assertions.assertEquals("${productName}", recordedArgs.path("text").asText(),
             "Recorded toolCall text must stay parameterized");
+    }
+
+    /**
+     * Verifies Finding 2 (literal-fallback symmetry) end-to-end: when the LLM emits resolved literals
+     * ({@code locator: ".cart-item:has-text('Running Shoes')"}, {@code value: "Running Shoes"}) instead
+     * of placeholders under {@code occurrenceBudget = 1}, {@link DefaultActionSanitizer}
+     * parameterizes both fields so strict replay succeeds for a second dataset row.
+     *
+     * @param session the thread-isolated AiSession
+     */
+    @AiPlaybook(value = "programmatic", recordingFileName = "issue487_same_var_cart_literal_playbook")
+    @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT})
+    public void testSameVariableLiteralFallbackPreservedAcrossRecordAndStrictReplay(final AiSession session) throws Exception
+    {
+        final String pageUrl = String.format("http://localhost:%d/cart", fixturePort);
+        final boolean isReplay = session.getExecutionMode() == ExecutionMode.REPLAY_STRICT;
+        final String product = isReplay ? "Leather Jacket" : "Running Shoes";
+
+        session.data().putDynamic("cart.url", pageUrl, false);
+        session.data().putDynamic("productName", product, false);
+
+        if (!isReplay)
+        {
+            final MockLlmProvider mock = (MockLlmProvider) session.getLlmRegistry().getProvider(LlmCapability.TEXT_ONLY);
+            mock.clearResponses();
+
+            mock.addResponse(new LlmResponse("""
+                {
+                  "actions": [
+                    {
+                      "action": "NAVIGATE",
+                      "target": "",
+                      "value": "%s",
+                      "reasoning": "Navigate to cart fixture"
+                    }
+                  ]
+                }
+                """.formatted(pageUrl), null, "mock"));
+
+            mock.addResponse(new LlmResponse("""
+                {
+                  "actions": [
+                    {
+                      "action": "ASSERT_TEXT",
+                      "locator": ".cart-item:has-text('Running Shoes')",
+                      "value": "Running Shoes",
+                      "reasoning": "Verify product row appears in cart"
+                    }
+                  ]
+                }
+                """, null, "mock"));
+        }
+
+        session.execute("""
+            data:
+              - testId: cartLiteralData
+            steps:
+              - Open ${cart.url} in the browser
+              - 'Verify "${productName}" is listed in the cart'
+            """);
+
+        flushRecording(session);
+
+        final String browserProfile = Neodymium.getBrowserProfileName();
+        final File recordingFile = getTestResourceFile("playbooks/integration/programmatic/issue487_same_var_cart_literal_playbook_" + browserProfile + ".json");
+        Assertions.assertTrue(recordingFile.exists(), "Recorded cart literal playbook file should exist on disk");
+
+        final String recordedJson = Files.readString(recordingFile.toPath(), StandardCharsets.UTF_8);
+        final JsonNode stepsNode = new ObjectMapper().readTree(recordedJson);
+        Assertions.assertTrue(stepsNode.isArray() && stepsNode.size() == 2,
+            "Recorded cart literal playbook should contain 2 steps");
+
+        final JsonNode verifyStep = stepsNode.get(1);
+        final JsonNode recordedAction = verifyStep.path("actions").get(0);
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedAction.path("target").asText(),
+            "Recorded Action target TEXT_MATCHER must be parameterized via whole-region allowance");
+        Assertions.assertEquals("${productName}", recordedAction.path("value").asText());
+
+        final JsonNode recordedArgs = verifyStep.path("toolCalls").get(0).path("arguments");
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedArgs.path("selector").asText(),
+            "Recorded toolCall selector TEXT_MATCHER must be parameterized via whole-region allowance");
+        Assertions.assertEquals("${productName}", recordedArgs.path("expectedText").asText());
     }
 }

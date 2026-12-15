@@ -782,4 +782,54 @@ public final class ToolCallPlaceholderGuardTest
         assertTrue(namedFrameRes.allowed());
         assertEquals("iframe[name='${searchTerm}']", namedFrameRes.effectiveCall().arguments().path("frameId").asText());
     }
+
+    @Test
+    public void testTransitivelySensitivePlaceholdersBlockedOnIllegalPlacementBareNameAndQuotes()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secret.pin", "9017", true);
+        sessionData.putDynamic("pinCode", "PIN${secret.pin}", false);
+
+        final PlaybookStep step = new PlaybookStep("Enter \"${pinCode}\" into #pin");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+
+        // 1. Misplaced in bare CSS selector must reject with feedback instead of unwinding plaintext "PIN9017"
+        final ToolCall illegalSelectorCall = new ToolCall(
+            "c-trans-sel",
+            "click",
+            MAPPER.createObjectNode().put("selector", "#${pinCode}")
+        );
+        final GuardResult selRes = ToolCallPlaceholderGuard.validateAndSanitize(illegalSelectorCall, ctx, sessionData, Set.of());
+        assertFalse(selRes.allowed(), "Transitively sensitive placeholder in bare selector must be rejected");
+        assertFalse(selRes.rejectionResult().content().contains("PIN9017"));
+        assertFalse(selRes.rejectionResult().content().contains("9017"));
+
+        // 2. Bare variable name without ${...} must be rejected
+        final ToolCall bareVarCall = new ToolCall(
+            "c-trans-bare",
+            "fill",
+            MAPPER.createObjectNode().put("selector", "#pin").put("text", "pinCode")
+        );
+        final GuardResult bareRes = ToolCallPlaceholderGuard.validateAndSanitize(bareVarCall, ctx, sessionData, Set.of());
+        assertFalse(bareRes.allowed(), "Bare transitively sensitive variable name must be rejected");
+        assertTrue(bareRes.rejectionResult().content().contains("${pinCode}"));
+
+        // 3. Quoted placeholder wrapping '${pinCode}' must be rejected
+        final ToolCall quotedVarCall = new ToolCall(
+            "c-trans-quoted",
+            "fill",
+            MAPPER.createObjectNode().put("selector", "#pin").put("text", "'${pinCode}'")
+        );
+        final GuardResult quotedRes = ToolCallPlaceholderGuard.validateAndSanitize(quotedVarCall, ctx, sessionData, Set.of());
+        assertFalse(quotedRes.allowed(), "Quoted transitively sensitive placeholder must be rejected");
+
+        // 4. Valid unquoted placeholder in data field is allowed
+        final ToolCall validCall = new ToolCall(
+            "c-trans-ok",
+            "fill",
+            MAPPER.createObjectNode().put("selector", "#pin").put("text", "${pinCode}")
+        );
+        final GuardResult okRes = ToolCallPlaceholderGuard.validateAndSanitize(validCall, ctx, sessionData, Set.of());
+        assertTrue(okRes.allowed());
+    }
 }

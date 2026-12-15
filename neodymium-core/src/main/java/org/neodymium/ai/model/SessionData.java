@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.aeonbits.owner.Accessible;
@@ -264,6 +265,63 @@ public final class SessionData
     public boolean isRuntimeVariable(final String key)
     {
         return key != null && (this.storedVariableNames.contains(key) || this.runtimeVariableNames.contains(key));
+    }
+
+    /**
+     * Checks whether the given variable key is directly sensitive or transitively references
+     * at least one sensitive variable via {@code ${...}} placeholders inside its raw value.
+     *
+     * @param key the variable key name
+     * @return {@code true} if directly or transitively sensitive, {@code false} otherwise
+     */
+    public boolean isTransitivelySensitive(final String key)
+    {
+        return isTransitivelySensitive(key, new HashSet<>(), 0, new AtomicReference<>());
+    }
+
+    private boolean isTransitivelySensitive(
+            final String key,
+            final Set<String> activeStack,
+            final int depth,
+            final AtomicReference<Map<String, String>> rawSensitiveCache)
+    {
+        if (key == null || key.isBlank() || depth > 10 || !activeStack.add(key))
+        {
+            return false;
+        }
+        try
+        {
+            final DataEntry entry = getEntry(key);
+            if (entry != null && entry.sensitive())
+            {
+                return true;
+            }
+            Map<String, String> rawSensitive = rawSensitiveCache.get();
+            if (rawSensitive == null)
+            {
+                rawSensitive = getRawSensitiveData();
+                rawSensitiveCache.set(rawSensitive);
+            }
+            if (rawSensitive != null && rawSensitive.containsKey(key))
+            {
+                return true;
+            }
+            if (entry != null && entry.value() instanceof final String rawStr && rawStr.contains("${"))
+            {
+                for (final String refKey : extractVariableNames(rawStr))
+                {
+                    if (isTransitivelySensitive(refKey, activeStack, depth + 1, rawSensitiveCache))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            activeStack.remove(key);
+        }
     }
 
     private static boolean isFrameworkConfigKey(final String key)

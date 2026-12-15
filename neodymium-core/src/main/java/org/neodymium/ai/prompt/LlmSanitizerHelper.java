@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -925,17 +926,15 @@ public final class LlmSanitizerHelper
      * Immutable compilation context holding the pre-compiled regex pattern and secret-to-token map
      * for masking sensitive values across multiple calls and JSON AST traversal without recompiling.
      *
-     * @param pattern compiled regex pattern alternating existing tokens, {@code ${...}} placeholders,
-     *                boundary-delimited secrets, and fallback one-way redaction patterns
+     * @param pattern compiled regex pattern alternating existing tokens, known protected {@code ${...}}
+     *                placeholders, boundary-delimited secrets, and fallback one-way redaction patterns
      * @param secretToToken mapping from plaintext secret string to masked token e.g. {@code [MASKED_VAR_key]}
      * @param secretToReversibleKey mapping from boundary-delimited secret string to its reversible key name
-     * @param protectedPlaceholderKeys known variable keys whose {@code ${key}} placeholder syntax is preserved verbatim
      */
     private record MaskingContext(
             Pattern pattern,
             Map<String, String> secretToToken,
-            Map<String, String> secretToReversibleKey,
-            Set<String> protectedPlaceholderKeys)
+            Map<String, String> secretToReversibleKey)
     {
         /**
          * Replaces occurrences of secrets in the given content with their corresponding masked tokens,
@@ -968,31 +967,8 @@ public final class LlmSanitizerHelper
                 }
                 else if (matcher.group(2) != null)
                 {
-                    // Group 2: ${...} span — preserve known ${var} keys verbatim; mask secrets inside unknown ${...}
-                    final String fullToken = matcher.group(0);
-                    final String placeholderKey = matcher.group(2);
-                    if (this.secretToToken.containsKey(fullToken))
-                    {
-                        final String token = this.secretToToken.get(fullToken);
-                        if (matchedKeysOut != null && this.secretToReversibleKey != null)
-                        {
-                            final String key = this.secretToReversibleKey.get(fullToken);
-                            if (key != null)
-                            {
-                                matchedKeysOut.add(key);
-                            }
-                        }
-                        matcher.appendReplacement(sb, Matcher.quoteReplacement(token != null ? token : fullToken));
-                    }
-                    else if (this.protectedPlaceholderKeys != null && this.protectedPlaceholderKeys.contains(placeholderKey))
-                    {
-                        matcher.appendReplacement(sb, Matcher.quoteReplacement(fullToken));
-                    }
-                    else
-                    {
-                        final String maskedInner = mask(placeholderKey, matchedKeysOut);
-                        matcher.appendReplacement(sb, Matcher.quoteReplacement("${" + maskedInner + "}"));
-                    }
+                    // Group 2: Known protected ${var} placeholder — preserve verbatim without swallowing unknown ${...}
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group(2)));
                 }
                 else if (matcher.group(3) != null)
                 {
@@ -1157,8 +1133,39 @@ public final class LlmSanitizerHelper
             }
         }
 
+        final List<String> protectedKeysList = new ArrayList<>();
+        for (final String key : protectedPlaceholderKeys)
+        {
+            if (!secretToToken.containsKey("${" + key + "}"))
+            {
+                protectedKeysList.add(key);
+            }
+        }
+        protectedKeysList.sort(
+            Comparator.<String>comparingInt(String::length).reversed().thenComparing(Comparator.naturalOrder())
+        );
+
         final StringBuilder patternBuilder = new StringBuilder();
-        patternBuilder.append('(').append(MASKED_TOKEN_PATTERN.pattern()).append(")|\\$\\{([^{}]+)\\}|(");
+        patternBuilder.append('(').append(MASKED_TOKEN_PATTERN.pattern()).append(")|");
+        if (!protectedKeysList.isEmpty())
+        {
+            patternBuilder.append("(\\$\\{(?:");
+            for (int i = 0; i < protectedKeysList.size(); i++)
+            {
+                if (i > 0)
+                {
+                    patternBuilder.append('|');
+                }
+                patternBuilder.append(Pattern.quote(protectedKeysList.get(i)));
+            }
+            patternBuilder.append(")\\})");
+        }
+        else
+        {
+            // Keep Group 2 capture slot occupied when no known placeholder keys exist so Groups 3 and 4 stay aligned.
+            patternBuilder.append("((?!x)x)");
+        }
+        patternBuilder.append("|(");
         for (int i = 0; i < distinctSecrets.size(); i++)
         {
             if (i > 0)
@@ -1196,7 +1203,7 @@ public final class LlmSanitizerHelper
         }
 
         final Pattern pattern = Pattern.compile(patternBuilder.toString());
-        return new MaskingContext(pattern, secretToToken, secretToReversibleKey, Collections.unmodifiableSet(protectedPlaceholderKeys));
+        return new MaskingContext(pattern, secretToToken, secretToReversibleKey);
     }
 
     private static String wrapWithAlphanumericBoundaries(final String secret)
