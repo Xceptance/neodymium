@@ -792,8 +792,10 @@ public final class LlmSanitizerHelper
      * Immutable compilation context holding the pre-compiled regex pattern and secret-to-token map
      * for masking sensitive values across multiple calls and JSON AST traversal without recompiling.
      *
-     * @param pattern compiled regex pattern alternating existing tokens and quoted secrets
+     * @param pattern compiled regex pattern alternating existing tokens, boundary-delimited secrets,
+     *                and fallback one-way redaction patterns
      * @param secretToToken mapping from plaintext secret string to masked token e.g. {@code [MASKED_VAR_key]}
+     * @param secretToReversibleKey mapping from boundary-delimited secret string to its reversible key name
      */
     private record MaskingContext(
             Pattern pattern,
@@ -828,9 +830,9 @@ public final class LlmSanitizerHelper
                     // Group 1: Pre-existing [MASKED_VAR_...] or [REDACTED] token - preserve as-is
                     matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group(1)));
                 }
-                else
+                else if (matcher.group(2) != null)
                 {
-                    // Group 2: Secret value match
+                    // Group 2: Boundary-delimited secret match (reversible for referenced keys, [REDACTED] otherwise)
                     final String matchedSecret = matcher.group(2);
                     final String token = this.secretToToken.get(matchedSecret);
                     if (matchedKeysOut != null && this.secretToReversibleKey != null)
@@ -843,6 +845,11 @@ public final class LlmSanitizerHelper
                     }
                     matcher.appendReplacement(sb, Matcher.quoteReplacement(token != null ? token : matchedSecret));
                 }
+                else
+                {
+                    // Group 3: Non-trivial or encoding-delimited fallback secret -> strictly one-way [REDACTED]
+                    matcher.appendReplacement(sb, REDACTED_TOKEN);
+                }
             }
             matcher.appendTail(sb);
             return sb.toString();
@@ -850,8 +857,45 @@ public final class LlmSanitizerHelper
     }
 
     /**
+     * Checks whether a sensitive secret value is non-trivial enough to justify unconditional
+     * one-way {@code [REDACTED]} scrubbing when concatenated or URL/escape-delimited.
+     * Short purely numeric values (e.g. a 4-digit PIN like {@code "9017"}) require explicit boundaries
+     * so unrelated numbers (e.g. order IDs or SKUs) are not corrupted mid-number.
+     *
+     * @param secret raw secret value
+     * @return {@code true} if the secret is at least 8 chars, or at least 6 chars with a non-digit character
+     */
+    static boolean isNonTrivialSecret(final String secret)
+    {
+        if (secret == null || secret.isEmpty())
+        {
+            return false;
+        }
+        final int len = secret.length();
+        if (len >= 8)
+        {
+            return true;
+        }
+        if (len >= 6)
+        {
+            for (int i = 0; i < len; )
+            {
+                final int cp = secret.codePointAt(i);
+                if (!Character.isDigit(cp))
+                {
+                    return true;
+                }
+                i += Character.charCount(cp);
+            }
+        }
+        return false;
+    }
+
+    /**
      * Builds an immutable {@link MaskingContext} from the given sensitive map with Unicode
-     * alphanumeric edge boundaries so secrets never match mid-word inside unrelated values.
+     * alphanumeric edge boundaries for reversible {@code [MASKED_VAR_key]} tokens and
+     * unconditional / encoding-delimited one-way {@code [REDACTED]} fallback scrubbing for
+     * concatenated or escaped secrets.
      *
      * @param sensitiveMap map of variable names to secret values
      * @param reversibleKeys optional set of keys producing reversible {@code [MASKED_VAR_key]} tokens,
@@ -930,6 +974,32 @@ public final class LlmSanitizerHelper
         }
         patternBuilder.append(')');
 
+        final List<String> fallbackPatterns = new ArrayList<>();
+        for (final String secret : distinctSecrets)
+        {
+            if (isNonTrivialSecret(secret))
+            {
+                fallbackPatterns.add(Pattern.quote(secret));
+            }
+            else if (Character.isLetterOrDigit(secret.codePointAt(0)))
+            {
+                fallbackPatterns.add(wrapWithEncodingLeftBoundary(secret));
+            }
+        }
+        if (!fallbackPatterns.isEmpty())
+        {
+            patternBuilder.append("|(");
+            for (int i = 0; i < fallbackPatterns.size(); i++)
+            {
+                if (i > 0)
+                {
+                    patternBuilder.append('|');
+                }
+                patternBuilder.append(fallbackPatterns.get(i));
+            }
+            patternBuilder.append(')');
+        }
+
         final Pattern pattern = Pattern.compile(patternBuilder.toString());
         return new MaskingContext(pattern, secretToToken, secretToReversibleKey);
     }
@@ -944,6 +1014,19 @@ public final class LlmSanitizerHelper
             sb.append("(?<![\\p{L}\\p{N}])");
         }
         sb.append(Pattern.quote(secret));
+        if (Character.isLetterOrDigit(lastCp))
+        {
+            sb.append("(?![\\p{L}\\p{N}])");
+        }
+        return sb.toString();
+    }
+
+    private static String wrapWithEncodingLeftBoundary(final String secret)
+    {
+        final StringBuilder sb = new StringBuilder();
+        sb.append("(?:(?<=%[0-9A-Fa-f]{2})|(?<=\\\\[nrtbf\"'\\\\])|(?<=\\\\u[0-9A-Fa-f]{4}))");
+        sb.append(Pattern.quote(secret));
+        final int lastCp = secret.codePointBefore(secret.length());
         if (Character.isLetterOrDigit(lastCp))
         {
             sb.append("(?![\\p{L}\\p{N}])");

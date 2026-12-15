@@ -84,7 +84,7 @@ public final class SelectorSyntaxHelper
     );
 
     private static final Set<String> RECURSIVE_PSEUDO_FUNCTIONS = Set.of(
-        "has", "is", "not", "where"
+        "has", "is", "not", "where", "nth-match"
     );
 
     private static final Pattern XPATH_TEXT_EQUALS_SUFFIX = Pattern.compile(
@@ -149,7 +149,7 @@ public final class SelectorSyntaxHelper
      * Checks whether a placeholder span {@code [placeholderStart, placeholderEnd)} sits in a
      * syntactically illegal selector position (bare CSS/XPath tag, class, ID, or fixed HTML/ARIA
      * enum attribute). Arbitrary non-enum attribute values, explicit text matchers, and
-     * {@code iframe[name=...]} are permitted unless blocked by other guards.
+     * {@code iframe[name=...]} / {@code frame[name=...]} are permitted unless blocked by other guards.
      *
      * @param selector selector string
      * @param placeholderStart inclusive start index of {@code ${...}}
@@ -158,16 +158,54 @@ public final class SelectorSyntaxHelper
      */
     public static boolean isIllegalPlaceholderPosition(final String selector, final int placeholderStart, final int placeholderEnd)
     {
-        if (selector == null || placeholderStart < 0 || placeholderEnd <= placeholderStart || placeholderEnd > selector.length())
-        {
-            return false;
-        }
-        final List<Region> regions = classifyRegions(selector);
-        final RegionKind kind = findInnermostRegionKind(regions, placeholderStart, placeholderEnd);
+        final RegionKind kind = classifySpan(selector, placeholderStart, placeholderEnd);
         return kind == RegionKind.BARE_STRUCTURAL || kind == RegionKind.ENUM_ATTR_VALUE;
     }
 
+    /**
+     * Returns the innermost syntactic {@link RegionKind} containing {@code [start, end)} in {@code selector}.
+     *
+     * @param selector selector string
+     * @param start inclusive start index
+     * @param end exclusive end index
+     * @return innermost {@link RegionKind}, defaulting to {@link RegionKind#BARE_STRUCTURAL}
+     */
+    public static RegionKind classifySpan(final String selector, final int start, final int end)
+    {
+        if (selector == null || start < 0 || end <= start || end > selector.length())
+        {
+            return RegionKind.BARE_STRUCTURAL;
+        }
+        final List<Region> regions = classifyRegions(selector);
+        return findInnermostRegionKind(regions, start, end);
+    }
+
+    /**
+     * Returns the innermost classified {@link Region} containing {@code [start, end)} in {@code selector},
+     * or {@code null} when the span sits directly in bare structural syntax.
+     *
+     * @param selector selector string
+     * @param start inclusive start index
+     * @param end exclusive end index
+     * @return innermost enclosing {@link Region}, or {@code null}
+     */
+    public static Region findInnermostRegion(final String selector, final int start, final int end)
+    {
+        if (selector == null || start < 0 || end <= start || end > selector.length())
+        {
+            return null;
+        }
+        final List<Region> regions = classifyRegions(selector);
+        return findInnermostRegionNode(regions, start, end);
+    }
+
     private static RegionKind findInnermostRegionKind(final List<Region> regions, final int start, final int end)
+    {
+        final Region best = findInnermostRegionNode(regions, start, end);
+        return best != null ? best.kind() : RegionKind.BARE_STRUCTURAL;
+    }
+
+    private static Region findInnermostRegionNode(final List<Region> regions, final int start, final int end)
     {
         Region best = null;
         for (final Region region : regions)
@@ -180,7 +218,7 @@ public final class SelectorSyntaxHelper
                 }
             }
         }
-        return best != null ? best.kind() : RegionKind.BARE_STRUCTURAL;
+        return best;
     }
 
     private static void classifySegments(
@@ -301,8 +339,8 @@ public final class SelectorSyntaxHelper
         final String segment = selector.substring(start, end);
         final String segmentLower = segment.toLowerCase(Locale.ROOT);
 
-        // 1. Explicit XPath segment
-        if (segment.startsWith("/") || segment.startsWith("(") || segmentLower.startsWith("xpath="))
+        // 1. Explicit XPath segment (absolute '/', relative './' or './/', grouped '(', or 'xpath=')
+        if (segment.startsWith("/") || segment.startsWith("./") || segment.startsWith("(") || segmentLower.startsWith("xpath="))
         {
             final int xpathStart = segmentLower.startsWith("xpath=") ? start + "xpath=".length() : start;
             classifyXpath(selector, xpathStart, end, regions);
@@ -538,7 +576,7 @@ public final class SelectorSyntaxHelper
         {
             kind = RegionKind.ENUM_ATTR_VALUE;
         }
-        else if ("name".equals(attrName) && "iframe".equalsIgnoreCase(currentTag))
+        else if ("name".equals(attrName) && ("iframe".equalsIgnoreCase(currentTag) || "frame".equalsIgnoreCase(currentTag)))
         {
             kind = RegionKind.IFRAME_NAME_ATTR;
         }

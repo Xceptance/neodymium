@@ -358,7 +358,7 @@ public final class AgentToolLoopStep implements PipelineStep
         String lastSeenWindowHandle = null;
 
         final SessionData activeSessionData = context.getSessionData();
-        final boolean useTemplateInPrompt = !isVisual && step != null && hasTemplatePlaceholders(step);
+        final boolean useTemplateInPrompt = step != null && hasTemplatePlaceholders(step);
         final Set<String> stepTemplateRefs = step != null
             ? collectStepTemplatePlaceholders(step)
             : Collections.emptySet();
@@ -386,11 +386,11 @@ public final class AgentToolLoopStep implements PipelineStep
 
         if (activeSessionData != null)
         {
-            final Set<String> storedVars = activeSessionData.getStoredVariableNames();
-            if (!storedVars.isEmpty())
+            final Set<String> runtimeVars = activeSessionData.getRuntimeVariableNames();
+            if (!runtimeVars.isEmpty())
             {
                 final List<String> eligibleKeys = new ArrayList<>();
-                for (final String key : storedVars)
+                for (final String key : runtimeVars)
                 {
                     if (key != null && !key.startsWith("_") && !key.startsWith("neodymium.")
                             && activeSessionData.getEntry(key) != null)
@@ -511,6 +511,10 @@ public final class AgentToolLoopStep implements PipelineStep
                 final String stepParamsLine = buildStepParametersAnnotation(stepTemplateRefs, activeSessionData);
                 if (stepParamsLine != null)
                 {
+                    if (!userPrompt.isEmpty() && userPrompt.charAt(userPrompt.length() - 1) != '\n')
+                    {
+                        userPrompt.append("\n");
+                    }
                     userPrompt.append(stepParamsLine).append("\n");
                 }
             }
@@ -928,19 +932,41 @@ public final class AgentToolLoopStep implements PipelineStep
                 final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
                 final SessionData sessionData = context.getSessionData();
                 final SanitizationContext stepSanCtx = SanitizationContext.forStep(step, sessionData);
+                final List<ToolCall> proposedActionable = new ArrayList<>();
                 for (final ToolCall call : proposedCalls)
                 {
-                    if (!"complete_step".equals(call.toolName()) && !"fail_step".equals(call.toolName()) && !"screenshot".equals(call.toolName()) && !"browser_take_screenshot".equals(call.toolName()) && !isDiscoveryTool(call.toolName()))
+                    if (!isControlOrDiscoveryCall(call))
                     {
-                        final ToolCall sanitizedCall = sanitizeToolCall(call, stepSanCtx, sanitizer);
+                        proposedActionable.add(call);
+                    }
+                }
+                final List<PlaybookStep> combinedMatched = step.hasSubSteps() && !proposedActionable.isEmpty()
+                        ? matchSubStepsForCalls(
+                            step.getSubSteps(),
+                            combineActionableCalls(executedCalls, proposedActionable),
+                            sessionData)
+                        : Collections.emptyList();
+                final int priorActionableCount = Math.max(0, combinedMatched.size() - proposedActionable.size());
+                int propIdx = 0;
+                for (final ToolCall call : proposedCalls)
+                {
+                    if (!isControlOrDiscoveryCall(call))
+                    {
+                        final int matchedIdx = priorActionableCount + propIdx;
+                        final PlaybookStep targetSubStep = matchedIdx < combinedMatched.size() ? combinedMatched.get(matchedIdx) : null;
+                        final SanitizationContext callSanCtx = targetSubStep != null
+                            ? SanitizationContext.forStep(targetSubStep, sessionData)
+                            : stepSanCtx;
+                        final ToolCall sanitizedCall = sanitizeToolCall(call, callSanCtx, sanitizer);
                         sanitizedCalls.add(sanitizedCall);
                         Action mappedAction = mapToolCallToAction(call);
                         if ((mappedAction.getReasoning() == null || mappedAction.getReasoning().isBlank()) && thought != null && !thought.isBlank())
                         {
                             mappedAction = mappedAction.withReasoning(thought.trim());
                         }
-                        final Action canonicalAction = sessionData != null ? sanitizer.sanitize(mappedAction, stepSanCtx) : mappedAction;
+                        final Action canonicalAction = sessionData != null ? sanitizer.sanitize(mappedAction, callSanCtx) : mappedAction;
                         proposedActions.add(canonicalAction);
+                        propIdx++;
                     }
                 }
                 if (thought != null && !thought.isBlank())
@@ -992,7 +1018,8 @@ public final class AgentToolLoopStep implements PipelineStep
                     step.setActions(proposedActions);
                     if (step.hasSubSteps())
                     {
-                        partitionToolCallsAndActions(step.getSubSteps(), executedCalls, executedActions, sanitizedCalls, proposedActions, true);
+                        partitionToolCallsAndActions(
+                            step.getSubSteps(), executedCalls, executedActions, sanitizedCalls, proposedActions, true, context.getSessionData());
                     }
                 }
                 String userAction = null;
@@ -1011,7 +1038,8 @@ public final class AgentToolLoopStep implements PipelineStep
                         step.setToolCalls(new ArrayList<>(executedCalls));
                         if (step.hasSubSteps())
                         {
-                            partitionToolCallsAndActions(step.getSubSteps(), executedCalls, executedActions, false);
+                            partitionToolCallsAndActions(
+                                step.getSubSteps(), executedCalls, executedActions, Collections.emptyList(), Collections.emptyList(), false, context.getSessionData());
                         }
                     }
                 }
@@ -1143,7 +1171,7 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                     }
 
-                    conversation.add(ChatMessage.user("Updated Test Instruction:\n" + preparedInstruction, attachments));
+                    conversation.add(ChatMessage.user("Updated Test Instruction:\n" + buildEditedInstructionPrompt(updatedRaw, preparedInstruction, step, context.getSessionData()), attachments));
 
                     if (interactiveListener != null && step != null)
                     {
@@ -1289,7 +1317,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     markStoredToolVariable(effectiveCall, context.getSessionData());
                         if (!"complete_step".equals(effectiveCall.toolName()) && !"screenshot".equals(effectiveCall.toolName()) && !"browser_take_screenshot".equals(effectiveCall.toolName()))
                         {
-                            dispatchActionExecutedEvent(context, callToRecord, thought, actionIdx);
+                            dispatchActionExecutedEvent(context, callToRecord, thought, actionIdx, executedCalls);
                         }
                     }
                     else if (executor != null)
@@ -1326,7 +1354,7 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         final int actionIdx = countNonControlCalls(executedCalls);
                         executedCalls.add(effectiveCall);
-                        dispatchActionExecutedEvent(context, effectiveCall, thought, actionIdx);
+                        dispatchActionExecutedEvent(context, effectiveCall, thought, actionIdx, executedCalls);
                     }
                     else
                     {
@@ -2018,7 +2046,7 @@ public final class AgentToolLoopStep implements PipelineStep
                         final List<Action> existingStepActions = step != null ? step.getActions() : null;
                         final int actionIdx = executedActions.size();
                         final boolean healedStep = isHealedStep(context);
-                        final Action canonicalAction = buildCanonicalAction(callToRecord, thought, context, healedStep, existingStepActions, actionIdx);
+                        final Action canonicalAction = buildCanonicalAction(callToRecord, thought, context, healedStep, existingStepActions, actionIdx, executedCalls);
                         executedActions.add(canonicalAction);
                         if (step != null)
                         {
@@ -2026,7 +2054,8 @@ public final class AgentToolLoopStep implements PipelineStep
                             step.setActions(new ArrayList<>(executedActions));
                             if (step.hasSubSteps())
                             {
-                                partitionToolCallsAndActions(step.getSubSteps(), executedCalls, executedActions, false);
+                                partitionToolCallsAndActions(
+                                    step.getSubSteps(), executedCalls, executedActions, Collections.emptyList(), Collections.emptyList(), false, context.getSessionData());
                             }
                         }
                         final AiSession session = (AiSession) context.getTransientData().get(ExecutionContext.KEY_SESSION);
@@ -2853,7 +2882,7 @@ public final class AgentToolLoopStep implements PipelineStep
                 }
             }
             final List<PlaybookStep> matchedSubSteps = currentStep.hasSubSteps()
-                    ? matchSubStepsForCalls(currentStep.getSubSteps(), actionableCalls)
+                    ? matchSubStepsForCalls(currentStep.getSubSteps(), actionableCalls, sessionData)
                     : Collections.emptyList();
 
             final List<ToolCall> sanitizedCalls = new ArrayList<>();
@@ -2915,7 +2944,8 @@ public final class AgentToolLoopStep implements PipelineStep
             if (currentStep.hasSubSteps())
             {
                 final List<PlaybookStep> children = currentStep.getSubSteps();
-                partitionToolCallsAndActions(children, currentStep.getToolCalls(), currentStep.getActions(), false);
+                partitionToolCallsAndActions(
+                    children, currentStep.getToolCalls(), currentStep.getActions(), Collections.emptyList(), Collections.emptyList(), false, sessionData);
                 for (final PlaybookStep child : children)
                 {
                     if (child.getReasoning() != null && sessionData != null)
@@ -3106,7 +3136,8 @@ public final class AgentToolLoopStep implements PipelineStep
             final ExecutionContext context,
             final ToolCall sourceCall,
             final String thought,
-            final int actionIndex)
+            final int actionIndex,
+            final List<ToolCall> callsSoFar)
     {
         final AiSession session = (AiSession) context.getTransientData().get(ExecutionContext.KEY_SESSION);
         if (session == null || session.getEventBus() == null)
@@ -3116,7 +3147,7 @@ public final class AgentToolLoopStep implements PipelineStep
         final Object stepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
         final List<Action> existingActions = stepObj instanceof final PlaybookStep ps ? ps.getActions() : null;
         final boolean healedStep = isHealedStep(context);
-        final Action canonicalAction = buildCanonicalAction(sourceCall, thought, context, healedStep, existingActions, actionIndex);
+        final Action canonicalAction = buildCanonicalAction(sourceCall, thought, context, healedStep, existingActions, actionIndex, callsSoFar);
         final Action resolvedAction = buildResolvedAction(sourceCall, canonicalAction, context, healedStep, existingActions, actionIndex);
         session.getEventBus().dispatch(new ActionExecutedEvent(canonicalAction, resolvedAction, true, null, healedStep));
     }
@@ -3130,7 +3161,8 @@ public final class AgentToolLoopStep implements PipelineStep
             final ExecutionContext context,
             final boolean healedStep,
             final List<Action> existingActions,
-            final int actionIndex)
+            final int actionIndex,
+            final List<ToolCall> callsSoFar)
     {
         Action mappedAction = mapToolCallToAction(sourceCall);
         if ((mappedAction.getReasoning() == null || mappedAction.getReasoning().isBlank()) && thought != null && !thought.isBlank())
@@ -3141,11 +3173,36 @@ public final class AgentToolLoopStep implements PipelineStep
         final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
         final Object stepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
         final PlaybookStep currentStep = stepObj instanceof final PlaybookStep ps ? ps : null;
+        final SanitizationContext sanCtx = resolveLastCallSanitizationContext(currentStep, callsSoFar, sessionData);
         final Action canonicalAction = sessionData != null
-                ? sanitizer.sanitize(mappedAction, SanitizationContext.forStep(currentStep, sessionData))
+                ? sanitizer.sanitize(mappedAction, sanCtx)
                 : mappedAction;
         applyHealedMetadata(canonicalAction, healedStep, context, existingActions, actionIndex);
         return canonicalAction;
+    }
+
+    private static SanitizationContext resolveLastCallSanitizationContext(
+            final PlaybookStep currentStep,
+            final List<ToolCall> callsSoFar,
+            final SessionData sessionData)
+    {
+        if (sessionData == null)
+        {
+            return null;
+        }
+        if (currentStep != null && currentStep.hasSubSteps() && callsSoFar != null && !callsSoFar.isEmpty())
+        {
+            final List<ToolCall> actionableSoFar = combineActionableCalls(callsSoFar, Collections.emptyList());
+            if (!actionableSoFar.isEmpty())
+            {
+                final List<PlaybookStep> matched = matchSubStepsForCalls(currentStep.getSubSteps(), actionableSoFar, sessionData);
+                if (!matched.isEmpty())
+                {
+                    return SanitizationContext.forStep(matched.get(matched.size() - 1), sessionData);
+                }
+            }
+        }
+        return SanitizationContext.forStep(currentStep, sessionData);
     }
 
     /**
@@ -3330,6 +3387,32 @@ public final class AgentToolLoopStep implements PipelineStep
             final List<Action> proposedActions,
             final boolean isLiveTurn)
     {
+        partitionToolCallsAndActions(
+            subSteps, executedCalls, executedActions, proposedCalls, proposedActions, isLiveTurn, null);
+    }
+
+    /**
+     * Partitions flat tool calls and actions onto compound child sub-steps using monotone DP alignment
+     * weighted by verb affinity, placeholder/value overlap with optional {@link SessionData}, and
+     * instruction keyword matching.
+     *
+     * @param subSteps compound child sub-steps
+     * @param executedCalls already executed tool calls
+     * @param executedActions already executed actions
+     * @param proposedCalls proposed tool calls waiting for execution
+     * @param proposedActions proposed actions waiting for execution
+     * @param isLiveTurn true if partitioning during an active live turn, false if completing
+     * @param sessionData optional session data for resolving template variable values during alignment
+     */
+    public static void partitionToolCallsAndActions(
+            final List<PlaybookStep> subSteps,
+            final List<ToolCall> executedCalls,
+            final List<Action> executedActions,
+            final List<ToolCall> proposedCalls,
+            final List<Action> proposedActions,
+            final boolean isLiveTurn,
+            final SessionData sessionData)
+    {
         if (subSteps == null || subSteps.isEmpty())
         {
             return;
@@ -3375,69 +3458,22 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 partitionedActions.add(new ArrayList<>());
             }
-            int subIdx = 0;
+            final int[] assignment = alignSequenceToSubSteps(subSteps, Collections.emptyList(), totalActions, sessionData);
             for (int a = 0; a < totalActions.size(); a++)
             {
                 final Action act = totalActions.get(a);
-                final String actType = act != null && act.getType() != null ? act.getType() : "";
-                int matchedIdx = -1;
-                for (int i = subIdx; i < numChildren; i++)
-                {
-                    if (matchesSubStep(subSteps.get(i), actType))
-                    {
-                        matchedIdx = i;
-                        break;
-                    }
-                }
-                final int targetIdx = matchedIdx >= 0 ? matchedIdx : Math.min(Math.max(0, subIdx), numChildren - 1);
+                final int targetIdx = assignment[a];
                 if (act != null)
                 {
                     act.setSubStepIndex(targetIdx);
                     act.setSubStepInstruction(subSteps.get(targetIdx).getInstruction());
                     partitionedActions.get(targetIdx).add(act);
                 }
-                if (matchedIdx >= 0)
-                {
-                    subIdx = matchedIdx + 1;
-                }
-                else if (subIdx < numChildren - 1)
-                {
-                    subIdx++;
-                }
             }
             for (int i = 0; i < numChildren; i++)
             {
                 final PlaybookStep child = subSteps.get(i);
                 child.setActions(partitionedActions.get(i));
-            }
-            applySubStepStatuses(subSteps, safeExecCalls, safeExecActions, safePropCalls, safePropActions, isLiveTurn);
-            return;
-        }
-
-        if (totalCalls.size() == numChildren)
-        {
-            for (int i = 0; i < numChildren; i++)
-            {
-                final PlaybookStep child = subSteps.get(i);
-                child.setToolCalls(List.of(totalCalls.get(i)));
-                if (i < totalActions.size())
-                {
-                    final Action act = totalActions.get(i);
-                    if (act != null)
-                    {
-                        act.setSubStepIndex(i);
-                        act.setSubStepInstruction(child.getInstruction());
-                        child.setActions(List.of(act));
-                    }
-                    else
-                    {
-                        child.setActions(Collections.emptyList());
-                    }
-                }
-                else
-                {
-                    child.setActions(Collections.emptyList());
-                }
             }
             applySubStepStatuses(subSteps, safeExecCalls, safeExecActions, safePropCalls, safePropActions, isLiveTurn);
             return;
@@ -3451,27 +3487,15 @@ public final class AgentToolLoopStep implements PipelineStep
             partitionedActions.add(new ArrayList<>());
         }
 
-        int subIdx = 0;
         final int maxIter = Math.max(totalCalls.size(), totalActions.size());
+        final int[] assignment = maxIter > 0
+            ? alignSequenceToSubSteps(subSteps, totalCalls, totalActions, sessionData)
+            : new int[0];
         for (int c = 0; c < maxIter; c++)
         {
             final ToolCall call = c < totalCalls.size() ? totalCalls.get(c) : null;
             final Action act = c < totalActions.size() ? totalActions.get(c) : null;
-            final String toolName = call != null && call.toolName() != null
-                ? call.toolName()
-                : (act != null && act.getType() != null ? act.getType() : "");
-
-            int matchedIdx = -1;
-            for (int i = subIdx; i < numChildren; i++)
-            {
-                if (matchesSubStep(subSteps.get(i), toolName))
-                {
-                    matchedIdx = i;
-                    break;
-                }
-            }
-
-            final int targetIdx = matchedIdx >= 0 ? matchedIdx : Math.min(Math.max(0, subIdx), numChildren - 1);
+            final int targetIdx = assignment[c];
             if (call != null)
             {
                 partitionedCalls.get(targetIdx).add(call);
@@ -3481,15 +3505,6 @@ public final class AgentToolLoopStep implements PipelineStep
                 act.setSubStepIndex(targetIdx);
                 act.setSubStepInstruction(subSteps.get(targetIdx).getInstruction());
                 partitionedActions.get(targetIdx).add(act);
-            }
-
-            if (matchedIdx >= 0)
-            {
-                subIdx = matchedIdx + 1;
-            }
-            else if (subIdx < numChildren - 1)
-            {
-                subIdx++;
             }
         }
 
@@ -4732,8 +4747,9 @@ public final class AgentToolLoopStep implements PipelineStep
             }
             final SessionData sessionData = context.getSessionData();
             final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+            final SanitizationContext sanCtx = resolveLastCallSanitizationContext(step, executedCalls, sessionData);
             final Action canonicalAction = sessionData != null
-                    ? sanitizer.sanitize(mappedAction, SanitizationContext.forStep(step, sessionData))
+                    ? sanitizer.sanitize(mappedAction, sanCtx)
                     : mappedAction;
             executedActions.add(canonicalAction);
             if (step != null)
@@ -4742,7 +4758,8 @@ public final class AgentToolLoopStep implements PipelineStep
                 step.setActions(new ArrayList<>(executedActions));
                 if (step.hasSubSteps())
                 {
-                    partitionToolCallsAndActions(step.getSubSteps(), executedCalls, executedActions, false);
+                    partitionToolCallsAndActions(
+                        step.getSubSteps(), executedCalls, executedActions, Collections.emptyList(), Collections.emptyList(), false, sessionData);
                 }
             }
             session.getEventBus().dispatch(new ActionExecutedEvent(canonicalAction, false));
@@ -6041,42 +6058,397 @@ public final class AgentToolLoopStep implements PipelineStep
 
     private static List<PlaybookStep> matchSubStepsForCalls(
             final List<PlaybookStep> subSteps,
-            final List<ToolCall> actionableCalls)
+            final List<ToolCall> actionableCalls,
+            final SessionData sessionData)
     {
         if (subSteps == null || subSteps.isEmpty() || actionableCalls == null || actionableCalls.isEmpty())
         {
             return Collections.emptyList();
         }
-        final int numChildren = subSteps.size();
-        if (actionableCalls.size() == numChildren)
-        {
-            return new ArrayList<>(subSteps);
-        }
+        final int[] assignment = alignSequenceToSubSteps(subSteps, actionableCalls, Collections.emptyList(), sessionData);
         final List<PlaybookStep> matched = new ArrayList<>(actionableCalls.size());
-        int subIdx = 0;
-        for (final ToolCall call : actionableCalls)
+        for (int i = 0; i < actionableCalls.size(); i++)
         {
-            final String toolName = call != null && call.toolName() != null ? call.toolName() : "";
-            int matchedIdx = -1;
-            for (int i = subIdx; i < numChildren; i++)
+            matched.add(subSteps.get(assignment[i]));
+        }
+        return matched;
+    }
+
+    private static List<ToolCall> combineActionableCalls(
+            final List<ToolCall> executedCalls,
+            final List<ToolCall> extraActionable)
+    {
+        final List<ToolCall> combined = new ArrayList<>();
+        if (executedCalls != null)
+        {
+            for (final ToolCall call : executedCalls)
             {
-                if (matchesSubStep(subSteps.get(i), toolName))
+                if (!isControlOrDiscoveryCall(call))
                 {
-                    matchedIdx = i;
+                    combined.add(call);
+                }
+            }
+        }
+        if (extraActionable != null)
+        {
+            combined.addAll(extraActionable);
+        }
+        return combined;
+    }
+
+    private static String buildEditedInstructionPrompt(
+            final String updatedRaw,
+            final String preparedInstruction,
+            final PlaybookStep step,
+            final SessionData sessionData)
+    {
+        final Set<String> refs = new LinkedHashSet<>();
+        if (step != null)
+        {
+            refs.addAll(collectStepTemplatePlaceholders(step));
+        }
+        extractPlaceholderKeys(updatedRaw, refs);
+        final boolean hasTemplate = (updatedRaw != null && updatedRaw.contains("${")) || !refs.isEmpty();
+        if (!hasTemplate)
+        {
+            return preparedInstruction != null ? preparedInstruction : "";
+        }
+        final String templateDisplay = ExecuteActionsStep.prepareInstruction(updatedRaw);
+        final String paramsAnnotation = buildStepParametersAnnotation(refs, sessionData);
+        if (paramsAnnotation == null)
+        {
+            return templateDisplay != null ? templateDisplay : "";
+        }
+        return (templateDisplay != null ? templateDisplay : "") + "\n" + paramsAnnotation;
+    }
+
+    /**
+     * Computes a monotone non-decreasing mapping {@code assignment[c] in [0, subSteps.size())} using dynamic
+     * programming scored by verb affinity, placeholder/variable value matches, quoted literals, and word overlap.
+     */
+    private static int[] alignSequenceToSubSteps(
+            final List<PlaybookStep> subSteps,
+            final List<ToolCall> calls,
+            final List<Action> actions,
+            final SessionData sessionData)
+    {
+        final int numItems = Math.max(calls != null ? calls.size() : 0, actions != null ? actions.size() : 0);
+        final int numSubs = subSteps.size();
+        final int[] assignment = new int[numItems];
+        if (numItems == 0 || numSubs <= 1)
+        {
+            return assignment;
+        }
+
+        final List<Set<String>> subPlaceholders = new ArrayList<>(numSubs);
+        final List<List<String>> subResolvedValues = new ArrayList<>(numSubs);
+        final List<List<String>> subQuotedLiterals = new ArrayList<>(numSubs);
+        final List<Set<String>> subWords = new ArrayList<>(numSubs);
+        for (final PlaybookStep sub : subSteps)
+        {
+            final Set<String> placeholders = new LinkedHashSet<>();
+            final String primaryTemplate = getPrimaryTemplate(sub);
+            extractPlaceholderKeys(primaryTemplate, placeholders);
+            subPlaceholders.add(placeholders);
+
+            final List<String> vals = new ArrayList<>();
+            if (sessionData != null)
+            {
+                for (final String key : placeholders)
+                {
+                    final DataEntry entry = sessionData.getEntry(key);
+                    final boolean sensitive = (entry != null && entry.sensitive()) || sessionData.getRawSensitiveData().containsKey(key);
+                    if (!sensitive)
+                    {
+                        final Object valObj = sessionData.get(key);
+                        final String resolved = valObj != null ? String.valueOf(valObj) : null;
+                        if (resolved != null && resolved.length() >= 2)
+                        {
+                            vals.add(resolved);
+                        }
+                    }
+                }
+            }
+            subResolvedValues.add(vals);
+
+            final List<String> quoted = new ArrayList<>();
+            final String instText = sub != null ? (sub.getInstruction() != null ? sub.getInstruction() : primaryTemplate) : "";
+            extractAlignmentQuotedLiterals(instText, quoted);
+            subQuotedLiterals.add(quoted);
+            subWords.add(extractAlignmentWords(instText));
+        }
+
+        final int[][] dp = new int[numItems][numSubs];
+        final int[][] parent = new int[numItems][numSubs];
+
+        for (int c = 0; c < numItems; c++)
+        {
+            final ToolCall call = (calls != null && c < calls.size()) ? calls.get(c) : null;
+            final Action act = (actions != null && c < actions.size()) ? actions.get(c) : null;
+            final String toolName = call != null && call.toolName() != null
+                ? call.toolName()
+                : (act != null && act.getType() != null ? act.getType() : "");
+            final String payloadText = extractItemPayloadText(call, act);
+            final Set<String> payloadWords = extractAlignmentWords(payloadText);
+
+            for (int s = 0; s < numSubs; s++)
+            {
+                final int emission = scoreCallToSubStep(
+                    subSteps.get(s),
+                    toolName,
+                    payloadText,
+                    payloadWords,
+                    subPlaceholders.get(s),
+                    subResolvedValues.get(s),
+                    subQuotedLiterals.get(s),
+                    subWords.get(s)
+                );
+
+                if (c == 0)
+                {
+                    // Strongly anchor the first call on sub-step 0 when sub-step 0 already matches it
+                    // (e.g. a single fill() executing coalesced "clear" + "type" sub-steps).
+                    final int startSkipPenalty = (s > 0 && dp[0][0] >= 12) ? 20 : 10;
+                    dp[0][s] = emission - (s * startSkipPenalty);
+                    parent[0][s] = -1;
+                }
+                else
+                {
+                    int bestScore = Integer.MIN_VALUE;
+                    int bestPrev = 0;
+                    for (int prev = 0; prev <= s; prev++)
+                    {
+                        final int transition;
+                        if (s == prev)
+                        {
+                            transition = 0;
+                        }
+                        else if (s == prev + 1)
+                        {
+                            transition = 4;
+                        }
+                        else
+                        {
+                            transition = -6 * (s - prev - 1);
+                        }
+                        final int candidateScore = dp[c - 1][prev] + transition + emission;
+                        if (candidateScore > bestScore)
+                        {
+                            bestScore = candidateScore;
+                            bestPrev = prev;
+                        }
+                    }
+                    dp[c][s] = bestScore;
+                    parent[c][s] = bestPrev;
+                }
+            }
+        }
+
+        int bestEndSub = 0;
+        int bestEndScore = Integer.MIN_VALUE;
+        for (int s = 0; s < numSubs; s++)
+        {
+            if (dp[numItems - 1][s] > bestEndScore)
+            {
+                bestEndScore = dp[numItems - 1][s];
+                bestEndSub = s;
+            }
+        }
+
+        int cur = bestEndSub;
+        for (int c = numItems - 1; c >= 0; c--)
+        {
+            assignment[c] = cur;
+            if (c > 0)
+            {
+                cur = parent[c][cur];
+            }
+        }
+        return assignment;
+    }
+
+    private static boolean isConditionalSubStep(final PlaybookStep subStep)
+    {
+        if (subStep == null)
+        {
+            return false;
+        }
+        final String raw = subStep.getRawInstruction();
+        final String instr = (raw != null && !raw.isBlank()) ? raw : subStep.getInstruction();
+        if (instr == null)
+        {
+            return false;
+        }
+        final String trimmed = instr.trim().toLowerCase(Locale.ROOT);
+        return trimmed.startsWith("when ") || trimmed.startsWith("if ");
+    }
+
+    private static boolean containsLiteralMatch(final String haystack, final String needle)
+    {
+        if (haystack == null || needle == null || needle.isEmpty())
+        {
+            return false;
+        }
+        if (needle.length() >= 3)
+        {
+            return haystack.contains(needle);
+        }
+        int idx = haystack.indexOf(needle);
+        while (idx >= 0)
+        {
+            final boolean leftOk = (idx == 0) || !Character.isLetterOrDigit(haystack.charAt(idx - 1));
+            final int rightPos = idx + needle.length();
+            final boolean rightOk = (rightPos >= haystack.length()) || !Character.isLetterOrDigit(haystack.charAt(rightPos));
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+            idx = haystack.indexOf(needle, idx + 1);
+        }
+        return false;
+    }
+
+    private static int scoreCallToSubStep(
+            final PlaybookStep subStep,
+            final String toolName,
+            final String payloadText,
+            final Set<String> payloadWords,
+            final Set<String> placeholders,
+            final List<String> resolvedValues,
+            final List<String> quotedLiterals,
+            final Set<String> subWords)
+    {
+        final boolean verbMatched = matchesSubStep(subStep, toolName);
+        int score = verbMatched ? 12 : 0;
+        if (!verbMatched && isConditionalSubStep(subStep))
+        {
+            // Avoid attracting unrelated calls onto skipped conditional ("When ..."/"If ...") sub-steps.
+            score -= 14;
+        }
+        if (payloadText == null || payloadText.isEmpty())
+        {
+            return score;
+        }
+        final String payloadLower = payloadText.toLowerCase(Locale.ROOT);
+        for (final String key : placeholders)
+        {
+            if (payloadText.contains("${" + key + "}"))
+            {
+                score += 24;
+                break;
+            }
+        }
+        for (final String val : resolvedValues)
+        {
+            if (containsLiteralMatch(payloadText, val))
+            {
+                score += 18;
+                break;
+            }
+        }
+        for (final String lit : quotedLiterals)
+        {
+            if (containsLiteralMatch(payloadLower, lit.toLowerCase(Locale.ROOT)))
+            {
+                score += 4;
+                break;
+            }
+        }
+        int overlapBonus = 0;
+        for (final String word : payloadWords)
+        {
+            if (subWords.contains(word))
+            {
+                overlapBonus += 4;
+                if (overlapBonus >= 8)
+                {
                     break;
                 }
             }
-            final int targetIdx = matchedIdx >= 0 ? matchedIdx : Math.min(Math.max(0, subIdx), numChildren - 1);
-            matched.add(subSteps.get(targetIdx));
-            if (matchedIdx >= 0)
+        }
+        return score + overlapBonus;
+    }
+
+    private static String extractItemPayloadText(final ToolCall call, final Action act)
+    {
+        final StringBuilder sb = new StringBuilder();
+        if (call != null && call.arguments() != null)
+        {
+            sb.append(call.arguments().toString());
+        }
+        if (act != null)
+        {
+            if (act.getTarget() != null)
             {
-                subIdx = matchedIdx + 1;
+                sb.append(' ').append(act.getTarget());
             }
-            else if (subIdx < numChildren - 1)
+            for (final String val : act.getValues())
             {
-                subIdx++;
+                if (val != null)
+                {
+                    sb.append(' ').append(val);
+                }
             }
         }
-        return matched;
+        return sb.toString();
+    }
+
+    private static void extractAlignmentQuotedLiterals(final String text, final List<String> out)
+    {
+        if (text == null || text.isEmpty())
+        {
+            return;
+        }
+        for (int i = 0; i < text.length(); i++)
+        {
+            final char quote = text.charAt(i);
+            if (quote == '"' || quote == '\'')
+            {
+                final int end = text.indexOf(quote, i + 1);
+                if (end > i + 1)
+                {
+                    final String literal = text.substring(i + 1, end);
+                    if (literal.length() >= 2 && !literal.contains("${"))
+                    {
+                        out.add(literal);
+                    }
+                    i = end;
+                }
+            }
+        }
+    }
+
+    private static Set<String> extractAlignmentWords(final String text)
+    {
+        if (text == null || text.isEmpty())
+        {
+            return Collections.emptySet();
+        }
+        final Set<String> words = new LinkedHashSet<>();
+        int start = -1;
+        for (int i = 0; i <= text.length(); i++)
+        {
+            final boolean isWordChar = i < text.length() && Character.isLetterOrDigit(text.charAt(i));
+            if (isWordChar && start < 0)
+            {
+                start = i;
+            }
+            else if (!isWordChar && start >= 0)
+            {
+                if (i - start >= 4)
+                {
+                    final String w = text.substring(start, i).toLowerCase(Locale.ROOT);
+                    if (!"selector".equals(w) && !"target".equals(w) && !"value".equals(w)
+                            && !"text".equals(w) && !"expectedtext".equals(w)
+                            && !"click".equals(w) && !"fill".equals(w) && !"type".equals(w)
+                            && !"into".equals(w) && !"button".equals(w) && !"verify".equals(w))
+                    {
+                        words.add(w);
+                    }
+                }
+                start = -1;
+            }
+        }
+        return words;
     }
 }

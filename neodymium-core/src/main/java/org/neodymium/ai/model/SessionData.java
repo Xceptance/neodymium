@@ -77,9 +77,20 @@ public final class SessionData
     private final Set<String> storedVariableNames = ConcurrentHashMap.newKeySet();
 
     /**
+     * Tracks variable names programmatically seeded at runtime via {@link #set(String, Object)} or
+     * {@link #putRuntime(String, Object, boolean)} (distinct from YAML dataset rows and framework properties).
+     */
+    private final Set<String> runtimeVariableNames = ConcurrentHashMap.newKeySet();
+
+    /**
      * History mapping step index to a snapshot copy of {@link #storedVariableNames} at the start of that step.
      */
     private final Map<Integer, Set<String>> storedHistory = new ConcurrentHashMap<>();
+
+    /**
+     * History mapping step index to a snapshot copy of {@link #runtimeVariableNames} at the start of that step.
+     */
+    private final Map<Integer, Set<String>> runtimeHistory = new ConcurrentHashMap<>();
 
     /**
      * Tracks sensitive fallback keys (from Neodymium test data, JVM system properties, or Neodymium configuration)
@@ -119,14 +130,15 @@ public final class SessionData
     }
 
     /**
-     * Sets a non-sensitive variable in the dynamic dataset.
+     * Sets a non-sensitive variable in the dynamic dataset and marks non-framework keys as
+     * programmatically available runtime variables for prompt visibility and natural-language matching.
      *
      * @param key the variable key name
      * @param value the variable object value
      */
     public void set(final String key, final Object value)
     {
-        putDynamic(key, value, false);
+        putRuntime(key, value, false);
     }
 
     /**
@@ -139,6 +151,42 @@ public final class SessionData
     public void putDynamic(final String key, final Object value, final boolean sensitive)
     {
         this.dynamicData.put(key, new DataEntry(value, sensitive));
+    }
+
+    /**
+     * Stores a variable programmatically seeded via Java/session APIs ({@link #set(String, Object)} or
+     * {@code AiSession.setData}) and marks non-framework keys as runtime-available variables.
+     *
+     * @param key the variable key name
+     * @param value the variable object value
+     * @param sensitive true if the value is sensitive and must be masked, false otherwise
+     */
+    public void putRuntime(final String key, final Object value, final boolean sensitive)
+    {
+        putDynamic(key, value, sensitive);
+        if (!isFrameworkConfigKey(key))
+        {
+            this.runtimeVariableNames.add(key.trim());
+        }
+    }
+
+    /**
+     * Loads a YAML dataset row variable into the dynamic layer while keeping it strictly isolated
+     * from runtime/stored variable promotion (it becomes visible only when a step references {@code ${key}}).
+     *
+     * @param key the dataset column key
+     * @param value the column value
+     * @param sensitive true if the column value is sensitive
+     */
+    public void putDatasetVariable(final String key, final Object value, final boolean sensitive)
+    {
+        putDynamic(key, value, sensitive);
+        if (key != null && !key.isBlank())
+        {
+            final String trimmed = key.trim();
+            this.runtimeVariableNames.remove(trimmed);
+            this.storedVariableNames.remove(trimmed);
+        }
     }
 
     /**
@@ -165,7 +213,9 @@ public final class SessionData
     {
         if (key != null && !key.isBlank())
         {
-            this.storedVariableNames.add(key.trim());
+            final String trimmed = key.trim();
+            this.storedVariableNames.add(trimmed);
+            this.runtimeVariableNames.add(trimmed);
         }
     }
 
@@ -180,6 +230,20 @@ public final class SessionData
     }
 
     /**
+     * Returns an unmodifiable snapshot of all runtime-eligible variable names (explicitly stored via
+     * {@code STORE}/{@code store} or programmatically set via {@link #set(String, Object)} /
+     * {@link #putRuntime(String, Object, boolean)}), excluding YAML dataset columns and framework properties.
+     *
+     * @return unmodifiable set of runtime-eligible variable names
+     */
+    public Set<String> getRuntimeVariableNames()
+    {
+        final Set<String> combined = new LinkedHashSet<>(this.storedVariableNames);
+        combined.addAll(this.runtimeVariableNames);
+        return Collections.unmodifiableSet(combined);
+    }
+
+    /**
      * Checks whether the given key was explicitly captured via {@code STORE} / {@code store}.
      *
      * @param key the variable key name
@@ -188,6 +252,32 @@ public final class SessionData
     public boolean isStoredVariable(final String key)
     {
         return key != null && this.storedVariableNames.contains(key);
+    }
+
+    /**
+     * Checks whether the given key is a stored or programmatically set runtime variable
+     * (distinct from YAML dataset columns and framework properties).
+     *
+     * @param key the variable key name
+     * @return true if tracked as a stored or runtime variable, false otherwise
+     */
+    public boolean isRuntimeVariable(final String key)
+    {
+        return key != null && (this.storedVariableNames.contains(key) || this.runtimeVariableNames.contains(key));
+    }
+
+    private static boolean isFrameworkConfigKey(final String key)
+    {
+        if (key == null || key.isBlank())
+        {
+            return true;
+        }
+        final String trimmed = key.trim();
+        return trimmed.startsWith("_")
+            || trimmed.startsWith("neodymium.")
+            || trimmed.startsWith("aura.")
+            || trimmed.startsWith("webdriver.")
+            || trimmed.startsWith("java.");
     }
 
     /**
@@ -372,6 +462,7 @@ public final class SessionData
     {
         this.dynamicHistory.put(stepIndex, new HashMap<>(this.dynamicData));
         this.storedHistory.put(stepIndex, new HashSet<>(this.storedVariableNames));
+        this.runtimeHistory.put(stepIndex, new HashSet<>(this.runtimeVariableNames));
     }
 
     /**
@@ -396,9 +487,17 @@ public final class SessionData
             this.storedVariableNames.addAll(storedSnapshot);
         }
 
+        final Set<String> runtimeSnapshot = this.runtimeHistory.get(stepIndex);
+        if (runtimeSnapshot != null)
+        {
+            this.runtimeVariableNames.clear();
+            this.runtimeVariableNames.addAll(runtimeSnapshot);
+        }
+
         // Remove history for steps after the rollback target
         this.dynamicHistory.keySet().removeIf(idx -> idx > stepIndex);
         this.storedHistory.keySet().removeIf(idx -> idx > stepIndex);
+        this.runtimeHistory.keySet().removeIf(idx -> idx > stepIndex);
     }
 
     /**

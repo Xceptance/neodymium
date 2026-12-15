@@ -23,12 +23,15 @@
  */
 package org.neodymium.ai.unit;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -527,5 +530,137 @@ public class DefaultActionSanitizerTest
             Assertions.assertFalse(sanitized.arguments().toString().contains("http://localhost:"),
                 "URL synonym fields on " + toolName + " must all parameterize to ${branch.test.url}");
         }
+    }
+
+    @Test
+    public void testFillFormSanitizesActionParametersFieldsInSanitizeAndSensitiveOnly() throws Exception
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.email", "alice@example.com", false);
+        sessionData.putDynamic("user.password", "SecretPass123", true);
+
+        final PlaybookStep step = new PlaybookStep("Fill form with ${user.email} and ${user.password}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+
+        final ArrayNode fields = mapper.createArrayNode();
+        fields.add(mapper.createObjectNode().put("selector", "#email").put("value", "alice@example.com"));
+        fields.add(mapper.createObjectNode().put("selector", "#password").put("value", "SecretPass123"));
+        fields.add(mapper.createObjectNode().put("selector", "#appended").put("value", "oldSecretPass123"));
+        final ToolCall ffCall = new ToolCall("c-ff", "fill_form", mapper.createObjectNode().set("fields", fields));
+        final Action rawAction = Action.fromToolCall(ffCall);
+
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        // 1. Step-scoped sanitize() must sanitize values[0], parameters.fields, JSON serialization, and toToolCall()
+        final Action sanitized = sanitizer.sanitize(rawAction, ctx);
+        final String sanitizedJson = mapper.writeValueAsString(sanitized);
+        Assertions.assertFalse(sanitizedJson.contains("SecretPass123"), "Serialized Action must not leak plaintext password");
+        final JsonNode paramFields = (JsonNode) sanitized.getParameters().get("fields");
+        Assertions.assertNotNull(paramFields);
+        Assertions.assertEquals("${user.email}", paramFields.get(0).path("value").asText());
+        Assertions.assertEquals("${user.password}", paramFields.get(1).path("value").asText());
+        Assertions.assertEquals("old[REDACTED]", paramFields.get(2).path("value").asText());
+        Assertions.assertEquals("${user.password}", sanitized.toToolCall().arguments().path("fields").get(1).path("value").asText());
+        Assertions.assertEquals("old[REDACTED]", sanitized.toToolCall().arguments().path("fields").get(2).path("value").asText());
+        Assertions.assertTrue(rawAction.getParameters().get("fields").toString().contains("SecretPass123"),
+            "Original raw Action.parameters must remain unmutated");
+
+        // 2. sanitizeSensitiveOnly() (used on replay telemetry) must also scrub Action.parameters.fields
+        final Action replayScrubbed = sanitizer.sanitizeSensitiveOnly(rawAction, sessionData);
+        final String replayJson = mapper.writeValueAsString(replayScrubbed);
+        Assertions.assertFalse(replayJson.contains("SecretPass123"), "Replay-scrubbed Action must not leak plaintext password");
+        Assertions.assertEquals("${user.password}", replayScrubbed.toToolCall().arguments().path("fields").get(1).path("value").asText());
+        Assertions.assertEquals("old[REDACTED]", replayScrubbed.toToolCall().arguments().path("fields").get(2).path("value").asText());
+        Assertions.assertEquals("alice@example.com", replayScrubbed.toToolCall().arguments().path("fields").get(0).path("value").asText());
+    }
+
+    @Test
+    public void testSanitizeToolCallHandlesBranchNestedCallsAndArrayValues()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("bannerTerm", "Accept Cookies", false);
+        sessionData.putDynamic("expectedState", "visible", false);
+        sessionData.putDynamic("multiVal", "Jacket", false);
+
+        final PlaybookStep step = new PlaybookStep(
+            "If ${bannerTerm} with state ${expectedState} is shown, select ${multiVal}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final ObjectNode condNode = mapper.createObjectNode();
+        condNode.put("tool", "assert_element_state");
+        condNode.set("arguments", mapper.createObjectNode()
+            .put("selector", "button:has-text('Accept Cookies')")
+            .put("state", "visible"));
+
+        final ObjectNode thenNode = mapper.createObjectNode();
+        thenNode.put("tool", "fill");
+        final ObjectNode thenArgs = mapper.createObjectNode().put("selector", "#note");
+        thenArgs.set("values", mapper.createArrayNode().add("Accept Cookies").add("Jacket"));
+        thenNode.set("arguments", thenArgs);
+
+        final ObjectNode branchArgs = mapper.createObjectNode();
+        branchArgs.set("condition", mapper.createArrayNode().add(condNode));
+        branchArgs.set("then", mapper.createArrayNode().add(thenNode));
+        branchArgs.set("else", mapper.createArrayNode());
+
+        final ToolCall sanitized = sanitizer.sanitizeToolCall(new ToolCall("c-branch", "branch", branchArgs), ctx);
+        final JsonNode outCondArgs = sanitized.arguments().path("condition").get(0).path("arguments");
+        Assertions.assertEquals("button:has-text('${bannerTerm}')", outCondArgs.path("selector").asText());
+        Assertions.assertEquals("visible", outCondArgs.path("state").asText(),
+            "Nested structural enum field must remain SKIP");
+
+        final JsonNode outThenArgs = sanitized.arguments().path("then").get(0).path("arguments");
+        Assertions.assertEquals("${multiVal}", outThenArgs.path("values").get(1).asText());
+    }
+
+    @Test
+    public void testShortTier1VariableDoesNotCorruptIpAddressesUrlsOrMultiNumberText()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("page", "1", false);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final PlaybookStep navCompositeStep = new PlaybookStep("Open http://127.0.0.1:8080/shop?page=${page}");
+        final SanitizationContext navCompositeCtx = SanitizationContext.forStep(navCompositeStep, sessionData);
+        final Action navWithPlaceholder = new Action("NAVIGATE", "", List.of("http://127.0.0.1:8080/shop?page=${page}"), "", "");
+        Assertions.assertEquals("http://127.0.0.1:8080/shop?page=${page}",
+            sanitizer.sanitize(navWithPlaceholder, navCompositeCtx).getValue(),
+            "Loopback octets must never become 127.0.0.${page}");
+
+        final Action navLiteral = new Action("NAVIGATE", "", List.of("http://127.0.0.1:8080/shop?page=1"), "", "");
+        Assertions.assertEquals("http://127.0.0.1:8080/shop?page=${page}",
+            sanitizer.sanitize(navLiteral, navCompositeCtx).getValue(),
+            "Tier 0 composite template must parameterize only the anchored query param");
+
+        final PlaybookStep multiNumStep = new PlaybookStep("Open page ${page}");
+        final SanitizationContext multiNumCtx = SanitizationContext.forStep(multiNumStep, sessionData);
+        final Action showingAction = new Action("ASSERT_TEXT", "#pager", List.of("Showing 1 - 10 of 1 items"), "Showing 1 - 10 of 1 items", "");
+        final Action sanitizedShowing = sanitizer.sanitize(showingAction, multiNumCtx);
+        Assertions.assertEquals("Showing 1 - 10 of 1 items", sanitizedShowing.getValue());
+        Assertions.assertEquals("Showing 1 - 10 of 1 items", sanitizedShowing.getDescription());
+
+        final Action exactPageAction = new Action("ASSERT_TEXT", "span:text-is('1')", List.of("1"), "", "");
+        final Action sanitizedExact = sanitizer.sanitize(exactPageAction, multiNumCtx);
+        Assertions.assertEquals("${page}", sanitizedExact.getValue());
+        Assertions.assertEquals("span:text-is('1')", sanitizedExact.getTarget(),
+            "Whole-value primary data field must consume the 1 occurrence budget");
+    }
+
+    @Test
+    public void testSelectorBudgetEnforcedPerMatchInsideSingleSelector()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        final PlaybookStep step = new PlaybookStep("Click item matching \"${searchTerm}\"");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final String doubleMatcher = "div:has-text('table') button:has-text('table')";
+        final String sanitized = sanitizer.sanitizeText(doubleMatcher, ctx, FieldKind.SELECTOR, Set.of());
+        Assertions.assertEquals("div:has-text('${searchTerm}') button:has-text('table')", sanitized,
+            "With occurrenceBudget=1, at most one matcher inside a single selector may be parameterized");
     }
 }

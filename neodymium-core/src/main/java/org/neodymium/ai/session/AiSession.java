@@ -50,6 +50,7 @@ import org.neodymium.ai.model.PlaybookRecording;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.PipelineException;
@@ -502,17 +503,17 @@ public abstract class AiSession implements AutoCloseable
 
         if (sessionData != null && !sessionData.getAllRawDataMap().isEmpty())
         {
-            sessionData.getAllRawDataMap().forEach((k, v) -> this.executionContext.getSessionData().set(k, v));
+            copySessionDataEntries(sessionData, this.executionContext.getSessionData());
         }
         else if (playbook.getDataSets() != null && !playbook.getDataSets().isEmpty())
         {
-            final Map<String, SessionData.DataEntry> firstDataSet = playbook.getDataSets().get(0);
+            final Map<String, DataEntry> firstDataSet = playbook.getDataSets().get(0);
             if (firstDataSet != null)
             {
                 firstDataSet.forEach((k, v) -> {
                     if (v != null)
                     {
-                        this.executionContext.getSessionData().putDynamic(k, v.value(), v.sensitive());
+                        this.executionContext.getSessionData().putDatasetVariable(k, v.value(), v.sensitive());
                     }
                 });
                 final String dsId = firstDataSet.containsKey("testId") ? String.valueOf(firstDataSet.get("testId").value())
@@ -1384,5 +1385,37 @@ public abstract class AiSession implements AutoCloseable
     )
     {
         return mock(ExecutionMode.LLM_ONLY, data, registry, bus, executor);
+    }
+
+    private static void copySessionDataEntries(final SessionData source, final SessionData target)
+    {
+        if (source == null || target == null)
+        {
+            return;
+        }
+        source.getStaticEntries().forEach((k, entry) -> {
+            if (entry != null)
+            {
+                target.putDatasetVariable(k, entry.value(), entry.sensitive());
+            }
+        });
+        source.getDynamicEntries().forEach((k, entry) -> {
+            if (entry == null)
+            {
+                return;
+            }
+            if (source.isStoredVariable(k))
+            {
+                target.putStored(k, entry.value(), entry.sensitive());
+            }
+            else if (source.isRuntimeVariable(k))
+            {
+                target.putRuntime(k, entry.value(), entry.sensitive());
+            }
+            else
+            {
+                target.putDynamic(k, entry.value(), entry.sensitive());
+            }
+        });
     }
 }

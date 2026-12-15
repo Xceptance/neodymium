@@ -29,7 +29,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.ai.model.SessionData;
@@ -480,6 +482,142 @@ public final class ToolCallVariableResolver
             }
         }
         return changed;
+    }
+
+    /** Argument field names holding nested action/tool blocks inside {@code branch} tool calls. */
+    public static final Set<String> BRANCH_BLOCK_FIELDS = Set.of("condition", "then", "else", "elseActions");
+
+    /**
+     * Walks a {@code branch} block node ({@code condition}, {@code then}, {@code else}, {@code elseActions}),
+     * applying {@code transformer} to each nested tool call across supported wrapper schemas
+     * ({@code tool_call}, {@code name}/{@code tool}/{@code toolName} + {@code arguments}/{@code parameters}/{@code args},
+     * flat {@code action}/{@code type}, and single-key {@code {"click": {...}}} objects), mutating {@code blockNode}
+     * in place when transformed arguments differ.
+     *
+     * @param blockNode array or object node holding nested branch calls
+     * @param fallbackCallId fallback call ID when a nested object specifies no {@code id}
+     * @param transformer transformation applied to each extracted nested {@link ToolCall}
+     * @return {@code true} if any nested call was modified in {@code blockNode}
+     */
+    public static boolean transformBranchBlock(
+            final JsonNode blockNode,
+            final String fallbackCallId,
+            final UnaryOperator<ToolCall> transformer)
+    {
+        if (blockNode == null || transformer == null)
+        {
+            return false;
+        }
+        if (blockNode instanceof final ArrayNode arr)
+        {
+            boolean changed = false;
+            for (int i = 0; i < arr.size(); i++)
+            {
+                final JsonNode elem = arr.get(i);
+                if (elem instanceof final ObjectNode elemObj
+                        && transformNestedToolObject(elemObj, fallbackCallId, transformer))
+                {
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        if (blockNode instanceof final ObjectNode obj)
+        {
+            return transformNestedToolObject(obj, fallbackCallId, transformer);
+        }
+        return false;
+    }
+
+    private static boolean transformNestedToolObject(
+            final ObjectNode node,
+            final String fallbackCallId,
+            final UnaryOperator<ToolCall> transformer)
+    {
+        if (node.get("tool_call") instanceof final ObjectNode innerCall)
+        {
+            return transformNestedToolObject(innerCall, fallbackCallId, transformer);
+        }
+
+        final String nestedId = node.hasNonNull("id") && !node.path("id").asText().isBlank()
+            ? node.path("id").asText()
+            : fallbackCallId;
+
+        final String namedTool = firstNonBlankText(node, "name", "tool", "toolName");
+        if (namedTool != null)
+        {
+            for (final String argsKey : List.of("arguments", "parameters", "args"))
+            {
+                final JsonNode argsNode = node.get(argsKey);
+                if (argsNode instanceof final ObjectNode argsObj)
+                {
+                    final ToolCall updated = transformer.apply(new ToolCall(nestedId, namedTool, argsObj));
+                    if (updated != null && !Objects.equals(updated.arguments(), argsObj))
+                    {
+                        node.set(argsKey, updated.arguments());
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            final ToolCall updated = transformer.apply(new ToolCall(nestedId, namedTool, node));
+            if (updated != null && updated.arguments() instanceof final ObjectNode updatedObj
+                    && !Objects.equals(updatedObj, node))
+            {
+                node.removeAll();
+                node.setAll(updatedObj);
+                return true;
+            }
+            return false;
+        }
+
+        final String actionTool = firstNonBlankText(node, "action", "type");
+        if (actionTool != null)
+        {
+            final ToolCall updated = transformer.apply(new ToolCall(nestedId, actionTool, node));
+            if (updated != null && updated.arguments() instanceof final ObjectNode updatedObj
+                    && !Objects.equals(updatedObj, node))
+            {
+                node.removeAll();
+                node.setAll(updatedObj);
+                return true;
+            }
+            return false;
+        }
+
+        final Iterator<String> fieldIt = node.fieldNames();
+        while (fieldIt.hasNext())
+        {
+            final String field = fieldIt.next();
+            final JsonNode child = node.path(field);
+            if (child instanceof final ObjectNode childObj)
+            {
+                final ToolCall updated = transformer.apply(new ToolCall(nestedId, field, childObj));
+                if (updated != null && !Objects.equals(updated.arguments(), childObj))
+                {
+                    node.set(field, updated.arguments());
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static String firstNonBlankText(final ObjectNode node, final String... keys)
+    {
+        for (final String key : keys)
+        {
+            if (node.hasNonNull(key))
+            {
+                final String val = node.path(key).asText().trim();
+                if (!val.isEmpty())
+                {
+                    return val;
+                }
+            }
+        }
+        return null;
     }
 
     private static String resolveString(

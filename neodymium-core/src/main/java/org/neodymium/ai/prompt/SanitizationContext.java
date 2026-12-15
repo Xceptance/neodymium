@@ -288,41 +288,41 @@ public final class SanitizationContext
             }
         }
 
-        // Tier 2 (step-scoped): Tracked STORE variables
+        // Tier 2 (step-scoped): Tracked STORE & programmatic runtime variables (excludes YAML dataset rows)
         if (data != null)
         {
-            final List<String> storedKeys = new ArrayList<>(data.getStoredVariableNames());
-            Collections.sort(storedKeys);
-            for (final String storedKey : storedKeys)
+            final List<String> runtimeKeys = new ArrayList<>(data.getRuntimeVariableNames());
+            Collections.sort(runtimeKeys);
+            for (final String runtimeKey : runtimeKeys)
             {
-                allowlistedVars.add(storedKey);
-                final DataEntry entry = data.getEntry(storedKey);
-                final boolean isSensitive = (entry != null && entry.sensitive()) || rawSensitiveMap.containsKey(storedKey);
+                allowlistedVars.add(runtimeKey);
+                final DataEntry entry = data.getEntry(runtimeKey);
+                final boolean isSensitive = (entry != null && entry.sensitive()) || rawSensitiveMap.containsKey(runtimeKey);
                 if (isSensitive)
                 {
-                    referencedSensitiveKeys.add(storedKey);
+                    referencedSensitiveKeys.add(runtimeKey);
                 }
-                if (coveredExplicitKeys.contains(storedKey))
+                if (coveredExplicitKeys.contains(runtimeKey))
                 {
                     continue;
                 }
-                if (isNamedAsWordInTemplates(storedKey, rawTemplates))
+                if (isNamedAsWordInTemplates(runtimeKey, rawTemplates))
                 {
-                    final Object valObj = data.get(storedKey);
+                    final Object valObj = data.get(runtimeKey);
                     final String resolvedVal = valObj != null ? String.valueOf(valObj) : null;
                     if (resolvedVal != null && !resolvedVal.isEmpty())
                     {
-                        coveredExplicitKeys.add(storedKey);
+                        coveredExplicitKeys.add(runtimeKey);
                         candidates.add(new SanitizationCandidate(
-                            storedKey,
-                            "${" + storedKey + "}",
+                            runtimeKey,
+                            "${" + runtimeKey + "}",
                             resolvedVal,
                             TIER_STORED_NAMED,
                             Integer.MAX_VALUE,
                             isSensitive,
                             false,
                             false,
-                            Set.of(storedKey)
+                            Set.of(runtimeKey)
                         ));
                     }
                 }
@@ -565,6 +565,32 @@ public final class SanitizationContext
         }
     }
 
+    /**
+     * Checks whether a single-placeholder token carries non-trivial literal context (such as a URL,
+     * query parameter, path segment, or prefixed identifier) rather than being a bare placeholder.
+     */
+    private static boolean isAnchoredSinglePlaceholderToken(final String token, final String key)
+    {
+        if (token == null || key == null)
+        {
+            return false;
+        }
+        final String barePlaceholder = "${" + key + "}";
+        if (token.equals(barePlaceholder))
+        {
+            return false;
+        }
+        final String staticLiteral = token.replace(barePlaceholder, "");
+        for (int idx = 0; idx < staticLiteral.length(); idx++)
+        {
+            if (Character.isLetterOrDigit(staticLiteral.charAt(idx)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void extractCompositeCandidates(
             final String template,
             final SessionData data,
@@ -619,7 +645,11 @@ public final class SanitizationContext
                 count++;
                 keys.add(m.group(1));
             }
-            if (count < 2)
+            if (count == 0)
+            {
+                continue;
+            }
+            if (count == 1 && !isAnchoredSinglePlaceholderToken(token, keys.iterator().next()))
             {
                 continue;
             }
@@ -657,6 +687,10 @@ public final class SanitizationContext
             }
 
             final String resolvedToken = data.resolveAvailableVariables(token);
+            if (count == 1 && !anySensitive && resolvedToken != null && resolvedToken.length() < 4)
+            {
+                continue;
+            }
             if (resolvedToken != null && !resolvedToken.isEmpty() && !resolvedToken.equals(token) && !resolvedToken.contains("${"))
             {
                 candidates.add(new SanitizationCandidate(

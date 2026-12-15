@@ -43,6 +43,7 @@ import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.prompt.DefaultActionSanitizer.FieldKind;
 import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.prompt.SelectorSyntaxHelper;
+import org.neodymium.ai.prompt.SelectorSyntaxHelper.RegionKind;
 import org.neodymium.ai.tool.guard.InterceptionVerdict;
 
 /**
@@ -87,7 +88,7 @@ public final class ToolCallPlaceholderGuard
     );
 
     private static final Set<String> TOOL_DATA_FIELDS = Set.of(
-        "text", "value", "expectedText", "expectedValue", "expectedTitle",
+        "text", "value", "values", "expectedText", "expectedValue", "expectedTitle",
         "title", "label", "option", "keys", "key", "username", "password"
     );
 
@@ -169,14 +170,7 @@ public final class ToolCallPlaceholderGuard
         final boolean isScriptTool = "execute_script".equals(cleanTool);
         final boolean isUrlTool = "navigate".equals(cleanTool) || "goto".equals(cleanTool) || "assert_url".equals(cleanTool);
         final boolean isFillForm = "fill_form".equals(cleanTool);
-
-        final String argsString = originalArgs.toString();
-        final boolean hasAssertCountVar = isAssertCount && originalArgs.hasNonNull("compareToVariable")
-            && !originalArgs.path("compareToVariable").asText().isBlank();
-
-        final String storeKeyField = isStoreTool ? findStoreTargetField(originalArgs) : null;
-        final String storeTargetVar = storeKeyField != null ? originalArgs.path(storeKeyField).asText().trim() : null;
-        final boolean stepScoped = context != null && context.isStepScoped();
+        final boolean isBranch = "branch".equals(cleanTool);
 
         final Set<String> allowlist = new LinkedHashSet<>();
         if (context != null)
@@ -185,7 +179,7 @@ public final class ToolCallPlaceholderGuard
         }
         if (sessionData != null)
         {
-            allowlist.addAll(sessionData.getStoredVariableNames());
+            allowlist.addAll(sessionData.getRuntimeVariableNames());
         }
         if (promptMaskedSensitiveVars != null)
         {
@@ -195,16 +189,73 @@ public final class ToolCallPlaceholderGuard
         final Set<String> sensitiveAllowlist = collectSensitiveAllowlist(
             context, sessionData, allowlist, promptMaskedSensitiveVars);
 
+        ObjectNode workingArgs = originalArgs;
+        boolean branchModified = false;
+        if (isBranch)
+        {
+            final ObjectNode branchCopy = originalArgs.deepCopy();
+            final GuardResult[] branchRejection = new GuardResult[1];
+            final boolean[] nestedModified = new boolean[] { false };
+            for (final String blockField : ToolCallVariableResolver.BRANCH_BLOCK_FIELDS)
+            {
+                final JsonNode blockNode = branchCopy.get(blockField);
+                if (blockNode == null)
+                {
+                    continue;
+                }
+                final boolean changed = ToolCallVariableResolver.transformBranchBlock(
+                    blockNode,
+                    call.callId(),
+                    nested -> {
+                        if (branchRejection[0] != null)
+                        {
+                            return nested;
+                        }
+                        final GuardResult nestedResult = validateAndSanitize(
+                            nested, context, sessionData, promptMaskedSensitiveVars);
+                        if (!nestedResult.allowed())
+                        {
+                            branchRejection[0] = nestedResult;
+                            return nested;
+                        }
+                        return nestedResult.effectiveCall();
+                    }
+                );
+                if (branchRejection[0] != null)
+                {
+                    return branchRejection[0];
+                }
+                if (changed)
+                {
+                    nestedModified[0] = true;
+                }
+            }
+            if (nestedModified[0])
+            {
+                workingArgs = branchCopy;
+                branchModified = true;
+            }
+        }
+
+        final String argsString = workingArgs.toString();
+        final boolean hasAssertCountVar = isAssertCount && workingArgs.hasNonNull("compareToVariable")
+            && !workingArgs.path("compareToVariable").asText().isBlank();
+
+        final String storeKeyField = isStoreTool ? findStoreTargetField(workingArgs) : null;
+        final String storeTargetVar = storeKeyField != null ? workingArgs.path(storeKeyField).asText().trim() : null;
+        final boolean stepScoped = context != null && context.isStepScoped();
+
         // Pre-check A: Block literal placeholder/redaction sentinels (even when ${...} is absent)
         if (!isControlTool && (argsString.indexOf('[') >= 0 || argsString.indexOf('%') >= 0))
         {
             final GuardResult sentinelFailure = checkSentinelTokensRecursively(
                 call.callId(),
-                originalArgs,
+                workingArgs,
                 null,
                 storeKeyField,
                 isAssertCount,
                 isUrlTool,
+                isBranch,
                 context,
                 allowlist,
                 sensitiveAllowlist
@@ -219,13 +270,14 @@ public final class ToolCallPlaceholderGuard
         if (!isControlTool && stepScoped && !sensitiveAllowlist.isEmpty())
         {
             final GuardResult bareSensitiveFailure = visitPrimaryDataFieldStrings(
-                originalArgs,
+                workingArgs,
                 storeKeyField,
                 isAssertCount,
                 isScriptTool,
                 isUrlTool,
                 isAssertAttribute,
                 isFillForm,
+                isBranch,
                 (fieldName, text) -> validateBareSensitiveVarName(
                     call.callId(), fieldName, text, context, sensitiveAllowlist)
             );
@@ -237,13 +289,13 @@ public final class ToolCallPlaceholderGuard
 
         if (!argsString.contains("${") && !hasAssertCountVar)
         {
-            return GuardResult.allow(call);
+            return GuardResult.allow(branchModified ? new ToolCall(call.callId(), call.toolName(), workingArgs) : call);
         }
 
         // 0. Validate assert_count.compareToVariable against step allowlist and SessionData
         if (hasAssertCountVar && stepScoped)
         {
-            final String rawCompare = originalArgs.path("compareToVariable").asText().trim();
+            final String rawCompare = workingArgs.path("compareToVariable").asText().trim();
             final String bareCompare = extractBareVariableName(rawCompare);
             if (bareCompare.isEmpty())
             {
@@ -276,12 +328,13 @@ public final class ToolCallPlaceholderGuard
         {
             final GuardResult allowlistFailure = validateAllowlistRecursively(
                 call.callId(),
-                originalArgs,
+                workingArgs,
                 storeKeyField,
                 storeTargetVar,
                 isStoreTool,
                 isAssertCount,
                 isScriptTool,
+                isBranch,
                 allowlist,
                 sessionData
             );
@@ -295,13 +348,14 @@ public final class ToolCallPlaceholderGuard
         if (!isControlTool && argsString.contains("${"))
         {
             final GuardResult quotedPlaceholderFailure = visitPrimaryDataFieldStrings(
-                originalArgs,
+                workingArgs,
                 storeKeyField,
                 isAssertCount,
                 isScriptTool,
                 isUrlTool,
                 isAssertAttribute,
                 isFillForm,
+                isBranch,
                 (fieldName, text) -> validateQuotedPlaceholder(
                     call.callId(), fieldName, text, isUrlTool, sensitiveAllowlist, sessionData)
             );
@@ -313,19 +367,19 @@ public final class ToolCallPlaceholderGuard
 
         if (context == null || sessionData == null)
         {
-            return GuardResult.allow(call);
+            return GuardResult.allow(branchModified ? new ToolCall(call.callId(), call.toolName(), workingArgs) : call);
         }
 
         // 2. Syntactic & occurrence-budget validation (primary data/URL fields first, then selectors & enums)
-        final ObjectNode argsCopy = originalArgs.deepCopy();
+        final ObjectNode argsCopy = branchModified ? workingArgs : originalArgs.deepCopy();
         final Map<String, Integer> remainingBudget = new HashMap<>(context.getOccurrenceBudget());
         final List<String> fieldNames = collectFieldNames(argsCopy);
-        final boolean[] modified = new boolean[] { false };
+        final boolean[] modified = new boolean[] { branchModified };
 
         // Pass 2A: Primary Data / URL fields (including fill_form.fields[*].value/text)
         for (final String fieldName : fieldNames)
         {
-            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool))
+            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool, isBranch))
             {
                 continue;
             }
@@ -356,7 +410,7 @@ public final class ToolCallPlaceholderGuard
         // Pass 2B: Structural enum fields (state, operator, mode, direction, button, attribute, etc.)
         for (final String fieldName : fieldNames)
         {
-            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool))
+            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool, isBranch))
             {
                 continue;
             }
@@ -376,7 +430,7 @@ public final class ToolCallPlaceholderGuard
         final Map<String, Integer> postDataBudget = new HashMap<>(remainingBudget);
         for (final String fieldName : fieldNames)
         {
-            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool))
+            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool, isBranch))
             {
                 continue;
             }
@@ -395,7 +449,7 @@ public final class ToolCallPlaceholderGuard
         // Pass 2D: Remaining prose or nested fields
         for (final String fieldName : fieldNames)
         {
-            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool))
+            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool, isBranch))
             {
                 continue;
             }
@@ -428,6 +482,7 @@ public final class ToolCallPlaceholderGuard
             final boolean isStoreTool,
             final boolean isAssertCount,
             final boolean isScriptTool,
+            final boolean isBranch,
             final Set<String> allowlist,
             final SessionData sessionData)
     {
@@ -437,6 +492,10 @@ public final class ToolCallPlaceholderGuard
             final Map.Entry<String, JsonNode> entry = fields.next();
             final String fieldName = entry.getKey();
             final JsonNode val = entry.getValue();
+            if (isBranch && ToolCallVariableResolver.BRANCH_BLOCK_FIELDS.contains(fieldName))
+            {
+                continue;
+            }
             if (storeKeyField != null && storeKeyField.equals(fieldName))
             {
                 continue;
@@ -509,7 +568,7 @@ public final class ToolCallPlaceholderGuard
         }
         if (node.isObject())
         {
-            return validateAllowlistRecursively(callId, (ObjectNode) node, null, null, false, false, false, allowlist, sessionData);
+            return validateAllowlistRecursively(callId, (ObjectNode) node, null, null, false, false, false, false, allowlist, sessionData);
         }
         if (node.isArray())
         {
@@ -764,14 +823,20 @@ public final class ToolCallPlaceholderGuard
             return "structural parameter '" + fieldName + "'";
         }
 
-        // 2. Selector syntax rules & over-budget duplication
+        // 2. Selector syntax rules & over-budget duplication on non-text/frame attributes
         if (fieldKind == FieldKind.SELECTOR)
         {
-            if (!inHint && SelectorSyntaxHelper.isIllegalPlaceholderPosition(fieldText, start, end))
+            final RegionKind regionKind = SelectorSyntaxHelper.classifySpan(fieldText, start, end);
+            if (!inHint && (regionKind == RegionKind.BARE_STRUCTURAL || regionKind == RegionKind.ENUM_ATTR_VALUE))
             {
                 return "a structural CSS/XPath tag, class, ID, or fixed HTML/ARIA attribute in '" + fieldName + "'";
             }
-            if (!inHint && budgetMap != null && budgetMap.containsKey(var) && budgetMap.get(var) <= 0)
+            if (!inHint
+                    && regionKind != RegionKind.TEXT_MATCHER
+                    && regionKind != RegionKind.IFRAME_NAME_ATTR
+                    && budgetMap != null
+                    && budgetMap.containsKey(var)
+                    && budgetMap.get(var) <= 0)
             {
                 return "selector '" + fieldName + "' after its step occurrence was already consumed by the primary data field";
             }
@@ -875,6 +940,7 @@ public final class ToolCallPlaceholderGuard
             final String storeKeyField,
             final boolean isAssertCount,
             final boolean isUrlTool,
+            final boolean isBranch,
             final SanitizationContext context,
             final Set<String> allowlist,
             final Set<String> sensitiveAllowlist)
@@ -907,6 +973,10 @@ public final class ToolCallPlaceholderGuard
             {
                 final Map.Entry<String, JsonNode> entry = fields.next();
                 final String childField = entry.getKey();
+                if (isBranch && ToolCallVariableResolver.BRANCH_BLOCK_FIELDS.contains(childField))
+                {
+                    continue;
+                }
                 if (storeKeyField != null && storeKeyField.equals(childField))
                 {
                     continue;
@@ -916,7 +986,7 @@ public final class ToolCallPlaceholderGuard
                     continue;
                 }
                 final GuardResult res = checkSentinelTokensRecursively(
-                    callId, entry.getValue(), childField, null, false, isUrlTool, context, allowlist, sensitiveAllowlist);
+                    callId, entry.getValue(), childField, null, false, isUrlTool, false, context, allowlist, sensitiveAllowlist);
                 if (res != null)
                 {
                     return res;
@@ -929,7 +999,7 @@ public final class ToolCallPlaceholderGuard
             for (final JsonNode elem : node)
             {
                 final GuardResult res = checkSentinelTokensRecursively(
-                    callId, elem, fieldName, null, false, isUrlTool, context, allowlist, sensitiveAllowlist);
+                    callId, elem, fieldName, null, false, isUrlTool, false, context, allowlist, sensitiveAllowlist);
                 if (res != null)
                 {
                     return res;
@@ -999,6 +1069,7 @@ public final class ToolCallPlaceholderGuard
             final boolean isUrlTool,
             final boolean isAssertAttribute,
             final boolean isFillForm,
+            final boolean isBranch,
             final BiFunction<String, String, GuardResult> validator)
     {
         final Iterator<Map.Entry<String, JsonNode>> fields = args.fields();
@@ -1006,7 +1077,7 @@ public final class ToolCallPlaceholderGuard
         {
             final Map.Entry<String, JsonNode> entry = fields.next();
             final String fieldName = entry.getKey();
-            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool))
+            if (shouldSkipForSyntaxPass(fieldName, storeKeyField, isAssertCount, isScriptTool, isBranch))
             {
                 continue;
             }
@@ -1230,8 +1301,13 @@ public final class ToolCallPlaceholderGuard
             final String fieldName,
             final String storeKeyField,
             final boolean isAssertCount,
-            final boolean isScriptTool)
+            final boolean isScriptTool,
+            final boolean isBranch)
     {
+        if (isBranch && ToolCallVariableResolver.BRANCH_BLOCK_FIELDS.contains(fieldName))
+        {
+            return true;
+        }
         if (storeKeyField != null && storeKeyField.equals(fieldName))
         {
             return true;

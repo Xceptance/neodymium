@@ -28,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -37,6 +38,7 @@ import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.prompt.SelectorSyntaxHelper;
+import org.neodymium.ai.prompt.SelectorSyntaxHelper.RegionKind;
 import org.neodymium.ai.tool.ToolCallPlaceholderGuard.GuardResult;
 
 /**
@@ -188,15 +190,15 @@ public final class ToolCallPlaceholderGuardTest
         assertTrue(verbRes.allowed());
         assertEquals("non-table", verbRes.effectiveCall().arguments().path("expectedText").asText());
 
-        // 5. Over-budget selector duplicate when data field already consumed the 1 occurrence
+        // 5. Over-budget selector duplicate on general (non-text-matcher) attribute when data field consumed the 1 occurrence
         final ToolCall overBudgetCall = new ToolCall(
             "c-budget",
             "fill",
-            MAPPER.createObjectNode().put("selector", "div:has-text('${searchTerm}')").put("text", "${searchTerm}")
+            MAPPER.createObjectNode().put("selector", "input[data-kind='${searchTerm}']").put("text", "${searchTerm}")
         );
         final GuardResult budgetRes = ToolCallPlaceholderGuard.validateAndSanitize(overBudgetCall, ctx, sessionData, Set.of());
         assertTrue(budgetRes.allowed());
-        assertEquals("div:has-text('table')", budgetRes.effectiveCall().arguments().path("selector").asText());
+        assertEquals("input[data-kind='table']", budgetRes.effectiveCall().arguments().path("selector").asText());
         assertEquals("${searchTerm}", budgetRes.effectiveCall().arguments().path("text").asText());
     }
 
@@ -586,5 +588,118 @@ public final class ToolCallPlaceholderGuardTest
         );
         assertTrue(ToolCallPlaceholderGuard.validateAndSanitize(
             quoteAssertCall, SanitizationContext.forStep(quoteAssertStep, sessionData), sessionData, Set.of()).allowed());
+    }
+
+    @Test
+    public void testSameVariableAllowedInTextMatcherSelectorAndExpectedText()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("productName", "Running Shoes", false);
+        final PlaybookStep step = new PlaybookStep("Verify \"${productName}\" is listed in the cart");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+
+        final ToolCall call = new ToolCall(
+            "c-same-var",
+            "assert_text",
+            MAPPER.createObjectNode()
+                .put("selector", ".cart-item:has-text('${productName}')")
+                .put("expectedText", "${productName}")
+        );
+        final GuardResult result = ToolCallPlaceholderGuard.validateAndSanitize(call, ctx, sessionData, Set.of());
+        assertTrue(result.allowed());
+        assertEquals(".cart-item:has-text('${productName}')", result.effectiveCall().arguments().path("selector").asText());
+        assertEquals("${productName}", result.effectiveCall().arguments().path("expectedText").asText());
+    }
+
+    @Test
+    public void testBranchNestedCallsValidatedWithPerToolFieldKinds()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("targetState", "visible", false);
+        sessionData.putDynamic("secretToken", "Tok-Secret99", true);
+
+        final PlaybookStep step = new PlaybookStep("If ${searchTerm} state ${targetState} enter ${secretToken}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+
+        // 1. Nested non-sensitive structural selector & enum state must be unwound per nested tool kind, while valid expectedText stays
+        final ObjectNode condOk = MAPPER.createObjectNode();
+        condOk.put("tool", "assert_element_state");
+        condOk.set("arguments", MAPPER.createObjectNode()
+            .put("selector", ".grid ${searchTerm}")
+            .put("state", "${targetState}"));
+        final ObjectNode thenOk = MAPPER.createObjectNode();
+        thenOk.put("tool", "assert_text");
+        thenOk.set("arguments", MAPPER.createObjectNode()
+            .put("selector", "#echo:has-text('${searchTerm}')")
+            .put("expectedText", "${searchTerm}"));
+        final ObjectNode branchArgs = MAPPER.createObjectNode();
+        branchArgs.set("condition", MAPPER.createArrayNode().add(condOk));
+        branchArgs.set("then", MAPPER.createArrayNode().add(thenOk));
+        branchArgs.set("else", MAPPER.createArrayNode());
+
+        final GuardResult okRes = ToolCallPlaceholderGuard.validateAndSanitize(
+            new ToolCall("c-br-ok", "branch", branchArgs), ctx, sessionData, Set.of());
+        assertTrue(okRes.allowed());
+        final JsonNode resCondArgs = okRes.effectiveCall().arguments().path("condition").get(0).path("arguments");
+        assertEquals(".grid table", resCondArgs.path("selector").asText());
+        assertEquals("visible", resCondArgs.path("state").asText());
+        final JsonNode resThenArgs = okRes.effectiveCall().arguments().path("then").get(0).path("arguments");
+        assertEquals("#echo:has-text('${searchTerm}')", resThenArgs.path("selector").asText());
+        assertEquals("${searchTerm}", resThenArgs.path("expectedText").asText());
+
+        // 2. Nested sensitive placeholder inside selector or prose-unallowlisted field must be rejected without leaking secret
+        final ObjectNode badThen = MAPPER.createObjectNode();
+        badThen.put("tool", "click");
+        badThen.set("arguments", MAPPER.createObjectNode().put("selector", "#btn-${secretToken}"));
+        final ObjectNode badBranchArgs = MAPPER.createObjectNode();
+        badBranchArgs.set("condition", MAPPER.createArrayNode());
+        badBranchArgs.set("then", MAPPER.createArrayNode().add(badThen));
+        final GuardResult badRes = ToolCallPlaceholderGuard.validateAndSanitize(
+            new ToolCall("c-br-bad", "branch", badBranchArgs), ctx, sessionData, Set.of());
+        assertFalse(badRes.allowed());
+        assertFalse(badRes.feedbackMessage().contains("Tok-Secret99"));
+    }
+
+    @Test
+    public void testRelativeXpathNthMatchAndFrameNameSelectorsPermitted()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("frameName", "checkout-frame", false);
+
+        final PlaybookStep step = new PlaybookStep("Interact with ${searchTerm} inside frame ${frameName}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+
+        final String relXpath1 = ".//td[text()='${searchTerm}']";
+        final String relXpath2 = "./span[contains(., '${searchTerm}')]";
+        final String nthMatch = ":nth-match(button:has-text('${searchTerm}'), 1)";
+        final String frameSel = "frame[name='${frameName}']";
+
+        assertEquals(RegionKind.TEXT_MATCHER, SelectorSyntaxHelper.classifySpan(
+            relXpath1, relXpath1.indexOf("${"), relXpath1.indexOf('}') + 1));
+        assertEquals(RegionKind.TEXT_MATCHER, SelectorSyntaxHelper.classifySpan(
+            relXpath2, relXpath2.indexOf("${"), relXpath2.indexOf('}') + 1));
+        assertEquals(RegionKind.TEXT_MATCHER, SelectorSyntaxHelper.classifySpan(
+            nthMatch, nthMatch.indexOf("${"), nthMatch.indexOf('}') + 1));
+        assertEquals(RegionKind.IFRAME_NAME_ATTR, SelectorSyntaxHelper.classifySpan(
+            frameSel, frameSel.indexOf("${"), frameSel.indexOf('}') + 1));
+
+        for (final String sel : Set.of(relXpath1, relXpath2, nthMatch))
+        {
+            final ToolCall call = new ToolCall("c-sel", "click", MAPPER.createObjectNode().put("selector", sel));
+            final GuardResult res = ToolCallPlaceholderGuard.validateAndSanitize(call, ctx, sessionData, Set.of());
+            assertTrue(res.allowed());
+            assertEquals(sel, res.effectiveCall().arguments().path("selector").asText());
+        }
+
+        final ToolCall frameCall = new ToolCall(
+            "c-fr",
+            "click",
+            MAPPER.createObjectNode().put("frame", frameSel).put("selector", "#ok")
+        );
+        final GuardResult frameRes = ToolCallPlaceholderGuard.validateAndSanitize(frameCall, ctx, sessionData, Set.of());
+        assertTrue(frameRes.allowed());
+        assertEquals(frameSel, frameRes.effectiveCall().arguments().path("frame").asText());
     }
 }

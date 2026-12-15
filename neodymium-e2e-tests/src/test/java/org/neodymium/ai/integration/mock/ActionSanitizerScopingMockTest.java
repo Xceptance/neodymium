@@ -26,6 +26,8 @@ package org.neodymium.ai.integration.mock;
 import static com.codeborne.selenide.Condition.text;
 import static com.codeborne.selenide.Selenide.$;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import java.io.File;
 import java.io.IOException;
@@ -115,6 +117,27 @@ public class ActionSanitizerScopingMockTest extends BaseAiTest
                 try (final OutputStream out = exchange.getResponseBody())
                 {
                     out.write(bodyBytes);
+                }
+            });
+            final byte[] cartBytes = """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head><meta charset="UTF-8"><title>Cart Fixture</title></head>
+                <body>
+                    <ul class="cart">
+                        <li class="cart-item">Running Shoes</li>
+                        <li class="cart-item">Leather Jacket</li>
+                    </ul>
+                </body>
+                </html>
+                """.getBytes(StandardCharsets.UTF_8);
+            fixtureServer.createContext("/cart", exchange ->
+            {
+                exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
+                exchange.sendResponseHeaders(200, cartBytes.length);
+                try (final OutputStream out = exchange.getResponseBody())
+                {
+                    out.write(cartBytes);
                 }
             });
             fixtureServer.start();
@@ -288,5 +311,106 @@ public class ActionSanitizerScopingMockTest extends BaseAiTest
         Assertions.assertFalse(recordedJson.contains("${secret.pin}"), "Secret pin must not appear as partial placeholder");
         Assertions.assertFalse(recordedJson.contains("${random}"), "Unreferenced random variable must not appear");
         Assertions.assertFalse(recordedJson.contains("http://localhost:"), "Recorded playbook must not hardcode localhost URL");
+    }
+
+    /**
+     * Verifies Finding 3 end-to-end: when a single step uses {@code ${productName}} once in English
+     * ({@code Verify "${productName}" is listed in the cart}) and the LLM emits {@code assert_text} with
+     * {@code selector: ".cart-item:has-text('${productName}')"} AND {@code expectedText: "${productName}"},
+     * both occurrences remain parameterized in the recording so strict replay succeeds for a second dataset row.
+     *
+     * @param session the thread-isolated AiSession
+     */
+    @AiPlaybook(value = "programmatic", recordingFileName = "issue487_same_var_cart_playbook")
+    @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT})
+    public void testSameVariableSelectorAndAssertionPreservedAcrossRecordAndStrictReplay(final AiSession session) throws Exception
+    {
+        final String pageUrl = String.format("http://localhost:%d/cart", fixturePort);
+        final boolean isReplay = session.getExecutionMode() == ExecutionMode.REPLAY_STRICT;
+        final String product = isReplay ? "Leather Jacket" : "Running Shoes";
+
+        session.data().putDynamic("cart.url", pageUrl, false);
+        session.data().putDynamic("productName", product, false);
+
+        if (!isReplay)
+        {
+            final MockLlmProvider mock = (MockLlmProvider) session.getLlmRegistry().getProvider(LlmCapability.TEXT_ONLY);
+            mock.clearResponses();
+
+            mock.addResponse(new LlmResponse("""
+                {
+                  "actions": [
+                    {
+                      "action": "NAVIGATE",
+                      "target": "",
+                      "value": "%s",
+                      "reasoning": "Navigate to cart fixture"
+                    }
+                  ]
+                }
+                """.formatted(pageUrl), null, "mock"));
+
+            mock.addResponse(new LlmResponse("""
+                {
+                  "actions": [
+                    {
+                      "action": "ASSERT_TEXT",
+                      "locator": ".cart-item:has-text('${productName}')",
+                      "value": "${productName}",
+                      "reasoning": "Verify product row appears in cart"
+                    }
+                  ]
+                }
+                """, null, "mock"));
+        }
+
+        session.execute("""
+            data:
+              - testId: cartData
+            steps:
+              - Open ${cart.url} in the browser
+              - 'Verify "${productName}" is listed in the cart'
+            """);
+
+        flushRecording(session);
+
+        final String browserProfile = Neodymium.getBrowserProfileName();
+        final File recordingFile = getTestResourceFile("playbooks/integration/programmatic/issue487_same_var_cart_playbook_" + browserProfile + ".json");
+        Assertions.assertTrue(recordingFile.exists(), "Recorded cart playbook file should exist on disk");
+
+        final String recordedJson = Files.readString(recordingFile.toPath(), StandardCharsets.UTF_8);
+        final JsonNode stepsNode = new ObjectMapper().readTree(recordedJson);
+        Assertions.assertTrue(stepsNode.isArray() && stepsNode.size() == 2,
+            "Recorded cart playbook should contain 2 steps");
+
+        final JsonNode verifyStep = stepsNode.get(1);
+        Assertions.assertFalse(verifyStep.path("instruction").asText().contains("Running Shoes"),
+            "Recorded step instruction must not hardcode row-1 product name");
+        Assertions.assertFalse(verifyStep.path("rawInstruction").asText().contains("Running Shoes"),
+            "Recorded rawInstruction must not hardcode row-1 product name");
+
+        final JsonNode recordedAction = verifyStep.path("actions").get(0);
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedAction.path("target").asText(),
+            "Recorded Action target TEXT_MATCHER must stay parameterized for dataset replay");
+        Assertions.assertEquals("${productName}", recordedAction.path("value").asText(),
+            "Recorded Action value must stay parameterized");
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedAction.path("bestCandidateLocator").asText(),
+            "Recorded Action bestCandidateLocator must stay parameterized");
+        Assertions.assertFalse(recordedAction.path("description").asText().contains("Running Shoes"),
+            "Recorded Action description must not hardcode row-1 product name");
+
+        final JsonNode recordedArgs = verifyStep.path("toolCalls").get(0).path("arguments");
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedArgs.path("selector").asText(),
+            "Recorded toolCall selector TEXT_MATCHER must stay parameterized for dataset replay");
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedArgs.path("locator").asText(),
+            "Recorded toolCall locator TEXT_MATCHER must stay parameterized for dataset replay");
+        Assertions.assertEquals(".cart-item:has-text('${productName}')", recordedArgs.path("target").asText(),
+            "Recorded toolCall target TEXT_MATCHER must stay parameterized for dataset replay");
+        Assertions.assertEquals("${productName}", recordedArgs.path("expectedText").asText(),
+            "Recorded toolCall expectedText must stay parameterized");
+        Assertions.assertEquals("${productName}", recordedArgs.path("value").asText(),
+            "Recorded toolCall value must stay parameterized");
+        Assertions.assertEquals("${productName}", recordedArgs.path("text").asText(),
+            "Recorded toolCall text must stay parameterized");
     }
 }

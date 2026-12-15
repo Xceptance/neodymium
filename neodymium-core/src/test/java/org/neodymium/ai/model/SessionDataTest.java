@@ -906,4 +906,30 @@ public final class SessionDataTest
         assertFalse(sessionData.isStoredVariable("laterStepVar"));
         assertFalse(sessionData.isStoredVariable("datasetCol"));
     }
+
+    @Test
+    public void testSetMarksRuntimeVariableWhilePutDatasetVariableIsolatesYamlRows()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDatasetVariable("yamlCol", "chair", false);
+        sessionData.putDynamic("neodymium.ai.judge.enabled", "true", false);
+        sessionData.set("neodymium.selenide.timeout", "3000");
+
+        assertFalse(sessionData.isRuntimeVariable("yamlCol"));
+        assertFalse(sessionData.isRuntimeVariable("neodymium.ai.judge.enabled"));
+        assertFalse(sessionData.isRuntimeVariable("neodymium.selenide.timeout"));
+
+        sessionData.set("expectedCount", 3);
+        assertTrue(sessionData.isRuntimeVariable("expectedCount"));
+        assertFalse(sessionData.isStoredVariable("expectedCount"));
+        assertTrue(sessionData.getRuntimeVariableNames().contains("expectedCount"));
+
+        sessionData.captureSnapshot(1);
+        sessionData.set("laterRuntime", "val");
+        assertTrue(sessionData.isRuntimeVariable("laterRuntime"));
+
+        sessionData.rollbackToStep(1);
+        assertTrue(sessionData.isRuntimeVariable("expectedCount"));
+        assertFalse(sessionData.isRuntimeVariable("laterRuntime"));
+    }
 }

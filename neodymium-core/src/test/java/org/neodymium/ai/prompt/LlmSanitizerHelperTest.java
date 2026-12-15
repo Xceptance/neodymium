@@ -785,9 +785,9 @@ public class LlmSanitizerHelperTest
             "Open https://[MASKED_VAR_secretUser]:[MASKED_URL_PASSWORD_1]@first.example.com",
             sanitized.messages().get(1).content()
         );
-        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1) and does not corrupt preCorePartPost mid-word
+        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1) and redacts concatenated CorePart
         assertEquals(
-            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com and literal preCorePartPost",
+            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com and literal pre[REDACTED]Post",
             sanitized.userMessage()
         );
         assertEquals("passA", payload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
@@ -881,6 +881,57 @@ public class LlmSanitizerHelperTest
             assertNotNull(reversibleKeys);
             assertTrue(reversibleKeys.contains("refSecret"));
             assertFalse(reversibleKeys.contains("unrefSecret"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testOutboundRedactsUrlEncodedEscapedAndAppendedNonTrivialSecretsWhilePreservingShortNumericSubstrings()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("apiPass", "SecretPass123", true);
+        sessionData.putDynamic("unrefPass", "OtherSecret456!", true);
+        sessionData.putDynamic("shortPin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${apiPass} and verify order 82901749");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final String domSnippet = String.join(
+                "\n",
+                "Auth header: Bearer%20SecretPass123 and ?token%3DSecretPass123",
+                "<input value=\"oldSecretPass123\"/>",
+                "Escaped \\nSecretPass123 and \\u003dOtherSecret456!",
+                "Encoded pin ?pin%3D9017 and unrelated order 82901749"
+            );
+            final LlmRequest request = new LlmRequest(
+                "sys",
+                "Enter SecretPass123\n\n### Current Page State & Interactive Elements:\n" + domSnippet,
+                List.of(),
+                null,
+                0.0,
+                30
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+            final String out = wireReq.userMessage();
+
+            assertFalse(out.contains("SecretPass123"), "Referenced non-trivial secret must never leak via encoding or concatenation");
+            assertFalse(out.contains("OtherSecret456!"), "Unreferenced non-trivial secret must never leak");
+            assertTrue(out.contains("[MASKED_VAR_apiPass]"), "Properly delimited prompt reference must remain reversible");
+            assertTrue(out.contains("Bearer%20[REDACTED]"));
+            assertTrue(out.contains("?token%3D[REDACTED]"));
+            assertTrue(out.contains("<input value=\"old[REDACTED]\"/>"));
+            assertTrue(out.contains("\\n[REDACTED]"));
+            assertTrue(out.contains("\\u003d[REDACTED]"));
+            assertTrue(out.contains("?pin%3D[REDACTED]"), "Percent-encoded short numeric secret must be redacted");
+            assertTrue(out.contains("82901749"), "Short 4-digit PIN must not corrupt unrelated order numbers");
         }
         finally
         {
