@@ -938,5 +938,62 @@ public class LlmSanitizerHelperTest
             ExecutionContext.setActiveContext(null);
         }
     }
+
+    @Test
+    public void testMultiTurnCurrentPageHeaderDoesNotPromoteUnreferencedSecretToAllowlist()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefPass-555!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-999!", true);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${refSecret}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final LlmRequest request = new LlmRequest(
+                List.of(
+                    ChatMessage.system("sys"),
+                    ChatMessage.user("Enter RefPass-555!"),
+                    ChatMessage.assistant("Entered"),
+                    ChatMessage.user("### Current Page:\nURL: https://u:DomPass99@shop.example/?pin=9017\nTitle: Order 9017 UnrefSecret-999!")
+                ),
+                List.of(),
+                null,
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+            final String latestMsg = wireReq.userMessage();
+            assertFalse(latestMsg.contains("DomPass99"));
+            assertFalse(latestMsg.contains("9017"));
+            assertFalse(latestMsg.contains("UnrefSecret-999!"));
+            assertFalse(latestMsg.contains("[MASKED_VAR_secret.pin]"));
+            assertFalse(latestMsg.contains("[MASKED_VAR_unrefSecret]"));
+            assertFalse(latestMsg.contains("[MASKED_URL_PASSWORD_"));
+            assertTrue(latestMsg.contains("https://u:[REDACTED]@shop.example/?pin=[REDACTED]"));
+            assertTrue(latestMsg.contains("Title: Order [REDACTED] [REDACTED]"));
+
+            assertTrue(wireReq.messages().get(1).content().contains("[MASKED_VAR_refSecret]"));
+            assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_secret.pin]"));
+            assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"));
+            assertFalse(payload.maskToVariableMap().containsValue("DomPass99"));
+            assertEquals("${refSecret}", payload.maskToVariableMap().get("[MASKED_VAR_refSecret]"));
+
+            final Set<String> reversibleKeys = LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(ctx);
+            assertEquals(Set.of("refSecret"), reversibleKeys);
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
 }
 

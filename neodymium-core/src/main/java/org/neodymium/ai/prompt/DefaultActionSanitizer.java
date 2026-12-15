@@ -45,6 +45,7 @@ import org.neodymium.ai.action.LocatorCandidate;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.prompt.SanitizationContext.SanitizationCandidate;
 import org.neodymium.ai.prompt.SelectorSyntaxHelper.Region;
+import org.neodymium.ai.prompt.SelectorSyntaxHelper.RegionKind;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolCallVariableResolver;
 
@@ -92,7 +93,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
 
     private static final Set<String> TOOL_SKIP_FIELDS = Set.of(
         "state", "expectedState", "states", "operator", "mode",
-        "direction", "button", "comparison", "matchMode", "action", "type"
+        "direction", "button", "comparison", "matchMode", "action", "type",
+        "tool", "toolName"
     );
 
     private static final Set<String> TOOL_URL_FIELDS = Set.of(
@@ -1085,6 +1087,11 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 }
                 if (fieldKind == FieldKind.SELECTOR)
                 {
+                    if (!LlmSanitizerHelper.isNonTrivialSecret(rawVal))
+                    {
+                        continue;
+                    }
+                    clean = replaceCandidateOutsideTokens(clean, candidate, REDACTED_TOKEN, fieldKind, context, null, true);
                     continue;
                 }
                 if (fieldKind != FieldKind.PROSE && clean.equals(rawVal))
@@ -1103,7 +1110,9 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             }
 
             // Occurrence budget enforcement for SELECTOR or short Tier 1 fields on Tier 0/1 template variables
-            if ((fieldKind == FieldKind.SELECTOR || isShortNonSensitiveTier1(candidate))
+            // (Sensitive secrets must never be left in plaintext inside selectors due to budget exhaustion)
+            if (!candidate.sensitive()
+                    && (fieldKind == FieldKind.SELECTOR || isShortNonSensitiveTier1(candidate))
                     && !candidate.inHint()
                     && budgetMap != null
                     && candidate.tier() <= SanitizationContext.TIER_EXPLICIT_TEMPLATE
@@ -1249,6 +1258,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         boolean modified = false;
         final boolean nonTrivialSecret = candidate.sensitive() && LlmSanitizerHelper.isNonTrivialSecret(target);
         final boolean enforcePerMatchBudget = budgetToConsume != null
+            && !candidate.sensitive()
             && !candidate.inHint()
             && candidate.tier() <= SanitizationContext.TIER_EXPLICIT_TEMPLATE
             && (fieldKind == FieldKind.SELECTOR || isShortNonSensitiveTier1(candidate));
@@ -1288,7 +1298,20 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 final int matchEnd = i + targetLen;
                 if (redactedOnlyFallback)
                 {
-                    if (nonTrivialSecret || hasAlphanumericOrEncodingBoundaries(text, matchStart, matchEnd))
+                    if (fieldKind == FieldKind.SELECTOR)
+                    {
+                        final RegionKind regionKind = SelectorSyntaxHelper.classifySpan(text, matchStart, matchEnd);
+                        if (regionKind != RegionKind.BARE_STRUCTURAL
+                                && regionKind != RegionKind.ENUM_ATTR_VALUE
+                                && nonTrivialSecret)
+                        {
+                            result.append(REDACTED_TOKEN);
+                            modified = true;
+                            i = matchEnd;
+                            continue;
+                        }
+                    }
+                    else if (nonTrivialSecret || hasAlphanumericOrEncodingBoundaries(text, matchStart, matchEnd))
                     {
                         result.append(REDACTED_TOKEN);
                         modified = true;
@@ -1307,12 +1330,10 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                         i = matchEnd;
                         continue;
                     }
-                    // Sensitive non-trivial or encoding-delimited occurrences in non-selector fields never leak plaintext
+                    // Sensitive non-trivial occurrences (and encoding-delimited secrets in non-selector fields) never leak plaintext
                     if (candidate.sensitive()
-                            && fieldKind != FieldKind.SELECTOR
-                            && !candidate.allowMidWord()
                             && !context.containsVerbatimInTemplates(target)
-                            && (nonTrivialSecret || hasEncodingBoundaries(text, matchStart, matchEnd)))
+                            && (nonTrivialSecret || (fieldKind != FieldKind.SELECTOR && hasEncodingBoundaries(text, matchStart, matchEnd))))
                     {
                         result.append(REDACTED_TOKEN);
                         modified = true;

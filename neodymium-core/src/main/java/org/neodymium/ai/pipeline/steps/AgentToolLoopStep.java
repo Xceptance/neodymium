@@ -358,8 +358,8 @@ public final class AgentToolLoopStep implements PipelineStep
         String lastSeenWindowHandle = null;
 
         final SessionData activeSessionData = context.getSessionData();
-        final boolean useTemplateInPrompt = step != null && hasTemplatePlaceholders(step);
-        final Set<String> stepTemplateRefs = step != null
+        boolean useTemplateInPrompt = step != null && hasTemplatePlaceholders(step);
+        Set<String> stepTemplateRefs = step != null
             ? collectStepTemplatePlaceholders(step)
             : Collections.emptySet();
 
@@ -1128,6 +1128,11 @@ public final class AgentToolLoopStep implements PipelineStep
                             step.setToolCalls(new ArrayList<>());
                         }
                     }
+                    useTemplateInPrompt = (step != null && hasTemplatePlaceholders(step))
+                            || (updatedRaw != null && updatedRaw.contains("${"));
+                    stepTemplateRefs = step != null
+                            ? collectStepTemplatePlaceholders(step)
+                            : Collections.emptySet();
                     context.getTransientData().put(ExecutionContext.KEY_IS_HEALED_STEP, true);
                     context.getTransientData().put("KEY_CURRENT_STEP_NO_REPLAY", true);
 
@@ -1314,7 +1319,6 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         final int actionIdx = countNonControlCalls(executedCalls);
                         executedCalls.add(callToRecord);
-                    markStoredToolVariable(effectiveCall, context.getSessionData());
                         if (!"complete_step".equals(effectiveCall.toolName()) && !"screenshot".equals(effectiveCall.toolName()) && !"browser_take_screenshot".equals(effectiveCall.toolName()))
                         {
                             dispatchActionExecutedEvent(context, callToRecord, thought, actionIdx, executedCalls);
@@ -1354,6 +1358,7 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         final int actionIdx = countNonControlCalls(executedCalls);
                         executedCalls.add(effectiveCall);
+                        markStoredToolVariable(effectiveCall, singleShotSession);
                         dispatchActionExecutedEvent(context, effectiveCall, thought, actionIdx, executedCalls);
                     }
                     else
@@ -1931,7 +1936,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     }
                 }
 
-                if (isAssertionTool(effectiveCall.toolName()))
+                if (placeholderGuard.allowed() && isAssertionTool(effectiveCall.toolName()))
                 {
                     if (result != null && result.status() == ToolResult.Status.SUCCESS)
                     {
@@ -2160,7 +2165,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     throw new AssertionError(LlmSanitizerHelper.maskSensitiveForDisplay(result.content(), context.getSessionData()));
                 }
 
-                if (isAssertionTool(effectiveCall.toolName()))
+                if (placeholderGuard.allowed() && isAssertionTool(effectiveCall.toolName()))
                 {
                     if (result != null && result.status() == ToolResult.Status.SUCCESS)
                     {

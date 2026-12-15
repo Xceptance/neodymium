@@ -543,52 +543,63 @@ public final class ToolCallVariableResolver
             ? node.path("id").asText()
             : fallbackCallId;
 
-        final String namedTool = firstNonBlankText(node, "name", "tool", "toolName");
-        if (namedTool != null)
+        // Case 1: Wrapper format with explicit nested arguments/parameters/args object
+        final String argsKey = findNestedArgsKey(node);
+        if (argsKey != null)
         {
-            for (final String argsKey : List.of("arguments", "parameters", "args"))
+            final String wrappedTool = firstNonBlankText(node, "tool", "toolName", "name", "action", "type");
+            if (wrappedTool != null)
             {
-                final JsonNode argsNode = node.get(argsKey);
-                if (argsNode instanceof final ObjectNode argsObj)
+                final ObjectNode argsObj = (ObjectNode) node.get(argsKey);
+                final ToolCall updated = transformer.apply(new ToolCall(nestedId, wrappedTool, argsObj));
+                if (updated != null && !Objects.equals(updated.arguments(), argsObj))
                 {
-                    final ToolCall updated = transformer.apply(new ToolCall(nestedId, namedTool, argsObj));
-                    if (updated != null && !Objects.equals(updated.arguments(), argsObj))
-                    {
-                        node.set(argsKey, updated.arguments());
-                        return true;
-                    }
-                    return false;
+                    node.set(argsKey, updated.arguments());
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        // Case 2: Flat format — check explicit tool-name keys before "name" so tool parameters like
+        // store(name="savedPrice") or assert_attribute(name="data-role") never hijack the tool name.
+        final String flatToolKey = firstNonBlankKey(node, "tool", "toolName", "action", "type", "name");
+        if (flatToolKey != null)
+        {
+            final String flatTool = node.path(flatToolKey).asText().trim();
+            final ObjectNode argsForTool = node.deepCopy();
+            final JsonNode origId = argsForTool.remove("id");
+            final JsonNode origName = ("name".equals(flatToolKey) && !flatTool.contains("${"))
+                ? argsForTool.remove("name")
+                : null;
+            final ToolCall updated = transformer.apply(new ToolCall(nestedId, flatTool, argsForTool));
+            if (updated != null && updated.arguments() instanceof final ObjectNode updatedObj)
+            {
+                final ObjectNode merged = updatedObj.deepCopy();
+                if (origId != null)
+                {
+                    merged.set("id", origId);
+                }
+                if (origName != null)
+                {
+                    merged.set("name", origName);
+                }
+                if (!Objects.equals(merged, node))
+                {
+                    node.removeAll();
+                    node.setAll(merged);
+                    return true;
                 }
             }
-            final ToolCall updated = transformer.apply(new ToolCall(nestedId, namedTool, node));
-            if (updated != null && updated.arguments() instanceof final ObjectNode updatedObj
-                    && !Objects.equals(updatedObj, node))
-            {
-                node.removeAll();
-                node.setAll(updatedObj);
-                return true;
-            }
             return false;
         }
 
-        final String actionTool = firstNonBlankText(node, "action", "type");
-        if (actionTool != null)
+        // Case 3: Single-key or multi-key object wrapper fallback (e.g. {"click": {...}})
+        final List<String> fieldNames = new ArrayList<>();
+        node.fieldNames().forEachRemaining(fieldNames::add);
+        boolean changed = false;
+        for (final String field : fieldNames)
         {
-            final ToolCall updated = transformer.apply(new ToolCall(nestedId, actionTool, node));
-            if (updated != null && updated.arguments() instanceof final ObjectNode updatedObj
-                    && !Objects.equals(updatedObj, node))
-            {
-                node.removeAll();
-                node.setAll(updatedObj);
-                return true;
-            }
-            return false;
-        }
-
-        final Iterator<String> fieldIt = node.fieldNames();
-        while (fieldIt.hasNext())
-        {
-            final String field = fieldIt.next();
             final JsonNode child = node.path(field);
             if (child instanceof final ObjectNode childObj)
             {
@@ -596,28 +607,41 @@ public final class ToolCallVariableResolver
                 if (updated != null && !Objects.equals(updated.arguments(), childObj))
                 {
                     node.set(field, updated.arguments());
-                    return true;
+                    changed = true;
                 }
-                return false;
             }
         }
-        return false;
+        return changed;
+    }
+
+    private static String findNestedArgsKey(final ObjectNode node)
+    {
+        for (final String argsKey : List.of("arguments", "parameters", "args"))
+        {
+            if (node.get(argsKey) instanceof ObjectNode)
+            {
+                return argsKey;
+            }
+        }
+        return null;
+    }
+
+    private static String firstNonBlankKey(final ObjectNode node, final String... keys)
+    {
+        for (final String key : keys)
+        {
+            if (node.hasNonNull(key) && !node.path(key).asText().trim().isEmpty())
+            {
+                return key;
+            }
+        }
+        return null;
     }
 
     private static String firstNonBlankText(final ObjectNode node, final String... keys)
     {
-        for (final String key : keys)
-        {
-            if (node.hasNonNull(key))
-            {
-                final String val = node.path(key).asText().trim();
-                if (!val.isEmpty())
-                {
-                    return val;
-                }
-            }
-        }
-        return null;
+        final String key = firstNonBlankKey(node, keys);
+        return key != null ? node.path(key).asText().trim() : null;
     }
 
     private static String resolveString(

@@ -25,6 +25,7 @@ package org.neodymium.ai.prompt;
 
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.neodymium.ai.executor.SutState;
@@ -43,6 +44,11 @@ import org.neodymium.ai.model.SessionData;
 public final class DefaultContextSanitizer implements ContextSanitizer
 {
     static final String EMBEDDED_DOM_MARKER = "### Current Page State & Interactive Elements:";
+    private static final List<String> EMBEDDED_UNTRUSTED_PAGE_MARKERS = List.of(
+        EMBEDDED_DOM_MARKER,
+        "### Current Page State:",
+        "### Current Page:"
+    );
 
     /**
      * Constructs a default DefaultContextSanitizer.
@@ -69,9 +75,12 @@ public final class DefaultContextSanitizer implements ContextSanitizer
 
     /**
      * Sanitizes raw prompt text and SUT state DOM content using optional step-scoped reversibility.
-     * When {@code reversibleKeys} is non-null, only keys in {@code reversibleKeys} (plus any secrets
-     * legitimately masked in the trusted prompt prefix) receive reversible {@code [MASKED_VAR_key]} tokens;
-     * all unreferenced secrets encountered in untrusted DOM state are redacted one-way to {@code [REDACTED]}.
+     * When {@code reversibleKeys} is non-null, trusted prompt text allows reversible
+     * {@code [MASKED_VAR_key]} tokens for step-referenced keys and pre-resolved non-trivial secrets while
+     * blocking short/trivial unreferenced secret promotion, and untrusted embedded page/DOM sections
+     * ({@code ### Current Page:}, {@code ### Current Page State:},
+     * {@code ### Current Page State & Interactive Elements:}) and SUT DOM state strictly redact all
+     * unreferenced secrets one-way to {@code [REDACTED]}.
      *
      * @param rawPrompt the raw compiled user or system prompt string
      * @param rawState the raw captured SUT state containing textual elements
@@ -143,11 +152,29 @@ public final class DefaultContextSanitizer implements ContextSanitizer
 
         // Defense-in-depth for inline URL credentials (scheme://user:password@host):
         // - Trusted user prompts get reversible [MASKED_URL_PASSWORD_N] tokens so navigate(...) execution succeeds.
-        // - Untrusted SUT DOM state gets one-way [REDACTED] redaction so DOM cannot inject unmask entries.
-        cleanPrompt = LlmSanitizerHelper.maskPromptUrlCredentials(cleanPrompt, maskToVariableMap);
+        // - Untrusted embedded page sections and SUT DOM state get one-way [REDACTED] redaction so DOM cannot inject unmask entries.
+        cleanPrompt = maskPromptUrlCredentialsPreservingUntrustedRedaction(cleanPrompt, maskToVariableMap);
         cleanStateText = LlmSanitizerHelper.redactUrlCredentials(cleanStateText);
 
         return new SanitizedPayload(cleanPrompt, cleanStateText, maskToVariableMap);
+    }
+
+    static int findEmbeddedUntrustedPageIndex(final String prompt)
+    {
+        if (prompt == null || prompt.isEmpty())
+        {
+            return -1;
+        }
+        int earliest = -1;
+        for (final String marker : EMBEDDED_UNTRUSTED_PAGE_MARKERS)
+        {
+            final int idx = prompt.indexOf(marker);
+            if (idx >= 0 && (earliest < 0 || idx < earliest))
+            {
+                earliest = idx;
+            }
+        }
+        return earliest;
     }
 
     static String maskPromptPreservingEmbeddedDomRedaction(
@@ -160,22 +187,73 @@ public final class DefaultContextSanitizer implements ContextSanitizer
         {
             return prompt;
         }
-        final int domIdx = prompt.indexOf(EMBEDDED_DOM_MARKER);
-        if (domIdx < 0)
+        if (reversibleKeys == null)
         {
             return LlmSanitizerHelper.maskSensitiveValues(prompt, sensitiveMap, null, matchedPromptKeysOut);
         }
-        final String trustedPrefix = prompt.substring(0, domIdx);
-        final String domSuffix = prompt.substring(domIdx);
+        final int untrustedIdx = findEmbeddedUntrustedPageIndex(prompt);
+        if (untrustedIdx == 0)
+        {
+            return LlmSanitizerHelper.maskSensitiveValues(prompt, sensitiveMap, reversibleKeys, null);
+        }
+        final Set<String> prefixReversible = buildTrustedPrefixReversibleKeys(sensitiveMap, reversibleKeys);
+        if (untrustedIdx < 0)
+        {
+            return LlmSanitizerHelper.maskSensitiveValues(prompt, sensitiveMap, prefixReversible, matchedPromptKeysOut);
+        }
+        final String trustedPrefix = prompt.substring(0, untrustedIdx);
+        final String untrustedSuffix = prompt.substring(untrustedIdx);
         final Set<String> matchedPrefix = new LinkedHashSet<>();
-        final String maskedPrefix = LlmSanitizerHelper.maskSensitiveValues(trustedPrefix, sensitiveMap, null, matchedPrefix);
+        final String maskedPrefix = LlmSanitizerHelper.maskSensitiveValues(
+            trustedPrefix, sensitiveMap, prefixReversible, matchedPrefix);
         if (matchedPromptKeysOut != null)
         {
             matchedPromptKeysOut.addAll(matchedPrefix);
         }
         final Set<String> suffixReversible = new LinkedHashSet<>(reversibleKeys);
         suffixReversible.addAll(matchedPrefix);
-        final String maskedSuffix = LlmSanitizerHelper.maskSensitiveValues(domSuffix, sensitiveMap, suffixReversible);
+        final String maskedSuffix = LlmSanitizerHelper.maskSensitiveValues(
+            untrustedSuffix, sensitiveMap, suffixReversible, null);
         return maskedPrefix + maskedSuffix;
+    }
+
+    private static Set<String> buildTrustedPrefixReversibleKeys(
+            final Map<String, String> sensitiveMap,
+            final Set<String> baseReversibleKeys)
+    {
+        final Set<String> prefixReversible = new LinkedHashSet<>(baseReversibleKeys);
+        for (final Map.Entry<String, String> entry : sensitiveMap.entrySet())
+        {
+            final String key = entry.getKey();
+            final String val = entry.getValue();
+            if (key != null && LlmSanitizerHelper.isNonTrivialSecret(val))
+            {
+                prefixReversible.add(key);
+            }
+        }
+        return prefixReversible;
+    }
+
+    static String maskPromptUrlCredentialsPreservingUntrustedRedaction(
+            final String prompt,
+            final Map<String, String> maskToValueMap)
+    {
+        if (prompt == null || prompt.isEmpty())
+        {
+            return prompt;
+        }
+        final int untrustedIdx = findEmbeddedUntrustedPageIndex(prompt);
+        if (untrustedIdx < 0)
+        {
+            return LlmSanitizerHelper.maskPromptUrlCredentials(prompt, maskToValueMap);
+        }
+        if (untrustedIdx == 0)
+        {
+            return LlmSanitizerHelper.redactUrlCredentials(prompt);
+        }
+        final String trustedPrefix = prompt.substring(0, untrustedIdx);
+        final String untrustedSuffix = prompt.substring(untrustedIdx);
+        return LlmSanitizerHelper.maskPromptUrlCredentials(trustedPrefix, maskToValueMap)
+            + LlmSanitizerHelper.redactUrlCredentials(untrustedSuffix);
     }
 }

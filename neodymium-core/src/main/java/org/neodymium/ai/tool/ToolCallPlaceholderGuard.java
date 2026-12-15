@@ -76,7 +76,8 @@ public final class ToolCallPlaceholderGuard
 
     private static final Set<String> TOOL_SKIP_ENUM_FIELDS = Set.of(
         "state", "expectedState", "states", "operator", "mode",
-        "direction", "button", "comparison", "matchMode", "action", "type"
+        "direction", "button", "comparison", "matchMode", "action", "type",
+        "tool", "toolName"
     );
 
     private static final Set<String> TOOL_URL_FIELDS = Set.of(

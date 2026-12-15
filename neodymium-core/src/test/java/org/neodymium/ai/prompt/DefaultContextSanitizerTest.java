@@ -168,4 +168,57 @@ public class DefaultContextSanitizerTest
         assertEquals("${refSecret}", payload.maskToVariableMap().get("[MASKED_VAR_refSecret]"));
         assertFalse(matchedPromptKeys.contains("unrefSecret"));
     }
+
+    @Test
+    public void testStepScopedPromptRedactsUnreferencedSecretsInCurrentPageHeaderAndVerbatimLiterals()
+    {
+        final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefSecret-111!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-222!", true);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        // 1. Turn 2+ "### Current Page:" header must redact unreferenced secrets & URL passwords one-way
+        final String currentPagePrompt = "### Current Page:\n"
+            + "URL: https://domUser:DomInjected@shop.example/orders/9017\n"
+            + "Title: Order 9017 Confirmed with UnrefSecret-222!";
+        final Set<String> turn2Matched = new LinkedHashSet<>();
+        final SanitizedPayload turn2Payload = sanitizer.sanitize(
+            currentPagePrompt, null, sessionData, Set.of("refSecret"), turn2Matched);
+
+        assertFalse(turn2Payload.sanitizedPrompt().contains("9017"));
+        assertFalse(turn2Payload.sanitizedPrompt().contains("UnrefSecret-222!"));
+        assertFalse(turn2Payload.sanitizedPrompt().contains("DomInjected"));
+        assertFalse(turn2Payload.sanitizedPrompt().contains("[MASKED_VAR_secret.pin]"));
+        assertFalse(turn2Payload.sanitizedPrompt().contains("[MASKED_VAR_unrefSecret]"));
+        assertFalse(turn2Payload.sanitizedPrompt().contains("[MASKED_URL_PASSWORD_"));
+        assertTrue(turn2Payload.sanitizedPrompt().contains("https://domUser:[REDACTED]@shop.example/orders/[REDACTED]"));
+        assertTrue(turn2Payload.sanitizedPrompt().contains("Title: Order [REDACTED] Confirmed with [REDACTED]"));
+        assertFalse(turn2Payload.maskToVariableMap().containsKey("[MASKED_VAR_secret.pin]"));
+        assertFalse(turn2Payload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"));
+        assertFalse(turn2Payload.maskToVariableMap().containsValue("DomInjected"));
+        assertTrue(turn2Matched.isEmpty());
+
+        // 2. Verbatim step literal matching an unreferenced secret must not promote to [MASKED_VAR_...]
+        final String verbatimPrompt = "### Test Instruction:\nVerify code \"9017\"";
+        final Set<String> verbatimMatched = new LinkedHashSet<>();
+        final SanitizedPayload verbatimPayload = sanitizer.sanitize(
+            verbatimPrompt, null, sessionData, Set.of(), verbatimMatched);
+
+        assertEquals("### Test Instruction:\nVerify code \"[REDACTED]\"", verbatimPayload.sanitizedPrompt());
+        assertTrue(verbatimPayload.maskToVariableMap().isEmpty());
+        assertTrue(verbatimMatched.isEmpty());
+
+        // 3. Trusted prefix before "### Current Page:" keeps [MASKED_URL_PASSWORD_1] while suffix stays one-way [REDACTED]
+        final String mixedPrompt = "Open https://rawUser:TrustedPass@raw.example.com\n\n"
+            + "### Current Page:\n"
+            + "URL: https://domUser:DomInjected@evil.example.com";
+        final SanitizedPayload mixedPayload = sanitizer.sanitize(
+            mixedPrompt, null, sessionData, Set.of(), new LinkedHashSet<>());
+
+        assertTrue(mixedPayload.sanitizedPrompt().contains("https://rawUser:[MASKED_URL_PASSWORD_1]@raw.example.com"));
+        assertTrue(mixedPayload.sanitizedPrompt().contains("https://domUser:[REDACTED]@evil.example.com"));
+        assertEquals("TrustedPass", mixedPayload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
+        assertFalse(mixedPayload.maskToVariableMap().containsValue("DomInjected"));
+    }
 }

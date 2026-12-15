@@ -339,8 +339,8 @@ public final class SelectorSyntaxHelper
         final String segment = selector.substring(start, end);
         final String segmentLower = segment.toLowerCase(Locale.ROOT);
 
-        // 1. Explicit XPath segment (absolute '/', relative './' or './/', grouped '(', or 'xpath=')
-        if (segment.startsWith("/") || segment.startsWith("./") || segment.startsWith("(") || segmentLower.startsWith("xpath="))
+        // 1. Explicit XPath segment (absolute '/', relative './', './/', '../', grouped '(', or 'xpath=')
+        if (segment.startsWith("/") || segment.startsWith("./") || segment.startsWith("../") || segment.startsWith("(") || segmentLower.startsWith("xpath="))
         {
             final int xpathStart = segmentLower.startsWith("xpath=") ? start + "xpath=".length() : start;
             classifyXpath(selector, xpathStart, end, regions);
@@ -374,7 +374,7 @@ public final class SelectorSyntaxHelper
                 {
                     regions.add(new Region(roleStart, bracketIdx, RegionKind.ENUM_ATTR_VALUE));
                 }
-                classifyCss(selector, bracketIdx, end, regions);
+                classifyCss(selector, bracketIdx, end, regions, true);
             }
             else if (roleStart < end)
             {
@@ -405,6 +405,16 @@ public final class SelectorSyntaxHelper
             final int rangeStart,
             final int rangeEnd,
             final List<Region> regions)
+    {
+        classifyCss(selector, rangeStart, rangeEnd, regions, false);
+    }
+
+    private static void classifyCss(
+            final String selector,
+            final int rangeStart,
+            final int rangeEnd,
+            final List<Region> regions,
+            final boolean insideRoleEngine)
     {
         int i = rangeStart;
         String currentTag = "";
@@ -439,7 +449,7 @@ public final class SelectorSyntaxHelper
             {
                 seenNonTagQualifier = true;
                 final int closeBracket = findClosingBracket(selector, i, rangeEnd);
-                classifyCssAttribute(selector, i, closeBracket, currentTag, regions);
+                classifyCssAttribute(selector, i, closeBracket, currentTag, regions, insideRoleEngine);
                 i = closeBracket < rangeEnd ? closeBracket + 1 : rangeEnd;
                 continue;
             }
@@ -503,7 +513,8 @@ public final class SelectorSyntaxHelper
             final int openBracket,
             final int closeBracket,
             final String currentTag,
-            final List<Region> regions)
+            final List<Region> regions,
+            final boolean insideRoleEngine)
     {
         final int innerStart = openBracket + 1;
         final int innerEnd = Math.min(closeBracket, selector.length());
@@ -575,6 +586,10 @@ public final class SelectorSyntaxHelper
         if (ENUM_ATTR_NAMES.contains(attrName))
         {
             kind = RegionKind.ENUM_ATTR_VALUE;
+        }
+        else if (insideRoleEngine && "name".equals(attrName))
+        {
+            kind = RegionKind.TEXT_MATCHER;
         }
         else if ("name".equals(attrName) && ("iframe".equalsIgnoreCase(currentTag) || "frame".equalsIgnoreCase(currentTag)))
         {

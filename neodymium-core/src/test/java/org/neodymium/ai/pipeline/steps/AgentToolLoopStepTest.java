@@ -8846,4 +8846,81 @@ public class AgentToolLoopStepTest
         Assertions.assertTrue(updatedMsg.contains("(Step parameters: ${searchTerm}=\"table\")"),
             "Interactive pause edit introducing ${var} must include Step parameters");
     }
+
+    @Test
+    public void testPlaceholderGuardRejectionOnAssertionToolDoesNotPoisonCompleteStep() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("unknownVar", "value", false);
+
+        final ObjectNode schema = MAPPER.createObjectNode().put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_text", "Assert text", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "OK");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext toolCtx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final PlaybookStep visualStep = new PlaybookStep("Verify banner displays expected badge (visual)");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, visualStep);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Verify banner displays expected badge");
+        ctx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", "Verify banner displays expected badge (visual)");
+
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AgentLoopLlmCaller caller = (req, c) -> {
+            final int t = turn.incrementAndGet();
+            if (t == 1)
+            {
+                return new LlmResponse(
+                    "Checking text",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(new ToolCall("c-assert", "assert_text",
+                        MAPPER.createObjectNode().put("selector", "#msg").put("expectedText", "${unknownVar}")))
+                );
+            }
+            if (t == 2)
+            {
+                return new LlmResponse(
+                    "Confirmed visually",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(new ToolCall("c-done", "complete_step", MAPPER.createObjectNode().put("summary", "Verified")))
+                );
+            }
+            throw new IllegalStateException("Unexpected turn: " + t);
+        };
+
+        new AgentToolLoopStep(this.registry, new QualityJudgeToolInterceptor(), caller, 5).execute(ctx);
+        Assertions.assertEquals(2, turn.get(),
+            "Placeholder-guard rejection on assert_text must not poison hasUnresolvedAssertion or block complete_step");
+        Assertions.assertEquals("Verified", ctx.getTransientData().get(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+    }
 }

@@ -805,5 +805,23 @@ public class NavigationProvenanceInterceptorTest
         Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, negatedVerdict.decision());
         Assertions.assertTrue(negatedVerdict.rejectionResult().content().contains("omit 'username' and 'password'"),
             "Negated Basic Auth step must retain UNCOMMANDED_AUTH_RECOMMENDATION");
+
+        // 7. Expanded step.getInstruction() with rawInstruction still preserves ${basicAuth.user} in retry guidance
+        final String expandedRawTemplate =
+            "Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'";
+        final PlaybookStep expandedStep = new PlaybookStep(expandedRawTemplate);
+        expandedStep.setInstruction(
+            "Open http://localhost:8542/basic-auth/protected using HTTP Basic Auth with username 'neodymium' and password '${basicAuth.password}'");
+        expandedStep.setRawInstruction(expandedRawTemplate);
+        this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, expandedStep);
+        final ToolContext expandedCtx = newStepContext(expandedStep.getInstruction());
+        final InterceptionVerdict expandedVerdict = this.interceptor.intercept(
+            navAuthCall("http://localhost:8542/basic-auth/protected", "neodymium", "[SENSITIVE_VALUE]"),
+            expandedCtx
+        );
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, expandedVerdict.decision());
+        Assertions.assertTrue(expandedVerdict.rejectionResult().content().contains("${basicAuth.user}"),
+            "Retry guidance must include ${basicAuth.user} from rawInstruction even when instruction is expanded");
+        Assertions.assertTrue(expandedVerdict.rejectionResult().content().contains("${basicAuth.password}"));
     }
 }

@@ -36,6 +36,7 @@ import java.util.Set;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
+import org.neodymium.ai.action.LocatorCandidate;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.model.SessionData.DataEntry;
@@ -662,5 +663,104 @@ public class DefaultActionSanitizerTest
         final String sanitized = sanitizer.sanitizeText(doubleMatcher, ctx, FieldKind.SELECTOR, Set.of());
         Assertions.assertEquals("div:has-text('${searchTerm}') button:has-text('table')", sanitized,
             "With occurrenceBudget=1, at most one matcher inside a single selector may be parameterized");
+    }
+
+    @Test
+    public void testSensitiveSecretsInSelectorFieldsNeverLeakPlaintextEvenAfterBudgetExhaustion() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "SecretPass123", true);
+        sessionData.putDynamic("unreferencedSecret", "UnrefSecretPass!99", true);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Type \"${user.password}\" into the password field");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final Action raw = new Action(
+            "TYPE",
+            "input:has-text('SecretPass123')",
+            List.of("SecretPass123"),
+            "Entered SecretPass123",
+            ""
+        );
+        raw.setCandidateLocators(List.of(
+            new LocatorCandidate("input[value='SecretPass123']", "CSS", 0.9, ""),
+            new LocatorCandidate("input[value='UnrefSecretPass!99']", "CSS", 0.8, ""),
+            new LocatorCandidate("#order-82901749", "CSS", 0.7, "")
+        ));
+
+        final Action sanitized = sanitizer.sanitize(raw, ctx);
+        Assertions.assertEquals("${user.password}", sanitized.getValue());
+        Assertions.assertEquals("input:has-text('${user.password}')", sanitized.getTarget(),
+            "Safe TEXT_MATCHER selector must parameterize Tier 1 secret even after DATA_VALUE consumed budget");
+        Assertions.assertEquals("input[value='[REDACTED]']", sanitized.getCandidateLocators().get(0).getLocator(),
+            "Non-parameterizable GENERAL_ATTR_VALUE selector containing Tier 1 secret must redact");
+        Assertions.assertEquals("input[value='[REDACTED]']", sanitized.getCandidateLocators().get(1).getLocator(),
+            "Non-trivial Tier 3 unreferenced secret inside selector attribute must redact");
+        Assertions.assertEquals("#order-82901749", sanitized.getCandidateLocators().get(2).getLocator(),
+            "Short numeric PIN must not corrupt unrelated order IDs in selectors");
+
+        final String json = new ObjectMapper().writeValueAsString(sanitized);
+        Assertions.assertFalse(json.contains("SecretPass123"), "Serialized action must never leak Tier 1 secret");
+        Assertions.assertFalse(json.contains("UnrefSecretPass!99"), "Serialized action must never leak Tier 3 secret");
+    }
+
+    @Test
+    public void testSanitizeToolCallHandlesFlatBranchStoreAssertAttributeAndToolNameMetadata()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "click", false);
+        sessionData.putDynamic("savedPrice", "click", false);
+
+        final PlaybookStep step = new PlaybookStep("Run branch for ${searchTerm}");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final ObjectNode flatStore = mapper.createObjectNode()
+            .put("tool", "store")
+            .put("name", "savedPrice")
+            .put("selector", ".price");
+        final ObjectNode flatAssertAttr = mapper.createObjectNode()
+            .put("action", "assert_attribute")
+            .put("selector", "#btn")
+            .put("name", "data-role")
+            .put("value", "click");
+        final ObjectNode flatClickByTool = mapper.createObjectNode()
+            .put("tool", "click")
+            .put("selector", "#ok");
+        final ObjectNode flatClickByName = mapper.createObjectNode()
+            .put("name", "click")
+            .put("selector", "#ok2");
+        final ObjectNode multiKeyObj = mapper.createObjectNode();
+        multiKeyObj.set("meta", mapper.createObjectNode().put("note", "x"));
+        multiKeyObj.set("click", mapper.createObjectNode().put("selector", "button:has-text('click')"));
+
+        final ObjectNode branchArgs = mapper.createObjectNode();
+        branchArgs.set("condition", mapper.createArrayNode().add(flatAssertAttr));
+        branchArgs.set("then", mapper.createArrayNode().add(flatStore).add(flatClickByTool).add(flatClickByName));
+        branchArgs.set("else", mapper.createArrayNode().add(multiKeyObj));
+
+        final ToolCall sanitized = sanitizer.sanitizeToolCall(new ToolCall("c-flat-br", "branch", branchArgs), ctx);
+        final JsonNode outCond = sanitized.arguments().path("condition").get(0);
+        Assertions.assertEquals("assert_attribute", outCond.path("action").asText());
+        Assertions.assertEquals("data-role", outCond.path("name").asText(),
+            "assert_attribute 'name' argument must remain preserved");
+        Assertions.assertEquals("${searchTerm}", outCond.path("value").asText(),
+            "assert_attribute 'value' must be parameterized");
+
+        final JsonNode outThen = sanitized.arguments().path("then");
+        Assertions.assertEquals("store", outThen.get(0).path("tool").asText());
+        Assertions.assertEquals("savedPrice", outThen.get(0).path("name").asText(),
+            "store 'name' target variable must not hijack tool name or get sanitized");
+        Assertions.assertEquals("click", outThen.get(1).path("tool").asText(),
+            "Flat 'tool' metadata must never become ${searchTerm}");
+        Assertions.assertEquals("click", outThen.get(2).path("name").asText(),
+            "Flat 'name' tool-name metadata must never become ${searchTerm}");
+
+        final JsonNode outElse = sanitized.arguments().path("else").get(0);
+        Assertions.assertEquals("button:has-text('${searchTerm}')", outElse.path("click").path("selector").asText(),
+            "Multi-key fallback must inspect all ObjectNode children rather than exiting after the first key");
     }
 }

@@ -702,4 +702,65 @@ public final class ToolCallPlaceholderGuardTest
         assertTrue(frameRes.allowed());
         assertEquals(frameSel, frameRes.effectiveCall().arguments().path("frame").asText());
     }
+
+    @Test
+    public void testFlatBranchStoreAssertAttributeAndRoleNameAndParentXpath()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("productName", "Running Shoes", false);
+        sessionData.putDynamic("savedPrice", "99.00", false);
+
+        final PlaybookStep step = new PlaybookStep(
+            "Verify \"${productName}\" and ${searchTerm} in flat branch");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+
+        // 1. Flat branch store with "name" + flat branch with placeholder in "tool" metadata
+        final ObjectNode flatStore = MAPPER.createObjectNode()
+            .put("tool", "store")
+            .put("name", "savedPrice")
+            .put("selector", ".grid ${searchTerm}");
+        final ObjectNode flatBadTool = MAPPER.createObjectNode()
+            .put("tool", "${searchTerm}")
+            .put("selector", "#ok");
+        final ObjectNode branchArgs = MAPPER.createObjectNode();
+        branchArgs.set("condition", MAPPER.createArrayNode().add(flatStore));
+        branchArgs.set("then", MAPPER.createArrayNode().add(flatBadTool));
+        branchArgs.set("else", MAPPER.createArrayNode());
+
+        final GuardResult branchRes = ToolCallPlaceholderGuard.validateAndSanitize(
+            new ToolCall("c-br-flat", "branch", branchArgs), ctx, sessionData, Set.of());
+        assertTrue(branchRes.allowed());
+        final JsonNode outStore = branchRes.effectiveCall().arguments().path("condition").get(0);
+        assertEquals("savedPrice", outStore.path("name").asText(), "store 'name' must stay intact");
+        assertEquals(".grid table", outStore.path("selector").asText(), "Illegal structural selector inside flat branch store must unwind");
+        final JsonNode outBadTool = branchRes.effectiveCall().arguments().path("then").get(0);
+        assertEquals("table", outBadTool.path("tool").asText(), "Placeholder inside 'tool' metadata must unwind as SKIP");
+
+        // 2. Playwright role=link[name='${productName}'] + expectedText='${productName}' under budget=1
+        final ToolCall roleCall = new ToolCall(
+            "c-role",
+            "assert_text",
+            MAPPER.createObjectNode()
+                .put("selector", "role=link[name='${productName}']")
+                .put("expectedText", "${productName}")
+        );
+        final GuardResult roleRes = ToolCallPlaceholderGuard.validateAndSanitize(roleCall, ctx, sessionData, Set.of());
+        assertTrue(roleRes.allowed());
+        assertEquals("role=link[name='${productName}']", roleRes.effectiveCall().arguments().path("selector").asText());
+        assertEquals("${productName}", roleRes.effectiveCall().arguments().path("expectedText").asText());
+
+        // 3. Parent relative XPath ../td[text()='${searchTerm}']
+        final String parentXpath = "../td[text()='${searchTerm}']";
+        assertEquals(RegionKind.TEXT_MATCHER, SelectorSyntaxHelper.classifySpan(
+            parentXpath, parentXpath.indexOf("${"), parentXpath.indexOf('}') + 1));
+        final ToolCall xpathCall = new ToolCall(
+            "c-pxpath",
+            "click",
+            MAPPER.createObjectNode().put("selector", parentXpath)
+        );
+        final GuardResult xpathRes = ToolCallPlaceholderGuard.validateAndSanitize(xpathCall, ctx, sessionData, Set.of());
+        assertTrue(xpathRes.allowed());
+        assertEquals(parentXpath, xpathRes.effectiveCall().arguments().path("selector").asText());
+    }
 }

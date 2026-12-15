@@ -842,7 +842,7 @@ public final class SanitizationContext
         {
             return;
         }
-        if (value instanceof Map<?, ?> map)
+        if (value instanceof final Map<?, ?> map)
         {
             for (final Map.Entry<?, ?> entry : map.entrySet())
             {

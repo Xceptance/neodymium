@@ -173,7 +173,9 @@ public final class LlmSanitizerHelper
                         }
                     }
                 }
-                final String urlMasked = maskPromptUrlCredentials(varMasked, chronologicalMaskMap);
+                final String urlMasked = (effectiveReversible != null)
+                    ? DefaultContextSanitizer.maskPromptUrlCredentialsPreservingUntrustedRedaction(varMasked, chronologicalMaskMap)
+                    : maskPromptUrlCredentials(varMasked, chronologicalMaskMap);
                 if (msg.content().equals(request.userMessage()))
                 {
                     sanitizedLatestUserPrompt = urlMasked;
@@ -238,7 +240,22 @@ public final class LlmSanitizerHelper
                     {
                         final String domMasked = DefaultContextSanitizer.maskPromptPreservingEmbeddedDomRedaction(
                             sanitizedContent, sensitiveMap, reversibleKeys, null);
-                        sanitizedContent = redactUrlCredentials(domMasked, urlPasswordToToken);
+                        final int untrustedIdx = DefaultContextSanitizer.findEmbeddedUntrustedPageIndex(domMasked);
+                        if (untrustedIdx < 0)
+                        {
+                            sanitizedContent = redactUrlCredentials(domMasked, urlPasswordToToken);
+                        }
+                        else if (untrustedIdx == 0)
+                        {
+                            sanitizedContent = redactUrlCredentials(domMasked, null);
+                        }
+                        else
+                        {
+                            final String prefix = domMasked.substring(0, untrustedIdx);
+                            final String suffix = domMasked.substring(untrustedIdx);
+                            sanitizedContent = redactUrlCredentials(prefix, urlPasswordToToken)
+                                + redactUrlCredentials(suffix, null);
+                        }
                     }
                     else
                     {
