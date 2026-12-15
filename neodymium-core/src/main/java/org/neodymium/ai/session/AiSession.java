@@ -1389,7 +1389,7 @@ public abstract class AiSession implements AutoCloseable
 
     private static void copySessionDataEntries(final SessionData source, final SessionData target)
     {
-        if (source == null || target == null)
+        if (source == null || target == null || source == target)
         {
             return;
         }

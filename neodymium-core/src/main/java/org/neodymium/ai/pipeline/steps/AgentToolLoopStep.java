@@ -5867,17 +5867,23 @@ public final class AgentToolLoopStep implements PipelineStep
         PlaybookStep parent = step.getParent();
         while (parent != null)
         {
-            final String parentTemplate = getPrimaryTemplate(parent);
-            if (parentTemplate != null && parentTemplate.contains("${"))
+            if (!SanitizationContext.isSyntheticSubstepsParentTitle(parent))
             {
-                return true;
+                final String parentTemplate = getPrimaryTemplate(parent);
+                if (parentTemplate != null && parentTemplate.contains("${"))
+                {
+                    return true;
+                }
             }
             parent = parent.getParent();
         }
-        final String primary = getPrimaryTemplate(step);
-        if (primary != null && primary.contains("${"))
+        if (!SanitizationContext.isSyntheticSubstepsParentTitle(step))
         {
-            return true;
+            final String primary = getPrimaryTemplate(step);
+            if (primary != null && primary.contains("${"))
+            {
+                return true;
+            }
         }
         return hasSubStepPlaceholders(step);
     }
@@ -5924,9 +5930,15 @@ public final class AgentToolLoopStep implements PipelineStep
         Collections.reverse(ancestors);
         for (final PlaybookStep ancestor : ancestors)
         {
-            extractPlaceholderKeys(getPrimaryTemplate(ancestor), placeholders);
+            if (!SanitizationContext.isSyntheticSubstepsParentTitle(ancestor))
+            {
+                extractPlaceholderKeys(getPrimaryTemplate(ancestor), placeholders);
+            }
         }
-        extractPlaceholderKeys(getPrimaryTemplate(step), placeholders);
+        if (!SanitizationContext.isSyntheticSubstepsParentTitle(step))
+        {
+            extractPlaceholderKeys(getPrimaryTemplate(step), placeholders);
+        }
         collectSubStepPlaceholderKeys(step, placeholders);
         return placeholders;
     }

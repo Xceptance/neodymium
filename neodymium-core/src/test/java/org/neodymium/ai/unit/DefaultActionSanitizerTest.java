@@ -763,4 +763,145 @@ public class DefaultActionSanitizerTest
         Assertions.assertEquals("button:has-text('${searchTerm}')", outElse.path("click").path("selector").asText(),
             "Multi-key fallback must inspect all ObjectNode children rather than exiting after the first key");
     }
+
+    @Test
+    public void testSyntheticSubstepsParentTitleDoesNotLeakPlaceholdersOrDoubleBudget()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("productName", "Running Shoes", false);
+
+        final PlaybookStep parent = new PlaybookStep("Substeps begining with Type \"${searchTerm}\" into search");
+        final PlaybookStep sub0 = new PlaybookStep("Type \"${searchTerm}\" into search");
+        final PlaybookStep sub1 = new PlaybookStep("Verify table cell shows \"table\"");
+        sub0.setParent(parent);
+        sub1.setParent(parent);
+        parent.getSubSteps().add(sub0);
+        parent.getSubSteps().add(sub1);
+
+        final SanitizationContext parentCtx = SanitizationContext.forStep(parent, sessionData);
+        final SanitizationContext sub0Ctx = SanitizationContext.forStep(sub0, sessionData);
+        final SanitizationContext sub1Ctx = SanitizationContext.forStep(sub1, sessionData);
+
+        Assertions.assertEquals(1, parentCtx.getOccurrenceBudget().get("searchTerm"),
+            "Synthetic parent title must not double searchTerm occurrence budget");
+        Assertions.assertEquals(1, sub0Ctx.getOccurrenceBudget().get("searchTerm"),
+            "Synthetic parent title must not inflate sub-step 0 occurrence budget");
+        Assertions.assertFalse(sub1Ctx.getAllowlistedVariables().contains("searchTerm"),
+            "Synthetic parent title must not leak sub-step 0 placeholder into sibling sub-step 1");
+
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+        final Action sub1Assert = new Action("ASSERT_TEXT", ".products table", List.of("table"), "", "");
+        final Action sanitizedSub1 = sanitizer.sanitize(sub1Assert, sub1Ctx);
+        Assertions.assertEquals("table", sanitizedSub1.getValue(),
+            "Sub-step 1 without ${searchTerm} must keep literal 'table' untouched");
+
+        // Real authored scoping parent must continue propagating its placeholder to child sub-steps
+        final PlaybookStep realParent = new PlaybookStep("In the \"${productName}\" row:");
+        final PlaybookStep realChild = new PlaybookStep("Click Delete button");
+        realChild.setParent(realParent);
+        realParent.getSubSteps().add(realChild);
+        final SanitizationContext realChildCtx = SanitizationContext.forStep(realChild, sessionData);
+        Assertions.assertTrue(realChildCtx.getAllowlistedVariables().contains("productName"),
+            "Real scoping parent instruction must propagate placeholders to child sub-steps");
+    }
+
+    @Test
+    public void testTrivialUnreferencedTier3PinRedactsInsteadOfExposingVariablePlaceholder()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Verify summary section");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final Action pinAction = new Action("TYPE", "#code", List.of("9017"), "Entered 9017", "");
+        final Action sanitizedPin = sanitizer.sanitize(pinAction, ctx);
+        Assertions.assertEquals("[REDACTED]", sanitizedPin.getValue(),
+            "Short/trivial unreferenced Tier 3 PIN must redact to [REDACTED] rather than exposing ${secret.pin}");
+
+        final Action orderAction = new Action("ASSERT_TEXT", "#order", List.of("82901749"), "Order 82901749", "");
+        Assertions.assertEquals("82901749", sanitizer.sanitize(orderAction, ctx).getValue());
+    }
+
+    @Test
+    public void testUnscopedSanitizationExcludesAuraAndWebdriverSystemProperties()
+    {
+        final String auraKey = "aura.test.actionSanitizerPrefixCheck";
+        final String driverKey = "webdriver.test.actionSanitizerPrefixCheck";
+        final String prevAura = System.getProperty(auraKey);
+        final String prevDriver = System.getProperty(driverKey);
+        try
+        {
+            System.setProperty(auraKey, "customAuraVal");
+            System.setProperty(driverKey, "customDriverVal");
+
+            final SessionData sessionData = new SessionData();
+            final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+            final Action action = new Action(
+                "TYPE",
+                "#meta",
+                List.of("customAuraVal"),
+                "Using customDriverVal",
+                ""
+            );
+
+            final Action sanitized = sanitizer.sanitize(action, sessionData);
+            Assertions.assertEquals("customAuraVal", sanitized.getValue(),
+                "Unscoped mode must exclude aura.* system properties");
+            Assertions.assertEquals("Using customDriverVal", sanitized.getDescription(),
+                "Unscoped mode must exclude webdriver.* system properties");
+        }
+        finally
+        {
+            if (prevAura == null)
+            {
+                System.clearProperty(auraKey);
+            }
+            else
+            {
+                System.setProperty(auraKey, prevAura);
+            }
+            if (prevDriver == null)
+            {
+                System.clearProperty(driverKey);
+            }
+            else
+            {
+                System.setProperty(driverKey, prevDriver);
+            }
+        }
+    }
+
+    @Test
+    public void testSanitizeToolCallRecursivelySanitizesNestedObjectArguments()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("api.token", "SecretPass123", true);
+
+        final PlaybookStep step = new PlaybookStep("Call webhook endpoint");
+        final SanitizationContext ctx = SanitizationContext.forStep(step, sessionData);
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+
+        final ObjectNode headers = mapper.createObjectNode()
+            .put("Authorization", "Bearer SecretPass123")
+            .put("mode", "SecretPass123");
+        final ArrayNode items = mapper.createArrayNode()
+            .add(mapper.createObjectNode().put("token", "SecretPass123"));
+        final ObjectNode callArgs = mapper.createObjectNode();
+        callArgs.set("headers", headers);
+        callArgs.set("items", items);
+
+        final ToolCall sanitized = sanitizer.sanitizeToolCall(new ToolCall("c-http", "http_request", callArgs), ctx);
+        Assertions.assertEquals("Bearer [REDACTED]", sanitized.arguments().path("headers").path("Authorization").asText(),
+            "Nested ObjectNode arguments must scrub unreferenced secrets");
+        Assertions.assertEquals("SecretPass123", sanitized.arguments().path("headers").path("mode").asText(),
+            "Skipped structural field names inside nested ObjectNode must remain preserved");
+        Assertions.assertEquals("[REDACTED]", sanitized.arguments().path("items").get(0).path("token").asText(),
+            "Nested ObjectNode elements inside ArrayNode arguments must scrub secrets");
+        Assertions.assertEquals("Bearer SecretPass123", callArgs.path("headers").path("Authorization").asText(),
+            "Original call arguments must remain unmutated");
+    }
 }

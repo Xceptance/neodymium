@@ -55,6 +55,7 @@ import org.neodymium.ai.model.PlaybookRecording;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.model.UnresolvableVariableException;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
@@ -1124,6 +1125,38 @@ public class AiSessionTest
         Assertions.assertTrue(reportIdx >= 0, "PreliminaryReportListener must be registered");
         Assertions.assertTrue(reportIdx < guardIdx,
             "PreliminaryReportListener must precede TokenBudgetGuard so breaching turn is recorded before budget abort");
+    }
+
+    @Test
+    @DisplayName("execute(playbook, session.data()) preserves dynamic overrides and runtime/stored flags on self-copy")
+    public void testExecuteWithSameSessionDataPreservesDynamicOverridesAndFlags() throws Exception
+    {
+        final SessionData initialData = new SessionData(Map.of(
+            "sharedKey", new DataEntry("staticVal", false)
+        ));
+        try (final AiSession session = AiSession.mock(ExecutionMode.LLM_ONLY, initialData))
+        {
+            session.data().putRuntime("sharedKey", "runtimeOverride", false);
+            session.data().putStored("storedKey", "storedVal", false);
+
+            final Playbook playbook = new Playbook(
+                Collections.emptyList(),
+                List.of(new PlaybookStep("Step 1")),
+                Collections.emptyList(),
+                Collections.emptyList(),
+                Collections.emptyMap(),
+                null
+            );
+
+            session.execute(playbook, session.data());
+
+            Assertions.assertEquals("runtimeOverride", session.data().get("sharedKey"),
+                "Self-copy in AiSession.execute must not overwrite dynamic override with static entry");
+            Assertions.assertTrue(session.data().isRuntimeVariable("sharedKey"),
+                "Self-copy in AiSession.execute must preserve runtime variable tracking");
+            Assertions.assertTrue(session.data().isStoredVariable("storedKey"),
+                "Self-copy in AiSession.execute must preserve stored variable tracking");
+        }
     }
 
     private static class LegacyCustomSession extends AiSession

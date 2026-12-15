@@ -403,14 +403,14 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 sanitizeFillFormArray((ArrayNode) valueNode, context, excludedVars, remainingBudget);
                 continue;
             }
-            if (valueNode == null || (!valueNode.isTextual() && !valueNode.isArray()))
+            if (valueNode == null || (!valueNode.isTextual() && !valueNode.isArray() && !valueNode.isObject()))
             {
                 continue;
             }
             final FieldKind kind = classifyToolFieldPass1(fieldName, isUrlTool);
             if (kind == FieldKind.DATA_VALUE || kind == FieldKind.URL)
             {
-                sanitizeTextOrArrayField(sanitizedArgs, fieldName, valueNode, kind, context, excludedVars, remainingBudget, true);
+                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, kind, context, excludedVars, remainingBudget, true);
             }
         }
 
@@ -423,17 +423,17 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 continue;
             }
             final JsonNode valueNode = sanitizedArgs.get(fieldName);
-            if (valueNode == null || (!valueNode.isTextual() && !valueNode.isArray()))
+            if (valueNode == null || (!valueNode.isTextual() && !valueNode.isArray() && !valueNode.isObject()))
             {
                 continue;
             }
             if (isSelectorToolField(fieldName, isUrlTool))
             {
-                sanitizeTextOrArrayField(sanitizedArgs, fieldName, valueNode, FieldKind.SELECTOR, context, excludedVars, new HashMap<>(postDataBudget), false);
+                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, FieldKind.SELECTOR, context, excludedVars, new HashMap<>(postDataBudget), false);
             }
         }
 
-        // Pass 3: Remaining prose or nested textual fields
+        // Pass 3: Remaining prose or nested fields
         for (final String fieldName : fieldNames)
         {
             if (isSkippedToolField(fieldName, storeKeyField, isAssertCount, isAssertAttribute, isScriptTool, isBranch))
@@ -445,13 +445,13 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 continue;
             }
             final JsonNode valueNode = sanitizedArgs.get(fieldName);
-            if (valueNode == null || (!valueNode.isTextual() && !valueNode.isArray()))
+            if (valueNode == null || (!valueNode.isTextual() && !valueNode.isArray() && !valueNode.isObject()))
             {
                 continue;
             }
             if (classifyToolFieldPass1(fieldName, isUrlTool) == null && !isSelectorToolField(fieldName, isUrlTool))
             {
-                sanitizeTextOrArrayField(sanitizedArgs, fieldName, valueNode, FieldKind.PROSE, context, excludedVars, null, false);
+                sanitizeJsonFieldValue(sanitizedArgs, fieldName, valueNode, FieldKind.PROSE, context, excludedVars, null, false);
             }
         }
 
@@ -727,7 +727,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         return sanitizeTextInternal(rawVal, context, FieldKind.DATA_VALUE, excludedVars, remainingBudget);
     }
 
-    private void sanitizeTextOrArrayField(
+    private void sanitizeJsonFieldValue(
             final ObjectNode parent,
             final String fieldName,
             final JsonNode valueNode,
@@ -752,22 +752,71 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         else if (valueNode instanceof final ArrayNode arr)
         {
-            for (int i = 0; i < arr.size(); i++)
+            sanitizeJsonArray(arr, fieldKind, context, excludedVars, budgetMap, debitExisting);
+        }
+        else if (valueNode instanceof final ObjectNode obj)
+        {
+            sanitizeJsonObject(obj, fieldKind, context, excludedVars, budgetMap, debitExisting);
+        }
+    }
+
+    private void sanitizeJsonObject(
+            final ObjectNode obj,
+            final FieldKind fieldKind,
+            final SanitizationContext context,
+            final Set<String> excludedVars,
+            final Map<String, Integer> budgetMap,
+            final boolean debitExisting)
+    {
+        for (final String childKey : collectFieldNames(obj))
+        {
+            if (TOOL_SKIP_FIELDS.contains(childKey))
             {
-                final JsonNode elem = arr.get(i);
-                if (elem != null && elem.isTextual())
+                continue;
+            }
+            final JsonNode child = obj.get(childKey);
+            if (child != null)
+            {
+                sanitizeJsonFieldValue(obj, childKey, child, fieldKind, context, excludedVars, budgetMap, debitExisting);
+            }
+        }
+    }
+
+    private void sanitizeJsonArray(
+            final ArrayNode arr,
+            final FieldKind fieldKind,
+            final SanitizationContext context,
+            final Set<String> excludedVars,
+            final Map<String, Integer> budgetMap,
+            final boolean debitExisting)
+    {
+        for (int i = 0; i < arr.size(); i++)
+        {
+            final JsonNode elem = arr.get(i);
+            if (elem == null)
+            {
+                continue;
+            }
+            if (elem.isTextual())
+            {
+                final String raw = elem.asText();
+                if (debitExisting)
                 {
-                    final String raw = elem.asText();
-                    if (debitExisting)
-                    {
-                        debitExistingPlaceholders(raw, budgetMap);
-                    }
-                    final String cleaned = sanitizeTextInternal(raw, context, fieldKind, excludedVars, budgetMap);
-                    if (!cleaned.equals(raw))
-                    {
-                        arr.set(i, TextNode.valueOf(cleaned));
-                    }
+                    debitExistingPlaceholders(raw, budgetMap);
                 }
+                final String cleaned = sanitizeTextInternal(raw, context, fieldKind, excludedVars, budgetMap);
+                if (!cleaned.equals(raw))
+                {
+                    arr.set(i, TextNode.valueOf(cleaned));
+                }
+            }
+            else if (elem instanceof final ObjectNode childObj)
+            {
+                sanitizeJsonObject(childObj, fieldKind, context, excludedVars, budgetMap, debitExisting);
+            }
+            else if (elem instanceof final ArrayNode childArr)
+            {
+                sanitizeJsonArray(childArr, fieldKind, context, excludedVars, budgetMap, debitExisting);
             }
         }
     }
@@ -1094,7 +1143,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                     clean = replaceCandidateOutsideTokens(clean, candidate, REDACTED_TOKEN, fieldKind, context, null, true);
                     continue;
                 }
-                if (fieldKind != FieldKind.PROSE && clean.equals(rawVal))
+                if (fieldKind != FieldKind.PROSE && LlmSanitizerHelper.isNonTrivialSecret(rawVal) && clean.equals(rawVal))
                 {
                     clean = candidate.replacement();
                     continue;

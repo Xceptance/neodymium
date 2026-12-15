@@ -995,5 +995,133 @@ public class LlmSanitizerHelperTest
             ExecutionContext.setActiveContext(null);
         }
     }
+
+    @Test
+    public void testOutboundMaskingPreservesKnownPlaceholdersMatchingSecretValueWhileRedactingUnknownDomPlaceholders()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("demo.token", "token", true);
+        sessionData.putDynamic("api.token", "RealToken!99", true);
+
+        final PlaybookStep step = new PlaybookStep("Login with ${user.password} and header ${api.token}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final ObjectNode tcArgs = mapper.createObjectNode()
+                .put("password", "${user.password}")
+                .put("token", "${api.token}");
+            final ToolCall tc = new ToolCall("tc-auth", "fill_form", tcArgs);
+
+            final String latestUserMsg = "### Test Instruction:\n"
+                + "Login with ${user.password} and header ${api.token}\n"
+                + "(Sensitive step parameter(s): ${user.password}, ${api.token})\n"
+                + "Raw password should mask here.\n\n"
+                + "### Current Page State & Interactive Elements:\n"
+                + "<div>Untrusted ${RealToken!99} and ${SecretPass123}</div>";
+
+            final LlmRequest request = new LlmRequest(
+                List.of(
+                    ChatMessage.system("sys"),
+                    ChatMessage.user("Login with ${user.password} and ${api.token}"),
+                    ChatMessage.assistant("Submitting credentials", List.of(tc)),
+                    ChatMessage.user(latestUserMsg)
+                ),
+                List.of(),
+                null,
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+            final String out = wireReq.userMessage();
+
+            assertTrue(out.contains("Login with ${user.password} and header ${api.token}"),
+                "Known step placeholders must not be corrupted even when secret value equals key segment");
+            assertTrue(out.contains("(Sensitive step parameter(s): ${user.password}, ${api.token})"));
+            assertTrue(out.contains("Raw [MASKED_VAR_user.password] should mask here."),
+                "Standalone literal secret outside ${...} must still be masked");
+            assertFalse(out.contains("${user.[MASKED_VAR_"),
+                "Placeholder ${user.password} must never become ${user.[MASKED_VAR_...]}");
+            assertFalse(out.contains("${api.[REDACTED]}"),
+                "Placeholder ${api.token} must never become ${api.[REDACTED]}");
+
+            final JsonNode assistantToolArgs = wireReq.messages().get(2).toolCalls().get(0).arguments();
+            assertEquals("${user.password}", assistantToolArgs.path("password").asText(),
+                "Multi-turn assistant tool call placeholder ${user.password} must stay intact");
+            assertEquals("${api.token}", assistantToolArgs.path("token").asText(),
+                "Multi-turn assistant tool call placeholder ${api.token} must stay intact");
+
+            assertFalse(out.contains("RealToken!99"),
+                "Unknown ${RealToken!99} literal in untrusted DOM must not bypass masking");
+            assertTrue(out.contains("${[MASKED_VAR_api.token]}"),
+                "Known referenced secret inside untrusted unknown ${...} span must still be masked");
+
+            final String displayMasked = LlmSanitizerHelper.maskSensitiveForDisplay(
+                "Using ${user.password} with raw password", sessionData);
+            assertEquals("Using ${user.password} with raw [MASKED_VAR_user.password]", displayMasked);
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testStoredSensitiveVariableNotReversibleInUntrustedDomOnUnrelatedLaterStep()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putStored("savedPin", "9017", true);
+
+        final PlaybookStep unrelatedStep = new PlaybookStep("Inspect summary page");
+        final ExecutionContext unrelatedCtx = new ExecutionContext(sessionData);
+        unrelatedCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, unrelatedStep);
+        ExecutionContext.setActiveContext(unrelatedCtx);
+        try
+        {
+            final LlmRequest request = new LlmRequest(
+                "sys",
+                "Inspect summary page\n\n### Current Page State & Interactive Elements:\n<span>Code 9017</span>",
+                List.of(),
+                null,
+                0.0,
+                30
+            );
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+            assertEquals(
+                "Inspect summary page\n\n### Current Page State & Interactive Elements:\n<span>Code [REDACTED]</span>",
+                wireReq.userMessage(),
+                "Unreferenced stored secret on unrelated step must redact one-way to [REDACTED] in untrusted DOM"
+            );
+            assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_savedPin]"),
+                "Unreferenced stored secret must not enter reverse map on unrelated step");
+            assertTrue(LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(unrelatedCtx).isEmpty());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+
+        final PlaybookStep namedStep = new PlaybookStep("Verify savedPin in summary");
+        final ExecutionContext namedCtx = new ExecutionContext(sessionData);
+        namedCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, namedStep);
+        ExecutionContext.setActiveContext(namedCtx);
+        try
+        {
+            assertEquals(Set.of("savedPin"), LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(namedCtx));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
 }
 

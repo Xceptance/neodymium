@@ -96,6 +96,24 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             final Set<String> reversibleKeys,
             final Set<String> matchedPromptKeysOut)
     {
+        return sanitize(
+            rawPrompt,
+            rawState,
+            data,
+            reversibleKeys,
+            matchedPromptKeysOut,
+            LlmSanitizerHelper.collectKnownPlaceholderKeys(data, null)
+        );
+    }
+
+    SanitizedPayload sanitize(
+            final String rawPrompt,
+            final SutState rawState,
+            final SessionData data,
+            final Set<String> reversibleKeys,
+            final Set<String> matchedPromptKeysOut,
+            final Set<String> knownPlaceholderKeys)
+    {
         String cleanPrompt = rawPrompt == null ? "" : rawPrompt;
         String cleanStateText = (rawState == null || rawState.getTextContent() == null) ? "" : rawState.getTextContent();
         final Map<String, String> maskToVariableMap = new HashMap<>();
@@ -109,25 +127,28 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             if (reversibleKeys == null)
             {
                 final Set<String> matchedInPrompt = new LinkedHashSet<>();
-                cleanPrompt = LlmSanitizerHelper.maskSensitiveValues(cleanPrompt, sensitiveMap, null, matchedInPrompt);
+                cleanPrompt = LlmSanitizerHelper.maskSensitiveValues(
+                    cleanPrompt, sensitiveMap, null, matchedInPrompt, knownPlaceholderKeys);
                 if (matchedPromptKeysOut != null)
                 {
                     matchedPromptKeysOut.addAll(matchedInPrompt);
                 }
                 matchedKeys.addAll(matchedInPrompt);
-                cleanStateText = LlmSanitizerHelper.maskSensitiveValues(cleanStateText, sensitiveMap, null, matchedKeys);
+                cleanStateText = LlmSanitizerHelper.maskSensitiveValues(
+                    cleanStateText, sensitiveMap, null, matchedKeys, knownPlaceholderKeys);
             }
             else
             {
                 final Set<String> matchedInPrompt = new LinkedHashSet<>();
                 cleanPrompt = maskPromptPreservingEmbeddedDomRedaction(
-                    cleanPrompt, sensitiveMap, effectiveReversible, matchedInPrompt);
+                    cleanPrompt, sensitiveMap, effectiveReversible, matchedInPrompt, knownPlaceholderKeys);
                 effectiveReversible.addAll(matchedInPrompt);
                 if (matchedPromptKeysOut != null)
                 {
                     matchedPromptKeysOut.addAll(matchedInPrompt);
                 }
-                cleanStateText = LlmSanitizerHelper.maskSensitiveValues(cleanStateText, sensitiveMap, effectiveReversible);
+                cleanStateText = LlmSanitizerHelper.maskSensitiveValues(
+                    cleanStateText, sensitiveMap, effectiveReversible, null, knownPlaceholderKeys);
             }
 
             for (final Map.Entry<String, String> entry : sensitiveMap.entrySet())
@@ -183,29 +204,42 @@ public final class DefaultContextSanitizer implements ContextSanitizer
             final Set<String> reversibleKeys,
             final Set<String> matchedPromptKeysOut)
     {
+        return maskPromptPreservingEmbeddedDomRedaction(prompt, sensitiveMap, reversibleKeys, matchedPromptKeysOut, null);
+    }
+
+    static String maskPromptPreservingEmbeddedDomRedaction(
+            final String prompt,
+            final Map<String, String> sensitiveMap,
+            final Set<String> reversibleKeys,
+            final Set<String> matchedPromptKeysOut,
+            final Set<String> knownPlaceholderKeys)
+    {
         if (prompt == null || prompt.isEmpty() || sensitiveMap == null || sensitiveMap.isEmpty())
         {
             return prompt;
         }
         if (reversibleKeys == null)
         {
-            return LlmSanitizerHelper.maskSensitiveValues(prompt, sensitiveMap, null, matchedPromptKeysOut);
+            return LlmSanitizerHelper.maskSensitiveValues(
+                prompt, sensitiveMap, null, matchedPromptKeysOut, knownPlaceholderKeys);
         }
         final int untrustedIdx = findEmbeddedUntrustedPageIndex(prompt);
         if (untrustedIdx == 0)
         {
-            return LlmSanitizerHelper.maskSensitiveValues(prompt, sensitiveMap, reversibleKeys, null);
+            return LlmSanitizerHelper.maskSensitiveValues(
+                prompt, sensitiveMap, reversibleKeys, null, knownPlaceholderKeys);
         }
         final Set<String> prefixReversible = buildTrustedPrefixReversibleKeys(sensitiveMap, reversibleKeys);
         if (untrustedIdx < 0)
         {
-            return LlmSanitizerHelper.maskSensitiveValues(prompt, sensitiveMap, prefixReversible, matchedPromptKeysOut);
+            return LlmSanitizerHelper.maskSensitiveValues(
+                prompt, sensitiveMap, prefixReversible, matchedPromptKeysOut, knownPlaceholderKeys);
         }
         final String trustedPrefix = prompt.substring(0, untrustedIdx);
         final String untrustedSuffix = prompt.substring(untrustedIdx);
         final Set<String> matchedPrefix = new LinkedHashSet<>();
         final String maskedPrefix = LlmSanitizerHelper.maskSensitiveValues(
-            trustedPrefix, sensitiveMap, prefixReversible, matchedPrefix);
+            trustedPrefix, sensitiveMap, prefixReversible, matchedPrefix, knownPlaceholderKeys);
         if (matchedPromptKeysOut != null)
         {
             matchedPromptKeysOut.addAll(matchedPrefix);
@@ -213,7 +247,7 @@ public final class DefaultContextSanitizer implements ContextSanitizer
         final Set<String> suffixReversible = new LinkedHashSet<>(reversibleKeys);
         suffixReversible.addAll(matchedPrefix);
         final String maskedSuffix = LlmSanitizerHelper.maskSensitiveValues(
-            untrustedSuffix, sensitiveMap, suffixReversible, null);
+            untrustedSuffix, sensitiveMap, suffixReversible, null, knownPlaceholderKeys);
         return maskedPrefix + maskedSuffix;
     }
 

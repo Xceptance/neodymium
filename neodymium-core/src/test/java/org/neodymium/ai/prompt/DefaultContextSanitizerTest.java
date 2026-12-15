@@ -221,4 +221,31 @@ public class DefaultContextSanitizerTest
         assertEquals("TrustedPass", mixedPayload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
         assertFalse(mixedPayload.maskToVariableMap().containsValue("DomInjected"));
     }
+
+    @Test
+    public void testTrustedPromptPreservesKnownSensitiveAndNonSensitivePlaceholdersMatchingSecretValue()
+    {
+        final DefaultContextSanitizer sanitizer = new DefaultContextSanitizer();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("password.label", "Enter password", false);
+
+        final String rawPrompt = "Step: Enter ${user.password} into ${password.label} (literal password here)";
+        final MockSutState sutState = new MockSutState("<input placeholder='Enter password' data-secret='password'/>", "hash-key-collision");
+
+        final Set<String> matchedPromptKeys = new LinkedHashSet<>();
+        final SanitizedPayload payload = sanitizer.sanitize(
+            rawPrompt, sutState, sessionData, Set.of("user.password"), matchedPromptKeys);
+
+        assertEquals(
+            "Step: Enter ${user.password} into ${password.label} (literal [MASKED_VAR_user.password] here)",
+            payload.sanitizedPrompt(),
+            "Known sensitive and non-sensitive placeholders must stay intact while literal secret outside ${...} masks"
+        );
+        assertEquals(
+            "<input placeholder='Enter [MASKED_VAR_user.password]' data-secret='[MASKED_VAR_user.password]'/>",
+            payload.sanitizedStateText()
+        );
+        assertEquals("${user.password}", payload.maskToVariableMap().get("[MASKED_VAR_user.password]"));
+    }
 }
