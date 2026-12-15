@@ -32,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.neodymium.util.Neodymium;
 
@@ -874,5 +875,92 @@ public final class SessionDataTest
         {
             System.setProperty(key, previousValue);
         }
+    }
+
+    @Test
+    public void testPutStoredAndMarkStoredTrackVariablesAcrossSnapshotsAndRollbacks()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("datasetCol", "table", false);
+        assertFalse(sessionData.isStoredVariable("datasetCol"));
+        assertTrue(sessionData.getStoredVariableNames().isEmpty());
+
+        sessionData.putStored("orderId", "ORD-100", false);
+        sessionData.putStored("storedSecret", "S3cr3t!", true);
+        assertTrue(sessionData.isStoredVariable("orderId"));
+        assertTrue(sessionData.isStoredVariable("storedSecret"));
+        assertEquals(Set.of("orderId", "storedSecret"), sessionData.getStoredVariableNames());
+        assertEquals("ORD-100", sessionData.get("orderId"));
+        assertTrue(sessionData.getEntry("storedSecret").sensitive());
+
+        sessionData.captureSnapshot(1);
+
+        sessionData.putStored("laterStepVar", "LATER-200", false);
+        sessionData.markStored("datasetCol");
+        assertTrue(sessionData.isStoredVariable("laterStepVar"));
+        assertTrue(sessionData.isStoredVariable("datasetCol"));
+
+        sessionData.rollbackToStep(1);
+        assertTrue(sessionData.isStoredVariable("orderId"));
+        assertTrue(sessionData.isStoredVariable("storedSecret"));
+        assertFalse(sessionData.isStoredVariable("laterStepVar"));
+        assertFalse(sessionData.isStoredVariable("datasetCol"));
+    }
+
+    @Test
+    public void testSetMarksRuntimeVariableWhilePutDatasetVariableIsolatesYamlRows()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDatasetVariable("yamlCol", "chair", false);
+        sessionData.putDynamic("neodymium.ai.judge.enabled", "true", false);
+        sessionData.set("neodymium.selenide.timeout", "3000");
+
+        assertFalse(sessionData.isRuntimeVariable("yamlCol"));
+        assertFalse(sessionData.isRuntimeVariable("neodymium.ai.judge.enabled"));
+        assertFalse(sessionData.isRuntimeVariable("neodymium.selenide.timeout"));
+
+        sessionData.set("expectedCount", 3);
+        assertTrue(sessionData.isRuntimeVariable("expectedCount"));
+        assertFalse(sessionData.isStoredVariable("expectedCount"));
+        assertTrue(sessionData.getRuntimeVariableNames().contains("expectedCount"));
+
+        sessionData.captureSnapshot(1);
+        sessionData.set("laterRuntime", "val");
+        assertTrue(sessionData.isRuntimeVariable("laterRuntime"));
+
+        sessionData.rollbackToStep(1);
+        assertTrue(sessionData.isRuntimeVariable("expectedCount"));
+        assertFalse(sessionData.isRuntimeVariable("laterRuntime"));
+    }
+
+    @Test
+    public void testIsTransitivelySensitiveTracksNestedSensitivePlaceholdersSafely()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("secret.pin", "9017", true);
+        sessionData.putDynamic("api.token", "tok-999", true);
+        sessionData.putDynamic("pinCode", "PIN${secret.pin}", false);
+        sessionData.putDynamic("authHeader", "Bearer ${api.token}", false);
+        sessionData.putDynamic("nestedHeader", "X-Auth: ${authHeader}", false);
+        sessionData.putDynamic("plainLabel", "Order #${orderNum}", false);
+        sessionData.putDynamic("orderNum", "12345", false);
+        sessionData.putDynamic("cycA", "${cycB}", false);
+        sessionData.putDynamic("cycB", "${cycA}", false);
+
+        assertTrue(sessionData.isTransitivelySensitive("secret.pin"));
+        assertTrue(sessionData.isTransitivelySensitive("pinCode"),
+            "Composite variable referencing sensitive key must be transitively sensitive");
+        assertTrue(sessionData.isTransitivelySensitive("authHeader"),
+            "Composite header referencing sensitive token must be transitively sensitive");
+        assertTrue(sessionData.isTransitivelySensitive("nestedHeader"),
+            "Multi-hop transitive reference to sensitive variable must be detected");
+        assertFalse(sessionData.isTransitivelySensitive("plainLabel"),
+            "Composite variable referencing only non-sensitive variables must not be sensitive");
+        assertFalse(sessionData.isTransitivelySensitive("cycA"),
+            "Circular variable references must terminate cleanly as non-sensitive");
+        assertEquals("Bearer ${api.token}", sessionData.resolveNonSensitiveVariables("${authHeader}"),
+            "resolveNonSensitiveVariables contract must stay intact");
+        assertFalse(sessionData.getRawSensitiveData().containsKey("authHeader"),
+            "Composite non-sensitive key must not pollute getRawSensitiveData and shadow shorter secrets");
     }
 }

@@ -366,5 +366,33 @@ public class PlaybookRecorderTest
             assertTrue(recordedJson.contains("\"sourcePath\" : \"suite/fragments/home.steps\""));
         }
     }
+
+    @Test
+    public void testFlushSanitizesStepReasoningWithStepScopingWithoutCorruptingUnreferencedLiterals() throws Exception
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("unrefSecret", "SecretLeak-42", true);
+
+        final PlaybookStep unreferencedStep = new PlaybookStep("Click submit button");
+        unreferencedStep.setReasoning("Clicked submit inside products table while avoiding SecretLeak-42 and Editable");
+
+        final PlaybookStep referencedStep = new PlaybookStep("Search \"${searchTerm}\" in catalog");
+        referencedStep.setReasoning("Typed table after checking Editable");
+
+        final PlaybookRecorder recorder = new PlaybookRecorder(
+            manager,
+            "recordings/scoped-reasoning.json",
+            new ArrayList<>(List.of(unreferencedStep, referencedStep)),
+            ExecutionMode.LLM_RECORDING
+        );
+
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        recorder.writeRecording(ctx);
+
+        assertEquals("Clicked submit inside products table while avoiding [REDACTED] and Editable", unreferencedStep.getReasoning());
+        assertEquals("Typed ${searchTerm} after checking Editable", referencedStep.getReasoning());
+    }
 }
 

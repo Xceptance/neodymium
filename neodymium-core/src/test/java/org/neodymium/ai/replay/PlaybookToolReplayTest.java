@@ -2178,4 +2178,129 @@ public class PlaybookToolReplayTest
         Assertions.assertEquals("alice:${user.password}", event.getResolvedAction().getValue(),
                 "Healed replay ActionExecutedEvent.resolvedAction must retain sensitive placeholder");
     }
+
+    @Test
+    public void testDispatchActionEventUsesSensitiveOnlyPreservingConcreteValuesAndScrubbingSecretsWithBoundaries() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("secret.pin", "9017", true);
+        sessionData.putDynamic("user.password", "SecretPass!1", true);
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fill element", MAPPER.createObjectNode().put("type", "object"));
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                PlaybookToolReplayTest.this.executedCalls.add(call);
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+
+        final ExecutionEventBus eventBus = new ExecutionEventBus();
+        final List<ActionExecutedEvent> actionEvents = new ArrayList<>();
+        eventBus.registerListener(event ->
+        {
+            if (event instanceof final ActionExecutedEvent aee)
+            {
+                actionEvents.add(aee);
+            }
+        });
+        final AiSession session = AiSession.mock(
+            ExecutionMode.REPLAY_STRICT,
+            sessionData,
+            new LlmRegistry(),
+            eventBus,
+            (TargetExecutor) null
+        );
+        this.context.setVariable("neodymium.session", session);
+        this.context.setVariable("neodymium.executionMode", ExecutionMode.REPLAY_STRICT);
+
+        final PlaybookStep step = new PlaybookStep("Verify table and order");
+        final ObjectNode fillArgs = MAPPER.createObjectNode()
+            .put("selector", ".products table")
+            .put("text", "Editable table order 82901749 with SecretPass!1");
+        step.addToolCall(new ToolCall("c-replay-487", "fill", fillArgs));
+
+        final ToolResult result = PlaybookToolReplayer.replayStep(step, this.registry, this.context, sessionData, null);
+        Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+        Assertions.assertEquals(1, actionEvents.size());
+
+        final Action canonical = actionEvents.get(0).getAction();
+        Assertions.assertEquals(".products table", canonical.getTarget(),
+            "Replay canonical action must not auto-parameterize non-sensitive literals");
+        Assertions.assertEquals("Editable table order 82901749 with ${user.password}", canonical.getValue(),
+            "Replay canonical action must keep Editable/table/82901749 intact while masking Secrets with boundaries");
+    }
+
+    @Test
+    public void testDispatchActionEventPreservesPasswordCssSelectorsWhenSecretEqualsPassword() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fill element", MAPPER.createObjectNode().put("type", "object"));
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                PlaybookToolReplayTest.this.executedCalls.add(call);
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+
+        final ExecutionEventBus eventBus = new ExecutionEventBus();
+        final List<ActionExecutedEvent> actionEvents = new ArrayList<>();
+        eventBus.registerListener(event ->
+        {
+            if (event instanceof final ActionExecutedEvent aee)
+            {
+                actionEvents.add(aee);
+            }
+        });
+        final AiSession session = AiSession.mock(
+            ExecutionMode.REPLAY_STRICT,
+            sessionData,
+            new LlmRegistry(),
+            eventBus,
+            (TargetExecutor) null
+        );
+        this.context.setVariable("neodymium.session", session);
+        this.context.setVariable("neodymium.executionMode", ExecutionMode.REPLAY_STRICT);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${user.password}");
+        step.addToolCall(new ToolCall("c-replay-enum", "fill", MAPPER.createObjectNode()
+            .put("selector", "input[type='password']")
+            .put("text", "${user.password}")));
+        step.addToolCall(new ToolCall("c-replay-id", "fill", MAPPER.createObjectNode()
+            .put("selector", "#password")
+            .put("text", "${user.password}")));
+
+        final ToolResult result = PlaybookToolReplayer.replayStep(step, this.registry, this.context, sessionData, null);
+        Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+        Assertions.assertEquals(2, actionEvents.size());
+
+        Assertions.assertEquals("input[type='password']", actionEvents.get(0).getAction().getTarget(),
+            "Replay canonical action must preserve enum attribute selector input[type='password']");
+        Assertions.assertEquals("${user.password}", actionEvents.get(0).getAction().getValue());
+        Assertions.assertEquals("#password", actionEvents.get(1).getAction().getTarget(),
+            "Replay canonical action must preserve bare structural selector #password");
+        Assertions.assertEquals("${user.password}", actionEvents.get(1).getAction().getValue());
+    }
 }

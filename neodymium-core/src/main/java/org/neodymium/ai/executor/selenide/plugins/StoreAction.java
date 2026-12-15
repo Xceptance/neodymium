@@ -119,7 +119,7 @@ public final class StoreAction implements BrowserActionPlugin
         if (this.context != null && this.context.getSessionData() != null)
         {
             final boolean isSensitive = variableName.toLowerCase().contains("password") || variableName.toLowerCase().contains("secret");
-            this.context.getSessionData().putDynamic(variableName, valueToStore, isSensitive);
+            this.context.getSessionData().putStored(variableName, valueToStore, isSensitive);
         }
     }
 }

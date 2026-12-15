@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,6 +47,7 @@ import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.client.SutAttachment;
+import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.tool.ToolCall;
@@ -278,11 +280,14 @@ public class LlmSanitizerHelperTest
             "semicolon", ";",
             "subVar", "VAR_"
         );
-        final String input = "Code: 01; [MASKED_VAR_existing]; VAR_end";
+        final String input = "Code: 01 0 1; [MASKED_VAR_existing]; VAR_end";
 
         final String masked = LlmSanitizerHelper.maskSensitiveValues(input, sensitiveMap);
 
-        assertEquals("Code: [MASKED_VAR_digitZero][MASKED_VAR_digitOne][MASKED_VAR_semicolon] [MASKED_VAR_existing][MASKED_VAR_semicolon] [MASKED_VAR_subVar]end", masked);
+        assertEquals(
+            "Code: 01 [MASKED_VAR_digitZero] [MASKED_VAR_digitOne][MASKED_VAR_semicolon] [MASKED_VAR_existing][MASKED_VAR_semicolon] [MASKED_VAR_subVar]end",
+            masked
+        );
         assertFalse(masked.contains("[MASKED_VAR_[MASKED_VAR_"), "Single-digit and substring secrets must not corrupt existing or newly generated mask tokens");
     }
 
@@ -754,9 +759,9 @@ public class LlmSanitizerHelperTest
         sessionData.putDynamic("partSecret", "CorePart", true);
         ExecutionContext.setActiveContext(new ExecutionContext(sessionData));
 
-        // 1. Chronological multi-turn token stability + masked username + embedded secret substring in URL password
+        // 1. Chronological multi-turn token stability + masked username + boundary-delimited secret in URL password
         final ChatMessage turn1User = ChatMessage.user("Open https://hiddenAdmin:passA@first.example.com");
-        final ChatMessage turn2User = ChatMessage.user("Then open https://user2:preCorePartPost@second.example.com");
+        final ChatMessage turn2User = ChatMessage.user("Then open https://user2:pre-CorePart-Post@second.example.com and literal preCorePartPost");
         final LlmRequest multiTurnReq = new LlmRequest(
             List.of(
                 ChatMessage.system("sys"),
@@ -780,9 +785,9 @@ public class LlmSanitizerHelperTest
             "Open https://[MASKED_VAR_secretUser]:[MASKED_URL_PASSWORD_1]@first.example.com",
             sanitized.messages().get(1).content()
         );
-        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1)
+        // Turn 2 gets [MASKED_URL_PASSWORD_2] (never steals index 1 from Turn 1) and redacts concatenated CorePart
         assertEquals(
-            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com",
+            "Then open https://user2:[MASKED_URL_PASSWORD_2]@second.example.com and literal pre[REDACTED]Post",
             sanitized.userMessage()
         );
         assertEquals("passA", payload.maskToVariableMap().get("[MASKED_URL_PASSWORD_1]"));
@@ -801,7 +806,7 @@ public class LlmSanitizerHelperTest
             null
         );
         final LlmResponse unmasked = LlmSanitizerHelper.unmaskResponse(resp, payload.maskToVariableMap());
-        assertEquals("pre${partSecret}Post", unmasked.toolCalls().get(0).arguments().path("password").asText());
+        assertEquals("pre-${partSecret}-Post", unmasked.toolCalls().get(0).arguments().path("password").asText());
 
         // 3. Null ExecutionContext + null userMessage must still redact URL credentials in text attachments
         ExecutionContext.setActiveContext(null);
@@ -822,6 +827,425 @@ public class LlmSanitizerHelperTest
             StandardCharsets.UTF_8
         );
         assertEquals("Error calling https://noCtxUser:[REDACTED]@host.example.com", attDecoded);
+    }
+
+    @Test
+    public void testStepScopedRequestRedactsUnreferencedSecretsAndPreservesNumericSubstrings()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefPass-555!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-999!", true);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${refSecret} and verify order 82901749");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final String attB64 = Base64.getEncoder().encodeToString(
+                "Attachment UnrefSecret-999! and RefPass-555!".getBytes(StandardCharsets.UTF_8));
+            final LlmRequest request = new LlmRequest(
+                List.of(
+                    ChatMessage.system("sys"),
+                    new ChatMessage(ChatMessage.Role.TOOL, "{\"val\":\"UnrefSecret-999!\",\"pin\":\"9017\",\"order\":\"82901749\"}", null, "tc-1", "query_dom", null),
+                    ChatMessage.user("Step instruction uses RefPass-555!\n\n### Current Page State & Interactive Elements:\n<input value='UnrefSecret-999!'/>")
+                ),
+                List.of(),
+                List.of(new SutAttachment("text/plain", "trace.txt", attB64)),
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+            final String toolMsg = wireReq.messages().get(1).content();
+            assertFalse(toolMsg.contains("UnrefSecret-999!"));
+            assertTrue(toolMsg.contains("[REDACTED]"));
+            assertTrue(toolMsg.contains("82901749"), "Numeric secret 9017 must not corrupt 82901749");
+            assertTrue(toolMsg.contains("[REDACTED]") && !toolMsg.contains("[MASKED_VAR_secret.pin]"));
+
+            final String userMsg = wireReq.userMessage();
+            assertTrue(userMsg.contains("[MASKED_VAR_refSecret]"));
+            assertTrue(userMsg.contains("[REDACTED]"));
+            assertFalse(userMsg.contains("UnrefSecret-999!"));
+
+            final String attDecoded = new String(
+                Base64.getDecoder().decode(wireReq.attachments().get(0).base64Data()), StandardCharsets.UTF_8);
+            assertEquals("Attachment [REDACTED] and [MASKED_VAR_refSecret]", attDecoded);
+
+            final Set<String> reversibleKeys = LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(ctx);
+            assertNotNull(reversibleKeys);
+            assertTrue(reversibleKeys.contains("refSecret"));
+            assertFalse(reversibleKeys.contains("unrefSecret"));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testOutboundRedactsUrlEncodedEscapedAndAppendedNonTrivialSecretsWhilePreservingShortNumericSubstrings()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("apiPass", "SecretPass123", true);
+        sessionData.putDynamic("unrefPass", "OtherSecret456!", true);
+        sessionData.putDynamic("shortPin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${apiPass} and verify order 82901749");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final String domSnippet = String.join(
+                "\n",
+                "Auth header: Bearer%20SecretPass123 and ?token%3DSecretPass123",
+                "<input value=\"oldSecretPass123\"/>",
+                "Escaped \\nSecretPass123 and \\u003dOtherSecret456!",
+                "Encoded pin ?pin%3D9017 and unrelated order 82901749"
+            );
+            final LlmRequest request = new LlmRequest(
+                "sys",
+                "Enter SecretPass123\n\n### Current Page State & Interactive Elements:\n" + domSnippet,
+                List.of(),
+                null,
+                0.0,
+                30
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+            final String out = wireReq.userMessage();
+
+            assertFalse(out.contains("SecretPass123"), "Referenced non-trivial secret must never leak via encoding or concatenation");
+            assertFalse(out.contains("OtherSecret456!"), "Unreferenced non-trivial secret must never leak");
+            assertTrue(out.contains("[MASKED_VAR_apiPass]"), "Properly delimited prompt reference must remain reversible");
+            assertTrue(out.contains("Bearer%20[REDACTED]"));
+            assertTrue(out.contains("?token%3D[REDACTED]"));
+            assertTrue(out.contains("<input value=\"old[REDACTED]\"/>"));
+            assertTrue(out.contains("\\n[REDACTED]"));
+            assertTrue(out.contains("\\u003d[REDACTED]"));
+            assertTrue(out.contains("?pin%3D[REDACTED]"), "Percent-encoded short numeric secret must be redacted");
+            assertTrue(out.contains("82901749"), "Short 4-digit PIN must not corrupt unrelated order numbers");
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testMultiTurnCurrentPageHeaderDoesNotPromoteUnreferencedSecretToAllowlist()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefPass-555!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-999!", true);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${refSecret}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final LlmRequest request = new LlmRequest(
+                List.of(
+                    ChatMessage.system("sys"),
+                    ChatMessage.user("Enter RefPass-555!"),
+                    ChatMessage.assistant("Entered"),
+                    ChatMessage.user("### Current Page:\nURL: https://u:DomPass99@shop.example/?pin=9017\nTitle: Order 9017 UnrefSecret-999!")
+                ),
+                List.of(),
+                null,
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+            final String latestMsg = wireReq.userMessage();
+            assertFalse(latestMsg.contains("DomPass99"));
+            assertFalse(latestMsg.contains("9017"));
+            assertFalse(latestMsg.contains("UnrefSecret-999!"));
+            assertFalse(latestMsg.contains("[MASKED_VAR_secret.pin]"));
+            assertFalse(latestMsg.contains("[MASKED_VAR_unrefSecret]"));
+            assertFalse(latestMsg.contains("[MASKED_URL_PASSWORD_"));
+            assertTrue(latestMsg.contains("https://u:[REDACTED]@shop.example/?pin=[REDACTED]"));
+            assertTrue(latestMsg.contains("Title: Order [REDACTED] [REDACTED]"));
+
+            assertTrue(wireReq.messages().get(1).content().contains("[MASKED_VAR_refSecret]"));
+            assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_secret.pin]"));
+            assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"));
+            assertFalse(payload.maskToVariableMap().containsValue("DomPass99"));
+            assertEquals("${refSecret}", payload.maskToVariableMap().get("[MASKED_VAR_refSecret]"));
+
+            final Set<String> reversibleKeys = LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(ctx);
+            assertEquals(Set.of("refSecret"), reversibleKeys);
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testOutboundMaskingPreservesKnownPlaceholdersMatchingSecretValueWhileRedactingUnknownDomPlaceholders()
+    {
+        final ObjectMapper mapper = new ObjectMapper();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("demo.token", "token", true);
+        sessionData.putDynamic("api.token", "RealToken!99", true);
+
+        final PlaybookStep step = new PlaybookStep("Login with ${user.password} and header ${api.token}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final ObjectNode tcArgs = mapper.createObjectNode()
+                .put("password", "${user.password}")
+                .put("token", "${api.token}");
+            final ToolCall tc = new ToolCall("tc-auth", "fill_form", tcArgs);
+
+            final String latestUserMsg = "### Test Instruction:\n"
+                + "Login with ${user.password} and header ${api.token}\n"
+                + "(Sensitive step parameter(s): ${user.password}, ${api.token})\n"
+                + "Raw password should mask here.\n\n"
+                + "### Current Page State & Interactive Elements:\n"
+                + "<div>Untrusted ${RealToken!99} and ${SecretPass123}</div>";
+
+            final LlmRequest request = new LlmRequest(
+                List.of(
+                    ChatMessage.system("sys"),
+                    ChatMessage.user("Login with ${user.password} and ${api.token}"),
+                    ChatMessage.assistant("Submitting credentials", List.of(tc)),
+                    ChatMessage.user(latestUserMsg)
+                ),
+                List.of(),
+                null,
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+            final String out = wireReq.userMessage();
+
+            assertTrue(out.contains("Login with ${user.password} and header ${api.token}"),
+                "Known step placeholders must not be corrupted even when secret value equals key segment");
+            assertTrue(out.contains("(Sensitive step parameter(s): ${user.password}, ${api.token})"));
+            assertTrue(out.contains("Raw [MASKED_VAR_user.password] should mask here."),
+                "Standalone literal secret outside ${...} must still be masked");
+            assertFalse(out.contains("${user.[MASKED_VAR_"),
+                "Placeholder ${user.password} must never become ${user.[MASKED_VAR_...]}");
+            assertFalse(out.contains("${api.[REDACTED]}"),
+                "Placeholder ${api.token} must never become ${api.[REDACTED]}");
+
+            final JsonNode assistantToolArgs = wireReq.messages().get(2).toolCalls().get(0).arguments();
+            assertEquals("${user.password}", assistantToolArgs.path("password").asText(),
+                "Multi-turn assistant tool call placeholder ${user.password} must stay intact");
+            assertEquals("${api.token}", assistantToolArgs.path("token").asText(),
+                "Multi-turn assistant tool call placeholder ${api.token} must stay intact");
+
+            assertFalse(out.contains("RealToken!99"),
+                "Unknown ${RealToken!99} literal in untrusted DOM must not bypass masking");
+            assertTrue(out.contains("${[MASKED_VAR_api.token]}"),
+                "Known referenced secret inside untrusted unknown ${...} span must still be masked");
+
+            final String displayMasked = LlmSanitizerHelper.maskSensitiveForDisplay(
+                "Using ${user.password} with raw password", sessionData);
+            assertEquals("Using ${user.password} with raw [MASKED_VAR_user.password]", displayMasked);
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testStoredSensitiveVariableNotReversibleInUntrustedDomOnUnrelatedLaterStep()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putStored("savedPin", "9017", true);
+
+        final PlaybookStep unrelatedStep = new PlaybookStep("Inspect summary page");
+        final ExecutionContext unrelatedCtx = new ExecutionContext(sessionData);
+        unrelatedCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, unrelatedStep);
+        ExecutionContext.setActiveContext(unrelatedCtx);
+        try
+        {
+            final LlmRequest request = new LlmRequest(
+                "sys",
+                "Inspect summary page\n\n### Current Page State & Interactive Elements:\n<span>Code 9017</span>",
+                List.of(),
+                null,
+                0.0,
+                30
+            );
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(request);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(request, payload);
+
+            assertEquals(
+                "Inspect summary page\n\n### Current Page State & Interactive Elements:\n<span>Code [REDACTED]</span>",
+                wireReq.userMessage(),
+                "Unreferenced stored secret on unrelated step must redact one-way to [REDACTED] in untrusted DOM"
+            );
+            assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_savedPin]"),
+                "Unreferenced stored secret must not enter reverse map on unrelated step");
+            assertTrue(LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(unrelatedCtx).isEmpty());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+
+        final PlaybookStep namedStep = new PlaybookStep("Verify savedPin in summary");
+        final ExecutionContext namedCtx = new ExecutionContext(sessionData);
+        namedCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, namedStep);
+        ExecutionContext.setActiveContext(namedCtx);
+        try
+        {
+            assertEquals(Set.of("savedPin"), LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(namedCtx));
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testAuxiliaryJudgeAssertionAndLinterSchemasNeverPromoteDomOrPromptSecrets()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("refSecret", "RefPass-555!", true);
+        sessionData.putDynamic("unrefSecret", "UnrefSecret-999!", true);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${refSecret}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            for (final ResponseSchema schema : List.of(ResponseSchema.JUDGE, ResponseSchema.ASSERTION, ResponseSchema.LINTER))
+            {
+                final String userMsg = "## Execution Instruction\nEnter RefPass-555!\n\n"
+                    + "## Proposed Action\nValue: UnrefSecret-999!\n\n"
+                    + "## Live SUT Probe Telemetry (Turn 1 of 2)\nCandidate 1: text=\"UnrefSecret-999!\"\n\n"
+                    + "## Current DOM Context\n<input value=\"UnrefSecret-999!\"/>";
+                final LlmRequest req = new LlmRequest(
+                    List.of(ChatMessage.system("sys"), ChatMessage.user(userMsg)),
+                    List.of(),
+                    null,
+                    schema,
+                    0.0,
+                    30,
+                    null
+                );
+
+                final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(req);
+                final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(req, payload);
+                final String wireMsg = wireReq.userMessage();
+
+                assertFalse(wireMsg.contains("UnrefSecret-999!"), schema + " must redact unreferenced secret");
+                assertFalse(wireMsg.contains("[MASKED_VAR_unrefSecret]"), schema + " must not leak unreferenced var name");
+                assertTrue(wireMsg.contains("[REDACTED]"));
+                assertTrue(wireMsg.contains("[MASKED_VAR_refSecret]"));
+                assertFalse(payload.maskToVariableMap().containsKey("[MASKED_VAR_unrefSecret]"));
+                assertNull(ctx.getTransientData().get(ExecutionContext.KEY_PROMPT_MASKED_SENSITIVE_VARS),
+                    schema + " must never populate KEY_PROMPT_MASKED_SENSITIVE_VARS");
+                assertEquals(Set.of("refSecret"), LlmSanitizerHelper.resolveStepReversibleSensitiveKeys(ctx));
+            }
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
+    }
+
+    @Test
+    public void testToolResultHelpersWithKnownPlaceholderKeysPreserveNonSensitiveKeyCollidingPlaceholder()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("login.passwordHint", "Use your passphrase", false);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${user.password} using ${login.passwordHint}");
+        final Set<String> knownKeys = LlmSanitizerHelper.collectKnownPlaceholderKeys(sessionData, step);
+
+        final String maskedJson = LlmSanitizerHelper.maskJsonOrTextContent(
+            "{\"error\":\"Valid variable(s): ${login.passwordHint}, ${user.password}; raw password\"}",
+            sessionData.getRawSensitiveData(),
+            Set.of("user.password"),
+            knownKeys
+        );
+        assertEquals(
+            "{\"error\":\"Valid variable(s): ${login.passwordHint}, ${user.password}; raw [MASKED_VAR_user.password]\"}",
+            maskedJson
+        );
+
+        final String maskedAlert = LlmSanitizerHelper.maskSensitiveValues(
+            "Alert ${login.passwordHint} raw password",
+            sessionData.getRawSensitiveData(),
+            Set.of("user.password"),
+            null,
+            knownKeys
+        );
+        assertEquals("Alert ${login.passwordHint} raw [MASKED_VAR_user.password]", maskedAlert);
+    }
+
+    @Test
+    public void testOutboundMaskingRedactsBraceContainingSecretsInsideUnknownPlaceholderSpans()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("api.secret", "Pass}1234", true);
+        sessionData.putDynamic("user.password", "password", true);
+        sessionData.putDynamic("login.passwordHint", "Use your passphrase", false);
+
+        final PlaybookStep step = new PlaybookStep("Enter ${user.password} with ${login.passwordHint}");
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+        ctx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        ExecutionContext.setActiveContext(ctx);
+        try
+        {
+            final String dom = "### Current Page State & Interactive Elements:\n"
+                + "<script>const a='${a Pass}1234', b='${Pass}1234', c='${oldPass}1234';</script>\n"
+                + "<span>Known: ${user.password} / ${login.passwordHint}</span>";
+            final LlmRequest req = new LlmRequest(
+                List.of(ChatMessage.system("sys"), ChatMessage.user(dom)),
+                List.of(),
+                null,
+                ResponseSchema.TEXT,
+                0.0,
+                30,
+                null
+            );
+
+            final SanitizedPayload payload = LlmSanitizerHelper.sanitizeRequest(req);
+            final LlmRequest wireReq = LlmSanitizerHelper.toSanitizedRequest(req, payload);
+            final String out = wireReq.userMessage();
+
+            assertFalse(out.contains("Pass}1234"),
+                "Secret containing '}' after an unclosed '${' must never leak in plaintext");
+            assertTrue(out.contains("const a='${a [REDACTED]', b='${[REDACTED]', c='${old[REDACTED]';"),
+                "All unknown '${...}' spans splitting a '}'-containing secret must redact cleanly");
+            assertTrue(out.contains("Known: ${user.password} / ${login.passwordHint}"),
+                "Known placeholders must remain preserved verbatim");
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+        }
     }
 }
 
