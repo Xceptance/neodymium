@@ -7,20 +7,20 @@ steps: |
   Verify that the storefront home page has loaded.
   
   Locate the first product card:
-    - Capture the cart line item count in 'lineItemCount'
+    - Capture the header cart count badge in 'lineItemCount'
     - Hover over it
     - Click its 'Add to Cart' button
     # Bad interface design has no size
     - When this string '${testId}' is not equal 'bad', click the size 'S'
-    - Verify that the cart item count is higher than ${lineItemCount}.
+    - Verify that the header cart count badge is higher than ${lineItemCount}.
   
   Locate the third product card:
-    - Capture the cart line item count.
+    - Capture the header cart count badge.
     - Hover over it
     - Click its 'Add to Cart' button
     # Bad interface design has no size
     - When this string '${testId}' is not equal 'bad', click the size 'L'
-    - Verify that the cart item count is higher than before.
+    - Verify that the header cart count badge is higher than before.
 
   Go to the cart by clicking the mini-cart icon.
   Verify that the shopping cart page is loaded and showing the added product.
