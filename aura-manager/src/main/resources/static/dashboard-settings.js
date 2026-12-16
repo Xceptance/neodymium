@@ -4,13 +4,27 @@
 
 function openSettingsModal() {
     const modal = document.getElementById('settingsModal');
-    if (modal) {
-        modal.style.display = 'flex';
-        htmx.ajax('GET', '/api/settings', { target: '#settingsModal', swap: 'outerHTML' }).then(() => {
-            const reloadedModal = document.getElementById('settingsModal');
-            if (reloadedModal) reloadedModal.style.display = 'flex';
-        });
+    if (!modal) {
+        return Promise.resolve(null);
     }
+    modal.style.display = 'flex';
+    if (typeof htmx !== 'undefined' && typeof htmx.ajax === 'function') {
+        return htmx.ajax('GET', '/api/settings', { target: '#settingsModal', swap: 'outerHTML settle:0ms' })
+            .then(() => {
+                const reloadedModal = document.getElementById('settingsModal');
+                if (!reloadedModal || reloadedModal === modal) {
+                    return null;
+                }
+                if (modal.style.display === 'none') {
+                    reloadedModal.style.display = 'none';
+                    return null;
+                }
+                reloadedModal.style.display = 'flex';
+                return reloadedModal;
+            })
+            .catch(() => null);
+    }
+    return Promise.resolve(modal);
 }
 window.openSettingsModal = openSettingsModal;
 
@@ -104,24 +118,109 @@ function filterSettingsProperties(query) {
             card.style.display = 'none';
         }
     });
+
+    updateSettingsEmptyState(q);
 }
 window.filterSettingsProperties = filterSettingsProperties;
 
+function updateSettingsEmptyState(queryOverride) {
+    const emptyState = document.getElementById('settingsSearchEmptyState');
+    if (!emptyState) return;
+    const searchInput = document.getElementById('settingsSearchInput');
+    const q = (typeof queryOverride === 'string' ? queryOverride : (searchInput ? searchInput.value : '')).trim();
+    if (q === '') {
+        emptyState.style.display = 'none';
+        return;
+    }
+    const activeTabVal = (document.getElementById('activeTabInput')?.value || '').trim();
+    const paneByTab = activeTabVal === 'browser'
+        ? document.getElementById('tabContentBrowser')
+        : (activeTabVal === 'mcp'
+            ? document.getElementById('tabContentMcp')
+            : (activeTabVal === 'general' ? document.getElementById('tabContentGeneral') : null));
+    const activePane = paneByTab
+        || Array.from(document.querySelectorAll('.settings-tab-pane'))
+            .find(pane => pane.classList.contains('active') || pane.style.display !== 'none');
+    if (!activePane) {
+        emptyState.style.display = 'none';
+        return;
+    }
+    const visibleCards = Array.from(activePane.querySelectorAll('.settings-group-card'))
+        .filter(card => card.id !== 'addBrowserProfileFormCard' && card.style.display !== 'none');
+    emptyState.style.display = visibleCards.length === 0 ? 'flex' : 'none';
+}
+window.updateSettingsEmptyState = updateSettingsEmptyState;
+
+function isSensitiveDevNeoKey(key) {
+    const lower = (key || '').toLowerCase();
+    return lower.includes('apikey') || lower.includes('password') || lower.includes('secret');
+}
+
+function syncDevNeoRowInputType(row) {
+    if (!row) return;
+    const keyInput = row.querySelector('.dev-neo-key-input');
+    const valInput = row.querySelector('.dev-neo-val-input');
+    const wrapper = row.querySelector('.dev-neo-val-wrapper');
+    const toggleBtn = row.querySelector('.dev-neo-toggle-password');
+    if (!keyInput || !valInput) return;
+
+    if (isSensitiveDevNeoKey(keyInput.value)) {
+        const revealed = wrapper && wrapper.dataset.userRevealed === 'true';
+        const targetType = revealed ? 'text' : 'password';
+        if (valInput.type !== targetType) valInput.type = targetType;
+        valInput.autocomplete = 'new-password';
+        if (wrapper) wrapper.classList.add('has-toggle');
+        if (toggleBtn) toggleBtn.style.display = 'flex';
+    } else {
+        if (valInput.type !== 'text') valInput.type = 'text';
+        valInput.autocomplete = 'off';
+        if (wrapper) {
+            wrapper.classList.remove('has-toggle');
+            delete wrapper.dataset.userRevealed;
+        }
+        if (toggleBtn) {
+            toggleBtn.style.display = 'none';
+            const icon = toggleBtn.querySelector('.material-symbols-outlined');
+            if (icon) icon.textContent = 'visibility';
+            toggleBtn.title = 'Toggle password visibility';
+        }
+    }
+}
+window.syncDevNeoRowInputType = syncDevNeoRowInputType;
+
 function handleDevNeoRowInput(inputElem) {
+    const row = inputElem.closest('.dev-neo-row');
+    if (row) {
+        syncDevNeoRowInputType(row);
+        if (row.dataset.prefilledDraft === 'true') {
+            const keyInput = row.querySelector('.dev-neo-key-input');
+            const prefilledKey = row.dataset.prefilledKey || '';
+            if (keyInput && keyInput.value.trim() !== prefilledKey) {
+                delete row.dataset.prefilledDraft;
+                delete row.dataset.prefilledKey;
+            }
+        }
+    }
+
     const container = document.getElementById('devNeoRowsContainer');
     if (!container) return;
     const rows = container.querySelectorAll('.dev-neo-row');
     const lastRow = rows[rows.length - 1];
 
-    if (inputElem.closest('.dev-neo-row') === lastRow) {
+    if (row === lastRow) {
         const keyVal = lastRow.querySelector('.dev-neo-key-input').value.trim();
         const valVal = lastRow.querySelector('.dev-neo-val-input').value.trim();
         if (keyVal !== '' || valVal !== '') {
             const newRow = document.createElement('div');
             newRow.className = 'dev-neo-row';
             newRow.innerHTML = `
-                <input type="text" name="devNeoKey" class="modal-input dev-neo-key-input" list="autocompleteKeysList" value="" placeholder="Add new property key..." oninput="handleDevNeoRowInput(this)"/>
-                <input type="text" name="devNeoValue" class="modal-input dev-neo-val-input" value="" placeholder="Value..." oninput="handleDevNeoRowInput(this)"/>
+                <input type="text" name="devNeoKey" class="modal-input dev-neo-key-input" list="autocompleteKeysList" value="" placeholder="Add new property key..." autocomplete="off" oninput="handleDevNeoRowInput(this)"/>
+                <div class="dev-neo-val-wrapper">
+                    <input type="text" name="devNeoValue" class="modal-input dev-neo-val-input" value="" placeholder="Value..." autocomplete="off" oninput="handleDevNeoRowInput(this)"/>
+                    <button type="button" class="btn-toggle-password dev-neo-toggle-password" onclick="togglePasswordVisibility(this)" title="Toggle password visibility" style="display: none;">
+                        <span class="material-symbols-outlined" style="font-size: 18px;">visibility</span>
+                    </button>
+                </div>
                 <button type="button" class="btn-icon-danger" onclick="removeDevNeoRow(this)" title="Delete property override"><span class="material-symbols-outlined">delete</span></button>
             `;
             container.appendChild(newRow);
@@ -143,6 +242,9 @@ function removeDevNeoRow(btnElem) {
         const valInput = row.querySelector('.dev-neo-val-input');
         if (keyInput) keyInput.value = '';
         if (valInput) valInput.value = '';
+        delete row.dataset.prefilledDraft;
+        delete row.dataset.prefilledKey;
+        syncDevNeoRowInputType(row);
     }
 }
 window.removeDevNeoRow = removeDevNeoRow;
@@ -187,6 +289,8 @@ function switchSettingsTab(tabName) {
             contentGeneral.style.display = 'block';
         }
     }
+
+    updateSettingsEmptyState();
 }
 window.switchSettingsTab = switchSettingsTab;
 
@@ -219,7 +323,7 @@ function toggleBrowserHelpGuide(headerElem) {
 window.toggleBrowserHelpGuide = toggleBrowserHelpGuide;
 
 function togglePasswordVisibility(button) {
-    const wrapper = button.closest('.password-input-wrapper');
+    const wrapper = button.closest('.password-input-wrapper, .dev-neo-val-wrapper');
     if (!wrapper) return;
     const input = wrapper.querySelector('input');
     const icon = button.querySelector('.material-symbols-outlined');
@@ -229,23 +333,45 @@ function togglePasswordVisibility(button) {
         input.type = 'text';
         icon.textContent = 'visibility_off';
         button.title = 'Hide password';
+        if (wrapper.classList.contains('dev-neo-val-wrapper')) {
+            wrapper.dataset.userRevealed = 'true';
+        }
     } else {
         input.type = 'password';
         icon.textContent = 'visibility';
         button.title = 'Show password';
+        if (wrapper.classList.contains('dev-neo-val-wrapper')) {
+            delete wrapper.dataset.userRevealed;
+        }
     }
 }
 window.togglePasswordVisibility = togglePasswordVisibility;
 
+// Capture-phase guard clears untouched prefilled draft keys before HTMX serializes #settingsForm
+document.addEventListener('submit', function(evt) {
+    if (evt.target && evt.target.id === 'settingsForm') {
+        evt.target.querySelectorAll('.dev-neo-row[data-prefilled-draft="true"]').forEach(row => {
+            const keyInput = row.querySelector('.dev-neo-key-input');
+            const valInput = row.querySelector('.dev-neo-val-input');
+            if (valInput && valInput.value.trim() === '') {
+                if (keyInput) keyInput.value = '';
+                delete row.dataset.prefilledDraft;
+                delete row.dataset.prefilledKey;
+                syncDevNeoRowInputType(row);
+            }
+        });
+    }
+}, true);
+
 document.body.addEventListener('htmx:afterSwap', function(evt) {
     if (evt.detail && evt.detail.target && evt.detail.target.id === 'settingsModal') {
         fetch('/api/settings/api-key-status')
-            .then(res => res.json())
+            .then(res => (res.ok ? res.json() : null))
             .then(data => {
-                if (data && data.hasApiKey) {
-                    window.AURA_HAS_API_KEY = true;
+                if (data && typeof data.hasApiKey === 'boolean') {
+                    window.AURA_HAS_API_KEY = data.hasApiKey;
                     const configEl = document.getElementById('auraAppConfig');
-                    if (configEl) configEl.setAttribute('data-has-api-key', 'true');
+                    if (configEl) configEl.setAttribute('data-has-api-key', data.hasApiKey ? 'true' : 'false');
                 }
             })
             .catch(() => {});
