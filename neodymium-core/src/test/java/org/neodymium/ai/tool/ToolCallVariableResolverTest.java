@@ -26,6 +26,7 @@ package org.neodymium.ai.tool;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Set;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.model.SessionData;
@@ -411,5 +412,107 @@ public class ToolCallVariableResolverTest
                 Assertions.assertEquals("#plp-product-grid .product-card", resolvedNonSensitive.arguments().path("selector").asText());
             }
         }
+    }
+
+    @Test
+    public void testNormalizePlaceholdersRecoversBareSensitivePlaceholdersOnlyWhenAllowlistedAndReferenced()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("storefront.auth.password", "TestSecret123!", true);
+        sessionData.putDynamic("storefront.auth.user", "demoUser", true);
+        sessionData.putDynamic("password", "AnotherSecret99!", true);
+        sessionData.putDynamic("api.token", "tok_live_xyz", true);
+        sessionData.putDynamic("email", "guest@example.com", false);
+
+        final Set<String> stepRefs = Set.of("storefront.auth.password", "storefront.auth.user", "password", "email");
+
+        // 1. Bare sensitive keys in navigate.password and navigate.username are recovered when referenced
+        final ObjectNode navArgs = MAPPER.createObjectNode()
+                .put("url", "https://shop.example.test/home")
+                .put("username", " storefront.auth.user ")
+                .put("password", "storefront.auth.password");
+        final ToolCall navNormalized = ToolCallVariableResolver.normalizePlaceholders(
+                new ToolCall("c1", "navigate", navArgs), sessionData, stepRefs);
+        Assertions.assertEquals("${storefront.auth.user}", navNormalized.arguments().path("username").asText());
+        Assertions.assertEquals("${storefront.auth.password}", navNormalized.arguments().path("password").asText());
+
+        // 2. Recovery works across fill, type, browser_-prefixed names, and combined $var + bare key
+        final ToolCall fillNormalized = ToolCallVariableResolver.normalizePlaceholders(
+                new ToolCall("c2", "browser_fill", MAPPER.createObjectNode().put("selector", "#pw").put("text", "storefront.auth.password")),
+                sessionData, stepRefs);
+        Assertions.assertEquals("${storefront.auth.password}", fillNormalized.arguments().path("text").asText());
+
+        final ToolCall typeNormalized = ToolCallVariableResolver.normalizePlaceholders(
+                new ToolCall("c3", "type", MAPPER.createObjectNode()
+                        .put("selector", "#pw")
+                        .put("text", "$email")
+                        .put("value", "storefront.auth.password")),
+                sessionData, stepRefs);
+        Assertions.assertEquals("${email}", typeNormalized.arguments().path("text").asText());
+        Assertions.assertEquals("${storefront.auth.password}", typeNormalized.arguments().path("value").asText());
+
+        // 3. fill_form fields[*].value, fields[*].text, and object-map fields recover bare sensitive keys
+        final ObjectNode formArgs = MAPPER.createObjectNode();
+        final ArrayNode fields = formArgs.putArray("fields");
+        fields.addObject().put("selector", "#user").put("value", "email");
+        fields.addObject().put("selector", "#pass").put("value", "storefront.auth.password");
+        fields.addObject().put("selector", "#passText").put("text", "storefront.auth.password");
+        final ToolCall formNormalized = ToolCallVariableResolver.normalizePlaceholders(
+                new ToolCall("c4", "browser_fill_form", formArgs), sessionData, stepRefs);
+        Assertions.assertEquals("email", formNormalized.arguments().path("fields").get(0).path("value").asText());
+        Assertions.assertEquals("${storefront.auth.password}", formNormalized.arguments().path("fields").get(1).path("value").asText());
+        Assertions.assertEquals("${storefront.auth.password}", formNormalized.arguments().path("fields").get(2).path("text").asText());
+
+        final ObjectNode mapFormArgs = MAPPER.createObjectNode();
+        final ObjectNode mapFields = mapFormArgs.putObject("fields");
+        mapFields.put("#user", "email");
+        mapFields.put("#pass", "storefront.auth.password");
+        mapFields.put("#tok", "api.token");
+        final ToolCall mapFormNormalized = ToolCallVariableResolver.normalizePlaceholders(
+                new ToolCall("c4b", "fill_form", mapFormArgs), sessionData, stepRefs);
+        Assertions.assertEquals("email", mapFormNormalized.arguments().path("fields").path("#user").asText());
+        Assertions.assertEquals("${storefront.auth.password}", mapFormNormalized.arguments().path("fields").path("#pass").asText());
+        Assertions.assertEquals("api.token", mapFormNormalized.arguments().path("fields").path("#tok").asText());
+
+        // 4. False-positive safety: assert_attribute, assert_text, and select are NOT rewritten even for common sensitive key 'password'
+        final ToolCall attrCall = new ToolCall("c5", "assert_attribute",
+                MAPPER.createObjectNode().put("selector", "#pw").put("attribute", "type").put("expectedValue", "password"));
+        Assertions.assertSame(attrCall, ToolCallVariableResolver.normalizePlaceholders(attrCall, sessionData, stepRefs));
+
+        final ToolCall assertTextCall = new ToolCall("c6", "assert_text",
+                MAPPER.createObjectNode().put("selector", ".err").put("expectedText", "password"));
+        Assertions.assertSame(assertTextCall, ToolCallVariableResolver.normalizePlaceholders(assertTextCall, sessionData, stepRefs));
+
+        final ToolCall selectCall = new ToolCall("c7", "select",
+                MAPPER.createObjectNode().put("selector", "#method").put("value", "password"));
+        Assertions.assertSame(selectCall, ToolCallVariableResolver.normalizePlaceholders(selectCall, sessionData, stepRefs));
+
+        // 5. Non-sensitive key is NOT recovered even when referenced in step instruction
+        final ToolCall nonSensitiveCall = new ToolCall("c8", "fill",
+                MAPPER.createObjectNode().put("selector", "#email").put("text", "email"));
+        Assertions.assertSame(nonSensitiveCall,
+                ToolCallVariableResolver.normalizePlaceholders(nonSensitiveCall, sessionData, stepRefs));
+
+        // 6. Sensitive key NOT referenced in current step instruction is NOT recovered
+        final ToolCall unreferencedCall = new ToolCall("c9", "fill",
+                MAPPER.createObjectNode().put("selector", "#tok").put("text", "api.token"));
+        Assertions.assertSame(unreferencedCall,
+                ToolCallVariableResolver.normalizePlaceholders(unreferencedCall, sessionData, stepRefs));
+
+        // 7. Non-value arguments (selector) and non-allowlisted tools (query_dom) are never rewritten
+        final ToolCall selectorCall = new ToolCall("c10", "fill",
+                MAPPER.createObjectNode().put("selector", "storefront.auth.password").put("text", "literal"));
+        Assertions.assertSame(selectorCall,
+                ToolCallVariableResolver.normalizePlaceholders(selectorCall, sessionData, stepRefs));
+
+        final ToolCall queryDomCall = new ToolCall("c11", "query_dom",
+                MAPPER.createObjectNode().put("text", "storefront.auth.password"));
+        Assertions.assertSame(queryDomCall,
+                ToolCallVariableResolver.normalizePlaceholders(queryDomCall, sessionData, stepRefs));
+
+        // 8. Existing 2-arg overload leaves bare sensitive key untouched for replay compatibility
+        Assertions.assertSame(nonSensitiveCall, ToolCallVariableResolver.normalizePlaceholders(nonSensitiveCall, sessionData));
+        final ToolCall navRaw = new ToolCall("c12", "navigate", navArgs);
+        Assertions.assertSame(navRaw, ToolCallVariableResolver.normalizePlaceholders(navRaw, sessionData));
     }
 }

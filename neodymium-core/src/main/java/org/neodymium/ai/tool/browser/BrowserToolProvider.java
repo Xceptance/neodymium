@@ -4782,7 +4782,7 @@ public final class BrowserToolProvider
         req.add("selector");
         req.add("state");
 
-        final ToolDefinition def = new ToolDefinition("assert_element_state", "Asserts that an element satisfies one or more states (e.g. editable, not_editable, readonly, not_readonly, enabled, disabled, visible, hidden, checked, unchecked, selected, unselected, focused, unfocused, exists, absent, empty, not_empty, or compound e.g. 'visible, enabled')", schema);
+        final ToolDefinition def = new ToolDefinition("assert_element_state", "Asserts that an element satisfies one or more states (e.g. editable, not_editable, readonly, not_readonly, enabled, disabled, visible, hidden, checked, unchecked, selected, unselected, focused, unfocused, exists, absent, empty, not_empty, or compound e.g. 'visible, enabled'). For 'hidden'/'absent' (or negated 'visible') checks, prefer a previously observed selector for that component or inspect with 'query_dom' rather than guessing broad wildcard selectors.", schema);
         return new AiTool()
         {
             @Override
@@ -5629,7 +5629,7 @@ public final class BrowserToolProvider
 
                             var rect = node.getBoundingClientRect();
                             var tagName = node.tagName ? node.tagName.toLowerCase() : '';
-                            if (rect.width === 0 && rect.height === 0) {
+                            if (rect.width === 0 || rect.height === 0) {
                                 var isCheckable = tagName === 'input' && (node.type === 'radio' || node.type === 'checkbox');
                                 if (isCheckable) {
                                     var label = (node.labels && node.labels.length > 0) ? node.labels[0] : (node.closest ? node.closest('label') : null);

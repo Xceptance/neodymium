@@ -558,6 +558,10 @@ public final class ExecuteActionsStep
                         // Clear recovered healing error so later report/runner checks do not mistake it for an unhandled failure
                         c.getTransientData().remove(ExecutionContext.KEY_LAST_EXECUTION_ERROR);
                     }
+                    final String observedInstruction = step.getRawInstruction() != null && !step.getRawInstruction().isBlank()
+                            ? step.getRawInstruction()
+                            : step.getInstruction();
+                    AgentToolLoopStep.recordObservedStepTargets(c, observedInstruction, step.getToolCalls(), step.getActions());
                 }
 
                 if (step.getStartTimeMs() != null)

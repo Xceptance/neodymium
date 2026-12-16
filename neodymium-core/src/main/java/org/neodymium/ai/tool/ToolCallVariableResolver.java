@@ -29,6 +29,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -49,6 +51,12 @@ public final class ToolCallVariableResolver
     private static final Logger LOGGER = LoggerFactory.getLogger(ToolCallVariableResolver.class);
 
     private static final Pattern UNBRACKETED_VAR_PATTERN = Pattern.compile("(?<![\\w\\$])\\$([a-zA-Z_](?:[a-zA-Z0-9_.]*[a-zA-Z0-9_])?)");
+    private static final String BROWSER_TOOL_PREFIX = "browser_";
+    private static final Map<String, Set<String>> BARE_SENSITIVE_VALUE_FIELDS = Map.of(
+            "navigate", Set.of("username", "password"),
+            "fill", Set.of("text", "value"),
+            "type", Set.of("text", "value")
+    );
 
     private ToolCallVariableResolver()
     {
@@ -145,6 +153,155 @@ public final class ToolCallVariableResolver
         final boolean isAssertCountTool = isAssertCountTool(call);
         final boolean changed = normalizeObjectNode(args, sessionData, isStoreTool, isScriptTool, isAssertCountTool);
         return changed ? new ToolCall(call.callId(), call.toolName(), args) : call;
+    }
+
+    /**
+     * Normalizes unbracketed {@code $varName} references and recovers bare sensitive placeholder keys
+     * (e.g. {@code storefront.auth.password} -> {@code ${storefront.auth.password}}) in allow-listed
+     * credential and text-entry tool arguments when the key was explicitly referenced as {@code ${key}} in the current
+     * step instruction and resolves to a sensitive {@link SessionData} entry.
+     *
+     * @param call the raw tool call
+     * @param sessionData the session data holding active runtime variables and secrets
+     * @param stepReferencedVariables variable names referenced via {@code ${...}} in the current step's instruction
+     * @return a new ToolCall with normalized placeholders, or the original call if no changes occurred
+     */
+    public static ToolCall normalizePlaceholders(
+            final ToolCall call,
+            final SessionData sessionData,
+            final Set<String> stepReferencedVariables)
+    {
+        final ToolCall baseNormalized = normalizePlaceholders(call, sessionData);
+        if (baseNormalized == null
+                || sessionData == null
+                || stepReferencedVariables == null
+                || stepReferencedVariables.isEmpty()
+                || baseNormalized.toolName() == null
+                || baseNormalized.arguments() == null
+                || !baseNormalized.arguments().isObject())
+        {
+            return baseNormalized;
+        }
+
+        final String cleanToolName = normalizeToolName(baseNormalized.toolName());
+        ObjectNode updatedArgs = null;
+
+        if ("fill_form".equals(cleanToolName))
+        {
+            final JsonNode fieldsNode = baseNormalized.arguments().get("fields");
+            if (fieldsNode != null && fieldsNode.isArray())
+            {
+                for (int i = 0; i < fieldsNode.size(); i++)
+                {
+                    final JsonNode item = fieldsNode.get(i);
+                    if (item == null || !item.isObject())
+                    {
+                        continue;
+                    }
+                    for (final String fieldKey : List.of("value", "text"))
+                    {
+                        final String bareKey = extractRecoverableBareSensitiveKey(
+                                item.get(fieldKey), sessionData, stepReferencedVariables);
+                        if (bareKey == null)
+                        {
+                            continue;
+                        }
+                        if (updatedArgs == null)
+                        {
+                            updatedArgs = baseNormalized.arguments().deepCopy();
+                        }
+                        final JsonNode targetItem = updatedArgs.get("fields").get(i);
+                        if (targetItem instanceof final ObjectNode targetObject)
+                        {
+                            targetObject.put(fieldKey, "${" + bareKey + "}");
+                            LOGGER.warn("Recovered bare sensitive placeholder '{}' in tool '{}' parameter 'fields[{}].{}' -> '{}'",
+                                    bareKey, baseNormalized.toolName(), i, fieldKey, "${" + bareKey + "}");
+                        }
+                    }
+                }
+            }
+            else if (fieldsNode != null && fieldsNode.isObject())
+            {
+                final Iterator<String> fieldNames = fieldsNode.fieldNames();
+                while (fieldNames.hasNext())
+                {
+                    final String selectorKey = fieldNames.next();
+                    final String bareKey = extractRecoverableBareSensitiveKey(
+                            fieldsNode.get(selectorKey), sessionData, stepReferencedVariables);
+                    if (bareKey == null)
+                    {
+                        continue;
+                    }
+                    if (updatedArgs == null)
+                    {
+                        updatedArgs = baseNormalized.arguments().deepCopy();
+                    }
+                    final JsonNode targetFields = updatedArgs.get("fields");
+                    if (targetFields instanceof final ObjectNode targetFieldsObject)
+                    {
+                        targetFieldsObject.put(selectorKey, "${" + bareKey + "}");
+                        LOGGER.warn("Recovered bare sensitive placeholder '{}' in tool '{}' parameter 'fields[{}]' -> '{}'",
+                                bareKey, baseNormalized.toolName(), selectorKey, "${" + bareKey + "}");
+                    }
+                }
+            }
+            return updatedArgs != null
+                    ? new ToolCall(baseNormalized.callId(), baseNormalized.toolName(), updatedArgs)
+                    : baseNormalized;
+        }
+
+        final Set<String> allowedFields = BARE_SENSITIVE_VALUE_FIELDS.getOrDefault(cleanToolName, Set.of());
+        if (allowedFields.isEmpty())
+        {
+            return baseNormalized;
+        }
+
+        for (final String fieldName : allowedFields)
+        {
+            final String bareKey = extractRecoverableBareSensitiveKey(
+                    baseNormalized.arguments().get(fieldName), sessionData, stepReferencedVariables);
+            if (bareKey == null)
+            {
+                continue;
+            }
+            if (updatedArgs == null)
+            {
+                updatedArgs = baseNormalized.arguments().deepCopy();
+            }
+            updatedArgs.put(fieldName, "${" + bareKey + "}");
+            LOGGER.warn("Recovered bare sensitive placeholder '{}' in tool '{}' parameter '{}' -> '{}'",
+                    bareKey, baseNormalized.toolName(), fieldName, "${" + bareKey + "}");
+        }
+
+        return updatedArgs != null
+                ? new ToolCall(baseNormalized.callId(), baseNormalized.toolName(), updatedArgs)
+                : baseNormalized;
+    }
+
+    private static String extractRecoverableBareSensitiveKey(
+            final JsonNode valueNode,
+            final SessionData sessionData,
+            final Set<String> stepReferencedVariables)
+    {
+        if (valueNode == null || !valueNode.isTextual())
+        {
+            return null;
+        }
+        final String trimmed = valueNode.asText().trim();
+        if (trimmed.isEmpty() || trimmed.contains("${") || !stepReferencedVariables.contains(trimmed))
+        {
+            return null;
+        }
+        final SessionData.DataEntry entry = sessionData.getEntry(trimmed);
+        return entry != null && entry.sensitive() ? trimmed : null;
+    }
+
+    private static String normalizeToolName(final String rawToolName)
+    {
+        final String lower = rawToolName.trim().toLowerCase(Locale.ROOT);
+        return lower.startsWith(BROWSER_TOOL_PREFIX)
+                ? lower.substring(BROWSER_TOOL_PREFIX.length())
+                : lower;
     }
 
     private static boolean isAssertCountTool(final ToolCall call)
