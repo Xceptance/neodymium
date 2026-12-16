@@ -49,6 +49,7 @@
                 <!-- Autocomplete Datalist for dev-neodymium.properties keys -->
                 <datalist id="autocompleteKeysList">
                     <option th:each="k : ${autocompleteKeys}" th:value="${k}"></option>
+                    <option th:if="${autocompleteKeys == null or !#lists.contains(autocompleteKeys, 'neodymium.ai.apiKey')}" value="neodymium.ai.apiKey"></option>
                 </datalist>
 
                 <!-- TAB 1: GENERAL & FRAMEWORK PROPERTIES -->
@@ -140,16 +141,28 @@
 
                                     <div class="dev-neo-rows-container" id="devNeoRowsContainer">
                                         <!-- Existing Overrides -->
-                                        <div th:each="devEntry : ${group.devNeoEntries}" class="dev-neo-row">
-                                            <input type="text" name="devNeoKey" class="modal-input dev-neo-key-input" list="autocompleteKeysList" th:value="${devEntry.key}" placeholder="Property Key (e.g. neodymium.ai.apiKey)" oninput="handleDevNeoRowInput(this)"/>
-                                            <input type="text" name="devNeoValue" class="modal-input dev-neo-val-input" th:value="${devEntry.value}" placeholder="Override Value" oninput="handleDevNeoRowInput(this)"/>
+                                        <div th:each="devEntry : ${group.devNeoEntries}"
+                                             th:with="isSensitive=${devEntry.key != null and (#strings.containsIgnoreCase(devEntry.key, 'apikey') or #strings.containsIgnoreCase(devEntry.key, 'password') or #strings.containsIgnoreCase(devEntry.key, 'secret'))}"
+                                             class="dev-neo-row">
+                                            <input type="text" name="devNeoKey" class="modal-input dev-neo-key-input" list="autocompleteKeysList" th:value="${devEntry.key}" placeholder="Property Key (e.g. neodymium.ai.apiKey)" autocomplete="off" oninput="handleDevNeoRowInput(this)"/>
+                                            <div class="dev-neo-val-wrapper" th:classappend="${isSensitive} ? 'has-toggle' : ''">
+                                                <input th:type="${isSensitive ? 'password' : 'text'}" name="devNeoValue" class="modal-input dev-neo-val-input" th:value="${devEntry.value}" placeholder="Override Value" th:autocomplete="${isSensitive ? 'new-password' : 'off'}" oninput="handleDevNeoRowInput(this)"/>
+                                                <button type="button" class="btn-toggle-password dev-neo-toggle-password" onclick="togglePasswordVisibility(this)" title="Toggle password visibility" th:style="${isSensitive ? 'display: flex;' : 'display: none;'}">
+                                                    <span class="material-symbols-outlined" style="font-size: 18px;">visibility</span>
+                                                </button>
+                                            </div>
                                             <button type="button" class="btn-icon-danger" onclick="removeDevNeoRow(this)" title="Delete property override"><span class="material-symbols-outlined">delete</span></button>
                                         </div>
 
                                         <!-- Dynamic Bottom Empty Row -->
                                         <div class="dev-neo-row">
-                                            <input type="text" name="devNeoKey" class="modal-input dev-neo-key-input" list="autocompleteKeysList" value="" placeholder="Add new property key..." oninput="handleDevNeoRowInput(this)"/>
-                                            <input type="text" name="devNeoValue" class="modal-input dev-neo-val-input" value="" placeholder="Value..." oninput="handleDevNeoRowInput(this)"/>
+                                            <input type="text" name="devNeoKey" class="modal-input dev-neo-key-input" list="autocompleteKeysList" value="" placeholder="Add new property key..." autocomplete="off" oninput="handleDevNeoRowInput(this)"/>
+                                            <div class="dev-neo-val-wrapper">
+                                                <input type="text" name="devNeoValue" class="modal-input dev-neo-val-input" value="" placeholder="Value..." autocomplete="off" oninput="handleDevNeoRowInput(this)"/>
+                                                <button type="button" class="btn-toggle-password dev-neo-toggle-password" onclick="togglePasswordVisibility(this)" title="Toggle password visibility" style="display: none;">
+                                                    <span class="material-symbols-outlined" style="font-size: 18px;">visibility</span>
+                                                </button>
+                                            </div>
                                             <button type="button" class="btn-icon-danger" onclick="removeDevNeoRow(this)" title="Delete property override"><span class="material-symbols-outlined">delete</span></button>
                                         </div>
                                     </div>
@@ -486,6 +499,11 @@
                     </div>
                 </div>
 
+                <div id="settingsSearchEmptyState" class="settings-empty-search-state" style="display: none;">
+                    <span class="material-symbols-outlined" style="font-size: 28px; opacity: 0.7;">search_off</span>
+                    <span>No matching properties found in this tab.</span>
+                    <button type="button" class="btn-secondary" onclick="const inp=document.getElementById('settingsSearchInput'); if(inp){inp.value='';} filterSettingsProperties('');">Clear filter</button>
+                </div>
 
             </div>
 

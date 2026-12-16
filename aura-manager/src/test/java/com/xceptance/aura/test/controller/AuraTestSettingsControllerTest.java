@@ -42,6 +42,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -472,5 +474,70 @@ public class AuraTestSettingsControllerTest
                 "Mixed-case 'False' must select the 'false' option in browser tab");
         Assertions.assertFalse(browserSelectFragment.contains("<option value=\"true\" selected=\"selected\">"),
                 "Mixed-case 'False' must not select 'true' in browser tab");
+    }
+
+    @Test
+    public void testSettingsModalTemplateRendersDevNeoPasswordMaskingAutocompleteFallbackAndEmptyState()
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        engine.setTemplateResolver(resolver);
+
+        final PropertyGroupDto devNeoGroup = new PropertyGroupDto(
+                "dev-neodymium.properties",
+                "dev-neodymium.properties",
+                false,
+                true,
+                false,
+                List.of(),
+                List.of(
+                        Map.entry("neodymium.ai.apiKey", "secret-val"),
+                        Map.entry("neodymium.ai.model", "gemini-3.8-flash")
+                )
+        );
+        final PropertyGroupDto browserGroup = new PropertyGroupDto("browser.properties", "Browser Profiles & Settings", true, false, true, List.of(), List.of());
+
+        final Context context = new Context();
+        context.setVariable("generalGroups", List.of(devNeoGroup));
+        context.setVariable("browserGroup", browserGroup);
+        context.setVariable("autocompleteKeys", List.of("neodymium.ai.model"));
+        context.setVariable("overriddenKeys", Set.of());
+        context.setVariable("activeTab", "general");
+        context.setVariable("isOpenModal", true);
+        context.setVariable("mcpEnabled", true);
+        context.setVariable("mcpProtocol", "SSE");
+        context.setVariable("mcpServerPort", 8080);
+        context.setVariable("mcpToolsCount", 0);
+        context.setVariable("mcpToolsList", List.of());
+        context.setVariable("mcpActiveSessionsCount", 0);
+        context.setVariable("mcpEndpointUrl", "http://localhost:8080/sse");
+        context.setVariable("mcpEndpointDesc", "SSE");
+        context.setVariable("mcpToken", "");
+        context.setVariable("mcpHeartbeat", 45);
+        context.setVariable("mcpClientConfigSnippet", "{}");
+
+        final String html = engine.process("fragments/settings-modal", Collections.singleton("settingsModal"), context);
+        Assertions.assertNotNull(html);
+        Assertions.assertTrue(html.contains("<option value=\"neodymium.ai.apiKey\"></option>"),
+                "Autocomplete datalist must include neodymium.ai.apiKey fallback when commented in ai.properties");
+        Assertions.assertTrue(html.contains("id=\"settingsSearchEmptyState\""),
+                "Settings modal must render empty-search-state container");
+        final Matcher secretInputMatcher = Pattern.compile("<input[^>]*value=\"secret-val\"[^>]*>").matcher(html);
+        Assertions.assertTrue(secretInputMatcher.find(),
+                "Sensitive dev-neodymium.properties entry must render an <input> with value='secret-val'");
+        final String secretInputTag = secretInputMatcher.group();
+        Assertions.assertTrue(secretInputTag.contains("type=\"password\"") && secretInputTag.contains("autocomplete=\"new-password\""),
+                "Sensitive dev-neodymium.properties entry input must carry type='password' and autocomplete='new-password'");
+
+        final Matcher plainInputMatcher = Pattern.compile("<input[^>]*value=\"gemini-3\\.8-flash\"[^>]*>").matcher(html);
+        Assertions.assertTrue(plainInputMatcher.find(),
+                "Non-sensitive dev-neodymium.properties entry must render an <input> with value='gemini-3.8-flash'");
+        final String plainInputTag = plainInputMatcher.group();
+        Assertions.assertTrue(plainInputTag.contains("type=\"text\"") && plainInputTag.contains("autocomplete=\"off\""),
+                "Non-sensitive dev-neodymium.properties entry input must carry type='text' and autocomplete='off'");
     }
 }
