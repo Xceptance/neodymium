@@ -40,6 +40,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.playbook.linter.PlaybookLinter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -72,6 +74,24 @@ public class AuraServiceConfiguration
     {
         final AuraManagerProperties effectiveProps = properties != null ? properties : new AuraManagerProperties();
         return new AuraSettingsService(effectiveProps.resolveConfigDir());
+    }
+
+    /**
+     * Provides an on-demand {@link PlaybookLinter} scoped to the configured workspace config directory
+     * without mutating shared global {@code AiConfiguration} state.
+     *
+     * @param properties Aura Manager directory properties
+     * @return on-demand {@link PlaybookLinter} instance
+     */
+    @Bean
+    public PlaybookLinter playbookLinter(final AuraManagerProperties properties)
+    {
+        if (properties != null && properties.hasExplicitConfigDirConfig())
+        {
+            final Path configDir = properties.resolveConfigDir();
+            return PlaybookLinter.forOnDemand(() -> new AiConfiguration(configDir));
+        }
+        return PlaybookLinter.forOnDemand();
     }
 
     @Bean

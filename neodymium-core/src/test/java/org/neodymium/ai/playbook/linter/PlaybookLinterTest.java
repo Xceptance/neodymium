@@ -31,12 +31,15 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.neodymium.ai.client.LlmCapability;
 import org.neodymium.ai.client.LlmProvider;
 import org.neodymium.ai.client.LlmRegistry;
@@ -688,5 +691,97 @@ public final class PlaybookLinterTest
         assertNull(result.errorMessage());
         assertTrue(result.findings().isEmpty());
         assertNotNull(context.getTransientData().get(ExecutionContext.KEY_PLAYBOOK_LINTER_FINDINGS));
+    }
+
+    @Test
+    @DisplayName("Verify on-demand linter runs even when neodymium.ai.linter.enabled=false")
+    public void testOnDemandLinterRunsWhenGlobalLinterDisabled()
+    {
+        System.setProperty("neodymium.ai.linter.enabled", "false");
+        System.setProperty("neodymium.ai.provider", "mock");
+        System.setProperty("neodymium.ai.linter.provider", "mock");
+        AiConfiguration.resetInstance();
+
+        try
+        {
+            final PlaybookLinter onDemand = PlaybookLinter.forOnDemand();
+            final PlaybookLinterResult result = onDemand.lintWithResult(List.of(new PlaybookStep("Click button")), "On-Demand");
+            assertTrue(result.successful(), "On-demand linter must bypass neodymium.ai.linter.enabled=false");
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.provider");
+            System.clearProperty("neodymium.ai.linter.provider");
+        }
+    }
+
+    @Test
+    @DisplayName("Verify on-demand linter picks up external configDir edits immediately without caching or resetInstance")
+    public void testOnDemandWorkspaceConfigScopeRefreshesWithoutResetInstance(@TempDir final Path tempDir) throws Exception
+    {
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.provider = gemini
+            neodymium.ai.gemini.apiKey =
+            """);
+
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        try
+        {
+            final PlaybookLinter onDemand = PlaybookLinter.forOnDemand(() -> new AiConfiguration(tempDir));
+            final PlaybookLinterResult missingResult = onDemand.lintWithResult(List.of(new PlaybookStep("Click button")), "Missing");
+            assertFalse(missingResult.successful());
+            assertEquals(PlaybookLinterResult.ERROR_CODE_API_KEY_MISSING, missingResult.errorCode());
+
+            // Simulate editing workspace properties to switch linter to mock provider without calling resetInstance()
+            Files.writeString(tempDir.resolve("ai.properties"), """
+                neodymium.ai.provider = gemini
+                neodymium.ai.linter.provider = mock
+                """);
+            final PlaybookLinterResult updatedResult = onDemand.lintWithResult(List.of(new PlaybookStep("Click button")), "Updated");
+            assertTrue(updatedResult.successful(), "On-demand linter must reflect updated workspace config immediately");
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.gemini.apiKey");
+        }
+    }
+
+    @Test
+    @DisplayName("Verify on-demand linter succeeds with linter-only config when global key is missing")
+    public void testOnDemandLinterSucceedsWithLinterOnlyConfigWhenGlobalKeyMissing(@TempDir final Path tempDir) throws Exception
+    {
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.provider = gemini
+            neodymium.ai.linter.provider = mock
+            """);
+
+        System.setProperty("neodymium.ai.gemini.apiKey", "   ");
+        try
+        {
+            final PlaybookLinter onDemand = PlaybookLinter.forOnDemand(() -> new AiConfiguration(tempDir));
+            final PlaybookLinterResult result = onDemand.lintWithResult(List.of(new PlaybookStep("Click button")), "Linter-only");
+            assertTrue(result.successful(), "Linter-only mock provider must succeed even when global Gemini API key is blank");
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.gemini.apiKey");
+        }
+    }
+
+    @Test
+    @DisplayName("Verify on-demand linter honors neodymium.ai.global.provider when linter provider is unset")
+    public void testOnDemandLinterHonorsGlobalProviderOverride()
+    {
+        System.setProperty("neodymium.ai.global.provider", "mock");
+        try
+        {
+            final PlaybookLinter onDemand = PlaybookLinter.forOnDemand();
+            final PlaybookLinterResult result = onDemand.lintWithResult(List.of(new PlaybookStep("Click button")), "Global Override");
+            assertTrue(result.successful(), "Standalone linter must fall back to neodymium.ai.global.provider before default gemini");
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.global.provider");
+        }
     }
 }

@@ -30,9 +30,12 @@ import com.xceptance.neodymium.aura.AuraFileService.ValidationIssue;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -47,7 +50,7 @@ import org.neodymium.ai.playbook.YamlPlaybookParser;
 import org.neodymium.ai.playbook.linter.PlaybookLinter;
 import org.neodymium.ai.playbook.linter.PlaybookLinterFinding;
 import org.neodymium.ai.playbook.linter.PlaybookLinterResult;
-import org.neodymium.ai.resources.ClasspathResourceManager;
+import org.neodymium.ai.resources.LocalFileResourceManager;
 import org.neodymium.ai.resources.PlaybookResourceManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -78,16 +81,18 @@ public class AuraTestEditorController
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final PlaybookLinter playbookLinter;
 
-    @Autowired
     public AuraTestEditorController(final AuraFileService fileService)
     {
-        this(fileService, new PlaybookLinter());
+        this(fileService, PlaybookLinter.forOnDemand());
     }
 
-    public AuraTestEditorController(final AuraFileService fileService, final PlaybookLinter playbookLinter)
+    @Autowired
+    public AuraTestEditorController(
+            final AuraFileService fileService,
+            @Autowired(required = false) final PlaybookLinter playbookLinter)
     {
         this.fileService = fileService;
-        this.playbookLinter = playbookLinter;
+        this.playbookLinter = playbookLinter != null ? playbookLinter : PlaybookLinter.forOnDemand();
     }
 
     @RequestMapping(value = "/api/editor", method = {RequestMethod.GET, RequestMethod.POST})
@@ -815,61 +820,9 @@ public class AuraTestEditorController
 
         try
         {
-            final PlaybookResourceManager resourceManager = new PlaybookResourceManager()
-            {
-                private final ClasspathResourceManager classpathManager = new ClasspathResourceManager();
-
-                @Override
-                public InputStream read(final String identifier) throws IOException
-                {
-                    if (fileService != null && identifier != null)
-                    {
-                        try
-                        {
-                            final String fileContent = fileService.readYamlFileContent(identifier);
-                            if (fileContent != null)
-                            {
-                                return new ByteArrayInputStream(fileContent.getBytes(StandardCharsets.UTF_8));
-                            }
-                        }
-                        catch (final Exception ignored)
-                        {
-                        }
-                    }
-                    return this.classpathManager.read(identifier);
-                }
-
-                @Override
-                public void write(final String identifier, final String content) throws IOException
-                {
-                    if (fileService != null && identifier != null)
-                    {
-                        fileService.saveYamlFileContent(identifier, content);
-                        return;
-                    }
-                    this.classpathManager.write(identifier, content);
-                }
-
-                @Override
-                public void delete(final String identifier) throws IOException
-                {
-                    if (fileService != null && identifier != null)
-                    {
-                        fileService.deleteYamlFile(identifier);
-                        return;
-                    }
-                    this.classpathManager.delete(identifier);
-                }
-
-                @Override
-                public String resolveInclude(final String parentIdentifier, final String relativePath)
-                {
-                    return this.classpathManager.resolveInclude(parentIdentifier, relativePath);
-                }
-            };
-
+            final PlaybookResourceManager resourceManager = createReadOnlyResourceManager();
             final YamlPlaybookParser parser = new YamlPlaybookParser();
-            final Playbook playbook = parser.parseString(content, resourceManager);
+            final Playbook playbook = parser.parseString(content, file, resourceManager);
             final List<PlaybookStep> steps = playbook != null ? playbook.getAllSteps() : List.of();
             final String description = playbook != null ? playbook.getDescription() : null;
 
@@ -882,13 +835,17 @@ public class AuraTestEditorController
 
             final PlaybookLinter linter = this.playbookLinter != null
                     ? this.playbookLinter
-                    : new PlaybookLinter();
+                    : PlaybookLinter.forOnDemand();
             final PlaybookLinterResult linterResult = linter.lintWithResult(steps, description);
 
             if (!linterResult.successful())
             {
                 response.put("status", "ERROR");
                 response.put("error", "AI Review unavailable: " + linterResult.errorMessage());
+                if (linterResult.errorCode() != null)
+                {
+                    response.put("errorCode", linterResult.errorCode());
+                }
                 response.put("findings", List.of());
                 return ResponseEntity.ok(response);
             }
@@ -903,11 +860,7 @@ public class AuraTestEditorController
                     final Map<String, Object> fm = new HashMap<>();
                     fm.put("stepIndex", f.stepIndex());
                     fm.put("lineNumber", f.lineNumber());
-                    final String rawSource = f.sourceFile();
-                    final String displaySource = ("inline.yaml".equals(rawSource) && file != null && !file.isBlank())
-                            ? file
-                            : rawSource;
-                    fm.put("sourceFile", displaySource);
+                    fm.put("sourceFile", resolveDisplaySource(f, steps, file));
                     fm.put("rawInstruction", f.rawInstruction());
                     fm.put("category", f.category() != null ? f.category().name() : "");
                     fm.put("severity", f.severity() != null ? f.severity().name() : "WARNING");
@@ -930,6 +883,169 @@ public class AuraTestEditorController
             response.put("findings", List.of());
             return ResponseEntity.ok(response);
         }
+    }
+
+    private static String resolveDisplaySource(
+            final PlaybookLinterFinding finding,
+            final List<PlaybookStep> steps,
+            final String activeFile)
+    {
+        final String rawSource = finding.sourceFile();
+        if (activeFile == null || activeFile.isBlank())
+        {
+            return rawSource;
+        }
+        final String normalizedActive = activeFile.trim().replace('\\', '/');
+        final int stepIdx = finding.stepIndex();
+        if (steps != null && stepIdx >= 1 && stepIdx <= steps.size())
+        {
+            final String stepSourcePath = steps.get(stepIdx - 1).getSourcePath();
+            if (normalizedActive.equals(stepSourcePath) || "inline.yaml".equals(stepSourcePath) || "inline.yaml".equals(rawSource))
+            {
+                return activeFile;
+            }
+            return rawSource;
+        }
+        final int lastSlash = normalizedActive.lastIndexOf('/');
+        final String activeBasename = lastSlash >= 0 ? normalizedActive.substring(lastSlash + 1) : normalizedActive;
+        if ("inline.yaml".equals(rawSource) || activeBasename.equals(rawSource))
+        {
+            return activeFile;
+        }
+        return rawSource;
+    }
+
+    private PlaybookResourceManager createReadOnlyResourceManager()
+    {
+        final File resourcesDir = this.fileService != null ? this.fileService.getResourcesDirectory() : null;
+        final LocalFileResourceManager localManager = resourcesDir != null
+                ? new LocalFileResourceManager(resourcesDir.toPath(), true)
+                : null;
+        return new PlaybookResourceManager()
+        {
+            @Override
+            public InputStream read(final String identifier) throws IOException
+            {
+                if (!AuraFileService.isSafeRelativePath(identifier))
+                {
+                    throw new IOException("Access denied: Unsafe playbook include path: " + identifier);
+                }
+                final String normalized = identifier.trim().replace('\\', '/');
+                if (localManager != null)
+                {
+                    try
+                    {
+                        return localManager.read(normalized);
+                    }
+                    catch (final FileNotFoundException ignored)
+                    {
+                    }
+                }
+                else if (fileService != null)
+                {
+                    try
+                    {
+                        final String fileContent = fileService.readYamlFileContent(normalized);
+                        if (fileContent != null)
+                        {
+                            return new ByteArrayInputStream(fileContent.getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                    catch (final SecurityException e)
+                    {
+                        throw new IOException(e.getMessage(), e);
+                    }
+                    catch (final Exception e)
+                    {
+                        LOGGER.debug("Failed reading included resource '{}' from fileService: {}", normalized, e.getMessage());
+                    }
+                }
+                final InputStream classpathStream = openClasspathResource(normalized);
+                if (classpathStream != null)
+                {
+                    return classpathStream;
+                }
+                throw new FileNotFoundException("Included playbook resource not found: " + identifier);
+            }
+
+            @Override
+            public void write(final String identifier, final String content)
+            {
+                throw new UnsupportedOperationException("Read-only AI Review resource manager cannot write: " + identifier);
+            }
+
+            @Override
+            public void delete(final String identifier)
+            {
+                throw new UnsupportedOperationException("Read-only AI Review resource manager cannot delete: " + identifier);
+            }
+
+            @Override
+            public String resolveInclude(final String parentIdentifier, final String relativePath)
+            {
+                if (relativePath == null || relativePath.isBlank())
+                {
+                    return relativePath;
+                }
+                if (localManager != null)
+                {
+                    for (final String candidate : AuraFileService.buildSafeIncludeCandidates(parentIdentifier, relativePath))
+                    {
+                        if (localManager.exists(candidate))
+                        {
+                            return candidate;
+                        }
+                    }
+                    return localManager.resolveInclude(parentIdentifier, relativePath);
+                }
+                final String cleanRel = relativePath.trim().replace('\\', '/');
+                final String cleanParent = parentIdentifier != null ? parentIdentifier.trim().replace('\\', '/') : "";
+                if (!cleanParent.isBlank()
+                        && !cleanRel.startsWith("/")
+                        && !cleanRel.startsWith("playbooks/")
+                        && !cleanRel.startsWith("ai-playbooks/")
+                        && !cleanRel.startsWith("src/"))
+                {
+                    try
+                    {
+                        final Path parentDir = Path.of(cleanParent).getParent();
+                        if (parentDir != null)
+                        {
+                            final String resolved = parentDir.resolve(cleanRel).normalize().toString().replace('\\', '/');
+                            if (AuraFileService.isSafeRelativePath(resolved))
+                            {
+                                return resolved;
+                            }
+                        }
+                    }
+                    catch (final InvalidPathException e)
+                    {
+                        LOGGER.debug("Invalid relative include path '{}' from '{}': {}", relativePath, parentIdentifier, e.getMessage());
+                    }
+                }
+                return cleanRel;
+            }
+        };
+    }
+
+    private static InputStream openClasspathResource(final String normalizedPath)
+    {
+        final ClassLoader contextCl = Thread.currentThread().getContextClassLoader();
+        final ClassLoader effectiveCl = contextCl != null ? contextCl : AuraTestEditorController.class.getClassLoader();
+        if (effectiveCl == null)
+        {
+            return null;
+        }
+        final InputStream direct = effectiveCl.getResourceAsStream(normalizedPath);
+        if (direct != null)
+        {
+            return direct;
+        }
+        if (!normalizedPath.startsWith("ai-playbooks/"))
+        {
+            return effectiveCl.getResourceAsStream("ai-playbooks/" + normalizedPath);
+        }
+        return null;
     }
 
     @PostMapping("/api/editor/close")

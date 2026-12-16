@@ -275,22 +275,12 @@ public final class LlmRegistry
                 String roleKey = capability.name().toLowerCase();
 
                 // Allow "visual" as an alias for "vision"
-                if (capability == LlmCapability.VISION)
+                if (capability == LlmCapability.VISION && hasRoleConfig(config, "visual"))
                 {
-                    final boolean hasVisualConfig = config.getProperty("neodymium.ai.visual.provider", null) != null
-                        || config.getProperty("neodymium.ai.visual.model", null) != null
-                        || config.getProperty("neodymium.ai.visual.apiKey", null) != null;
-                    if (hasVisualConfig)
-                    {
-                        roleKey = "visual";
-                    }
+                    roleKey = "visual";
                 }
 
-                final boolean hasOverride = config.getProperty("neodymium.ai." + roleKey + ".provider", null) != null
-                    || config.getProperty("neodymium.ai." + roleKey + ".model", null) != null
-                    || config.getProperty("neodymium.ai." + roleKey + ".apiKey", null) != null;
-
-                if (hasOverride)
+                if (hasRoleConfig(config, roleKey))
                 {
                     final LlmProvider capabilityProvider = LlmProviderFactory.createProvider(roleKey, config);
                     registry.registerProvider(capability, capabilityProvider);
@@ -301,11 +291,7 @@ public final class LlmRegistry
             final String[] roles = {"execution", "vision", "audit"};
             for (final String role : roles)
             {
-                final boolean hasOverride = config.getProperty("neodymium.ai." + role + ".provider", null) != null
-                    || config.getProperty("neodymium.ai." + role + ".model", null) != null
-                    || config.getProperty("neodymium.ai." + role + ".apiKey", null) != null;
-
-                if (hasOverride)
+                if (hasRoleConfig(config, role))
                 {
                     final LlmProvider roleProvider = LlmProviderFactory.createProvider(role, config);
                     for (final LlmCapability capability : roleProvider.getCapabilities())
@@ -319,5 +305,21 @@ public final class LlmRegistry
                 }
             }
         }
+    }
+
+    static boolean hasRoleConfig(final AiConfiguration config, final String roleKey)
+    {
+        return isNonBlankProperty(config, "neodymium.ai." + roleKey + ".provider")
+            || isNonBlankProperty(config, "neodymium.ai." + roleKey + ".model")
+            || isNonBlankProperty(config, "neodymium.ai." + roleKey + ".apiKey")
+            || isNonBlankProperty(config, "neodymium.ai.llm." + roleKey + ".provider")
+            || isNonBlankProperty(config, "neodymium.ai.llm." + roleKey + ".model")
+            || isNonBlankProperty(config, "neodymium.ai.llm." + roleKey + ".apiKey");
+    }
+
+    private static boolean isNonBlankProperty(final AiConfiguration config, final String key)
+    {
+        final String value = config.getProperty(key, null);
+        return value != null && !value.isBlank();
     }
 }

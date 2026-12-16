@@ -27,6 +27,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -74,6 +75,11 @@ public final class AiConfiguration
      * Cached shared configuration instance.
      */
     private static volatile AiConfiguration instance;
+
+    /**
+     * Optional explicit config directory (e.g. from Aura Manager's {@code aura.workspace.root}).
+     */
+    private final Path configDirectory;
 
     /**
      * Map storing loaded hierarchical properties.
@@ -128,7 +134,17 @@ public final class AiConfiguration
      */
     public AiConfiguration()
     {
-        this(System::getenv);
+        this(System::getenv, null);
+    }
+
+    /**
+     * Constructs a configuration loading {@code config/*.properties} from an explicit workspace config directory.
+     *
+     * @param configDirectory target directory containing property files, or {@code null} for default relative resolution
+     */
+    public AiConfiguration(final Path configDirectory)
+    {
+        this(System::getenv, configDirectory);
     }
 
     /**
@@ -139,7 +155,19 @@ public final class AiConfiguration
      */
     public AiConfiguration(final Function<String, String> envLookup)
     {
+        this(envLookup, null);
+    }
+
+    /**
+     * Constructs a configuration using a custom environment lookup function and optional config directory.
+     *
+     * @param envLookup       function resolving CI environment variable names to values
+     * @param configDirectory target directory containing property files, or {@code null} for default relative resolution
+     */
+    public AiConfiguration(final Function<String, String> envLookup, final Path configDirectory)
+    {
         this.envLookup = Objects.requireNonNull(envLookup, "envLookup must not be null");
+        this.configDirectory = configDirectory != null ? configDirectory.toAbsolutePath().normalize() : null;
         loadHierarchicalProperties();
     }
 
@@ -284,13 +312,22 @@ public final class AiConfiguration
      */
     private void loadFromFile(final String filePath)
     {
-        File file = new File(filePath);
-        if (!file.exists())
+        File file;
+        final Path overrideDir = this.configDirectory;
+        if (overrideDir != null && filePath != null && filePath.startsWith("config/"))
         {
-            final File parentFile = new File(".." + File.separator + filePath);
-            if (parentFile.exists())
+            file = overrideDir.resolve(filePath.substring("config/".length())).toFile();
+        }
+        else
+        {
+            file = new File(filePath);
+            if (!file.exists())
             {
-                file = parentFile;
+                final File parentFile = new File(".." + File.separator + filePath);
+                if (parentFile.exists())
+                {
+                    file = parentFile;
+                }
             }
         }
         if (file.exists() && file.isFile())
@@ -699,12 +736,13 @@ public final class AiConfiguration
      */
     public String getModel(final String role)
     {
-        final String roleVal = getProperty("neodymium.ai." + role + ".model", null);
+        final String roleVal = resolveRoleProperty(role, "model");
         if (roleVal != null)
         {
             return roleVal;
         }
-        return getProperty("neodymium.ai.model", "gemini-3.5-flash-lite");
+        final String globalModel = getProperty("neodymium.ai.model", null);
+        return (globalModel != null && !globalModel.isBlank()) ? globalModel.trim() : "gemini-3.5-flash-lite";
     }
 
     /**
@@ -725,7 +763,7 @@ public final class AiConfiguration
      */
     public String getApiKey(final String role)
     {
-        final String roleVal = getProperty("neodymium.ai." + role + ".apiKey", null);
+        final String roleVal = resolveRoleProperty(role, "apiKey");
         if (roleVal != null)
         {
             return roleVal;
@@ -798,12 +836,44 @@ public final class AiConfiguration
      */
     public String getProvider(final String role)
     {
-        final String roleVal = getProperty("neodymium.ai." + role + ".provider", null);
+        final String roleVal = resolveRoleProperty(role, "provider");
         if (roleVal != null)
         {
             return roleVal;
         }
-        return getProperty("neodymium.ai.provider", "gemini");
+        if (!"global".equalsIgnoreCase(role))
+        {
+            final String globalRoleVal = resolveRoleProperty("global", "provider");
+            if (globalRoleVal != null)
+            {
+                return globalRoleVal;
+            }
+        }
+        final String globalProvider = getProperty("neodymium.ai.provider", null);
+        return (globalProvider != null && !globalProvider.isBlank()) ? globalProvider.trim() : "gemini";
+    }
+
+    /**
+     * Resolves an optional role-specific override property, checking {@code neodymium.ai.llm.<role>.<suffix>}
+     * before {@code neodymium.ai.<role>.<suffix>} and ignoring blank values so empty overrides fall back cleanly.
+     */
+    private String resolveRoleProperty(final String role, final String suffix)
+    {
+        if (role == null || role.isBlank())
+        {
+            return null;
+        }
+        final String llmVal = getProperty("neodymium.ai.llm." + role + "." + suffix, null);
+        if (llmVal != null && !llmVal.isBlank())
+        {
+            return llmVal.trim();
+        }
+        final String directVal = getProperty("neodymium.ai." + role + "." + suffix, null);
+        if (directVal != null && !directVal.isBlank())
+        {
+            return directVal.trim();
+        }
+        return null;
     }
 
     /**

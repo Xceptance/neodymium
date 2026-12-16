@@ -24,6 +24,7 @@
 package org.neodymium.ai.resources;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -88,6 +89,75 @@ public final class LocalAndInMemoryResourceManagerTest
         assertThrows(IOException.class, () -> {
             manager.read("nonexistent.yaml");
         });
+
+        // 5. Verify path traversal, absolute paths, and base-directory self-targets are rejected
+        assertThrows(IOException.class, () -> manager.read("../outside.yaml"));
+        assertThrows(IOException.class, () -> manager.write("../outside.yaml", "evil"));
+        assertThrows(IOException.class, () -> manager.delete("/etc/passwd"));
+        assertThrows(IOException.class, () -> manager.read("."));
+        assertThrows(IOException.class, () -> manager.write(".", "evil"));
+        assertThrows(IOException.class, () -> manager.delete("."));
+        assertThrows(IOException.class, () -> manager.read("playbooks/.."));
+
+        // 6. Verify symlinks escaping base directory are rejected
+        final Path outsideRoot = Files.createTempDirectory("local-rm-outside");
+        try
+        {
+            final Path secretFile = Files.writeString(outsideRoot.resolve("secret.txt"), "top-secret");
+            final Path symlink = tempDir.resolve("escape.steps");
+            boolean symlinkCreated = false;
+            try
+            {
+                Files.createSymbolicLink(symlink, secretFile);
+                symlinkCreated = true;
+            }
+            catch (final UnsupportedOperationException | IOException ignored)
+            {
+            }
+            if (symlinkCreated)
+            {
+                assertFalse(((LocalFileResourceManager) manager).exists("escape.steps"));
+                assertThrows(IOException.class, () -> manager.read("escape.steps"));
+                assertThrows(IOException.class, () -> manager.write("escape.steps", "overwrite"));
+                assertThrows(IOException.class, () -> manager.delete("escape.steps"));
+            }
+        }
+        finally
+        {
+            Files.deleteIfExists(outsideRoot.resolve("secret.txt"));
+            Files.deleteIfExists(outsideRoot);
+        }
+
+        // 7. Verify read-only mode allows reads and rejects writes/deletes
+        final LocalFileResourceManager readOnlyManager = new LocalFileResourceManager(tempDir, true);
+        assertTrue(readOnlyManager.exists(relativeFilePath));
+        try (final InputStream in = readOnlyManager.read(relativeFilePath);
+             final BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8)))
+        {
+            assertEquals(content, reader.lines().collect(Collectors.joining("\n")));
+        }
+        assertThrows(UnsupportedOperationException.class, () -> readOnlyManager.write("new.yaml", "steps: []"));
+        assertThrows(UnsupportedOperationException.class, () -> readOnlyManager.delete(relativeFilePath));
+
+        // 8. Verify non-existent baseDirectory under a symlinked parent allows confined writes
+        final Path realParent = tempDir.resolve("real-parent");
+        Files.createDirectories(realParent);
+        final Path symlinkParent = tempDir.resolve("symlink-parent");
+        boolean parentSymlinkCreated = false;
+        try
+        {
+            Files.createSymbolicLink(symlinkParent, realParent);
+            parentSymlinkCreated = true;
+        }
+        catch (final UnsupportedOperationException | IOException ignored)
+        {
+        }
+        if (parentSymlinkCreated)
+        {
+            final PlaybookResourceManager nonExistentBaseManager = new LocalFileResourceManager(symlinkParent.resolve("new-subdir"));
+            nonExistentBaseManager.write("test.yaml", "steps: []");
+            assertTrue(Files.exists(realParent.resolve("new-subdir/test.yaml")));
+        }
     }
 
     /**

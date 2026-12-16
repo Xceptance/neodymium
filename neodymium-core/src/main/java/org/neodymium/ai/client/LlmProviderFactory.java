@@ -25,6 +25,8 @@ package org.neodymium.ai.client;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
+import java.util.List;
+import java.util.Locale;
 import org.neodymium.ai.config.AiConfiguration;
 
 /**
@@ -92,6 +94,12 @@ public final class LlmProviderFactory
                     className, providerType, role, LlmProvider.class.getName()
                 ));
             }
+            final Constructor<?> roleConstructor = findRoleConstructor(clazz);
+            if (roleConstructor != null)
+            {
+                roleConstructor.setAccessible(true);
+                return (LlmProvider) roleConstructor.newInstance(role, config);
+            }
             final Constructor<?> constructor = clazz.getDeclaredConstructor();
             constructor.setAccessible(true);
             return (LlmProvider) constructor.newInstance();
@@ -121,5 +129,162 @@ public final class LlmProviderFactory
                 className, providerType, role, cause.getMessage()
             ), cause);
         }
+    }
+
+    private static Constructor<?> findRoleConstructor(final Class<?> clazz)
+    {
+        try
+        {
+            return clazz.getDeclaredConstructor(String.class, AiConfiguration.class);
+        }
+        catch (final NoSuchMethodException e)
+        {
+            return null;
+        }
+    }
+
+    static String canonicalProviderKey(final String rawProvider)
+    {
+        if (rawProvider == null || rawProvider.isBlank())
+        {
+            return "gemini";
+        }
+        final String normalized = rawProvider.trim().toLowerCase(Locale.ROOT);
+        return switch (normalized)
+        {
+            case "vertexaillama", "vertexai", "vertex", "llama" -> "vertex";
+            default -> normalized;
+        };
+    }
+
+    private static boolean isSpecificNonGlobalRole(final String role, final String providerKey)
+    {
+        return role != null
+            && !role.isBlank()
+            && !"global".equalsIgnoreCase(role)
+            && !providerKey.equalsIgnoreCase(role);
+    }
+
+    private static String firstNonBlankProperty(final AiConfiguration config, final List<String> keys)
+    {
+        for (final String key : keys)
+        {
+            final String val = config.getProperty(key, null);
+            if (val != null && !val.isBlank())
+            {
+                return val.trim();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resolves an API key for a role-bound provider, honoring role overrides, provider settings,
+     * optional global fallback, and environment variable fallback while preserving explicit blank
+     * JVM system properties used to mask environment variables in tests.
+     */
+    static String resolveRoleApiKey(
+        final String role,
+        final AiConfiguration config,
+        final String providerKey,
+        final String envVarName,
+        final boolean allowGlobalFallback
+    )
+    {
+        final AiConfiguration effectiveConfig = config != null ? config : AiConfiguration.getInstance();
+        final boolean specificRole = isSpecificNonGlobalRole(role, providerKey);
+
+        if (specificRole)
+        {
+            final String roleKey = firstNonBlankProperty(effectiveConfig, List.of(
+                "neodymium.ai.llm." + role + ".apiKey",
+                "neodymium.ai." + role + ".apiKey"
+            ));
+            if (roleKey != null)
+            {
+                return roleKey;
+            }
+        }
+
+        final String providerPropKey = "neodymium.ai." + providerKey + ".apiKey";
+        final String providerVal = effectiveConfig.getProperty(providerPropKey, null);
+        if (providerVal != null)
+        {
+            if (!providerVal.isBlank())
+            {
+                return providerVal.trim();
+            }
+            if (System.getProperty(providerPropKey) != null)
+            {
+                return "";
+            }
+        }
+
+        final String globalProvider = canonicalProviderKey(effectiveConfig.getProvider("global"));
+        final String canonicalSelf = canonicalProviderKey(providerKey);
+        if (allowGlobalFallback && (!specificRole || canonicalSelf.equals(globalProvider)))
+        {
+            final String globalVal = effectiveConfig.getProperty("neodymium.ai.apiKey", null);
+            if (globalVal != null)
+            {
+                if (!globalVal.isBlank())
+                {
+                    return globalVal.trim();
+                }
+                if (System.getProperty("neodymium.ai.apiKey") != null)
+                {
+                    return "";
+                }
+            }
+        }
+
+        return envVarName != null ? System.getenv(envVarName) : null;
+    }
+
+    /**
+     * Resolves a model identifier for a role-bound provider, honoring role overrides, provider
+     * settings, optional global fallback, and the provider default model.
+     */
+    static String resolveRoleModel(
+        final String role,
+        final AiConfiguration config,
+        final String providerKey,
+        final String defaultModel,
+        final boolean allowGlobalFallback
+    )
+    {
+        final AiConfiguration effectiveConfig = config != null ? config : AiConfiguration.getInstance();
+        final boolean specificRole = isSpecificNonGlobalRole(role, providerKey);
+
+        if (specificRole)
+        {
+            final String roleModel = firstNonBlankProperty(effectiveConfig, List.of(
+                "neodymium.ai.llm." + role + ".model",
+                "neodymium.ai." + role + ".model"
+            ));
+            if (roleModel != null)
+            {
+                return roleModel;
+            }
+        }
+
+        final String providerModel = firstNonBlankProperty(effectiveConfig, List.of("neodymium.ai." + providerKey + ".model"));
+        if (providerModel != null)
+        {
+            return providerModel;
+        }
+
+        final String globalProvider = canonicalProviderKey(effectiveConfig.getProvider("global"));
+        final String canonicalSelf = canonicalProviderKey(providerKey);
+        if (allowGlobalFallback && (!specificRole || canonicalSelf.equals(globalProvider)))
+        {
+            final String globalModel = firstNonBlankProperty(effectiveConfig, List.of("neodymium.ai.model"));
+            if (globalModel != null)
+            {
+                return globalModel;
+            }
+        }
+
+        return defaultModel;
     }
 }

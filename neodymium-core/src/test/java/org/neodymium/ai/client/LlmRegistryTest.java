@@ -31,6 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -46,6 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.pipeline.ExecutionContext;
@@ -380,5 +383,85 @@ public class LlmRegistryTest
         {
             return Set.of(LlmCapability.VISION);
         }
+    }
+
+    @Test
+    public void testLinterModelAndApiKeyOverridesPropagateToProviders(@TempDir final Path tempDir) throws Exception
+    {
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.provider = gemini
+            neodymium.ai.apiKey = global-gemini-key
+            neodymium.ai.model = gemini-2.5-flash
+            neodymium.ai.linter.provider = openai
+            neodymium.ai.linter.model = gpt-4o-mini
+            neodymium.ai.linter.apiKey = linter-openai-key
+            """);
+
+        final AiConfiguration config = new AiConfiguration(tempDir);
+        final LlmProvider openaiLinter = LlmProviderFactory.createProvider("linter", config);
+        assertTrue(openaiLinter instanceof OpenAiLlmProvider);
+        assertEquals("gpt-4o-mini", ((OpenAiLlmProvider) openaiLinter).getModelName());
+        assertEquals("linter-openai-key", ((OpenAiLlmProvider) openaiLinter).getApiKey());
+
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.llm.linter.provider = gemini
+            neodymium.ai.llm.linter.model = gemini-2.5-pro
+            neodymium.ai.llm.linter.apiKey = linter-gemini-key
+            """);
+        final AiConfiguration geminiCfg = new AiConfiguration(tempDir);
+        final LlmProvider geminiLinter = LlmProviderFactory.createProvider("linter", geminiCfg);
+        assertTrue(geminiLinter instanceof GeminiLlmProvider);
+        assertEquals("gemini-2.5-pro", ((GeminiLlmProvider) geminiLinter).getModelName());
+        assertEquals("linter-gemini-key", ((GeminiLlmProvider) geminiLinter).getApiKey());
+
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.linter.provider = mistral
+            neodymium.ai.linter.model = mistral-small-latest
+            neodymium.ai.linter.apiKey = linter-mistral-key
+            """);
+        final AiConfiguration mistralCfg = new AiConfiguration(tempDir);
+        final LlmProvider mistralLinter = LlmProviderFactory.createProvider("linter", mistralCfg);
+        assertTrue(mistralLinter instanceof MistralLlmProvider);
+        assertEquals("mistral-small-latest", ((MistralLlmProvider) mistralLinter).getModelName());
+        assertEquals("linter-mistral-key", ((MistralLlmProvider) mistralLinter).getApiKey());
+
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.linter.provider = vertex
+            neodymium.ai.linter.model = llama-custom
+            neodymium.ai.linter.apiKey = linter-vertex-key
+            """);
+        final AiConfiguration vertexCfg = new AiConfiguration(tempDir);
+        final LlmProvider vertexLinter = LlmProviderFactory.createProvider("linter", vertexCfg);
+        assertTrue(vertexLinter instanceof VertexAiLlamaProvider);
+        assertEquals("llama-custom", ((VertexAiLlamaProvider) vertexLinter).getModelName());
+        assertEquals("linter-vertex-key", ((VertexAiLlamaProvider) vertexLinter).getApiKey());
+    }
+
+    @Test
+    public void testAiConfigurationDirectoryLoadsExternalWorkspacePropertiesWithoutMutatingGlobalConfig(@TempDir final Path tempDir) throws Exception
+    {
+        Files.writeString(tempDir.resolve("ai.properties"), """
+            neodymium.ai.provider = openai
+            neodymium.ai.openai.model = gpt-4.1-mini
+            """);
+        Files.writeString(tempDir.resolve("credentials.properties"), """
+            neodymium.ai.openai.apiKey = workspace-cred-key
+            """);
+        Files.writeString(tempDir.resolve("dev-neodymium.properties"), """
+            neodymium.ai.linter.model = gpt-4.1-nano
+            """);
+
+        System.clearProperty("neodymium.ai.provider");
+        System.clearProperty("neodymium.ai.global.provider");
+        AiConfiguration.resetInstance();
+        final AiConfiguration global = AiConfiguration.getInstance();
+        final String beforeProvider = global.getProvider("global");
+        final AiConfiguration workspace = new AiConfiguration(tempDir);
+
+        assertEquals("openai", workspace.getProvider("global"));
+        assertEquals("gpt-4.1-nano", workspace.getModel("linter"));
+        assertEquals("workspace-cred-key", workspace.getApiKey("openai"));
+        assertEquals(beforeProvider, AiConfiguration.getInstance().getProvider("global"));
+        assertFalse("workspace-cred-key".equals(AiConfiguration.getInstance().getApiKey("openai")));
     }
 }

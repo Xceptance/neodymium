@@ -50,6 +50,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.model.PlaybookStep;
+import org.neodymium.ai.playbook.linter.PlaybookLinter;
+import org.neodymium.ai.playbook.linter.PlaybookLinterResult;
 import org.neodymium.ai.report.upload.RemoteResultUploadDispatcher;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -116,6 +119,9 @@ public class AuraManagerCustomDirectoriesIntegrationTest
 
     @Autowired
     private NeodymiumAuraQueueService neodymiumAuraQueueService;
+
+    @Autowired
+    private PlaybookLinter playbookLinter;
 
     @Autowired
     private TestRunRepository runRepository;
@@ -273,5 +279,37 @@ public class AuraManagerCustomDirectoriesIntegrationTest
             strictFileService.getAllResourceDirectories().isEmpty(),
             "Strict AuraFileService must not leak host CWD module resource directories"
         );
+
+        // 8. Workspace-scoped PlaybookLinter bean reads from custom aura.workspace.root/config without mutating global AiConfiguration
+        Files.writeString(
+            tempWorkspace.resolve("config/ai.properties"),
+            """
+            neodymium.ai.provider = gemini
+            neodymium.ai.linter.provider = mock
+            """,
+            StandardCharsets.UTF_8
+        );
+        final String originalProvider = System.getProperty("neodymium.ai.provider");
+        System.setProperty("neodymium.ai.provider", "gemini");
+        AiConfiguration.resetInstance();
+        try
+        {
+            final PlaybookLinterResult lintResult = playbookLinter.lintWithResult(List.of(new PlaybookStep("Click button")), "Workspace Lint");
+            Assertions.assertTrue(lintResult.successful(), "PlaybookLinter bean must read external workspace config/ai.properties");
+            Assertions.assertEquals("gemini", AiConfiguration.getInstance().getProvider("linter"),
+                "External workspace PlaybookLinter must not mutate global AiConfiguration");
+        }
+        finally
+        {
+            if (originalProvider != null)
+            {
+                System.setProperty("neodymium.ai.provider", originalProvider);
+            }
+            else
+            {
+                System.clearProperty("neodymium.ai.provider");
+            }
+            AiConfiguration.resetInstance();
+        }
     }
 }

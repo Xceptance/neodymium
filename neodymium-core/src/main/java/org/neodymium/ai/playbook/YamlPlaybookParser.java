@@ -148,6 +148,22 @@ public final class YamlPlaybookParser implements PlaybookParser
     @Override
     public Playbook parseString(final String content, final PlaybookResourceManager manager) throws IOException
     {
+        return parseString(content, "inline.yaml", manager);
+    }
+
+    /**
+     * Parses a playbook from raw string content using the provided resource manager and source identifier.
+     * Using the real relative path as {@code sourceIdentifier} allows nested relative {@code _include:} paths
+     * to resolve against the playbook's parent directory.
+     *
+     * @param content          the raw playbook string content
+     * @param sourceIdentifier relative path or synthetic identifier of the playbook (falls back to {@code "inline.yaml"})
+     * @param manager          the resource manager to resolve nested includes
+     * @return the parsed Playbook instance
+     * @throws IOException if parsing content fails
+     */
+    public Playbook parseString(final String content, final String sourceIdentifier, final PlaybookResourceManager manager) throws IOException
+    {
         if (content == null || content.trim().isEmpty())
         {
             return new Playbook(Collections.emptyList(), Collections.emptyList());
@@ -156,11 +172,14 @@ public final class YamlPlaybookParser implements PlaybookParser
         final String trimmed = content.trim();
         if (trimmed.startsWith("---") || trimmed.startsWith("@") || trimmed.startsWith("#@") || YAML_BLOCK_PATTERN.matcher(trimmed).find())
         {
+            final String effectiveIdentifier = (sourceIdentifier != null && !sourceIdentifier.isBlank())
+                ? sourceIdentifier.trim().replace('\\', '/')
+                : "inline.yaml";
             final InMemoryResourceManager stringManager = (manager != null)
                 ? new InMemoryResourceManager(manager)
                 : new InMemoryResourceManager(new ClasspathResourceManager());
-            stringManager.write("inline.yaml", content);
-            return parse("inline.yaml", stringManager);
+            stringManager.write(effectiveIdentifier, content);
+            return parse(effectiveIdentifier, stringManager);
         }
 
         final List<PlaybookStep> steps = new ArrayList<>();
