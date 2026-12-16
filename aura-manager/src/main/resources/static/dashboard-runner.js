@@ -372,31 +372,61 @@ function openSettingsForApiKey() {
     closeApiKeyWarningModal();
     pendingRunCallback = null;
     if (typeof openSettingsModal === 'function') {
-        openSettingsModal();
-        setTimeout(() => {
+        Promise.resolve(openSettingsModal()).then((modal) => {
+            if (!modal) return;
             if (typeof switchSettingsTab === 'function') {
                 switchSettingsTab('general');
             }
-            const aiCard = document.getElementById('group-ai-properties');
-            if (aiCard) {
-                const content = aiCard.querySelector('.settings-group-content');
-                const arrow = aiCard.querySelector('.accordion-arrow');
+
+            let targetValInput = null;
+            const devNeoCard = document.getElementById('group-dev-neodymium-properties');
+            if (devNeoCard) {
+                const content = devNeoCard.querySelector('.settings-group-content');
+                const arrow = devNeoCard.querySelector('.accordion-arrow');
                 if (content) content.style.display = 'block';
                 if (arrow) arrow.classList.add('open');
-            }
-            const searchInput = document.getElementById('settingsSearchInput');
-            if (searchInput) {
-                searchInput.value = 'apiKey';
-                if (typeof filterSettingsProperties === 'function') {
-                    filterSettingsProperties('apiKey');
+
+                const rows = Array.from(devNeoCard.querySelectorAll('#devNeoRowsContainer .dev-neo-row'));
+                const existingRow = rows.find(row => {
+                    const keyInput = row.querySelector('.dev-neo-key-input');
+                    return keyInput && keyInput.value.trim().toLowerCase() === 'neodymium.ai.apikey';
+                });
+
+                if (existingRow) {
+                    if (typeof syncDevNeoRowInputType === 'function') {
+                        syncDevNeoRowInputType(existingRow);
+                    }
+                    targetValInput = existingRow.querySelector('.dev-neo-val-input');
+                } else {
+                    const emptyRow = rows.find(row => {
+                        const keyInput = row.querySelector('.dev-neo-key-input');
+                        const valInput = row.querySelector('.dev-neo-val-input');
+                        return keyInput && valInput
+                            && keyInput.value.trim() === ''
+                            && valInput.value.trim() === '';
+                    });
+                    if (emptyRow) {
+                        const keyInput = emptyRow.querySelector('.dev-neo-key-input');
+                        keyInput.value = 'neodymium.ai.apiKey';
+                        emptyRow.dataset.prefilledDraft = 'true';
+                        emptyRow.dataset.prefilledKey = 'neodymium.ai.apiKey';
+                        if (typeof handleDevNeoRowInput === 'function') {
+                            handleDevNeoRowInput(keyInput);
+                        }
+                        targetValInput = emptyRow.querySelector('.dev-neo-val-input');
+                    }
                 }
             }
-            const keyInput = document.querySelector('input[name*="neodymium.ai.apiKey"]');
+
+            const keyInput = targetValInput || document.querySelector('input[name*="neodymium.ai.apiKey"]');
             if (keyInput) {
+                if (typeof keyInput.scrollIntoView === 'function') {
+                    keyInput.scrollIntoView({ block: 'nearest' });
+                }
                 keyInput.focus();
                 keyInput.select();
             }
-        }, 300);
+        }).catch(() => {});
     }
 }
 window.openSettingsForApiKey = openSettingsForApiKey;
