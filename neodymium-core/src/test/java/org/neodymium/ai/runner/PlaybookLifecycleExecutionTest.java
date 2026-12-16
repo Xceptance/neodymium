@@ -26,6 +26,7 @@ package org.neodymium.ai.runner;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -36,15 +37,20 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
+import org.neodymium.ai.client.TokenUsage;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
+import org.neodymium.ai.event.structural.StepFinishedEvent;
 import org.neodymium.ai.executor.ActionDefinition;
 import org.neodymium.ai.executor.MockTargetExecutor;
 import org.neodymium.ai.executor.SutState;
@@ -718,6 +724,194 @@ public class PlaybookLifecycleExecutionTest
         assertEquals("YAML step 1", stepsArr.get(0).get("instruction").asText());
         assertEquals("Inline programmatic step", stepsArr.get(1).get("instruction").asText());
         assertEquals("YAML step 2", stepsArr.get(2).get("instruction").asText());
+    }
+
+    @Test
+    public void testMultiStepBeforeFailureClearsRemainingStepsBeforeAfterBlock()
+    {
+        final MockLlmProvider mockProvider = new MockLlmProvider();
+        final LlmRegistry registry = new LlmRegistry();
+        registry.setDefaultProvider(mockProvider);
+        final ExecutionEventBus eventBus = new ExecutionEventBus();
+
+        final List<String> executedInstructions = new ArrayList<>();
+        final ActionTrackingTargetExecutor targetExecutor = new ActionTrackingTargetExecutor(action -> {
+            if ("FAIL_BEFORE_1".equals(action.getType()))
+            {
+                throw new RuntimeException("Simulated before_1 failure");
+            }
+            executedInstructions.add(action.getTarget());
+        });
+
+        final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT, new SessionData(), registry, eventBus, targetExecutor);
+
+        final PlaybookStep before1 = new PlaybookStep("Setup step 1");
+        before1.setBlock("before");
+        before1.setActions(List.of(new Action("FAIL_BEFORE_1", "before_1", null)));
+
+        final PlaybookStep before2 = new PlaybookStep("Setup step 2");
+        before2.setBlock("before");
+        before2.setActions(List.of(new Action("SUCCESS_ACTION", "before_2", null)));
+
+        final PlaybookStep core1 = new PlaybookStep("Core step 1");
+        core1.setBlock("steps");
+        core1.setActions(List.of(new Action("SUCCESS_ACTION", "core_1", null)));
+
+        final PlaybookStep after1 = new PlaybookStep("Teardown step 1");
+        after1.setBlock("after");
+        after1.setActions(List.of(new Action("SUCCESS_ACTION", "after_1", null)));
+
+        final Playbook playbook = Playbook.builder()
+            .beforeStep(before1)
+            .beforeStep(before2)
+            .step(core1)
+            .afterStep(after1)
+            .build();
+
+        final Throwable thrown = assertThrows(Throwable.class, () -> session.execute(playbook));
+        assertTrue(thrown.getMessage().contains("Simulated before_1 failure")
+            || (thrown.getCause() != null && thrown.getCause().getMessage().contains("Simulated before_1 failure")));
+        assertEquals(0, thrown.getSuppressed().length, "No secondary failure should be suppressed");
+
+        assertEquals(List.of("after_1"), executedInstructions,
+            "Only after_1 must execute after before_1 fails; before_2 and core_1 must never execute");
+        assertEquals(PlaybookStepStatus.FAILED, before1.getStatus());
+        assertEquals(PlaybookStepStatus.NOT_RUN, before2.getStatus());
+        assertEquals(PlaybookStepStatus.NOT_RUN, core1.getStatus());
+        assertEquals(PlaybookStepStatus.SUCCESS, after1.getStatus());
+        assertFalse(session.getExecutionContext().hasSteps(), "ExecutionContext step stack must be empty");
+        assertNull(session.getExecutionContext().peekTryCatch(), "ExecutionContext tryCatch stack must be empty");
+    }
+
+    @Test
+    public void testMultiStepCoreFailureRunsAfterOnlyAndPreservesPrimaryVisualRca()
+    {
+        final String origVisualRca = System.getProperty("neodymium.ai.visualRca.enabled");
+        try
+        {
+            System.setProperty("neodymium.ai.visualRca.enabled", "true");
+            AiConfiguration.resetInstance();
+
+            final MockLlmProvider mockProvider = new MockLlmProvider();
+            mockProvider.addResponse(new LlmResponse(
+                "{\"rootCause\":\"Primary core step 1 failure\"}",
+                new TokenUsage(12, 8, 20),
+                "mock-model"
+            ));
+            mockProvider.addResponse(new LlmResponse(
+                "{\"rootCause\":\"Spurious post-teardown failure\"}",
+                new TokenUsage(12, 8, 20),
+                "mock-model"
+            ));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockProvider);
+            registry.registerProvider(mockProvider);
+
+            final ExecutionEventBus eventBus = new ExecutionEventBus();
+            final PreliminaryReportListener reportListener = new PreliminaryReportListener();
+            eventBus.registerListener(reportListener);
+
+            final PlaybookStep before1 = new PlaybookStep("Before step 1");
+            before1.setBlock("before");
+            before1.setActions(List.of(new Action("SUCCESS_ACTION", "before_1", null)));
+
+            final PlaybookStep core1 = new PlaybookStep("Core step 1");
+            core1.setBlock("steps");
+            core1.setActions(List.of(new Action("FAIL_CORE_1", "core_1", null)));
+
+            final PlaybookStep core2 = new PlaybookStep("Core step 2");
+            core2.setBlock("steps");
+            core2.setActions(List.of(new Action("FAIL_CORE_2", "core_2", null)));
+
+            final PlaybookStep core3 = new PlaybookStep("Core step 3");
+            core3.setBlock("steps");
+            core3.setActions(List.of(new Action("SUCCESS_ACTION", "core_3", null)));
+
+            final PlaybookStep after1 = new PlaybookStep("After step 1");
+            after1.setBlock("after");
+            after1.setActions(List.of(new Action("SUCCESS_ACTION", "after_1", null)));
+
+            final AtomicInteger core1FinishedEvents = new AtomicInteger(0);
+            eventBus.registerListener(event -> {
+                if (event instanceof StepFinishedEvent sfe && sfe.getStep() == core1)
+                {
+                    core1FinishedEvents.incrementAndGet();
+                }
+            });
+
+            final List<String> executedInstructions = new ArrayList<>();
+            final ActionTrackingTargetExecutor targetExecutor = new ActionTrackingTargetExecutor(action -> {
+                if ("FAIL_CORE_1".equals(action.getType()))
+                {
+                    throw new RuntimeException("Simulated core_1 failure");
+                }
+                if ("FAIL_CORE_2".equals(action.getType()))
+                {
+                    throw new RuntimeException("Spurious core_2 failure after teardown");
+                }
+                executedInstructions.add(action.getTarget());
+            });
+
+            final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT, new SessionData(), registry, eventBus, targetExecutor);
+
+            final Playbook playbook = Playbook.builder()
+                .beforeStep(before1)
+                .step(core1)
+                .step(core2)
+                .step(core3)
+                .afterStep(after1)
+                .build();
+
+            final Throwable thrown = assertThrows(Throwable.class, () -> session.execute(playbook));
+            assertTrue(thrown.getMessage().contains("Simulated core_1 failure")
+                || (thrown.getCause() != null && thrown.getCause().getMessage().contains("Simulated core_1 failure")));
+            assertEquals(0, thrown.getSuppressed().length,
+                "core_2 must not execute after teardown and produce a suppressed failure");
+
+            assertEquals(List.of("before_1", "after_1"), executedInstructions,
+                "Only before_1 and after_1 must execute; core_2 and core_3 must never execute");
+            assertEquals(PlaybookStepStatus.SUCCESS, before1.getStatus());
+            assertEquals(PlaybookStepStatus.FAILED, core1.getStatus());
+            assertEquals(PlaybookStepStatus.NOT_RUN, core2.getStatus());
+            assertEquals(PlaybookStepStatus.NOT_RUN, core3.getStatus());
+            assertEquals(PlaybookStepStatus.SUCCESS, after1.getStatus());
+            assertEquals(1, core1FinishedEvents.get(),
+                "core1 must receive StepFinishedEvent exactly once (no leaked endHookStep after teardown)");
+
+            final ExecutionContext execCtx = session.getExecutionContext();
+            assertEquals(1, execCtx.getTransientData().get(ExecutionContext.KEY_RCA_CALL_COUNT),
+                "Visual RCA must run exactly once for the primary failure");
+            final String rcaSummary = String.valueOf(execCtx.getTransientData().get(ExecutionContext.KEY_VISUAL_RCA_SUMMARY));
+            assertTrue(rcaSummary.contains("Primary core step 1 failure"),
+                "Primary Visual RCA summary must be preserved");
+            assertFalse(rcaSummary.contains("Spurious post-teardown failure"),
+                "Primary Visual RCA summary must not be overwritten");
+
+            final TestExecutionReport report = reportListener.getReport();
+            assertNotNull(report);
+            assertNotNull(report.getVisualRcaResult());
+            assertTrue(report.getVisualRcaResult().getRootCause().contains("Primary core step 1 failure"),
+                "Report VisualRcaResult must retain the primary diagnosis");
+            assertNotNull(report.getVisualRcaExplanation());
+            assertTrue(report.getVisualRcaExplanation().contains("Primary core step 1 failure"),
+                "Report VisualRcaExplanation must retain the primary diagnosis");
+
+            assertFalse(execCtx.hasSteps(), "ExecutionContext step stack must be empty");
+            assertNull(execCtx.peekTryCatch(), "ExecutionContext tryCatch stack must be empty");
+        }
+        finally
+        {
+            if (origVisualRca != null)
+            {
+                System.setProperty("neodymium.ai.visualRca.enabled", origVisualRca);
+            }
+            else
+            {
+                System.clearProperty("neodymium.ai.visualRca.enabled");
+            }
+            AiConfiguration.resetInstance();
+        }
     }
 
     private static class ActionTrackingTargetExecutor implements TargetExecutor

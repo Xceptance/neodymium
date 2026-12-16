@@ -38,6 +38,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LoggerContext;
@@ -57,6 +58,7 @@ import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.event.structural.SessionFinishedEvent;
+import org.neodymium.ai.executor.MockSutState;
 import org.neodymium.ai.executor.MockTargetExecutor;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.PlaybookStep;
@@ -64,9 +66,12 @@ import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.ai.pipeline.HealingRequiredException;
 import org.neodymium.ai.pipeline.PipelineException;
 import org.neodymium.ai.pipeline.PipelineStep;
+import org.neodymium.ai.pipeline.steps.AgentToolLoopStep;
 import org.neodymium.ai.pipeline.steps.ExecuteActionsStep;
+import org.neodymium.ai.pipeline.structural.TryCatchStep;
 import org.neodymium.ai.prompt.VerificationIssue;
 import org.neodymium.ai.session.AiSession;
 import org.openqa.selenium.JavascriptExecutor;
@@ -698,6 +703,55 @@ public class StateMachineRunnerTest
             warnings.get(1)
         );
         assertEquals("Optional step warning B", warnings.get(2));
+    }
+
+    @Test
+    public void testStateMachineRunnerClearsRemainingStepsTryCatchAndScratchStateOnFailure()
+    {
+        final AiSession session = AiSession.mock(ExecutionMode.REPLAY_STRICT, new SessionData(), new LlmRegistry(), new ExecutionEventBus(), new MockTargetExecutor());
+        final ExecutionContext context = session.getExecutionContext();
+
+        final AtomicBoolean leftoverExecuted = new AtomicBoolean(false);
+        final AtomicBoolean staleHandlerInvoked = new AtomicBoolean(false);
+
+        final Map<Class<? extends PipelineException>, PipelineStep> handlers = new HashMap<>();
+        handlers.put(HealingRequiredException.class, ctx -> staleHandlerInvoked.set(true));
+
+        final TryCatchStep tryCatch = new TryCatchStep(ctx -> {
+            throw new ConclusiveFailureException("Simulated primary failure");
+        }, handlers);
+
+        // LIFO stack: push subsequent step first, then failing TryCatchStep on top
+        context.pushStep(ctx -> leftoverExecuted.set(true));
+        context.pushStep(tryCatch);
+
+        // Seed per-step scratch keys that endHookStep / VerifyOutcomeStep normally clean up
+        context.getTransientData().put(ExecutionContext.KEY_PRE_CLICK_COORD_TILE_MATRIX, "matrix-data");
+        context.getTransientData().put(ExecutionContext.KEY_PRE_HEALING_TARGETS, List.of("#btn"));
+        context.getTransientData().put(ExecutionContext.KEY_POST_ACTION_STATE, new MockSutState("<div>post</div>", List.of(), "h1"));
+        context.getTransientData().put(ExecutionContext.KEY_PRE_ACTION_STATE, new MockSutState("<div>pre</div>", List.of(), "h0"));
+        context.getTransientData().put(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY, "stale tool summary");
+        context.getTransientData().put("KEY_IS_FULL_PAGE_SCREENSHOT", Boolean.TRUE);
+
+        final StateMachineRunner runner = new StateMachineRunner(session);
+        assertThrows(ConclusiveFailureException.class, runner::run);
+
+        assertFalse(context.hasSteps(), "Remaining steps must be cleared from ExecutionContext on failure");
+        assertNull(context.peekTryCatch(), "Active TryCatch scope must be cleared from ExecutionContext on failure");
+        assertFalse(context.getTransientData().containsKey(ExecutionContext.KEY_PRE_CLICK_COORD_TILE_MATRIX));
+        assertFalse(context.getTransientData().containsKey(ExecutionContext.KEY_PRE_HEALING_TARGETS));
+        assertFalse(context.getTransientData().containsKey(ExecutionContext.KEY_POST_ACTION_STATE));
+        assertFalse(context.getTransientData().containsKey(ExecutionContext.KEY_PRE_ACTION_STATE));
+        assertFalse(context.getTransientData().containsKey(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY));
+        assertFalse(context.getTransientData().containsKey("KEY_IS_FULL_PAGE_SCREENSHOT"));
+
+        // Subsequent teardown run must not execute leftover steps or trigger stale TryCatch handlers
+        context.pushStep(ctx -> {
+            throw new HealingRequiredException("Teardown healing failure");
+        });
+        assertThrows(HealingRequiredException.class, () -> new StateMachineRunner(session).run());
+        assertFalse(leftoverExecuted.get(), "Leftover step from failed run must never execute during subsequent run");
+        assertFalse(staleHandlerInvoked.get(), "Orphaned TryCatch handler must never catch exceptions from subsequent run");
     }
 
     private interface MockJsDriver extends WebDriver, JavascriptExecutor

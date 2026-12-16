@@ -334,11 +334,12 @@ public final class ExecutionContext
     }
 
     /**
-     * Clears all pending steps from the execution stack.
+     * Clears all pending steps and any active try-catch scopes from the execution stacks.
      */
     public void clearSteps()
     {
         this.runStack.clear();
+        this.tryCatchStack.clear();
     }
 
     /**
