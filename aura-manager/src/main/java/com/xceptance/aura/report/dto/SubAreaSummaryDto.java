@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.List;
 
 /**
@@ -126,5 +127,16 @@ public final class SubAreaSummaryDto
             return testClasses.stream().mapToInt(TestClassSummaryDto::getFlakyCount).sum();
         }
         return 0;
+    }
+
+    /**
+     * Returns all executions in this sub-area sorted for the unified Run Report table (failures first).
+     *
+     * @return sorted execution list
+     */
+    @JsonIgnore
+    public List<TestExecutionDto> getSortedExecutions()
+    {
+        return TestExecutionDto.collectAndSortForRunReport(this.testClasses);
     }
 }

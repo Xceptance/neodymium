@@ -1606,6 +1606,14 @@ public class LocalRunJsonStorageService
                     final int totalSteps = objNode.has("totalStepsCount") ? objNode.path("totalStepsCount").asInt(0) : 0;
                     final String effStatus = AuraReportDataService.computeEffectiveStatus(baseStatus, totalSteps, failedSteps, hasBugsNode, failureText, effectiveRunActive);
                     metricObj.put("status", effStatus);
+                    if ("failed-unknown".equals(effStatus) || "failed-known".equals(effStatus))
+                    {
+                        final String failureSnippet = TestExecutionDto.extractFailureSummaryFromJson(objNode);
+                        if (!failureSnippet.isEmpty())
+                        {
+                            metricObj.put("failureSnippet", failureSnippet);
+                        }
+                    }
                     metricObj.put("areaName", objNode.path("areaName").asText("Default"));
                     if (objNode.has("startTime"))
                     {

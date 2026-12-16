@@ -473,7 +473,7 @@
                                 <span class="tag-chip" id="wholeExecutionTotalCountChip" style="margin-left: 0.5rem; vertical-align: middle;" th:text="${report?.totalCount + ' Executions'}">8 Executions</span>
                             </div>
                             <div class="panel-subtitle">
-                                <span>Grouped dynamically by Area and Test Class from JSON storage.</span>
+                                <span>Sorted with failures first. Click any row to inspect steps, logs, and AI details.</span>
                             </div>
                         </div>
 
@@ -542,31 +542,23 @@
                                             </div>
                                         </div>
                                         <div class="sub-area-body">
-                                            <th:block th:each="cls : ${sub.testClasses}">
-                                                <th:block th:replace="~{fragments/run-report :: renderRunReportTestClass(cls=${cls})}"></th:block>
-                                            </th:block>
+                                            <th:block th:replace="~{fragments/run-report :: renderRunReportExecutionsTable(executions=${sub.sortedExecutions})}"></th:block>
                                         </div>
                                     </div>
                                 </th:block>
 
-                                <!-- If Area has NO Sub-Areas, render flat Test Classes directly -->
+                                <!-- If Area has NO Sub-Areas, render unified executions table -->
                                 <th:block th:unless="${area.hasSubAreas()}">
-                                    <th:block th:each="cls : ${area.testClasses}">
-                                        <th:block th:replace="~{fragments/run-report :: renderRunReportTestClass(cls=${cls})}"></th:block>
-                                    </th:block>
+                                    <th:block th:replace="~{fragments/run-report :: renderRunReportExecutionsTable(executions=${area.sortedExecutions})}"></th:block>
                                 </th:block>
                             </div>
                         </div>
                     </th:block>
 
-                    <!-- FLAT TEST CLASSES (rendered directly without Area hierarchy when no real area tags exist) -->
+                    <!-- FLAT EXECUTIONS TABLE (rendered directly without Area hierarchy when no real area tags exist) -->
                     <th:block th:unless="${report?.hasRealAreas()}">
                         <div class="flat-test-classes-container">
-                            <th:block th:each="area : ${report?.areaSummaries}">
-                                <th:block th:each="cls : ${area.testClasses}">
-                                    <th:block th:replace="~{fragments/run-report :: renderRunReportTestClass(cls=${cls})}"></th:block>
-                                </th:block>
-                            </th:block>
+                            <th:block th:replace="~{fragments/run-report :: renderRunReportExecutionsTable(executions=${report?.sortedExecutions})}"></th:block>
                         </div>
                     </th:block>
                 </div>
@@ -704,157 +696,127 @@
     </th:block>
 </div>
 
-<!-- Test Class Fragment for Run Report (reusable for both Flat and Sub-Area modes) -->
-<th:block th:fragment="renderRunReportTestClass(cls)" th:if="${cls != null}">
-    <div class="test-class-container expanded" th:id="${cls.classContainer}">
-        <div class="test-class-header" onclick="toggleTestClassGroup(this)">
-            <div class="test-class-title">
-                <span class="material-symbols-outlined test-class-chevron">chevron_right</span>
-                <span class="material-symbols-outlined text-accent">folder</span>
-                <span th:text="${cls.className}">CheckoutProcessTest</span>
-                <span class="tag-chip class-exec-count-chip" style="margin-left: 0.5rem;" th:text="${cls.totalCount + ' Executions'}">4 Executions</span>
-            </div>
-            <div class="flex-gap-2" onclick="event.stopPropagation()">
-                <span class="badge-status badge-pass clickable-badge" th:if="${cls.passCount > 0}" onclick="filterClassByStatusBadge(this, 'PASSED')" title="Filter Passed in Class" th:text="${'Passed: ' + cls.passCount}">Passed: 1</span>
-                <span class="badge-status badge-fixed clickable-badge" th:if="${cls.fixedCount > 0}" onclick="filterClassByStatusBadge(this, 'SUCCEEDED_FIXED')" title="Filter Succeeded-Fixed in Class" th:text="${'Succeeded-Fixed: ' + cls.fixedCount}">Succeeded-Fixed: 1</span>
-                <span class="badge-status badge-known-fail clickable-badge" th:if="${cls.knownCount > 0}" onclick="filterClassByStatusBadge(this, 'FAILED_KNOWN')" title="Filter Known Fail in Class" th:text="${'Known: ' + cls.knownCount}">Known: 1</span>
-                <span class="badge-status badge-unknown-fail clickable-badge" th:if="${cls.unknownCount > 0}" onclick="filterClassByStatusBadge(this, 'FAILED_UNKNOWN')" title="Filter Fail in Class" th:text="${'Fail: ' + cls.unknownCount}">Fail: 1</span>
-                <span class="badge-status badge-ignored clickable-badge" th:if="${cls.ignoredCount > 0}" onclick="filterClassByStatusBadge(this, 'SKIPPED')" title="Filter Skipped in Class" th:text="${'Ignored: ' + cls.ignoredCount}">Ignored: 1</span>
-                <span class="badge-status badge-running clickable-badge" th:if="${cls.runningCount > 0}" onclick="filterClassByStatusBadge(this, 'RUNNING')" title="Filter Running in Class" th:text="${'Running: ' + cls.runningCount}">Running: 1</span>
-                <span class="badge-status badge-flaky clickable-badge" th:if="${cls.flakyCount > 0}" onclick="filterClassByStatusBadge(this, 'FLAKY')" title="Filter Flaky in Class" th:text="${'Flaky: ' + cls.flakyCount}">Flaky: 1</span>
-            </div>
-        </div>
+<!-- Unified Executions Table Fragment for Run Report (4 fixed columns, failures first) -->
+<th:block th:fragment="renderRunReportExecutionsTable(executions)">
+    <div class="run-report-table-wrap">
+        <div class="table-responsive">
+            <table class="executions-table aura-table run-report-executions-table">
+                <thead>
+                    <tr>
+                        <th onclick="sortTable(this, 0)" data-initial-sort="asc" style="cursor: pointer;">Status <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">arrow_upward</span></th>
+                        <th onclick="sortTable(this, 1)" style="cursor: pointer;">Test <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
+                        <th onclick="sortTable(this, 2)" class="col-duration-hdr" style="cursor: pointer; text-align: right;">Duration <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
+                        <th onclick="sortTable(this, 3)" class="col-ai-cost-hdr" style="cursor: pointer; text-align: right;">AI Cost <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr th:each="exec : ${executions}" class="execution-row clickable-row test-row js-open-side-panel"
+                        th:classappend="${exec.displayStatusKey == 'FAILED_UNKNOWN' ? 'execution-row-failed' : (exec.displayStatusKey == 'FAILED_KNOWN' ? 'execution-row-known-fail' : '')}"
+                        th:id="${exec.id}"
+                        th:data-run-id="${report?.runId ?: runId}"
+                        th:data-environment="${exec.environment != null and not #strings.isEmpty(exec.environment) ? exec.environment : (report?.environment ?: '')}"
+                        th:data-batch="${exec.batchName != null and not #strings.isEmpty(exec.batchName) ? exec.batchName : (report?.batchName ?: '')}"
+                        th:data-row-id="${exec.id}"
+                        th:data-test-name="${exec.testClass}"
+                        th:data-test-class="${exec.simpleClassName}"
+                        th:data-dataset="${exec.title}"
+                        th:data-status="${exec.displayStatusKey}"
+                        th:data-status-raw="${exec.status}"
+                        th:data-mode="${exec.displayMode}"
+                        th:data-test-method="${exec.testMethod ?: ''}"
+                        th:data-search-base="${(exec.displayTestLabel ?: '') + ' ' + (exec.testClass ?: '') + ' ' + (exec.testMethod ?: '') + ' ' + (exec.title ?: '') + ' ' + (exec.location ?: '') + ' ' + (exec.browser ?: '') + ' ' + (exec.displayMode ?: '') + ' ' + (exec.displayFailureSummary ?: '')}"
+                        th:data-search="${(exec.displayTestLabel ?: '') + ' ' + (exec.testClass ?: '') + ' ' + (exec.testMethod ?: '') + ' ' + (exec.title ?: '') + ' ' + (exec.location ?: '') + ' ' + (exec.browser ?: '') + ' ' + (exec.displayMode ?: '') + ' ' + (exec.displayFailureSummary ?: '') + (exec.bugs != null and not #lists.isEmpty(exec.bugs) ? ' #' + #strings.arrayJoin(exec.bugs, ' #') + ' ' + #strings.arrayJoin(exec.bugs, ' ') : '')}"
+                        th:data-location="${exec.location}"
+                        th:data-browser="${exec.browser}"
+                        th:data-tags="${exec.tagsSummary}"
+                        th:data-bugs="${exec.bugs != null and not #lists.isEmpty(exec.bugs) ? #strings.arrayJoin(exec.bugs, ',') : 'NONE'}"
+                        th:data-healed="${exec.healed}"
+                        th:data-ai="${exec.aiDriven}"
+                        th:data-healed-passed="${exec.passedHealed}"
+                        th:data-healed-failed="${exec.failedHealed}"
+                        th:data-failure="${exec.failure}"
+                        th:data-steps-total="${exec.totalStepsCount}"
+                        th:data-healed-count="${exec.healedStepsCount}"
+                        th:data-failed-count="${exec.failedStepsCount}"
+                        th:data-warnings-count="${exec.warningsCount}"
+                        th:data-verif-failed-count="${exec.verificationFailedStepsCount}"
+                        th:data-duration-ms="${exec.durationMs}"
+                        th:data-duration-formatted="${exec.durationFormatted}"
+                        th:data-start-time="${exec.startTime != null and not #strings.isEmpty(exec.startTime) ? exec.startTime : ((exec.dateFormatted != null ? exec.dateFormatted : '') + ' ' + (exec.timeFormatted != null ? exec.timeFormatted : ''))}"
+                        th:data-date-formatted="${exec.dateFormatted}"
+                        th:data-time-formatted="${exec.timeFormatted}"
+                        th:data-timestamp-ms="${exec.timestampMs}"
+                        th:data-llm-calls="${exec.llmCallsCount}"
+                        th:data-total-tokens="${exec.llmTotalTokens}"
+                        th:data-input-tokens="${exec.inputTokensCount}"
+                        th:data-output-tokens="${exec.outputTokensCount}"
+                        th:data-cached-tokens="${exec.cachedTokensCount}"
+                        th:data-est-cost="${exec.llmCostFormatted}"
+                        th:data-est-cost-raw="${exec.llmCost}"
+                        th:data-has-visual-changes="${exec.hasVisualChanges ?: false}"
+                        th:data-video="${exec.videoPath ?: ''}"
+                        th:data-log-path="${exec.logPath ?: ''}"
+                        th:data-flaky="${exec.flaky ?: false}"
+                        th:data-flaky-reason="${exec.flakyReason ?: ''}"
+                        th:data-flaky-failure-count="${exec.flakyFailureCount ?: 0}"
+                        th:data-flaky-total-runs="${exec.flakyTotalRuns ?: 0}">
 
-        <div class="test-class-executions">
-            <div class="table-responsive">
-                <table class="executions-table aura-table" id="executionsTable">
-                    <thead>
-                        <tr>
-                            <th onclick="sortTable(0)" style="cursor: pointer;">Timestamp <span class="material-symbols-outlined" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
-                            <th onclick="sortTable(1)" style="cursor: pointer;">Status <span class="material-symbols-outlined" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
-                            <th onclick="sortTable(2)" style="cursor: pointer;">Test Case & Details <span class="material-symbols-outlined" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
-                            <th>Mode</th>
-                            <th onclick="sortTable(4)" style="cursor: pointer;">Steps <span class="material-symbols-outlined" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
-                            <th onclick="sortTable(5)" style="cursor: pointer;">Duration <span class="material-symbols-outlined" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
-                            <th>AI Usage</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr th:each="exec : ${cls.executions}" class="execution-row clickable-row test-row js-open-side-panel" 
-                            th:id="${exec.id}" 
-                            th:data-run-id="${report?.runId ?: runId}"
-                            th:data-environment="${exec.environment != null and not #strings.isEmpty(exec.environment) ? exec.environment : (report?.environment ?: '')}"
-                            th:data-batch="${exec.batchName != null and not #strings.isEmpty(exec.batchName) ? exec.batchName : (report?.batchName ?: '')}"
-                            th:data-row-id="${exec.id}" 
-                            th:data-test-name="${exec.testClass}" 
-                            th:data-test-class="${exec.simpleClassName}" 
-                            th:data-dataset="${exec.title}" 
-                            th:data-status="${exec.displayStatusKey}"
-                            th:data-status-raw="${exec.status}" 
-                            th:data-mode="${exec.displayMode}"
-                            th:data-test-method="${exec.testMethod ?: ''}"
-                            th:data-search="${(exec.testClass ?: '') + ' ' + (exec.testMethod ?: '') + ' ' + (exec.title ?: '') + ' ' + (exec.location ?: '') + ' ' + (exec.browser ?: '') + ' ' + (exec.displayMode ?: '')}"
-                            th:data-location="${exec.location}" 
-                            th:data-browser="${exec.browser}" 
-                            th:data-tags="${exec.tagsSummary}"
-                            th:data-bugs="${exec.bugs != null and not #lists.isEmpty(exec.bugs) ? #strings.arrayJoin(exec.bugs, ',') : 'NONE'}" 
-                            th:data-healed="${exec.healed}"
-                            th:data-ai="${exec.aiDriven}"
-                            th:data-healed-passed="${exec.passedHealed}"
-                            th:data-healed-failed="${exec.failedHealed}"
-                            th:data-failure="${exec.failure}"
-                            th:data-steps-total="${exec.totalStepsCount}"
-                            th:data-healed-count="${exec.healedStepsCount}"
-                            th:data-failed-count="${exec.failedStepsCount}"
-                            th:data-warnings-count="${exec.warningsCount}"
-                            th:data-verif-failed-count="${exec.verificationFailedStepsCount}"
-                            th:data-duration-ms="${exec.durationMs}"
-                            th:data-duration-formatted="${exec.durationFormatted}"
-                            th:data-start-time="${exec.startTime != null and not #strings.isEmpty(exec.startTime) ? exec.startTime : ((exec.dateFormatted != null ? exec.dateFormatted : '') + ' ' + (exec.timeFormatted != null ? exec.timeFormatted : ''))}"
-                            th:data-date-formatted="${exec.dateFormatted}"
-                            th:data-time-formatted="${exec.timeFormatted}"
-                            th:data-timestamp-ms="${exec.timestampMs}"
-                            th:data-llm-calls="${exec.llmCallsCount}"
-                            th:data-total-tokens="${exec.totalTokensCount}"
-                            th:data-input-tokens="${exec.inputTokensCount}"
-                            th:data-output-tokens="${exec.outputTokensCount}"
-                            th:data-cached-tokens="${exec.cachedTokensCount}"
-                            th:data-est-cost="${exec.llmCostFormatted}"
-                            th:data-has-visual-changes="${exec.hasVisualChanges ?: false}"
-                            th:data-video="${exec.videoPath ?: ''}"
-                            th:data-log-path="${exec.logPath ?: ''}"
-                            th:data-flaky="${exec.flaky ?: false}"
-                            th:data-flaky-reason="${exec.flakyReason ?: ''}"
-                            th:data-flaky-failure-count="${exec.flakyFailureCount ?: 0}"
-                            th:data-flaky-total-runs="${exec.flakyTotalRuns ?: 0}">
-                            
-                            <td th:attr="data-sort=${exec.timestampMs}">
-                                <span class="text-mono js-format-timestamp" style="font-weight: 600;" th:data-timestamp-ms="${exec.timestampMs}" th:text="${exec.formattedTime != null and not #strings.isEmpty(exec.formattedTime) ? exec.formattedTime : ((exec.dateFormatted != null and not #strings.isEmpty(exec.dateFormatted) ? exec.dateFormatted : '2026-08-20') + ' ' + (exec.timeFormatted != null and not #strings.isEmpty(exec.timeFormatted) ? exec.timeFormatted : '12:31:21'))}">2026-08-20 12:31:21</span>
-                            </td>
+                        <td class="col-status-badge" th:attr="data-sort=${exec.statusSortRank}">
+                            <div class="status-cell-badges">
+                                <span class="badge-status badge-running" th:if="${exec.displayStatusKey == 'RUNNING'}"><span class="material-symbols-outlined spin" style="font-size: 0.85rem; vertical-align: middle;">sync</span> RUNNING</span>
+                                <span class="badge-status badge-pass" th:if="${exec.displayStatusKey == 'PASSED'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>
+                                <span class="badge-status badge-fixed" th:if="${exec.displayStatusKey == 'SUCCEEDED_FIXED'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>
+                                <span class="badge-status badge-known-fail" th:if="${exec.displayStatusKey == 'FAILED_KNOWN'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>
+                                <span class="badge-status badge-unknown-fail" th:if="${exec.displayStatusKey == 'FAILED_UNKNOWN'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>
+                                <span class="badge-status badge-ignored" th:if="${exec.displayStatusKey == 'SKIPPED'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>
+                                <th:block th:if="${exec.bugs != null and not #lists.isEmpty(exec.bugs)}">
+                                    <span class="badge-bug-inline"
+                                          th:each="bug : ${exec.bugs}"
+                                          th:if="${bug != null and not #strings.isEmpty(bug)}"
+                                          th:classappend="${exec.displayStatusKey == 'SUCCEEDED_FIXED' ? ' badge-bug-inline-fixed' : ''}"
+                                          th:text="${bug.startsWith('#') ? bug : '#' + bug}">#BUG-4821</span>
+                                </th:block>
+                                <span class="badge-status badge-flaky" th:if="${exec.flaky}" th:title="${exec.flakyReason}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">shuffle</span> FLAKY</span>
+                                <span class="badge-status badge-mode-healed" th:if="${exec.displayMode == 'HEALED'}" title="Self-healed during execution">HEALED</span>
+                            </div>
+                        </td>
 
-                            <td class="col-status-badge">
-                                <div style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;">
-                                    <span class="badge-status badge-running" th:if="${exec.displayStatusKey == 'RUNNING'}"><span class="material-symbols-outlined spin" style="font-size: 0.85rem; vertical-align: middle;">sync</span> RUNNING</span>
-                                    <span class="badge-status badge-pass" th:if="${exec.displayStatusKey == 'PASSED'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>
-                                    <span class="badge-status badge-fixed" th:if="${exec.displayStatusKey == 'SUCCEEDED_FIXED'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>
-                                    <span class="badge-status badge-known-fail" th:if="${exec.displayStatusKey == 'FAILED_KNOWN'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>
-                                    <span class="badge-status badge-unknown-fail" th:if="${exec.displayStatusKey == 'FAILED_UNKNOWN'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>
-                                    <span class="badge-status badge-ignored" th:if="${exec.displayStatusKey == 'SKIPPED'}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>
-                                    <span class="badge-status badge-flaky" th:if="${exec.flaky}" th:title="${exec.flakyReason}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">shuffle</span> FLAKY</span>
-                                </div>
-                            </td>
+                        <td class="col-test-details" th:attr="data-sort=${exec.displayTestLabel}">
+                            <div class="test-name-line">
+                                <a th:href="@{/run-report(runId=${report?.runId ?: runId}, executionId=${exec.id})}"
+                                   class="test-title-link"
+                                   onclick="if (!event.ctrlKey && !event.metaKey && !event.shiftKey && event.button === 0) { event.preventDefault(); }"
+                                   th:title="${(exec.testClass ?: '') + (exec.testMethod != null and not #strings.isEmpty(exec.testMethod) ? (' :: ' + exec.testMethod) : '')}"
+                                   th:text="${exec.displayTestLabel}">LoginTest</a>
+                                <span class="dataset-pill" th:if="${not #strings.isEmpty(exec.displayDataset)}" th:text="${exec.displayDataset}">DEU</span>
+                                <span class="test-inline-env" th:if="${not #strings.isEmpty(exec.displayEnvironment)}" th:text="${'· ' + exec.displayEnvironment}">· CHROME_1500X1000</span>
+                                <span class="steps-sub text-verif-warn" th:if="${exec.verificationFailedStepsCount > 0}"
+                                      th:text="${'⚠️ ' + exec.verificationFailedStepsCount + ' verif failed'}"
+                                      title="Semantic verification warnings/failures detected"></span>
+                                <span class="steps-sub text-verif-warn" th:if="${exec.verificationFailedStepsCount == 0 and exec.warningsCount > 0}"
+                                      th:text="${'⚠️ ' + exec.warningsCount + ' warning(s)'}"
+                                      title="Execution warnings detected"></span>
+                            </div>
+                            <div class="failure-reason-snip"
+                                 th:if="${not #strings.isEmpty(exec.displayFailureSummary)}"
+                                 th:title="${exec.displayFailureSummary}"
+                                 th:text="${exec.displayFailureSummary}">Step 18 — Element not found</div>
+                        </td>
 
-                            <td>
-                                <div class="test-name-line">
-                                    <a th:href="@{/run-report(runId=${report?.runId ?: runId}, executionId=${exec.id})}"
-                                       class="test-title-link"
-                                       onclick="if (!event.ctrlKey && !event.metaKey && !event.shiftKey && event.button === 0) { event.preventDefault(); }"
-                                       th:text="${exec.testMethod != null and not #strings.isEmpty(exec.testMethod) ? (exec.testMethod + ' [' + (exec.title != null and not #strings.isEmpty(exec.title) ? exec.title : 'default') + ']') : (exec.title != null and not #strings.isEmpty(exec.title) ? exec.title : exec.testClass)}">CheckoutProcessTest</a>
-                                    <span class="location-highlight-badge"><span class="material-symbols-outlined">location_on</span> <span th:text="${exec.location}">US</span></span>
-                                    <span class="badge-status badge-mode-java" style="font-size: 0.7rem;"><span class="material-symbols-outlined">language</span> <span th:text="${exec.browser}">Chrome</span></span>
-                                    <span class="badge-status badge-flaky" th:if="${exec.flaky}" th:title="${exec.flakyReason}" style="font-size: 0.7rem;"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">shuffle</span> FLAKY</span>
-                                </div>
-                                <div class="test-meta-line" th:text="${exec.testClass + (exec.testMethod != null and not #strings.isEmpty(exec.testMethod) ? (' :: ' + exec.testMethod) : '')}">com.xceptance.aura.CheckoutProcessTest</div>
-                                <div class="failure-reason-snip" th:if="${exec.failureSnippet != null and not #strings.isEmpty(exec.failureSnippet)}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle; color: #ef4444;">warning</span> <span th:text="${exec.failureSnippet}">Element not found</span></div>
-                            </td>
+                        <td class="col-duration" th:attr="data-sort=${exec.durationMs}">
+                            <span class="text-mono js-format-duration" style="font-weight: 600;" th:title="${exec.formattedTime}" th:data-duration-ms="${exec.durationMs}" th:text="${exec.durationFormatted ?: '0 min 0 s'}">0 min 0 s</span>
+                        </td>
 
-                            <td>
-                                <div style="display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
-                                    <span class="badge-status" 
-                                          th:classappend="${exec.displayMode == 'AI' ? 'badge-mode-ai' : (exec.displayMode == 'RECORDING' or exec.displayMode == 'PLAYBOOK' ? 'badge-mode-recording' : (exec.displayMode == 'HEALED' ? 'badge-mode-healed' : 'badge-mode-java'))}"
-                                          onclick="event.stopPropagation(); filterByMode(this.innerText)" 
-                                          style="cursor: pointer; font-size: 0.72rem; padding: 0.15rem 0.45rem;"
-                                          th:title="${'Execution Mode: ' + (exec.executionMode ?: 'JAVA')}"
-                                          th:text="${exec.displayMode}">RECORDING</span>
-                                </div>
-                            </td>
-
-                            <td th:attr="data-sort=${exec.totalStepsCount}">
-                                <div class="steps-count" th:text="${exec.totalStepsCount + ' steps'}">12 steps</div>
-                                <div class="steps-sub text-fail" th:if="${exec.failedStepsCount > 0}" th:text="${exec.failedStepsCount + ' failed'}">1 failed</div>
-                                <div class="steps-sub text-verif-warn" th:if="${exec.verificationFailedStepsCount > 0}"
-                                     th:text="${'⚠️ ' + exec.verificationFailedStepsCount + ' verif failed'}"
-                                     title="Semantic verification warnings/failures detected"></div>
-                                <div class="steps-sub text-verif-warn" th:if="${exec.verificationFailedStepsCount == 0 and exec.warningsCount > 0}"
-                                     th:text="${'⚠️ ' + exec.warningsCount + ' warning(s)'}"
-                                     title="Execution warnings detected"></div>
-                            </td>
-
-                            <td th:attr="data-sort=${exec.durationMs}">
-                                <span class="text-mono js-format-duration" style="font-weight: 600;" th:data-duration-ms="${exec.durationMs}" th:text="${exec.durationFormatted ?: '0 min 0 s'}">0 min 0 s</span>
-                            </td>
-
-                            <td>
-                                <div th:if="${exec.llmCallsCount > 0}">
-                                    <div class="llm-stat"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">smart_toy</span> <span th:text="${exec.llmCallsCount + ' call(s)'}">1 call(s)</span></div>
-                                    <div class="llm-tokens" th:text="${exec.llmTotalTokens + ' toks ($' + exec.llmCostFormatted + ')'}">2,450 toks ($0.0012)</div>
-                                </div>
-                                <div class="llm-muted" th:if="${exec.llmCallsCount == 0}">—</div>
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
+                        <td class="col-ai-cost" th:attr="data-sort=${exec.llmCost}">
+                            <div class="ai-cost-cell" th:if="${not #strings.isEmpty(exec.llmCostDisplay)}" th:title="${exec.aiUsageTooltip}">
+                                <div class="llm-cost-val" th:text="${exec.llmCostDisplay}">$0.42</div>
+                                <div class="llm-tokens" th:if="${not #strings.isEmpty(exec.llmTokensCompact)}" th:text="${exec.llmTokensCompact}">733k tok</div>
+                            </div>
+                            <div class="llm-muted" th:if="${#strings.isEmpty(exec.llmCostDisplay)}">—</div>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
         </div>
     </div>
 </th:block>

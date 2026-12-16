@@ -23,12 +23,16 @@
  */
 package com.xceptance.aura.report.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xceptance.aura.report.dto.AreaSummaryDto;
 import com.xceptance.aura.report.dto.RunReportDto;
 import com.xceptance.aura.report.dto.TestBaseAreaDto;
 import com.xceptance.aura.report.dto.TestBaseClassDto;
 import com.xceptance.aura.report.dto.TestExecutionDto;
 import com.xceptance.aura.report.service.AuraReportDataService;
+import com.xceptance.aura.report.service.LocalRunJsonStorageService;
 import com.xceptance.aura.report.dto.TestExecutionDto.BugDetailDto;
 import com.xceptance.aura.report.dto.widget.DashboardWidgetConfigDto;
 import com.xceptance.aura.report.dto.widget.DashboardWidgetViewDto;
@@ -47,6 +51,7 @@ import com.xceptance.aura.report.dto.widget.WidgetValueFormat;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +70,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.util.FileSystemUtils;
 import org.springframework.web.context.WebApplicationContext;
 import org.thymeleaf.context.WebContext;
 import org.thymeleaf.spring6.SpringTemplateEngine;
@@ -833,6 +839,353 @@ public class AuraReportViewControllerSpringContextTest
             Files.deleteIfExists(videoFile);
             Files.deleteIfExists(dir);
             Files.deleteIfExists(Paths.get("storage/runs", runId));
+        }
+    }
+
+    /**
+     * End-to-end regression test verifying that failed executions retain distilled failure summaries
+     * (including failing step context) both when persisted into compact {@code run.json} and when
+     * loaded from legacy {@code run.json} files lacking {@code failureSnippet}.
+     */
+    @Test
+    public void testGetRunReportPersistsAndHydratesFailureSummaryEndToEnd() throws Exception
+    {
+        final LocalRunJsonStorageService storageService = applicationContext.getBean(LocalRunJsonStorageService.class);
+        final AuraReportDataService dataService = applicationContext.getBean(AuraReportDataService.class);
+        final ObjectMapper objectMapper = new ObjectMapper();
+
+        final String runId = "test_run_failure_summary_" + System.currentTimeMillis();
+        final Path runDir = storageService.getRunDir(runId);
+        final Path classDir = runDir.resolve("AccountWishlistTest");
+        Files.createDirectories(classDir);
+
+        try
+        {
+            final String failedExecJson = """
+                {
+                    "id": "exec-e2e-fail",
+                    "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_WishlistTest_yaml_Test",
+                    "testMethod": "executeYamlTest",
+                    "title": "DEU",
+                    "status": "failed",
+                    "browser": "CHROME_1500X1000",
+                    "location": "Default",
+                    "durationMs": 4200,
+                    "blocks": {
+                        "steps": [
+                            { "instruction": "Open product page", "status": "passed" },
+                            {
+                                "instruction": "Verify wishlist badge",
+                                "status": "failed",
+                                "failureReason": "org.openqa.selenium.TimeoutException: Expected wishlist counter 1\\nBuild info: version: '4.25.0'"
+                            }
+                        ]
+                    }
+                }
+                """;
+            final String failedExec2Json = """
+                {
+                    "id": "exec-e2e-fail-2",
+                    "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_CheckoutTest_yaml_Test",
+                    "testMethod": "executeYamlTest",
+                    "title": "AUT",
+                    "status": "failed",
+                    "browser": "CHROME_1500X1000",
+                    "location": "Default",
+                    "durationMs": 3100,
+                    "blocks": {
+                        "steps": [
+                            { "instruction": "Submit checkout", "passed": false, "errorMessage": "Button disabled\\n\\tat com.example.CheckoutTest.submit(CheckoutTest.java:18)" }
+                        ]
+                    }
+                }
+                """;
+            final String passedExecJson = """
+                {
+                    "id": "exec-e2e-pass",
+                    "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_LoginTest_yaml_Test",
+                    "testMethod": "executeYamlTest",
+                    "title": "DEU",
+                    "status": "passed",
+                    "browser": "CHROME_1500X1000",
+                    "location": "Default",
+                    "durationMs": 1800,
+                    "blocks": {
+                        "steps": [
+                            { "instruction": "Login", "status": "passed" }
+                        ]
+                    }
+                }
+                """;
+            Files.writeString(classDir.resolve("exec-e2e-fail.json"), failedExecJson);
+            Files.writeString(classDir.resolve("exec-e2e-fail-2.json"), failedExec2Json);
+            Files.writeString(classDir.resolve("exec-e2e-pass.json"), passedExecJson);
+
+            // 1. Compact run.json generated by LocalRunJsonStorageService must persist failureSnippet for failed row only
+            storageService.generateRunJsonFromTestExecutions(runDir.toFile(), runId);
+            final String runJsonContent = storageService.readRunJson(runId).orElseThrow();
+            final JsonNode runRoot = objectMapper.readTree(runJsonContent);
+            final JsonNode execMetrics = runRoot.path("executionMetrics");
+            boolean foundFailSnippet = false;
+            for (final JsonNode metric : execMetrics)
+            {
+                if ("exec-e2e-fail".equals(metric.path("id").asText()))
+                {
+                    Assertions.assertEquals(
+                        "Step 2 (Verify wishlist badge) — TimeoutException: Expected wishlist counter 1",
+                        metric.path("failureSnippet").asText()
+                    );
+                    foundFailSnippet = true;
+                }
+                else if ("exec-e2e-pass".equals(metric.path("id").asText()))
+                {
+                    Assertions.assertTrue(metric.path("failureSnippet").isMissingNode(),
+                        "Passed execution must not persist failureSnippet in compact run.json");
+                }
+            }
+            Assertions.assertTrue(foundFailSnippet, "Failed execution metric must exist in generated run.json");
+
+            final RunReportDto compactReport = dataService.getRunReport(runId);
+            Assertions.assertNotNull(compactReport);
+            final TestExecutionDto compactFailExec = compactReport.getSortedExecutions().stream()
+                .filter(e -> "exec-e2e-fail".equals(e.getId()))
+                .findFirst()
+                .orElseThrow();
+            Assertions.assertEquals(
+                "Step 2 (Verify wishlist badge) — TimeoutException: Expected wishlist counter 1",
+                compactFailExec.getDisplayFailureSummary()
+            );
+
+            // 2. Legacy run.json without failureSnippet must hydrate failure summary from execution JSON on disk
+            final ObjectNode legacyRoot = (ObjectNode) runRoot.deepCopy();
+            for (final JsonNode metric : legacyRoot.path("executionMetrics"))
+            {
+                if (metric instanceof ObjectNode obj)
+                {
+                    obj.remove("failureSnippet");
+                }
+            }
+            storageService.writeRunJson(runId, objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(legacyRoot));
+            dataService.evictRunReportCache(runId);
+
+            final RunReportDto legacyReport = dataService.getRunReport(runId);
+            Assertions.assertNotNull(legacyReport);
+            final TestExecutionDto legacyFailExec = legacyReport.getSortedExecutions().stream()
+                .filter(e -> "exec-e2e-fail".equals(e.getId()))
+                .findFirst()
+                .orElseThrow();
+            Assertions.assertEquals(
+                "Step 2 (Verify wishlist badge) — TimeoutException: Expected wishlist counter 1",
+                legacyFailExec.getDisplayFailureSummary()
+            );
+            final TestExecutionDto legacyFailExec2 = legacyReport.getSortedExecutions().stream()
+                .filter(e -> "exec-e2e-fail-2".equals(e.getId()))
+                .findFirst()
+                .orElseThrow();
+            Assertions.assertEquals(
+                "Step 1 (Submit checkout) — Button disabled",
+                legacyFailExec2.getDisplayFailureSummary()
+            );
+
+            // Confirm single-pass hydration persisted failureSnippet back into run.json on disk
+            final JsonNode backfilledRoot = objectMapper.readTree(storageService.readRunJson(runId).orElseThrow());
+            final JsonNode backfilledMetrics = backfilledRoot.path("executionMetrics");
+            int backfilledCount = 0;
+            for (final JsonNode metric : backfilledMetrics)
+            {
+                final String mid = metric.path("id").asText();
+                if ("exec-e2e-fail".equals(mid))
+                {
+                    Assertions.assertEquals(
+                        "Step 2 (Verify wishlist badge) — TimeoutException: Expected wishlist counter 1",
+                        metric.path("failureSnippet").asText()
+                    );
+                    backfilledCount++;
+                }
+                else if ("exec-e2e-fail-2".equals(mid))
+                {
+                    Assertions.assertEquals(
+                        "Step 1 (Submit checkout) — Button disabled",
+                        metric.path("failureSnippet").asText()
+                    );
+                    backfilledCount++;
+                }
+                else if ("exec-e2e-pass".equals(mid))
+                {
+                    Assertions.assertTrue(metric.path("failureSnippet").isMissingNode());
+                }
+            }
+            Assertions.assertEquals(2, backfilledCount, "Both failed executions must be backfilled into run.json");
+
+            // Confirm subsequent loads read backfilled summaries directly from run.json even after removing execution JSON files
+            Files.deleteIfExists(classDir.resolve("exec-e2e-fail.json"));
+            Files.deleteIfExists(classDir.resolve("exec-e2e-fail-2.json"));
+            dataService.evictRunReportCache(runId);
+            final RunReportDto reloadedFromBackfilledRunJson = dataService.getRunReport(runId);
+            Assertions.assertEquals(
+                "Step 2 (Verify wishlist badge) — TimeoutException: Expected wishlist counter 1",
+                reloadedFromBackfilledRunJson.getSortedExecutions().stream()
+                    .filter(e -> "exec-e2e-fail".equals(e.getId()))
+                    .findFirst()
+                    .orElseThrow()
+                    .getDisplayFailureSummary()
+            );
+            Assertions.assertEquals(
+                "Step 1 (Submit checkout) — Button disabled",
+                reloadedFromBackfilledRunJson.getSortedExecutions().stream()
+                    .filter(e -> "exec-e2e-fail-2".equals(e.getId()))
+                    .findFirst()
+                    .orElseThrow()
+                    .getDisplayFailureSummary()
+            );
+
+            // 3. Render run-report template and confirm the failure summary appears in HTML
+            final MockHttpServletRequest request = new MockHttpServletRequest(webApplicationContext.getServletContext());
+            final MockHttpServletResponse response = new MockHttpServletResponse();
+            final JakartaServletWebApplication application = JakartaServletWebApplication.buildApplication(webApplicationContext.getServletContext());
+            final IWebExchange webExchange = application.buildExchange(request, response);
+            final WebContext context = new WebContext(webExchange);
+            context.setVariable("runId", runId);
+            context.setVariable("report", legacyReport);
+
+            final String html = templateEngine.process("fragments/run-report", context);
+            Assertions.assertTrue(
+                html.contains("Step 2 (Verify wishlist badge) — TimeoutException: Expected wishlist counter 1"),
+                "Rendered run-report HTML must display hydrated inline failure summary"
+            );
+        }
+        finally
+        {
+            FileSystemUtils.deleteRecursively(runDir);
+        }
+    }
+
+    @Test
+    public void testBackfillOverwritesNoneSkipsInProgressAndPreventsDuplicateIdCrossContamination() throws Exception
+    {
+        final LocalRunJsonStorageService storageService = applicationContext.getBean(LocalRunJsonStorageService.class);
+        final AuraReportDataService dataService = applicationContext.getBean(AuraReportDataService.class);
+        final ObjectMapper objectMapper = new ObjectMapper();
+
+        final String runId = "test_backfill_safety_" + System.currentTimeMillis();
+        final Path runDir = storageService.getRunDir(runId);
+        final Path classDir = runDir.resolve("AccountSafetyTest");
+        Files.createDirectories(classDir);
+
+        try
+        {
+            // 1. Write two execution JSONs: one failed, one passed
+            final String failExecJson = """
+                {
+                    "id": "dup-placeholder",
+                    "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_FailTest_yaml_Test",
+                    "testMethod": "executeYamlTest",
+                    "title": "DEU",
+                    "status": "failed",
+                    "browser": "CHROME_1500X1000",
+                    "durationMs": 2000,
+                    "blocks": {
+                        "steps": [
+                            { "instruction": "Verify badge", "status": "failed", "failureReason": "Missing badge element" }
+                        ]
+                    }
+                }
+                """;
+            final String passExecJson = """
+                {
+                    "id": "exec-pass-clean",
+                    "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_PassTest_yaml_Test",
+                    "testMethod": "executeYamlTest",
+                    "title": "AUT",
+                    "status": "passed",
+                    "browser": "CHROME_1500X1000",
+                    "durationMs": 1000,
+                    "blocks": { "steps": [{ "instruction": "Login", "status": "passed" }] }
+                }
+                """;
+            Files.writeString(classDir.resolve("exec-fail.json"), failExecJson);
+            Files.writeString(classDir.resolve("exec-pass.json"), passExecJson);
+
+            // 2. Write a legacy run.json with "failureSnippet": "NONE" on the failed entry AND a colliding "id": "dup-placeholder" on a passing entry
+            final String runJsonWithDupAndNone = """
+                {
+                    "runId": "%s",
+                    "status": "COMPLETED",
+                    "executionMetrics": {
+                        "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_FailTest_yaml_Test#DEU#CHROME_1500X1000": {
+                            "id": "dup-placeholder",
+                            "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_FailTest_yaml_Test",
+                            "testMethod": "executeYamlTest",
+                            "title": "DEU",
+                            "status": "failed-unknown",
+                            "browser": "CHROME_1500X1000",
+                            "failureSnippet": "NONE"
+                        },
+                        "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_PassTest_yaml_Test#AUT#CHROME_1500X1000": {
+                            "id": "dup-placeholder",
+                            "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_PassTest_yaml_Test",
+                            "testMethod": "executeYamlTest",
+                            "title": "AUT",
+                            "status": "passed-clean",
+                            "browser": "CHROME_1500X1000"
+                        }
+                    }
+                }
+                """.formatted(runId);
+            final Path runJsonPath = runDir.resolve("run.json");
+            Files.writeString(runJsonPath, runJsonWithDupAndNone);
+            Files.setLastModifiedTime(runJsonPath, FileTime.fromMillis(System.currentTimeMillis() + 5000));
+            dataService.evictRunReportCache(runId);
+
+            final RunReportDto loaded = dataService.getRunReport(runId);
+            Assertions.assertNotNull(loaded);
+            final JsonNode afterCompleted = objectMapper.readTree(storageService.readRunJson(runId).orElseThrow());
+            final JsonNode metrics = afterCompleted.path("executionMetrics");
+            Assertions.assertEquals(
+                "Step 1 (Verify badge) — Missing badge element",
+                metrics.path("com.xceptance.neodymium.aura.sandbox.Aura_tests_account_FailTest_yaml_Test#DEU#CHROME_1500X1000")
+                    .path("failureSnippet").asText()
+            );
+            Assertions.assertTrue(
+                metrics.path("com.xceptance.neodymium.aura.sandbox.Aura_tests_account_PassTest_yaml_Test#AUT#CHROME_1500X1000")
+                    .path("failureSnippet").isMissingNode(),
+                "Passing sibling sharing a duplicate placeholder id must never receive failed sibling's failureSnippet"
+            );
+
+            // 3. While an active execution makes isInProgress=true, getRunReport returns hydrated summary and never leaks onto passing sibling
+            final String activeExecJson = """
+                {
+                    "id": "exec-running",
+                    "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_RunningTest_yaml_Test",
+                    "testMethod": "executeYamlTest",
+                    "title": "DEU",
+                    "status": "running",
+                    "browser": "CHROME_1500X1000"
+                }
+                """;
+            Files.writeString(classDir.resolve("exec-running.json"), activeExecJson);
+            dataService.evictRunReportCache(runId);
+
+            final RunReportDto inProgressReport = dataService.getRunReport(runId);
+            Assertions.assertEquals(
+                "Step 1 (Verify badge) — Missing badge element",
+                inProgressReport.getSortedExecutions().stream()
+                    .filter(e -> "dup-placeholder".equals(e.getId()))
+                    .findFirst()
+                    .orElseThrow()
+                    .getDisplayFailureSummary()
+            );
+            final JsonNode afterInProgress = objectMapper.readTree(storageService.readRunJson(runId).orElseThrow());
+            Assertions.assertTrue(
+                afterInProgress.path("executionMetrics")
+                    .path("com.xceptance.neodymium.aura.sandbox.Aura_tests_account_PassTest_yaml_Test#executeYamlTest#AUT#CHROME_1500X1000")
+                    .path("failureSnippet").isMissingNode(),
+                "Passing sibling must still have no failureSnippet while run is in progress"
+            );
+        }
+        finally
+        {
+            FileSystemUtils.deleteRecursively(runDir);
         }
     }
 }

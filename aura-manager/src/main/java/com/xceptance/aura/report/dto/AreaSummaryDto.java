@@ -23,8 +23,13 @@
  */
 package com.xceptance.aura.report.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Data transfer object representing test area summary statistics and class groups.
@@ -572,5 +577,56 @@ public final class AreaSummaryDto
     public String getIgnoredDashOffset()
     {
         return String.format(Locale.US, "%.2f", 25.0 - getPassedPct() - getFixedPct() - getKnownPct() - getUnknownPct());
+    }
+
+    /**
+     * Returns all executions in this area sorted for the unified Run Report table (failures first).
+     *
+     * @return sorted execution list
+     */
+    @JsonIgnore
+    public List<TestExecutionDto> getSortedExecutions()
+    {
+        if (this.subAreas == null || this.subAreas.isEmpty())
+        {
+            return TestExecutionDto.collectAndSortForRunReport(this.testClasses);
+        }
+        final List<TestExecutionDto> allExecutions = new ArrayList<>();
+        final Set<TestExecutionDto> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        collectUniqueExecutions(this.testClasses, allExecutions, seen);
+        for (final SubAreaSummaryDto sub : this.subAreas)
+        {
+            if (sub != null)
+            {
+                collectUniqueExecutions(sub.getTestClasses(), allExecutions, seen);
+            }
+        }
+        allExecutions.sort(TestExecutionDto::compareForRunReport);
+        return allExecutions;
+    }
+
+    private static void collectUniqueExecutions(
+        final List<TestClassSummaryDto> classes,
+        final List<TestExecutionDto> target,
+        final Set<TestExecutionDto> seen)
+    {
+        if (classes == null)
+        {
+            return;
+        }
+        for (final TestClassSummaryDto cls : classes)
+        {
+            if (cls == null || cls.getExecutions() == null)
+            {
+                continue;
+            }
+            for (final TestExecutionDto exec : cls.getExecutions())
+            {
+                if (exec != null && seen.add(exec))
+                {
+                    target.add(exec);
+                }
+            }
+        }
     }
 }

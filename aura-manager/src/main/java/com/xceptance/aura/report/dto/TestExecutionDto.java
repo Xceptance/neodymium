@@ -37,12 +37,17 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.neodymium.util.TagUtils;
 
 /**
@@ -55,6 +60,52 @@ import org.neodymium.util.TagUtils;
 public final class TestExecutionDto
 {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    private static final Pattern YAML_WRAPPER_CLASS_PATTERN =
+        Pattern.compile("(?i)^Aura_(?:tests_)?(.+?)_(?:yaml|yml)_Test$");
+
+    private static final Pattern LOWERCASE_FOLDER_PREFIX_PATTERN =
+        Pattern.compile("^[a-z0-9]+(?:_[a-z0-9]+)*_([A-Z].*)$");
+
+    private static final Set<String> NON_FAILING_STEP_STATUSES = Set.of(
+        "passed",
+        "success",
+        "succeeded",
+        "healed",
+        "passed-healed",
+        "passed-clean",
+        "skipped",
+        "ignored",
+        "warning"
+    );
+
+    private static final Pattern FQCN_EXCEPTION_PATTERN =
+        Pattern.compile("^([a-z][a-z0-9_]*\\.)+([A-Z][A-Za-z0-9_$]*(?:Exception|Error)|ElementNotFound|ElementShould|ElementShouldNot|UIAssertionError):\\s*");
+
+    private static final Pattern WHITESPACE_RUN_PATTERN = Pattern.compile("\\s+");
+
+    private static final Pattern STEP_PREFIX_PATTERN = Pattern.compile("^Step\\s+\\d+\\b", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern STACK_FRAME_PATTERN =
+        Pattern.compile("\\r?\\n\\s*at\\s+(?:[A-Za-z0-9_.$@-]+/+)?[A-Za-z0-9_.$]+\\.[A-Za-z0-9_$<>]+\\([^)]*\\)");
+
+    private static final List<String> FAILURE_LEADING_HEADERS = List.of(
+        "visual root cause analysis (rca):",
+        "**root cause analysis:**"
+    );
+
+    private static final List<String> FAILURE_TAIL_FOOTERS = List.of(
+        "build info:",
+        "system info:",
+        "driver info:",
+        "for documentation on this error",
+        "session id:",
+        "(session info:",
+        "capabilities {"
+    );
+
+    private static final int MAX_STEP_LABEL_CHARS = 70;
+    private static final int MAX_FAILURE_SUMMARY_CHARS = 240;
 
     /**
      * Custom deserializer that safely extracts bug ticket IDs whether the incoming JSON property
@@ -207,7 +258,7 @@ public final class TestExecutionDto
     private final int llmCallsCount;
     private final long llmTotalTokens;
     private final double llmCost;
-    private final String failureSnippet;
+    private String failureSnippet;
     private final String failureReason;
     private final String failureStackTrace;
     private final String visualRcaExplanation;
@@ -235,6 +286,10 @@ public final class TestExecutionDto
     private int verificationFailedStepsCount;
     private int verifiedStepsCount;
     private boolean verificationCountsComputed;
+    private String cachedFailedStepPrefix = "";
+    private String cachedFailedStepInstruction = "";
+    private String cachedFailedStepError = "";
+    private boolean failedStepContextComputed;
 
     public TestExecutionDto()
     {
@@ -644,6 +699,7 @@ public final class TestExecutionDto
         {
             getHealedStepsCount();
             computeVerificationCountsIfNeeded();
+            cacheFailedStepContextIfNeeded();
         }
         this.steps = steps;
         this.executionMode = (executionMode != null && !executionMode.isBlank()) ? executionMode : ((mode != null && !mode.isBlank()) ? mode : null);
@@ -1422,6 +1478,7 @@ public final class TestExecutionDto
         if (this.blocks != null)
         {
             computeVerificationCountsIfNeeded();
+            cacheFailedStepContextIfNeeded();
         }
         if (blocks != null)
         {
@@ -1435,6 +1492,9 @@ public final class TestExecutionDto
             this.verifiedStepsCount = counts[0];
             this.verificationFailedStepsCount = counts[1];
             this.verificationCountsComputed = true;
+
+            this.failedStepContextComputed = false;
+            cacheFailedStepContextIfNeeded();
         }
     }
 
@@ -1624,13 +1684,26 @@ public final class TestExecutionDto
     public String getLlmCostFormatted()
     {
         final double cost = getLlmCost();
-        final double roundedUp = Math.ceil(cost * 10000.0) / 10000.0;
-        return String.format(Locale.ROOT, "%.4f", roundedUp);
+        if (Double.isNaN(cost) || Double.isInfinite(cost) || cost <= 0.0)
+        {
+            return "0.0000";
+        }
+        return BigDecimal.valueOf(cost).setScale(4, RoundingMode.CEILING).toPlainString();
     }
 
     public String getFailureSnippet()
     {
         return failureSnippet;
+    }
+
+    /**
+     * Sets the concise failure snippet (used when hydrating compact reports from execution JSON).
+     *
+     * @param failureSnippet failure snippet text
+     */
+    public void setFailureSnippet(final String failureSnippet)
+    {
+        this.failureSnippet = failureSnippet != null ? failureSnippet.trim() : "";
     }
 
     @JsonProperty("healedStepsCount")
@@ -2433,5 +2506,636 @@ public final class TestExecutionDto
     public void setThreadName(final String threadName)
     {
         this.threadName = threadName != null ? threadName.trim() : "";
+    }
+
+    /**
+     * Resolves a concise, human-readable test label for the Run Report table by stripping
+     * synthetic YAML JUnit wrapper prefixes ({@code Aura_tests_..._yaml_Test}) and generic
+     * runner methods ({@code executeYamlTest}, {@code executeTest}).
+     *
+     * @return clean display test label
+     */
+    @JsonIgnore
+    public String getDisplayTestLabel()
+    {
+        final String baseName = resolveCleanTestBaseName();
+        final String method = this.testMethod != null ? this.testMethod.trim() : "";
+        final boolean hasDescriptiveMethod = !method.isEmpty()
+            && !"executeYamlTest".equalsIgnoreCase(method)
+            && !"executeTest".equalsIgnoreCase(method);
+
+        if (hasDescriptiveMethod)
+        {
+            if (baseName.isEmpty() || "DefaultClass".equals(baseName))
+            {
+                return method;
+            }
+            return baseName + "." + method;
+        }
+        if (!baseName.isEmpty() && !"DefaultClass".equals(baseName))
+        {
+            return baseName;
+        }
+        if (this.title != null && !this.title.isBlank())
+        {
+            return this.title.trim();
+        }
+        return this.testClass != null ? this.testClass : "";
+    }
+
+    private String resolveCleanTestBaseName()
+    {
+        if (this.playbookFile != null && !this.playbookFile.isBlank())
+        {
+            return stripPlaybookExtension(stripDirectoryPrefix(this.playbookFile.trim()));
+        }
+
+        final String simple = stripPlaybookExtension(stripDirectoryPrefix(getSimpleClassName()));
+        final Matcher wrapperMatcher = YAML_WRAPPER_CLASS_PATTERN.matcher(simple);
+        if (wrapperMatcher.matches())
+        {
+            final String inner = wrapperMatcher.group(1);
+            final Matcher folderPrefixMatcher = LOWERCASE_FOLDER_PREFIX_PATTERN.matcher(inner);
+            if (folderPrefixMatcher.matches())
+            {
+                return folderPrefixMatcher.group(1);
+            }
+            return inner;
+        }
+        return simple;
+    }
+
+    private static String stripDirectoryPrefix(final String path)
+    {
+        if (path == null)
+        {
+            return "";
+        }
+        final int slashIdx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        if (slashIdx >= 0 && slashIdx < path.length() - 1)
+        {
+            return path.substring(slashIdx + 1).trim();
+        }
+        return path.trim();
+    }
+
+    private static String stripPlaybookExtension(final String name)
+    {
+        if (name == null)
+        {
+            return "";
+        }
+        final String trimmed = name.trim();
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        for (final String ext : List.of(".yaml", ".yml", ".steps"))
+        {
+            if (lower.endsWith(ext) && trimmed.length() > ext.length())
+            {
+                return trimmed.substring(0, trimmed.length() - ext.length());
+            }
+        }
+        return trimmed;
+    }
+
+    /**
+     * Resolves a clean dataset label for the Run Report table, returning empty string when
+     * no meaningful dataset exists or when it duplicates the test label.
+     *
+     * @return dataset string, or empty string
+     */
+    @JsonIgnore
+    public String getDisplayDataset()
+    {
+        if (this.title == null || this.title.isBlank())
+        {
+            return "";
+        }
+        String cleaned = this.title.trim();
+        if (cleaned.startsWith("[") && cleaned.endsWith("]") && cleaned.indexOf(']') == cleaned.length() - 1 && cleaned.length() >= 2)
+        {
+            cleaned = cleaned.substring(1, cleaned.length() - 1).trim();
+        }
+        if (cleaned.regionMatches(true, 0, "Data Set:", 0, 9))
+        {
+            cleaned = cleaned.substring(9).trim();
+        }
+        if (cleaned.isEmpty() || "default".equalsIgnoreCase(cleaned))
+        {
+            return "";
+        }
+        if (cleaned.equalsIgnoreCase(getDisplayTestLabel()))
+        {
+            return "";
+        }
+        return cleaned;
+    }
+
+    /**
+     * Formats browser and non-default location into a compact environment string for inline display.
+     * Omits {@code Default} and {@code Unknown} placeholders.
+     *
+     * @return environment string (e.g. {@code CHROME_1500X1000} or {@code CHROME_1500X1000 · DE}), or empty string
+     */
+    @JsonIgnore
+    public String getDisplayEnvironment()
+    {
+        final String cleanBrowser = (this.browser != null && !this.browser.isBlank()
+            && !"unknown".equalsIgnoreCase(this.browser.trim()))
+            ? this.browser.trim()
+            : "";
+        final String cleanLocation = (this.location != null && !this.location.isBlank()
+            && !"default".equalsIgnoreCase(this.location.trim())
+            && !"unknown".equalsIgnoreCase(this.location.trim()))
+            ? this.location.trim()
+            : "";
+
+        if (!cleanBrowser.isEmpty() && !cleanLocation.isEmpty())
+        {
+            return cleanBrowser + " · " + cleanLocation;
+        }
+        return !cleanBrowser.isEmpty() ? cleanBrowser : cleanLocation;
+    }
+
+    /**
+     * Pre-computes and caches the first failed step context from {@link #blocks} so it remains
+     * available even after {@link #setBlocks(JsonNode)} clears {@code blocks} to {@code null}.
+     */
+    public void cacheFailedStepContextIfNeeded()
+    {
+        if (this.failedStepContextComputed || this.blocks == null)
+        {
+            return;
+        }
+        final String[] context = extractFirstFailedStepContext(this.blocks);
+        this.cachedFailedStepPrefix = context[0];
+        this.cachedFailedStepInstruction = context[1];
+        this.cachedFailedStepError = context[2];
+        this.failedStepContextComputed = true;
+    }
+
+    /**
+     * Returns a distilled, single-paragraph failure summary (including failing step context when available)
+     * for inline display on failed rows in the Run Report table. Returns empty string for non-failed tests.
+     *
+     * @return distilled failure summary, or empty string
+     */
+    @JsonIgnore
+    public String getDisplayFailureSummary()
+    {
+        final String statusKey = getDisplayStatusKey();
+        if (!"FAILED_UNKNOWN".equals(statusKey) && !"FAILED_KNOWN".equals(statusKey))
+        {
+            return "";
+        }
+
+        cacheFailedStepContextIfNeeded();
+        final String stepPrefix = this.cachedFailedStepPrefix;
+        final String stepInstruction = this.cachedFailedStepInstruction;
+        final String stepError = this.cachedFailedStepError;
+
+        String raw = "";
+        if (isMeaningfulFailureText(this.failureSnippet))
+        {
+            raw = this.failureSnippet.trim();
+        }
+        else if (isMeaningfulFailureText(this.failureReason))
+        {
+            raw = this.failureReason.trim();
+        }
+        else if (isMeaningfulFailureText(stepError))
+        {
+            raw = stepError.trim();
+        }
+        else if (isMeaningfulFailureText(this.failure))
+        {
+            raw = this.failure.trim();
+        }
+
+        return formatFailureSummary(raw, stepPrefix, stepInstruction);
+    }
+
+    /**
+     * Extracts and formats a concise failure summary directly from a raw execution JSON node
+     * (used when building compact {@code run.json} metrics before omitting step trees).
+     *
+     * @param execNode raw execution JSON object
+     * @return distilled failure summary, or empty string
+     */
+    public static String extractFailureSummaryFromJson(final JsonNode execNode)
+    {
+        if (execNode == null || !execNode.isObject())
+        {
+            return "";
+        }
+        final JsonNode stepContainer = (execNode.has("blocks") && execNode.path("blocks").isObject())
+            ? execNode.path("blocks")
+            : execNode;
+        final String[] stepContext = extractFirstFailedStepContext(stepContainer);
+        final String stepPrefix = stepContext[0];
+        final String stepInstruction = stepContext[1];
+        final String stepError = stepContext[2];
+
+        String raw = "";
+        for (final String field : List.of("failureSnippet", "failureReason", "errorMessage", "error"))
+        {
+            if (execNode.hasNonNull(field))
+            {
+                final String val = execNode.path(field).asText("").trim();
+                if (isMeaningfulFailureText(val))
+                {
+                    raw = val;
+                    break;
+                }
+            }
+        }
+        if (raw.isEmpty() && isMeaningfulFailureText(stepError))
+        {
+            raw = stepError.trim();
+        }
+        if (raw.isEmpty() && execNode.hasNonNull("failure"))
+        {
+            final String val = execNode.path("failure").asText("").trim();
+            if (isMeaningfulFailureText(val))
+            {
+                raw = val;
+            }
+        }
+        return formatFailureSummary(raw, stepPrefix, stepInstruction);
+    }
+
+    private static String formatFailureSummary(final String raw, final String stepPrefix, final String stepInstruction)
+    {
+        final String distilled = distillFailureText(raw);
+        if (distilled.isEmpty())
+        {
+            return truncateWithEllipsis(stepPrefix, MAX_FAILURE_SUMMARY_CHARS);
+        }
+
+        final boolean alreadyHasStepPrefix = STEP_PREFIX_PATTERN.matcher(distilled).find()
+            || distilled.regionMatches(true, 0, "Before (", 0, 8)
+            || distilled.regionMatches(true, 0, "Before —", 0, 8)
+            || distilled.regionMatches(true, 0, "Before -", 0, 8)
+            || distilled.regionMatches(true, 0, "After (", 0, 7)
+            || distilled.regionMatches(true, 0, "After —", 0, 7)
+            || distilled.regionMatches(true, 0, "After -", 0, 7);
+
+        final String combined;
+        if (!stepPrefix.isEmpty()
+            && !alreadyHasStepPrefix
+            && (stepInstruction.isEmpty() || !distilled.toLowerCase(Locale.ROOT).contains(stepInstruction.toLowerCase(Locale.ROOT))))
+        {
+            combined = stepPrefix + " — " + distilled;
+        }
+        else
+        {
+            combined = distilled;
+        }
+        return truncateWithEllipsis(combined, MAX_FAILURE_SUMMARY_CHARS);
+    }
+
+    /**
+     * Checks whether {@code candidate} contains non-blank failure text other than the {@code NONE} placeholder.
+     *
+     * @param candidate raw failure text or snippet
+     * @return {@code true} when meaningful failure text is present
+     */
+    public static boolean isMeaningfulFailureText(final String candidate)
+    {
+        return candidate != null && !candidate.isBlank() && !"NONE".equalsIgnoreCase(candidate.trim());
+    }
+
+    /**
+     * Extracts {@code [stepPrefix, stepInstruction, stepError]} for the first failed step in {@code blocksNode}.
+     *
+     * @param blocksNode execution {@code blocks} JSON node
+     * @return 3-element array with prefix, instruction, and error text (all empty when absent)
+     */
+    public static String[] extractFirstFailedStepContext(final JsonNode blocksNode)
+    {
+        final String[] empty = {"", "", ""};
+        if (blocksNode == null || !blocksNode.isObject())
+        {
+            return empty;
+        }
+
+        final int[] stepCounter = {0};
+        for (final String blockKey : List.of("before", "steps", "after"))
+        {
+            final JsonNode arr = blocksNode.path(blockKey);
+            if (arr.isArray())
+            {
+                final String[] found = findFailedStepInArray(arr, stepCounter, blockKey, null);
+                if (found != null)
+                {
+                    return found;
+                }
+            }
+        }
+        return empty;
+    }
+
+    private static String[] findFailedStepInArray(
+        final JsonNode arr,
+        final int[] stepCounter,
+        final String blockKey,
+        final String inheritedLabel)
+    {
+        for (final JsonNode stepNode : arr)
+        {
+            if (stepNode == null || !stepNode.isObject())
+            {
+                continue;
+            }
+            if (inheritedLabel == null && "steps".equals(blockKey))
+            {
+                stepCounter[0]++;
+            }
+
+            if (stepNode.path("optional").asBoolean(false) || stepNode.path("expectedFailure").asBoolean(false))
+            {
+                continue;
+            }
+
+            final String currentLabel = inheritedLabel != null
+                ? inheritedLabel
+                : ("steps".equals(blockKey)
+                    ? ("Step " + stepCounter[0])
+                    : (blockKey.substring(0, 1).toUpperCase(Locale.ROOT) + blockKey.substring(1)));
+
+            final String stepStatus = stepNode.path("status").asText("").trim();
+            final String stepStatusLower = stepStatus.toLowerCase(Locale.ROOT);
+            final boolean hasPassedFlag = stepNode.has("passed") && stepNode.path("passed").isBoolean();
+            final boolean explicitPassedTrue = hasPassedFlag && stepNode.path("passed").asBoolean(false);
+            final boolean explicitNotPassed = hasPassedFlag && !stepNode.path("passed").asBoolean(true);
+            final String stepErr = extractStepErrorText(stepNode);
+            final boolean isNonFailingStatus = !stepStatusLower.isEmpty() && NON_FAILING_STEP_STATUSES.contains(stepStatusLower);
+            final boolean stepFailed = "failed".equalsIgnoreCase(stepStatus)
+                || stepNode.path("failed").asBoolean(false)
+                || explicitNotPassed
+                || (!isNonFailingStatus && !explicitPassedTrue && isMeaningfulFailureText(stepErr));
+
+            final JsonNode subSteps = stepNode.has("subSteps") ? stepNode.path("subSteps") : stepNode.path("sub_steps");
+            if (subSteps.isArray() && !subSteps.isEmpty())
+            {
+                final String[] subFound = findFailedStepInArray(subSteps, stepCounter, blockKey, currentLabel);
+                if (subFound != null && (!stepFailed || isMeaningfulFailureText(subFound[2]) || !isMeaningfulFailureText(stepErr)))
+                {
+                    return subFound;
+                }
+            }
+
+            if (stepFailed)
+            {
+                final String instruction = extractStepInstruction(stepNode);
+                final String cappedInstr = truncateWithEllipsis(instruction, MAX_STEP_LABEL_CHARS);
+                final String prefix = cappedInstr.isEmpty() ? currentLabel : (currentLabel + " (" + cappedInstr + ")");
+                return new String[] {prefix, instruction, stepErr};
+            }
+        }
+        return null;
+    }
+
+    private static String extractStepInstruction(final JsonNode stepNode)
+    {
+        for (final String field : List.of("instruction", "stepInstruction", "title", "name"))
+        {
+            if (stepNode.hasNonNull(field))
+            {
+                final String val = stepNode.path(field).asText("").trim();
+                if (!val.isEmpty())
+                {
+                    return WHITESPACE_RUN_PATTERN.matcher(val).replaceAll(" ").trim();
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String extractStepErrorText(final JsonNode stepNode)
+    {
+        for (final String field : List.of("failureReason", "errorMessage", "error", "failure"))
+        {
+            if (stepNode.hasNonNull(field))
+            {
+                final String val = stepNode.path(field).asText("").trim();
+                if (isMeaningfulFailureText(val))
+                {
+                    return val;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String distillFailureText(final String raw)
+    {
+        if (!isMeaningfulFailureText(raw))
+        {
+            return "";
+        }
+        String text = raw.trim();
+        final Matcher stackMatcher = STACK_FRAME_PATTERN.matcher(text);
+        if (stackMatcher.find() && stackMatcher.start() > 0)
+        {
+            text = text.substring(0, stackMatcher.start()).trim();
+        }
+        boolean strippedHeader;
+        do
+        {
+            strippedHeader = false;
+            final String lowerStart = text.toLowerCase(Locale.ROOT);
+            for (final String marker : FAILURE_LEADING_HEADERS)
+            {
+                if (lowerStart.startsWith(marker))
+                {
+                    text = text.substring(marker.length()).trim();
+                    strippedHeader = true;
+                    break;
+                }
+            }
+        }
+        while (strippedHeader && !text.isEmpty());
+
+        final String lower = text.toLowerCase(Locale.ROOT);
+        int earliestCut = text.length();
+        for (final String marker : FAILURE_TAIL_FOOTERS)
+        {
+            final int idx = lower.indexOf(marker);
+            if (idx > 0 && idx < earliestCut)
+            {
+                earliestCut = idx;
+            }
+        }
+        text = text.substring(0, earliestCut).trim();
+        text = WHITESPACE_RUN_PATTERN.matcher(text).replaceAll(" ").trim();
+        if (text.isEmpty())
+        {
+            return "";
+        }
+        final Matcher fqcnMatcher = FQCN_EXCEPTION_PATTERN.matcher(text);
+        if (fqcnMatcher.find())
+        {
+            text = fqcnMatcher.group(2) + ": " + text.substring(fqcnMatcher.end());
+        }
+        return text.trim();
+    }
+
+    private static String truncateWithEllipsis(final String text, final int maxChars)
+    {
+        if (text == null || text.isEmpty() || text.length() <= maxChars)
+        {
+            return text != null ? text : "";
+        }
+        return text.substring(0, maxChars - 1).trim() + "…";
+    }
+
+    /**
+     * Returns a compact currency cost string for the Run Report table (e.g. {@code $0.42} or {@code $0.0012}),
+     * or empty string when no AI usage occurred.
+     *
+     * @return compact cost string, or empty string
+     */
+    @JsonIgnore
+    public String getLlmCostDisplay()
+    {
+        final double cost = getLlmCost();
+        if (getLlmCallsCount() <= 0 && getLlmTotalTokens() <= 0L && cost <= 0.0)
+        {
+            return "";
+        }
+        if (Double.isNaN(cost) || Double.isInfinite(cost) || cost <= 0.0)
+        {
+            return "$0.00";
+        }
+        final BigDecimal roundedUp = BigDecimal.valueOf(cost).setScale(4, RoundingMode.CEILING);
+        if (roundedUp.compareTo(new BigDecimal("0.0100")) >= 0)
+        {
+            return String.format(Locale.US, "$%.2f", roundedUp.doubleValue());
+        }
+        return "$" + roundedUp.toPlainString();
+    }
+
+    /**
+     * Returns a compact rounded token count string (e.g. {@code 480k tok} or {@code 1.17M tok}),
+     * or empty string when zero tokens were used.
+     *
+     * @return compact token string, or empty string
+     */
+    @JsonIgnore
+    public String getLlmTokensCompact()
+    {
+        final long tokens = getLlmTotalTokens();
+        if (tokens >= 999_500L)
+        {
+            return String.format(Locale.US, "%.2fM tok", tokens / 1_000_000.0);
+        }
+        if (tokens >= 1_000L)
+        {
+            return Math.round(tokens / 1_000.0) + "k tok";
+        }
+        if (tokens > 0L)
+        {
+            return tokens + " tok";
+        }
+        return "";
+    }
+
+    /**
+     * Returns detailed AI usage breakdown text for hover tooltips.
+     *
+     * @return tooltip summary string
+     */
+    @JsonIgnore
+    public String getAiUsageTooltip()
+    {
+        final String tokensUs = String.format(Locale.US, "%,d", getLlmTotalTokens());
+        return getLlmCallsCount() + " calls · " + tokensUs + " tokens ($" + getLlmCostFormatted() + ")";
+    }
+
+    /**
+     * Returns numeric sort priority placing failures first:
+     * {@code FAIL (0) -> KNOWN FAIL (1) -> RUNNING (2) -> SUCCEEDED-FIXED (3) -> PASSED (4) -> SKIPPED (5)}.
+     *
+     * @return numeric rank for default Run Report ordering
+     */
+    @JsonIgnore
+    public int getStatusSortRank()
+    {
+        return switch (getDisplayStatusKey())
+        {
+            case "FAILED_UNKNOWN" -> 0;
+            case "FAILED_KNOWN" -> 1;
+            case "RUNNING" -> 2;
+            case "SUCCEEDED_FIXED" -> 3;
+            case "PASSED" -> 4;
+            case "SKIPPED" -> 5;
+            default -> 6;
+        };
+    }
+
+    /**
+     * Comparator for ordering executions in the Run Report table with failures first,
+     * followed by clean test label and dataset alphabetically.
+     *
+     * @param a first execution
+     * @param b second execution
+     * @return comparison result
+     */
+    public static int compareForRunReport(final TestExecutionDto a, final TestExecutionDto b)
+    {
+        if (a == b)
+        {
+            return 0;
+        }
+        if (a == null)
+        {
+            return 1;
+        }
+        if (b == null)
+        {
+            return -1;
+        }
+        final int rankDiff = Integer.compare(a.getStatusSortRank(), b.getStatusSortRank());
+        if (rankDiff != 0)
+        {
+            return rankDiff;
+        }
+        final int labelDiff = a.getDisplayTestLabel().compareToIgnoreCase(b.getDisplayTestLabel());
+        if (labelDiff != 0)
+        {
+            return labelDiff;
+        }
+        return a.getDisplayDataset().compareToIgnoreCase(b.getDisplayDataset());
+    }
+
+    /**
+     * Flattens all executions from the given test class summaries and sorts them with
+     * {@link #compareForRunReport(TestExecutionDto, TestExecutionDto)}.
+     *
+     * @param classes test class summaries
+     * @return sorted list of executions
+     */
+    public static List<TestExecutionDto> collectAndSortForRunReport(final List<TestClassSummaryDto> classes)
+    {
+        if (classes == null || classes.isEmpty())
+        {
+            return List.of();
+        }
+        final List<TestExecutionDto> collected = new ArrayList<>();
+        for (final TestClassSummaryDto cls : classes)
+        {
+            if (cls != null && cls.getExecutions() != null)
+            {
+                for (final TestExecutionDto exec : cls.getExecutions())
+                {
+                    if (exec != null)
+                    {
+                        collected.add(exec);
+                    }
+                }
+            }
+        }
+        collected.sort(TestExecutionDto::compareForRunReport);
+        return collected;
     }
 }
