@@ -430,8 +430,8 @@ public final class StaticResourceSyntaxTest
             "index.html must reference report-manager.js with cache buster ?v=1.1.12"
         );
         Assertions.assertTrue(
-            indexContent.contains("dashboard-styles.css?v=1.2.10"),
-            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.10"
+            indexContent.contains("dashboard-styles.css?v=1.2.11"),
+            "index.html must reference dashboard-styles.css with cache buster ?v=1.2.11"
         );
         Assertions.assertTrue(
             indexContent.contains("dashboard-chat.js?v=1.2.9"),

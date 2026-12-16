@@ -56,6 +56,16 @@ public final class AuraSettingsService
     private static final Logger LOGGER = LoggerFactory.getLogger(AuraSettingsService.class);
     private static final String DEV_NEO_FILE = "dev-neodymium.properties";
     private static final String BROWSER_FILE = "browser.properties";
+    private static final String NEODYMIUM_PROPERTIES_FILE = "neodymium.properties";
+    private static final String AI_PROPERTIES_FILE = "ai.properties";
+    private static final String CREDENTIALS_FILE = "credentials.properties";
+    private static final String AI_API_KEY_PROPERTY = "neodymium.ai.apiKey";
+    private static final List<String> API_KEY_CONFIG_PRECEDENCE = List.of(
+            NEODYMIUM_PROPERTIES_FILE,
+            AI_PROPERTIES_FILE,
+            CREDENTIALS_FILE,
+            DEV_NEO_FILE
+    );
     private static final Pattern KEY_VALUE_PATTERN = Pattern.compile("^\\s*([a-zA-Z0-9_.-]+)\\s*[:=]\\s*(.*)$");
     // Used solely to reset buffered description comments across commented-out property examples
     private static final Pattern COMMENTED_PROPERTY_EXAMPLE_PATTERN = Pattern.compile(
@@ -117,7 +127,14 @@ public final class AuraSettingsService
      */
     public boolean hasConfiguredApiKey()
     {
-        // 1. Direct configuration from AiConfiguration
+        // 1. Check active property files in this service's configured directory (handles custom workspace configDir)
+        final String configDirKey = resolveApiKeyFromConfigDirectory();
+        if (isValidApiKey(configDirKey))
+        {
+            return true;
+        }
+
+        // 2. Direct configuration from AiConfiguration
         try
         {
             final String aiApiKey = AiConfiguration.getInstance().aiApiKey();
@@ -130,14 +147,14 @@ public final class AuraSettingsService
         {
         }
 
-        // 2. Check System properties
-        final String sysPropKey = System.getProperty("neodymium.ai.apiKey");
+        // 3. Check System properties
+        final String sysPropKey = System.getProperty(AI_API_KEY_PROPERTY);
         if (isValidApiKey(sysPropKey))
         {
             return true;
         }
 
-        // 3. Check environment variables (standard Gemini or Neodymium AI)
+        // 4. Check environment variables (standard Gemini or Neodymium AI)
         final String geminiEnv = System.getenv("GEMINI_API_KEY");
         if (isValidApiKey(geminiEnv))
         {
@@ -150,7 +167,7 @@ public final class AuraSettingsService
             return true;
         }
 
-        // 4. Check active provider-specific keys (e.g. OpenAI, Anthropic, Vertex, Mistral)
+        // 5. Check active provider-specific keys (e.g. OpenAI, Anthropic, Vertex, Mistral)
         String resolvedProvider = "gemini";
         try
         {
@@ -179,6 +196,66 @@ public final class AuraSettingsService
         }
 
         return false;
+    }
+
+    /**
+     * Resolves {@code neodymium.ai.apiKey} case-insensitively in a single pass per file from active
+     * property files inside {@link #configDirectory} in precedence order: {@code neodymium.properties},
+     * {@code ai.properties}, {@code credentials.properties}, then {@code dev-neodymium.properties}.
+     * Callers like {@link #hasConfiguredApiKey()} still fall back to {@link AiConfiguration}, system
+     * properties, and environment variables when absent or unresolved.
+     *
+     * @return the effective active value, or {@code null} if not defined
+     */
+    String resolveApiKeyFromConfigDirectory()
+    {
+        if (configDirectory == null || !Files.isDirectory(configDirectory))
+        {
+            return null;
+        }
+
+        String resolved = null;
+        for (final String fileName : API_KEY_CONFIG_PRECEDENCE)
+        {
+            final String fileValue = readActivePropertyValue(configDirectory.resolve(fileName), AI_API_KEY_PROPERTY);
+            if (fileValue != null)
+            {
+                resolved = fileValue;
+            }
+        }
+        return resolved;
+    }
+
+    private static String readActivePropertyValue(final Path path, final String targetKey)
+    {
+        if (!Files.isRegularFile(path))
+        {
+            return null;
+        }
+
+        String found = null;
+        try
+        {
+            final List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
+            for (final String line : lines)
+            {
+                final String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!"))
+                {
+                    continue;
+                }
+                final Matcher matcher = KEY_VALUE_PATTERN.matcher(line);
+                if (matcher.find() && targetKey.equalsIgnoreCase(matcher.group(1).trim()))
+                {
+                    found = matcher.group(2).trim();
+                }
+            }
+        }
+        catch (final IOException e)
+        {
+            LOGGER.debug("Failed to inspect {} for {}", path, targetKey, e);
+        }
+        return found;
     }
 
     private static boolean isValidApiKey(final String key)

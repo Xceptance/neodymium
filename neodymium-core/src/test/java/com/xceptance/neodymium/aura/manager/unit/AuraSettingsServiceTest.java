@@ -656,4 +656,19 @@ public final class AuraSettingsServiceTest
             System.clearProperty("neodymium.ai.apiKey");
         }
     }
+
+    @Test
+    public void testHasConfiguredApiKey_ReadsDevNeoPropertiesInCustomConfigDir(@TempDir final Path tempDir) throws IOException
+    {
+        final String aiContent = """
+                neodymium.ai.provider = gemini
+                # neodymium.ai.apiKey = ${GEMINI_API_KEY}
+                """;
+        Files.writeString(tempDir.resolve("ai.properties"), aiContent);
+
+        final AuraSettingsService service = new AuraSettingsService(tempDir);
+        Files.writeString(tempDir.resolve("dev-neodymium.properties"), "neodymium.ai.apiKey = custom-dir-key-999\n");
+        Assertions.assertTrue(service.hasConfiguredApiKey(),
+                "Active API key in custom configDir/dev-neodymium.properties must be detected");
+    }
 }

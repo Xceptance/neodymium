@@ -8,4 +8,5 @@ target/
 selenide-results/
 storage/
 data/
+dev-*.properties
 config/credentials.properties
