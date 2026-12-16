@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.neodymium.ai.config.AiConfiguration;
 
 /**
  * Unit tests for AuraSettingsService property file parsing, ordering, log4j exclusion,
@@ -670,5 +671,24 @@ public final class AuraSettingsServiceTest
         Files.writeString(tempDir.resolve("dev-neodymium.properties"), "neodymium.ai.apiKey = custom-dir-key-999\n");
         Assertions.assertTrue(service.hasConfiguredApiKey(),
                 "Active API key in custom configDir/dev-neodymium.properties must be detected");
+    }
+
+    @Test
+    public void testSavingCredentialsAndNeodymiumPropertiesResetsAiConfiguration(@TempDir final Path tempDir) throws IOException
+    {
+        Files.writeString(tempDir.resolve("credentials.properties"), "neodymium.ai.apiKey = initial-cred\n");
+        Files.writeString(tempDir.resolve("neodymium.properties"), "neodymium.ai.linter.enabled = true\n");
+
+        final AuraSettingsService service = new AuraSettingsService(tempDir);
+
+        final AiConfiguration beforeCredSave = AiConfiguration.getInstance();
+        service.savePropertyFile("credentials.properties", Map.of("neodymium.ai.apiKey", "updated-cred"));
+        Assertions.assertNotSame(beforeCredSave, AiConfiguration.getInstance(),
+                "Saving credentials.properties must reset cached AiConfiguration");
+
+        final AiConfiguration beforeNeoSave = AiConfiguration.getInstance();
+        service.savePropertyFile("neodymium.properties", Map.of("neodymium.ai.linter.enabled", "false"));
+        Assertions.assertNotSame(beforeNeoSave, AiConfiguration.getInstance(),
+                "Saving neodymium.properties must reset cached AiConfiguration");
     }
 }

@@ -71,20 +71,37 @@ public final class MistralLlmProvider implements LlmProvider
      */
     public MistralLlmProvider()
     {
-        this.config = AiConfiguration.getInstance();
-        
-        // Resolve Mistral specific properties or fallback to globals
-        final String resolvedKey = this.config.getProperty("neodymium.ai.mistral.apiKey", this.config.getApiKey("mistral"));
-        this.apiKey = resolvedKey != null ? resolvedKey : System.getenv("MISTRAL_API_KEY");
-        
+        this(null, AiConfiguration.getInstance());
+    }
+
+    /**
+     * Constructs a MistralLlmProvider bound to a specific configuration role.
+     *
+     * @param role   optional configuration role (e.g. "linter", "execution")
+     * @param config configuration instance to resolve properties from
+     */
+    public MistralLlmProvider(final String role, final AiConfiguration config)
+    {
+        this.config = config != null ? config : AiConfiguration.getInstance();
+        this.apiKey = LlmProviderFactory.resolveRoleApiKey(role, this.config, "mistral", "MISTRAL_API_KEY", true);
+
         if (this.apiKey == null || this.apiKey.isBlank())
         {
-            throw new IllegalArgumentException("Mistral API key is missing. Please configure neodymium.ai.mistral.apiKey or set MISTRAL_API_KEY.");
+            throw new MissingApiKeyException("Mistral API key is missing. Please configure neodymium.ai.mistral.apiKey or set MISTRAL_API_KEY.");
         }
 
-        this.modelName = this.config.getProperty("neodymium.ai.mistral.model", this.config.getModel("mistral"));
-
+        this.modelName = LlmProviderFactory.resolveRoleModel(role, this.config, "mistral", "mistral-large-latest", true);
         this.baseUrl = this.config.getProperty("neodymium.ai.mistral.baseUrl", "https://api.mistral.ai/v1");
+    }
+
+    String getModelName()
+    {
+        return this.modelName;
+    }
+
+    String getApiKey()
+    {
+        return this.apiKey;
     }
 
     /**

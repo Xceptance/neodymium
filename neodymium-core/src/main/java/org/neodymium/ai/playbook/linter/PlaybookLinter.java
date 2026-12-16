@@ -25,11 +25,13 @@ package org.neodymium.ai.playbook.linter;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Supplier;
 import org.neodymium.ai.client.LlmCapability;
 import org.neodymium.ai.client.LlmProvider;
-import org.neodymium.ai.client.LlmRegistry;
+import org.neodymium.ai.client.LlmProviderFactory;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
+import org.neodymium.ai.client.MissingApiKeyException;
 import org.neodymium.ai.client.MockLlmProvider;
 import org.neodymium.ai.client.ReasoningEffort;
 import org.neodymium.ai.client.ResponseSchema;
@@ -60,14 +62,15 @@ public final class PlaybookLinter
 
     private final AiSession session;
     private final LlmProvider customProvider;
-    private LlmRegistry standaloneRegistry;
+    private final boolean ignoreEnabledFlag;
+    private final Supplier<AiConfiguration> configSupplier;
 
     /**
      * Constructs a standalone PlaybookLinter using the default LLM registry configuration.
      */
     public PlaybookLinter()
     {
-        this((AiSession) null);
+        this(null, null, false, AiConfiguration::getInstance);
     }
 
     /**
@@ -77,8 +80,7 @@ public final class PlaybookLinter
      */
     public PlaybookLinter(final LlmProvider provider)
     {
-        this.session = null;
-        this.customProvider = provider;
+        this(null, provider, false, AiConfiguration::getInstance);
     }
 
     /**
@@ -88,8 +90,44 @@ public final class PlaybookLinter
      */
     public PlaybookLinter(final AiSession session)
     {
+        this(session, null, false, AiConfiguration::getInstance);
+    }
+
+    private PlaybookLinter(
+        final AiSession session,
+        final LlmProvider customProvider,
+        final boolean ignoreEnabledFlag,
+        final Supplier<AiConfiguration> configSupplier
+    )
+    {
         this.session = session;
-        this.customProvider = null;
+        this.customProvider = customProvider;
+        this.ignoreEnabledFlag = ignoreEnabledFlag;
+        this.configSupplier = configSupplier != null ? configSupplier : AiConfiguration::getInstance;
+    }
+
+    /**
+     * Creates an on-demand PlaybookLinter for interactive editor requests.
+     * Runs even when automatic test pre-flight linting ({@code neodymium.ai.linter.enabled}) is disabled,
+     * and resolves configuration freshly on each invocation.
+     *
+     * @return a standalone on-demand PlaybookLinter instance
+     */
+    public static PlaybookLinter forOnDemand()
+    {
+        return forOnDemand(AiConfiguration::new);
+    }
+
+    /**
+     * Creates an on-demand PlaybookLinter using an explicit {@link AiConfiguration} supplier
+     * (e.g. scoped to an external workspace config directory) resolved freshly on each invocation.
+     *
+     * @param configSupplier supplier providing the configuration for each review run
+     * @return a standalone on-demand PlaybookLinter instance
+     */
+    public static PlaybookLinter forOnDemand(final Supplier<AiConfiguration> configSupplier)
+    {
+        return new PlaybookLinter(null, null, true, configSupplier);
     }
 
     /**
@@ -126,7 +164,7 @@ public final class PlaybookLinter
             return PlaybookLinterResult.success(Collections.emptyList());
         }
 
-        final AiConfiguration config = AiConfiguration.getInstance();
+        final AiConfiguration config = this.configSupplier.get();
         boolean enabled = config.isLinterEnabled();
 
         if (this.session != null && this.session.data() != null)
@@ -138,7 +176,7 @@ public final class PlaybookLinter
             }
         }
 
-        if (!enabled)
+        if (!this.ignoreEnabledFlag && !enabled)
         {
             LOGGER.debug("Playbook pre-flight linter is disabled (neodymium.ai.linter.enabled=false).");
             return PlaybookLinterResult.failure("Playbook pre-flight linter is disabled (neodymium.ai.linter.enabled=false).");
@@ -162,42 +200,26 @@ public final class PlaybookLinter
             }
             if (provider == null && this.session == null)
             {
-                final LlmRegistry registry = getOrCreateStandaloneRegistry(config);
-                try
-                {
-                    provider = registry.getProvider(LlmCapability.LINTER);
-                }
-                catch (final IllegalStateException ignored)
-                {
-                    provider = null;
-                }
-                if (provider == null)
-                {
-                    synchronized (this)
-                    {
-                        this.standaloneRegistry = null;
-                    }
-                }
+                provider = LlmProviderFactory.createProvider("linter", config);
             }
 
             if (provider == null)
             {
-                if (this.session == null && this.customProvider == null)
-                {
-                    synchronized (this)
-                    {
-                        this.standaloneRegistry = null;
-                    }
-                }
                 LOGGER.warn("⚠️ No LLM provider registered for capability {}", LlmCapability.LINTER);
-                return PlaybookLinterResult.failure("No LLM provider registered for capability " + LlmCapability.LINTER
-                        + ". Ensure GEMINI_API_KEY environment variable is set or configured in ai.properties.");
+                return PlaybookLinterResult.failure(
+                    "No LLM provider registered for capability " + LlmCapability.LINTER
+                        + ". Ensure GEMINI_API_KEY environment variable is set or configured in ai.properties.",
+                    PlaybookLinterResult.ERROR_CODE_API_KEY_MISSING
+                );
             }
 
             if (this.customProvider == null
-                && provider instanceof MockLlmProvider
-                && !"true".equalsIgnoreCase(System.getProperty("neodymium.ai.linter.enabled"))
-                && (this.session == null || this.session.data() == null || !"true".equals(String.valueOf(this.session.data().get("neodymium.ai.linter.enabled")))))
+                && provider instanceof MockLlmProvider mockProvider
+                && (!mockProvider.hasQueuedResponses()
+                    || (!this.ignoreEnabledFlag
+                        && !"true".equalsIgnoreCase(System.getProperty("neodymium.ai.linter.enabled"))
+                        && (this.session == null || this.session.data() == null
+                            || !"true".equals(String.valueOf(this.session.data().get("neodymium.ai.linter.enabled")))))))
             {
                 LOGGER.debug("Playbook pre-flight linter is automatically bypassed for MockLlmProvider to protect test step response queue.");
                 return PlaybookLinterResult.success(Collections.emptyList());
@@ -345,32 +367,24 @@ public final class PlaybookLinter
         }
         catch (final Throwable t)
         {
-            if (this.session == null && this.customProvider == null)
-            {
-                synchronized (this)
-                {
-                    this.standaloneRegistry = null;
-                }
-            }
             LOGGER.warn("⚠️ Pre-flight playbook linter encountered an error and was skipped gracefully: {}", t.getMessage(), t);
-            return PlaybookLinterResult.failure(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+            final String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            final String errorCode = hasCause(t, MissingApiKeyException.class) ? PlaybookLinterResult.ERROR_CODE_API_KEY_MISSING : null;
+            return PlaybookLinterResult.failure(msg, errorCode);
         }
     }
 
-    /**
-     * Lazily bootstraps and caches an {@link LlmRegistry} for standalone on-demand executions.
-     *
-     * @param config the AI configuration
-     * @return the standalone LlmRegistry instance
-     */
-    private synchronized LlmRegistry getOrCreateStandaloneRegistry(final AiConfiguration config)
+    private static boolean hasCause(final Throwable throwable, final Class<? extends Throwable> targetType)
     {
-        if (this.standaloneRegistry == null)
+        Throwable current = throwable;
+        while (current != null)
         {
-            final LlmRegistry reg = new LlmRegistry();
-            LlmRegistry.bootstrap(reg, config);
-            this.standaloneRegistry = reg;
+            if (targetType.isInstance(current))
+            {
+                return true;
+            }
+            current = current.getCause();
         }
-        return this.standaloneRegistry;
+        return false;
     }
 }

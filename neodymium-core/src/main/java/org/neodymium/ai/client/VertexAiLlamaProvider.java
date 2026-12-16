@@ -25,7 +25,6 @@ package org.neodymium.ai.client;
 
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.Content;
-import dev.langchain4j.data.message.ImageContent;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.UserMessage;
@@ -74,20 +73,26 @@ public final class VertexAiLlamaProvider implements LlmProvider
      */
     public VertexAiLlamaProvider()
     {
-        this.config = AiConfiguration.getInstance();
+        this(null, AiConfiguration.getInstance());
+    }
 
-        // Resolve api key from properties or env
-        final String resolvedKey = this.config.getProperty("neodymium.ai.vertex.apiKey", null);
-        this.apiKey = resolvedKey != null ? resolvedKey : System.getenv("VERTEX_API_KEY");
+    /**
+     * Constructs a VertexAiLlamaProvider bound to a specific configuration role.
+     *
+     * @param role   optional configuration role (e.g. "linter", "execution")
+     * @param config configuration instance to resolve properties from
+     */
+    public VertexAiLlamaProvider(final String role, final AiConfiguration config)
+    {
+        this.config = config != null ? config : AiConfiguration.getInstance();
+        this.apiKey = LlmProviderFactory.resolveRoleApiKey(role, this.config, "vertex", "VERTEX_API_KEY", false);
 
         if (this.apiKey == null || this.apiKey.isBlank())
         {
-            throw new IllegalArgumentException("Vertex API key is missing. Please configure neodymium.ai.vertex.apiKey or set VERTEX_API_KEY.");
+            throw new MissingApiKeyException("Vertex API key is missing. Please configure neodymium.ai.vertex.apiKey or set VERTEX_API_KEY.");
         }
 
-        // Resolve model name, default to llama-4-maverick-17b-128e-instruct-maas
-        final String resolvedModel = this.config.getProperty("neodymium.ai.vertex.model", null);
-        this.modelName = resolvedModel != null ? resolvedModel : "llama-4-maverick-17b-128e-instruct-maas";
+        this.modelName = LlmProviderFactory.resolveRoleModel(role, this.config, "vertex", "llama-4-maverick-17b-128e-instruct-maas", false);
 
         // Resolve base URL for Model-as-a-Service OpenAI-compatible endpoint
         final String resolvedBaseUrl = this.config.getProperty("neodymium.ai.vertex.baseUrl", null);
@@ -102,6 +107,16 @@ public final class VertexAiLlamaProvider implements LlmProvider
             this.baseUrl = String.format("https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/endpoints/openapi",
                 location, projectId, location);
         }
+    }
+
+    String getModelName()
+    {
+        return this.modelName;
+    }
+
+    String getApiKey()
+    {
+        return this.apiKey;
     }
 
     /**

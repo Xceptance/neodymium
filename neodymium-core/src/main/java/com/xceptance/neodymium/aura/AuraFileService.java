@@ -30,6 +30,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
@@ -2528,6 +2529,150 @@ public final class AuraFileService
         }
     }
 
+    /**
+     * Checks whether a relative resource path is syntactically safe and does not attempt directory traversal.
+     *
+     * @param relativePath candidate relative path
+     * @return {@code true} if safe and relative, {@code false} otherwise
+     */
+    public static boolean isSafeRelativePath(final String relativePath)
+    {
+        if (relativePath == null || relativePath.isBlank())
+        {
+            return false;
+        }
+        final String normalized = relativePath.trim().replace('\\', '/');
+        if (normalized.startsWith("/"))
+        {
+            return false;
+        }
+        try
+        {
+            final Path parsed = Path.of(normalized);
+            if (parsed.isAbsolute())
+            {
+                return false;
+            }
+            final Path norm = parsed.normalize();
+            final String normStr = norm.toString().replace('\\', '/');
+            if (normStr.isEmpty() || ".".equals(normStr))
+            {
+                return false;
+            }
+            for (final Path segment : norm)
+            {
+                if ("..".equals(segment.toString()))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (final InvalidPathException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Builds ordered, safe workspace-relative candidate paths for an include directive:
+     * parent-relative (when applicable), root-relative, and {@code ai-playbooks/}-relative.
+     *
+     * @param parentRelativePath relative path of the parent file (may be {@code null} or blank)
+     * @param includePath        raw include path
+     * @return ordered list of distinct safe candidate paths
+     */
+    public static List<String> buildSafeIncludeCandidates(final String parentRelativePath, final String includePath)
+    {
+        if (includePath == null || includePath.isBlank())
+        {
+            return List.of();
+        }
+        final String cleanInclude = includePath.trim().replace('\\', '/');
+        final String cleanParent = parentRelativePath != null ? parentRelativePath.trim().replace('\\', '/') : "";
+        final Set<String> candidates = new LinkedHashSet<>();
+
+        if (!cleanParent.isBlank()
+                && !cleanInclude.startsWith("/")
+                && !cleanInclude.startsWith("playbooks/")
+                && !cleanInclude.startsWith("ai-playbooks/")
+                && !cleanInclude.startsWith("src/"))
+        {
+            try
+            {
+                final Path parentDir = Path.of(cleanParent).getParent();
+                if (parentDir != null)
+                {
+                    final String siblingResolved = parentDir.resolve(cleanInclude).normalize().toString().replace('\\', '/');
+                    if (isSafeRelativePath(siblingResolved))
+                    {
+                        candidates.add(siblingResolved);
+                    }
+                }
+            }
+            catch (final InvalidPathException e)
+            {
+                LOGGER.debug("Could not resolve relative include '{}' from '{}': {}", includePath, parentRelativePath, e.getMessage());
+            }
+        }
+
+        try
+        {
+            final String normalizedRoot = Path.of(cleanInclude).normalize().toString().replace('\\', '/');
+            if (isSafeRelativePath(normalizedRoot))
+            {
+                candidates.add(normalizedRoot);
+                if (!normalizedRoot.startsWith("ai-playbooks/"))
+                {
+                    final String aiCandidate = Path.of("ai-playbooks", normalizedRoot).normalize().toString().replace('\\', '/');
+                    if (isSafeRelativePath(aiCandidate))
+                    {
+                        candidates.add(aiCandidate);
+                    }
+                }
+            }
+        }
+        catch (final InvalidPathException e)
+        {
+            LOGGER.debug("Could not resolve root include '{}': {}", includePath, e.getMessage());
+        }
+
+        return List.copyOf(candidates);
+    }
+
+    private String resolveExactWorkspaceInclude(
+            final String parentRelativePath,
+            final String includePath,
+            final List<String> availableIncludes)
+    {
+        final File configuredDir = getResourcesDirectory();
+        for (final String candidate : buildSafeIncludeCandidates(parentRelativePath, includePath))
+        {
+            if (configuredDir != null)
+            {
+                try
+                {
+                    final File resourcesDir = configuredDir.getCanonicalFile();
+                    final File target = new File(resourcesDir, candidate).getCanonicalFile();
+                    if (target.toPath().normalize().startsWith(resourcesDir.toPath().normalize())
+                            && target.exists() && target.isFile())
+                    {
+                        return candidate;
+                    }
+                }
+                catch (final Exception e)
+                {
+                    LOGGER.debug("Exact include probe failed for '{}': {}", candidate, e.getMessage());
+                }
+            }
+            else if (availableIncludes != null && availableIncludes.contains(candidate))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     public File resolveCanonicalFile(final String file) throws IOException
     {
         final File resourcesDir = getResourcesDirectory().getCanonicalFile();
@@ -3438,36 +3583,21 @@ public final class AuraFileService
         if (main instanceof List<?> ml)   { for (final Object o : ml) { if (o != null) allSteps.add(o.toString()); } }
         if (after instanceof List<?> al)  { for (final Object o : al) { if (o != null) allSteps.add(o.toString()); } }
 
+        final String cleanParent = relativePath != null ? relativePath.trim().replace('\\', '/') : "";
         for (final String step : allSteps)
         {
             final Matcher m = includePattern.matcher(step.trim());
             if (m.matches())
             {
                 final String includePath = m.group(1).trim();
-                if (availableIncludes.contains(includePath))
+                final String resolvedFound = resolveExactWorkspaceInclude(cleanParent, includePath, availableIncludes);
+                if (resolvedFound != null)
                 {
-                    foundIncludes.add(includePath);
+                    foundIncludes.add(resolvedFound);
                 }
                 else
                 {
-                    // Also try resolving directly on disk for robustness
-                    boolean exists = false;
-                    try
-                    {
-                        final File resolved = resolveCanonicalFile(includePath);
-                        exists = resolved.exists() && resolved.isFile();
-                    }
-                    catch (final Exception ignored)
-                    {
-                    }
-                    if (exists)
-                    {
-                        foundIncludes.add(includePath);
-                    }
-                    else
-                    {
-                        missingIncludes.add(includePath);
-                    }
+                    missingIncludes.add(includePath);
                 }
             }
         }
