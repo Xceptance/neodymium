@@ -825,6 +825,7 @@ public abstract class AiSession implements AutoCloseable
         {
             try
             {
+                this.executionContext.clearSteps();
                 if (afterSteps != null && !afterSteps.isEmpty())
                 {
                     for (int i = afterSteps.size() - 1; i >= 0; i--)

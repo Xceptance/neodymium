@@ -1757,6 +1757,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                             execCtx.getTransientData().put("playbook.afterSteps", afterSteps);
                         }
                         afterSteps.addAll(flat);
+                        execCtx.clearSteps();
                     }
 
                     appendExecutedSteps(execCtx, playbookSteps);
@@ -1902,6 +1903,7 @@ public final class NeodymiumAiRunner implements TestTemplateInvocationContextPro
                 {
                     return;
                 }
+                execCtx.clearSteps();
                 @SuppressWarnings("unchecked")
                 final List<PlaybookStep> afterSteps = (List<PlaybookStep>) execCtx.getTransientData().remove("playbook.afterStepsToRun");
                 if (afterSteps != null && !afterSteps.isEmpty())

@@ -3049,6 +3049,105 @@ public class NeodymiumAiRunnerTest
         }
     }
 
+    /**
+     * Goal: Verifies that when the main playbook step fails and {@code after:} teardown runs on the same
+     * {@link ExecutionContext}, any leftover steps remaining on the context are cleared before {@code after:}
+     * executes and never run after teardown completes.
+     */
+    @Test
+    public void testRunAfterPlaybookClearsLeftoverExecutionContextSteps() throws Throwable
+    {
+        try
+        {
+            final NeodymiumAiRunner runner = new NeodymiumAiRunner();
+            final Method method = SampleAfterBlockFailureClass.class.getMethod("testAfterPlaybook");
+            final ExtensionContext extensionContext = createMockExtensionContext(SampleAfterBlockFailureClass.class, method);
+
+            final List<TestTemplateInvocationContext> invocations =
+                runner.provideTestTemplateInvocationContexts(extensionContext).toList();
+            Assertions.assertFalse(invocations.isEmpty());
+
+            final List<Extension> extensions = invocations.get(0).getAdditionalExtensions();
+            final BeforeEachCallback beforeEach = (BeforeEachCallback) extensions.stream()
+                .filter(e -> e instanceof BeforeEachCallback)
+                .findFirst()
+                .orElseThrow();
+            final AfterEachCallback afterEach = (AfterEachCallback) extensions.stream()
+                .filter(e -> e instanceof AfterEachCallback)
+                .findFirst()
+                .orElseThrow();
+            final InvocationInterceptor interceptor = (InvocationInterceptor) extensions.stream()
+                .filter(e -> e instanceof InvocationInterceptor)
+                .findFirst()
+                .orElseThrow();
+
+            beforeEach.beforeEach(extensionContext);
+            final AiSession session = (AiSession) extensionContext.getStore(null).get(AiSession.class);
+            Assertions.assertNotNull(session);
+
+            final AtomicBoolean afterStepExecuted = new AtomicBoolean(false);
+            final AtomicBoolean leftoverStepExecuted = new AtomicBoolean(false);
+
+            final LlmProvider conditionalLlm = new LlmProvider()
+            {
+                @Override
+                public LlmResponse chat(final LlmRequest request)
+                {
+                    final String userMsg = request.userMessage() != null ? request.userMessage() : "";
+                    if (userMsg.contains("Main Step"))
+                    {
+                        throw new RuntimeException("Simulated main step failure",
+                            new ConclusiveFailureException("Simulated main step failure"));
+                    }
+                    if (userMsg.contains("Failing Teardown Step"))
+                    {
+                        afterStepExecuted.set(true);
+                    }
+                    return new LlmResponse(
+                        "[]",
+                        new TokenUsage(10, 0, 10),
+                        "mock-model",
+                        List.of(new ToolCall("mock_call", "complete_step", JsonNodeFactory.instance.objectNode())),
+                        null
+                    );
+                }
+
+                @Override
+                public Set<LlmCapability> getCapabilities()
+                {
+                    return Set.of(LlmCapability.values());
+                }
+            };
+
+            session.getLlmRegistry().setDefaultProvider(conditionalLlm);
+            for (final LlmCapability cap : LlmCapability.values())
+            {
+                session.getLlmRegistry().registerProvider(cap, conditionalLlm);
+            }
+
+            // Simulate a leftover step sitting on ExecutionContext underneath the main step
+            final ExecutionContext execCtx = session.getExecutionContext();
+            execCtx.pushStep(ctx -> leftoverStepExecuted.set(true));
+
+            Assertions.assertThrows(Throwable.class, () -> interceptor.interceptTestMethod(
+                () -> null,
+                mockReflectiveInvocationContext(method),
+                extensionContext
+            ));
+
+            afterEach.afterEach(extensionContext);
+
+            Assertions.assertTrue(afterStepExecuted.get(), "after: teardown step must execute");
+            Assertions.assertFalse(leftoverStepExecuted.get(), "Leftover step on ExecutionContext must be cleared and never execute");
+            Assertions.assertFalse(execCtx.hasSteps(), "ExecutionContext step stack must be empty after lifecycle failure");
+            Assertions.assertNull(execCtx.peekTryCatch(), "ExecutionContext tryCatch stack must be empty after lifecycle failure");
+        }
+        finally
+        {
+            Neodymium.clearThreadContext();
+        }
+    }
+
     private static void restoreOrClearProperty(final String key, final String originalValue)
     {
         if (originalValue != null)

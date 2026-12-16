@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.neodymium.ai.action.Action;
@@ -591,93 +592,101 @@ public final class StateMachineRunner
             final long durationMs = System.currentTimeMillis() - startTime;
             if (!success && failureCause != null)
             {
-                final Object currentStepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
-                if (currentStepObj instanceof PlaybookStep currentStep)
+                try
                 {
-                    currentStep.setStatus(PlaybookStepStatus.FAILED);
-                    currentStep.setFailed(true);
-                    if (currentStep.getFailureReason() == null)
+                    final Object currentStepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
+                    if (currentStepObj instanceof PlaybookStep currentStep)
                     {
-                        Throwable root = failureCause;
-                        while (root.getCause() != null && root != root.getCause())
+                        currentStep.setStatus(PlaybookStepStatus.FAILED);
+                        currentStep.setFailed(true);
+                        if (currentStep.getFailureReason() == null)
                         {
-                            root = root.getCause();
+                            Throwable root = failureCause;
+                            while (root.getCause() != null && root != root.getCause())
+                            {
+                                root = root.getCause();
+                            }
+                            currentStep.setFailureReason(maskSensitiveForDisplay(
+                                root.getMessage() != null ? root.getMessage() : root.toString(), context));
                         }
-                        currentStep.setFailureReason(maskSensitiveForDisplay(
-                            root.getMessage() != null ? root.getMessage() : root.toString(), context));
-                    }
-                    if (currentStep.hasSubSteps())
-                    {
-                        AgentToolLoopStep.partitionToolCallsAndActions(
-                            currentStep.getSubSteps(), currentStep.getToolCalls(), currentStep.getActions());
+                        if (currentStep.hasSubSteps())
+                        {
+                            AgentToolLoopStep.partitionToolCallsAndActions(
+                                currentStep.getSubSteps(), currentStep.getToolCalls(), currentStep.getActions());
 
-                        int failedIndex = -1;
-                        for (int i = 0; i < currentStep.getSubSteps().size(); i++)
-                        {
-                            final PlaybookStep sub = currentStep.getSubSteps().get(i);
-                            if (sub.getActions() == null || sub.getActions().isEmpty())
+                            int failedIndex = -1;
+                            for (int i = 0; i < currentStep.getSubSteps().size(); i++)
                             {
-                                failedIndex = i;
-                                break;
+                                final PlaybookStep sub = currentStep.getSubSteps().get(i);
+                                if (sub.getActions() == null || sub.getActions().isEmpty())
+                                {
+                                    failedIndex = i;
+                                    break;
+                                }
                             }
-                        }
 
-                        if (failedIndex < 0)
-                        {
-                            failedIndex = currentStep.getSubSteps().size() - 1;
-                        }
+                            if (failedIndex < 0)
+                            {
+                                failedIndex = currentStep.getSubSteps().size() - 1;
+                            }
 
-                        for (int i = 0; i < currentStep.getSubSteps().size(); i++)
-                        {
-                            final PlaybookStep sub = currentStep.getSubSteps().get(i);
-                            if (i < failedIndex)
+                            for (int i = 0; i < currentStep.getSubSteps().size(); i++)
                             {
-                                sub.setStatus(PlaybookStepStatus.SUCCESS);
-                                sub.setFailed(false);
-                                sub.setFailureReason(null);
-                            }
-                            else if (i == failedIndex)
-                            {
-                                sub.setStatus(PlaybookStepStatus.FAILED);
-                                sub.setFailed(true);
-                                sub.setFailureReason(currentStep.getFailureReason());
-                            }
-                            else
-                            {
-                                sub.setStatus(PlaybookStepStatus.NOT_RUN);
-                                sub.setFailed(false);
-                                sub.setFailureReason(null);
-                                sub.setNotRunReason("Not executed because sub-step #" + (failedIndex + 1) + " failed.");
-                            }
-                        }
-                    }
-                    if (currentStep.getParent() != null)
-                    {
-                        currentStep.getParent().setStatus(PlaybookStepStatus.FAILED);
-                        currentStep.getParent().setFailed(true);
-                        currentStep.getParent().setFailureReason(currentStep.getFailureReason());
-                    }
-                    final TargetExecutor executor = (TargetExecutor) context.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
-                    if (executor != null && this.session != null && this.session.getEventBus() != null)
-                    {
-                        try
-                        {
-                            final SutState failureState = executor.captureState(ContextLevel.VISUAL);
-                            if (failureState != null)
-                            {
-                                this.session.getEventBus().dispatch(new StateCapturedEvent(failureState));
+                                final PlaybookStep sub = currentStep.getSubSteps().get(i);
+                                if (i < failedIndex)
+                                {
+                                    sub.setStatus(PlaybookStepStatus.SUCCESS);
+                                    sub.setFailed(false);
+                                    sub.setFailureReason(null);
+                                }
+                                else if (i == failedIndex)
+                                {
+                                    sub.setStatus(PlaybookStepStatus.FAILED);
+                                    sub.setFailed(true);
+                                    sub.setFailureReason(currentStep.getFailureReason());
+                                }
+                                else
+                                {
+                                    sub.setStatus(PlaybookStepStatus.NOT_RUN);
+                                    sub.setFailed(false);
+                                    sub.setFailureReason(null);
+                                    sub.setNotRunReason("Not executed because sub-step #" + (failedIndex + 1) + " failed.");
+                                }
                             }
                         }
-                        catch (final Exception ignored)
+                        if (currentStep.getParent() != null)
                         {
+                            currentStep.getParent().setStatus(PlaybookStepStatus.FAILED);
+                            currentStep.getParent().setFailed(true);
+                            currentStep.getParent().setFailureReason(currentStep.getFailureReason());
+                        }
+                        final TargetExecutor executor = (TargetExecutor) context.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
+                        if (executor != null && this.session != null && this.session.getEventBus() != null)
+                        {
+                            try
+                            {
+                                final SutState failureState = executor.captureState(ContextLevel.VISUAL);
+                                if (failureState != null)
+                                {
+                                    this.session.getEventBus().dispatch(new StateCapturedEvent(failureState));
+                                }
+                            }
+                            catch (final Exception ignored)
+                            {
+                            }
+                        }
+                        if (this.session != null && this.session.getEventBus() != null)
+                        {
+                            this.session.getEventBus().dispatch(new StepFinishedEvent(currentStep, PlaybookStepStatus.FAILED));
                         }
                     }
-                    if (this.session != null && this.session.getEventBus() != null)
-                    {
-                        this.session.getEventBus().dispatch(new StepFinishedEvent(currentStep, PlaybookStepStatus.FAILED));
-                    }
+                    markRemainingStepsAsSkipped(context, currentStepObj);
                 }
-                markRemainingStepsAsSkipped(context, currentStepObj);
+                finally
+                {
+                    context.clearSteps();
+                    clearStepScratchTransientData(context);
+                }
             }
 
             // Empirical Post-Flight Playbook Linting
@@ -1554,5 +1563,28 @@ public final class StateMachineRunner
                 }
             }
         }
+    }
+
+    /**
+     * Removes per-step scratch entries from {@link ExecutionContext#getTransientData()} that would
+     * normally be cleaned up by a step's end-hook or verification step, preventing stale step state
+     * from leaking into subsequent teardown blocks (such as {@code after:}) while preserving failure
+     * diagnostics and reporting metadata.
+     *
+     * @param context active execution context
+     */
+    private static void clearStepScratchTransientData(final ExecutionContext context)
+    {
+        if (context == null || context.getTransientData() == null)
+        {
+            return;
+        }
+        final Map<String, Object> transientData = context.getTransientData();
+        transientData.remove(ExecutionContext.KEY_PRE_CLICK_COORD_TILE_MATRIX);
+        transientData.remove(ExecutionContext.KEY_PRE_HEALING_TARGETS);
+        transientData.remove(ExecutionContext.KEY_POST_ACTION_STATE);
+        transientData.remove(ExecutionContext.KEY_PRE_ACTION_STATE);
+        transientData.remove(AgentToolLoopStep.KEY_TOOL_LOOP_SUMMARY);
+        transientData.remove("KEY_IS_FULL_PAGE_SCREENSHOT");
     }
 }
