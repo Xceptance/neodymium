@@ -2671,13 +2671,103 @@ body[data-bs-theme="dark"] .timeline-tooltip { box-shadow: 0 12px 28px rgba(0, 0
 }
 
 .failure-reason-snip {
-    font-size: 0.75rem;
+    font-size: 0.78rem;
     color: var(--status-unknown-fail);
-    margin-top: 0.2rem;
-    max-width: 480px;
-    white-space: nowrap;
+    margin-top: 0.35rem;
+    padding-left: 0.5rem;
+    border-left: 2px solid var(--status-unknown-fail);
+    max-width: none;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.35;
+}
+
+.execution-row-known-fail .failure-reason-snip {
+    color: var(--status-known-fail);
+    border-left-color: var(--status-known-fail);
+}
+
+.run-report-table-wrap {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
+.run-report-executions-table td {
+    vertical-align: top;
+}
+
+.run-report-executions-table td.col-status-badge {
+    width: 1%;
+    white-space: nowrap;
+}
+
+.status-cell-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+}
+
+.badge-bug-inline {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.12rem 0.4rem;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    background: var(--status-known-fail-bg);
+    color: var(--status-known-fail);
+    border: 1px solid var(--status-known-fail-border);
+    white-space: nowrap;
+}
+
+.badge-bug-inline-fixed {
+    background: var(--status-fixed-bg);
+    color: var(--status-fixed);
+    border-color: var(--status-fixed-border);
+}
+
+.run-report-executions-table tr.execution-row-failed td:first-child {
+    box-shadow: inset 3px 0 0 0 var(--status-unknown-fail);
+}
+
+.run-report-executions-table tr.execution-row-known-fail td:first-child {
+    box-shadow: inset 3px 0 0 0 var(--status-known-fail);
+}
+
+.test-inline-env {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.col-duration,
+.col-ai-cost {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    width: 1%;
+}
+
+.ai-cost-cell {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.08rem;
+}
+
+.llm-cost-val {
+    font-weight: 600;
+    font-size: 0.82rem;
+    font-family: var(--font-mono);
+    color: var(--text-main);
 }
 
 .mode-badge {
@@ -2701,7 +2791,8 @@ body[data-bs-theme="dark"] .timeline-tooltip { box-shadow: 0 12px 28px rgba(0, 0
 .steps-count { font-weight: 700; font-size: 0.82rem; }
 .steps-sub { font-size: 0.7rem; margin-top: 0.1rem; }
 .llm-stat { font-weight: 600; font-size: 0.78rem; color: var(--text-main); }
-.llm-tokens { font-size: 0.7rem; color: var(--text-muted); }
+.llm-tokens { font-size: 0.72rem; font-family: var(--font-mono); color: var(--text-muted); }
+.llm-muted { color: var(--text-dim); font-size: 0.8rem; }
 .llm-cost { font-weight: 600; color: #0284c7; }
 .timestamp-date { font-weight: 600; font-size: 0.8rem; }
 .timestamp-time { font-size: 0.72rem; color: var(--text-muted); font-family: var(--font-mono); }

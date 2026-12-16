@@ -6696,5 +6696,186 @@ public class AuraReportViewControllerTest
         Assertions.assertFalse(
             responseJson.path("blocks").path("steps").get(0).path("verificationResult").path("passed").asBoolean(true));
     }
+
+    @Test
+    public void testRunReportRendersStreamlinedUnifiedTableWithInlineFailures() throws Exception
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        resolver.setCacheable(false);
+        engine.setTemplateResolver(resolver);
+        engine.setLinkBuilder(new StandardLinkBuilder()
+        {
+            @Override
+            protected String computeContextPath(
+                final IExpressionContext expressionContext,
+                final String base,
+                final Map<String, Object> parameters)
+            {
+                return "";
+            }
+        });
+
+        final ObjectMapper objectMapper = new ObjectMapper();
+        final TestExecutionDto passedLogin = objectMapper.readValue("""
+            {
+                "id": "exec-login-pass",
+                "runId": "RUN-OPT-B",
+                "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_LoginTest_yaml_Test",
+                "testMethod": "executeYamlTest",
+                "title": "DEU",
+                "status": "passed-clean",
+                "location": "Default",
+                "browser": "CHROME_1500X1000",
+                "executionMode": "LLM_RECORDING",
+                "durationMs": 221000,
+                "durationFormatted": "3 min 41 s",
+                "llmCallsCount": 27,
+                "llmTotalTokens": 479672,
+                "llmCost": 0.2685,
+                "failureReason": "Should not appear on passed test"
+            }
+            """, TestExecutionDto.class);
+
+        final TestExecutionDto failedWishlist = objectMapper.readValue("""
+            {
+                "id": "exec-wishlist-fail",
+                "runId": "RUN-OPT-B",
+                "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_RegisteredWishlistFromPLPTest_yaml_Test",
+                "testMethod": "executeYamlTest",
+                "title": "DEU",
+                "status": "failed-unknown",
+                "location": "DE",
+                "browser": "CHROME_1500X1000",
+                "executionMode": "LLM_RECORDING",
+                "durationMs": 391000,
+                "durationFormatted": "6 min 31 s",
+                "llmCallsCount": 34,
+                "llmTotalTokens": 733135,
+                "llmCost": 0.4180,
+                "failureReason": "Expected wishlist counter 1 to be visible",
+                "blocks": {
+                    "steps": [
+                        { "instruction": "Verify wishlist badge", "status": "failed" }
+                    ]
+                }
+            }
+            """, TestExecutionDto.class);
+
+        final TestExecutionDto flakyFail = objectMapper.readValue("""
+            {
+                "id": "exec-add-child-fail",
+                "runId": "RUN-OPT-B",
+                "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_AddChildTest_yaml_Test",
+                "testMethod": "executeYamlTest",
+                "title": "AUT",
+                "status": "failed-known",
+                "bugs": ["BUG-4821"],
+                "flaky": true,
+                "flakyReason": "Flaky: 3/5 recent runs failed",
+                "location": "Default",
+                "browser": "CHROME_1500X1000",
+                "executionMode": "LLM_RECORDING",
+                "durationMs": 439000,
+                "durationFormatted": "7 min 19 s",
+                "llmCallsCount": 38,
+                "llmTotalTokens": 595568,
+                "llmCost": 0.3345,
+                "failureReason": "Timeout waiting for confirmation toast"
+            }
+            """, TestExecutionDto.class);
+
+        final TestExecutionDto fixedExec = objectMapper.readValue("""
+            {
+                "id": "exec-fixed-pass",
+                "runId": "RUN-OPT-B",
+                "testClass": "com.xceptance.neodymium.aura.sandbox.Aura_tests_account_ProfileTest_yaml_Test",
+                "testMethod": "executeYamlTest",
+                "title": "DEU",
+                "status": "succeeded-fixed",
+                "bugs": ["BUG-999"],
+                "location": "Default",
+                "browser": "CHROME_1500X1000",
+                "executionMode": "LLM_RECORDING",
+                "durationMs": 120000,
+                "durationFormatted": "2 min 0 s"
+            }
+            """, TestExecutionDto.class);
+
+        final TestClassSummaryDto cls1 = new TestClassSummaryDto(
+            passedLogin.getTestClass(), "cls1", "Default",
+            1, 1, 0, 0, 0, 0, 0, List.of(passedLogin)
+        );
+        final TestClassSummaryDto cls2 = new TestClassSummaryDto(
+            failedWishlist.getTestClass(), "cls2", "Default",
+            1, 0, 0, 0, 1, 0, 0, List.of(failedWishlist)
+        );
+        final TestClassSummaryDto cls3 = new TestClassSummaryDto(
+            flakyFail.getTestClass(), "cls3", "Default",
+            1, 0, 0, 1, 0, 0, 0, List.of(flakyFail)
+        );
+        final TestClassSummaryDto cls4 = new TestClassSummaryDto(
+            fixedExec.getTestClass(), "cls4", "Default",
+            1, 0, 1, 0, 0, 0, 0, List.of(fixedExec)
+        );
+        final AreaSummaryDto areaSummary = new AreaSummaryDto(
+            "Default", "default", "Default",
+            4, 1, 1, 1, 1, 0, 0, List.of(cls1, cls2, cls3, cls4)
+        );
+        final RunReportDto report = new RunReportDto(
+            "RUN-OPT-B", "AccountBatch", "2026-12-16 11:00:00", "19 min 31 s",
+            4, 1, 1, 1, 1, 0, 0,
+            List.of(passedLogin, failedWishlist, flakyFail, fixedExec),
+            List.of(areaSummary)
+        );
+
+        final Context context = new Context(Locale.US);
+        context.setVariable("runId", "RUN-OPT-B");
+        context.setVariable("report", report);
+        context.setVariable("activeSubTab", "runReportSubTabAllTests");
+
+        final String html = engine.process("fragments/run-report", Set.of("runReport"), context);
+        Assertions.assertNotNull(html);
+
+        // Unified 4-column table without per-class repeated headers or dropped columns
+        Assertions.assertFalse(html.contains("class=\"test-class-container"), "Run report All Tests must render unified table instead of per-class cards");
+        Assertions.assertFalse(html.contains("id=\"executionsTable\""), "Duplicate executionsTable ID must not be emitted");
+        Assertions.assertTrue(html.contains("class=\"executions-table aura-table run-report-executions-table\""));
+        Assertions.assertTrue(html.contains("data-initial-sort=\"asc\""), "Status column must mark initial ascending sort");
+        Assertions.assertFalse(html.contains(">Timestamp <"), "Timestamp column must be removed");
+        Assertions.assertFalse(html.contains("<th>Mode</th>"), "Dedicated Mode column must be removed");
+        Assertions.assertFalse(html.contains(">Steps <"), "Dedicated Steps column must be removed");
+        Assertions.assertTrue(html.contains(">AI Cost <"), "AI Cost column header must render");
+
+        // Clean test labels & quiet inline env (omitting Default)
+        Assertions.assertTrue(html.contains(">LoginTest</a>"), "YAML wrapper class must render clean test label");
+        Assertions.assertFalse(html.contains("class=\"test-meta-line\""), "Redundant FQCN test-meta-line must be removed");
+        Assertions.assertFalse(html.contains(">executeYamlTest"), "Raw executeYamlTest runner text must not appear in visible cell text");
+        Assertions.assertTrue(html.contains("· CHROME_1500X1000 · DE"), "Real locale must render quietly with browser");
+        Assertions.assertTrue(html.contains("· CHROME_1500X1000<"), "Default location must be omitted from inline env");
+        Assertions.assertFalse(html.contains("CHROME_1500X1000 · Default"), "Default location must not appear in inline env");
+
+        // Inline failure summary on failed rows only, and failures sorted first
+        Assertions.assertTrue(html.contains("Step 1 (Verify wishlist badge) — Expected wishlist counter 1 to be visible"));
+        Assertions.assertFalse(html.contains("Should not appear on passed test"));
+        final int wishlistIdx = html.indexOf("id=\"exec-wishlist-fail\"");
+        final int addChildIdx = html.indexOf("id=\"exec-add-child-fail\"");
+        final int fixedIdx = html.indexOf("id=\"exec-fixed-pass\"");
+        final int loginIdx = html.indexOf("id=\"exec-login-pass\"");
+        Assertions.assertTrue(wishlistIdx >= 0 && addChildIdx > wishlistIdx && fixedIdx > addChildIdx && loginIdx > fixedIdx,
+            "Rows must sort FAIL -> KNOWN FAIL -> SUCCEEDED_FIXED -> PASSED");
+
+        // FLAKY rendered once on the row (not duplicated), inline bug chip (fixed uses blue variant), and compact AI cost + tokens
+        final int flakyCount = html.split("shuffle</span> FLAKY", -1).length - 1;
+        Assertions.assertEquals(1, flakyCount, "FLAKY badge must appear once per flaky row, not duplicated across columns");
+        Assertions.assertTrue(html.contains("#BUG-4821"), "Linked bug ticket must render inline in status cell");
+        Assertions.assertTrue(html.contains("badge-bug-inline-fixed") && html.contains("#BUG-999"),
+            "Bug chip on SUCCEEDED-FIXED row must use blue fixed styling");
+        Assertions.assertTrue(html.contains("$0.42") && html.contains("733k tok"), "Compact cost and tokens must render in AI Cost cell");
+    }
 }
 

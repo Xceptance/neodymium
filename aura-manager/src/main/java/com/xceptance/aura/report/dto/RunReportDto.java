@@ -1013,4 +1013,39 @@ public final class RunReportDto
         }
         return localeRatios;
     }
+
+    /**
+     * Returns all executions in this run sorted for the unified Run Report table (failures first).
+     * Prefers flattening {@link #areaSummaries} so executions reflect area grouping and falls back
+     * to {@link #executions} when no area summaries are populated.
+     *
+     * @return sorted execution list
+     */
+    @JsonIgnore
+    public List<TestExecutionDto> getSortedExecutions()
+    {
+        final List<TestExecutionDto> collected = new ArrayList<>();
+        if (this.areaSummaries != null && !this.areaSummaries.isEmpty())
+        {
+            for (final AreaSummaryDto area : this.areaSummaries)
+            {
+                if (area != null)
+                {
+                    collected.addAll(area.getSortedExecutions());
+                }
+            }
+        }
+        if (collected.isEmpty() && this.executions != null && !this.executions.isEmpty())
+        {
+            for (final TestExecutionDto exec : this.executions)
+            {
+                if (exec != null)
+                {
+                    collected.add(exec);
+                }
+            }
+        }
+        collected.sort(TestExecutionDto::compareForRunReport);
+        return collected;
+    }
 }

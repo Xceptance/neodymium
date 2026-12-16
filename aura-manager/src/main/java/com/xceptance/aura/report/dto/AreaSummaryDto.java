@@ -23,6 +23,7 @@
  */
 package com.xceptance.aura.report.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.List;
 import java.util.Locale;
 
@@ -572,5 +573,16 @@ public final class AreaSummaryDto
     public String getIgnoredDashOffset()
     {
         return String.format(Locale.US, "%.2f", 25.0 - getPassedPct() - getFixedPct() - getKnownPct() - getUnknownPct());
+    }
+
+    /**
+     * Returns all executions in this area sorted for the unified Run Report table (failures first).
+     *
+     * @return sorted execution list
+     */
+    @JsonIgnore
+    public List<TestExecutionDto> getSortedExecutions()
+    {
+        return TestExecutionDto.collectAndSortForRunReport(this.testClasses);
     }
 }

@@ -4389,10 +4389,11 @@ public class AuraReportDataService
             final Map<String, List<String>> runTagsMap = getRunTagsMap(runEntity);
             for (final TestExecutionDto exec : rawExecutions)
             {
-                // Ensure healed and verification counts are computed and cached before omitting blocks
+                // Ensure healed, verification, and failed-step context are cached before omitting blocks
                 exec.getHealedStepsCount();
                 exec.getVerificationFailedStepsCount();
                 exec.getVerifiedStepsCount();
+                exec.cacheFailedStepContextIfNeeded();
 
                 // Omit heavy step trees and screenshots on initial report opening (loaded on demand when clicked)
                 exec.setSteps(null);
@@ -4418,6 +4419,21 @@ public class AuraReportDataService
                 final String failureText = extractFailureText(exec);
                 final String eff = computeEffectiveStatus(exec.getStatus(), exec.getTotalStepsCount(), exec.getFailedStepsCount(), hasBugs, failureText, isInProgress);
                 exec.setStatus(eff);
+
+                if (("failed-unknown".equals(eff) || "failed-known".equals(eff)) && exec.getDisplayFailureSummary().isEmpty())
+                {
+                    final TestExecutionDto detailed = getExecutionDetails(effectiveRunId, exec.getId());
+                    if (detailed != null)
+                    {
+                        detailed.cacheFailedStepContextIfNeeded();
+                        detailed.setStatus(eff);
+                        final String summary = detailed.getDisplayFailureSummary();
+                        if (!summary.isEmpty())
+                        {
+                            exec.setFailureSnippet(summary);
+                        }
+                    }
+                }
 
                 executions.add(exec);
             }

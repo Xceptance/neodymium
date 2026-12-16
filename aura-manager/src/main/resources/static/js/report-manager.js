@@ -2763,6 +2763,11 @@ function applyRunReportFilters() {
         row.style.display = (matchLoc && matchBrowser && matchMode && matchStatus && matchArea && matchSubArea && matchClass && matchSearch) ? '' : 'none';
     });
 
+    document.querySelectorAll('#runReportSubTabAllTests .run-report-table-wrap').forEach(tableWrap => {
+        const visibleRows = Array.from(tableWrap.querySelectorAll('.test-row')).filter(r => r.style.display !== 'none');
+        tableWrap.style.display = visibleRows.length > 0 ? '' : 'none';
+    });
+
     document.querySelectorAll('#runReportSubTabAllTests .test-class-container').forEach(classBox => {
         const visibleRows = Array.from(classBox.querySelectorAll('.test-row')).filter(r => r.style.display !== 'none');
         classBox.style.display = visibleRows.length > 0 ? '' : 'none';
@@ -3222,18 +3227,61 @@ function updateRowStatusAndMetrics(rowId) {
     row.setAttribute('data-bugs', activeBugs.length > 0 ? activeBugs.join(',') : 'NONE');
 
     // Update Status Cell (.col-status-badge)
-    const statusTd = row.querySelector('.col-status-badge') || row.querySelector('td:nth-child(2)');
+    const isUnifiedRunTable = Boolean(row.closest && row.closest('.run-report-executions-table'));
+    const statusTd = row.querySelector('.col-status-badge') || (isUnifiedRunTable ? row.querySelector('td:first-child') : row.querySelector('td:nth-child(2)'));
+    const statusSortRankMap = {
+        FAILED_UNKNOWN: '0',
+        FAILED_KNOWN: '1',
+        RUNNING: '2',
+        SUCCEEDED_FIXED: '3',
+        PASSED: '4',
+        SKIPPED: '5'
+    };
+    if (isUnifiedRunTable) {
+        row.classList.toggle('execution-row-failed', newStatus === 'FAILED_UNKNOWN' || newStatus === 'failed-unknown');
+        row.classList.toggle('execution-row-known-fail', newStatus === 'FAILED_KNOWN' || newStatus === 'failed-known');
+    }
     if (statusTd) {
+        statusTd.setAttribute('data-sort', statusSortRankMap[newStatus] || '6');
+        let badgeHtml = '';
         if (newStatus === 'PASSED' || newStatus === 'passed-clean') {
-            statusTd.innerHTML = `<span class="badge-status badge-pass"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>`;
+            badgeHtml = `<span class="badge-status badge-pass"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>`;
         } else if (newStatus === 'SUCCEEDED_FIXED' || newStatus === 'succeeded-fixed') {
-            statusTd.innerHTML = `<span class="badge-status badge-fixed"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>`;
+            badgeHtml = `<span class="badge-status badge-fixed"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>`;
         } else if (newStatus === 'FAILED_KNOWN' || newStatus === 'failed-known') {
-            statusTd.innerHTML = `<span class="badge-status badge-known-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>`;
+            badgeHtml = `<span class="badge-status badge-known-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>`;
         } else if (newStatus === 'FAILED_UNKNOWN' || newStatus === 'failed-unknown') {
-            statusTd.innerHTML = `<span class="badge-status badge-unknown-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>`;
+            badgeHtml = `<span class="badge-status badge-unknown-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>`;
         } else if (newStatus === 'SKIPPED' || newStatus === 'ignored' || newStatus === 'skipped') {
-            statusTd.innerHTML = `<span class="badge-status badge-ignored"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>`;
+            badgeHtml = `<span class="badge-status badge-ignored"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>`;
+        }
+
+        if (badgeHtml) {
+            let extraHtml = '';
+            if (isUnifiedRunTable && activeBugs.length > 0) {
+                const fixedClass = (newStatus === 'SUCCEEDED_FIXED' || newStatus === 'succeeded-fixed') ? ' badge-bug-inline-fixed' : '';
+                extraHtml += activeBugs.map(b => {
+                    const label = b.startsWith('#') ? b : `#${b}`;
+                    return `<span class="badge-bug-inline${fixedClass}">${escapeHtml(label)}</span>`;
+                }).join('');
+            }
+            if (row.getAttribute('data-flaky') === 'true') {
+                const flakyReason = row.getAttribute('data-flaky-reason') || '';
+                extraHtml += `<span class="badge-status badge-flaky" title="${escapeHtml(flakyReason)}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">shuffle</span> FLAKY</span>`;
+            }
+            if (isUnifiedRunTable && (row.getAttribute('data-mode') || '').toUpperCase() === 'HEALED') {
+                extraHtml += `<span class="badge-status badge-mode-healed" title="Self-healed during execution">HEALED</span>`;
+            }
+            const badgesContainer = statusTd.querySelector('.status-cell-badges');
+            if (badgesContainer) {
+                badgesContainer.innerHTML = `${badgeHtml}${extraHtml}`;
+            } else {
+                const existingMarker = statusTd.querySelector('.active-row-marker');
+                statusTd.innerHTML = `<div class="status-cell-badges">${badgeHtml}${extraHtml}</div>`;
+                if (existingMarker) {
+                    statusTd.prepend(existingMarker);
+                }
+            }
         }
     }
 
@@ -4228,9 +4276,36 @@ function syncRowAiUsage(row) {
     row.setAttribute('data-cached-tokens', calcCachedTokens);
     row.setAttribute('data-est-cost', calcCostFormatted);
 
-    const aiUsageCell = row.querySelector('td:last-child');
+    const aiUsageCell = row.querySelector('.col-ai-cost') || row.querySelector('td:last-child');
     if (aiUsageCell) {
-        if (calcLlmCalls > 0) {
+        if (aiUsageCell.classList && aiUsageCell.classList.contains('col-ai-cost')) {
+            if (typeof aiUsageCell.setAttribute === 'function') {
+                aiUsageCell.setAttribute('data-sort', String(calcTotalCost));
+            }
+            if (calcLlmCalls > 0 || calcTotalTokens > 0 || calcTotalCost > 0) {
+                const roundedCost = Math.ceil(calcTotalCost * 10000) / 10000;
+                const compactCost = roundedCost >= 0.01
+                    ? ('$' + roundedCost.toFixed(2))
+                    : (calcTotalCost > 0 ? calcCostFormatted : '$0.00');
+                let compactTokens = '';
+                if (calcTotalTokens >= 999500) {
+                    compactTokens = (calcTotalTokens / 1000000).toFixed(2) + 'M tok';
+                } else if (calcTotalTokens >= 1000) {
+                    compactTokens = Math.round(calcTotalTokens / 1000) + 'k tok';
+                } else if (calcTotalTokens > 0) {
+                    compactTokens = calcTotalTokens + ' tok';
+                }
+                const tooltipText = `${calcLlmCalls} calls · ${calcTotalTokens.toLocaleString()} tokens (${calcCostFormatted})`;
+                aiUsageCell.innerHTML = `
+                    <div class="ai-cost-cell" title="${escapeHtml(tooltipText)}">
+                        <div class="llm-cost-val">${escapeHtml(compactCost)}</div>
+                        ${compactTokens ? `<div class="llm-tokens">${escapeHtml(compactTokens)}</div>` : ''}
+                    </div>
+                `;
+            } else {
+                aiUsageCell.innerHTML = `<div class="llm-muted">—</div>`;
+            }
+        } else if (calcLlmCalls > 0) {
             aiUsageCell.innerHTML = `
                 <div>
                     <div class="llm-stat"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">smart_toy</span> <span>${calcLlmCalls} call(s)</span></div>
@@ -10738,29 +10813,49 @@ function applyFilter() {
     });
 }
 
+const tableSortDirectionsMap = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
 let sortDirectionsMap = {};
-function sortTable(colIndex) {
-    const table = document.getElementById('executionsTable') || document.querySelector('.aura-table');
-    if (!table) return;
+function sortTable(colIndexOrEl, maybeColIndex) {
+    const isElementCall = colIndexOrEl && typeof colIndexOrEl === 'object' && typeof colIndexOrEl.closest === 'function';
+    const colIndex = isElementCall ? maybeColIndex : colIndexOrEl;
+    const table = isElementCall
+        ? colIndexOrEl.closest('table')
+        : (document.getElementById('executionsTable') || document.querySelector('.aura-table'));
+    if (!table || typeof colIndex !== 'number') return;
     const tbody = table.querySelector('tbody');
     if (!tbody) return;
     const rows = Array.from(tbody.querySelectorAll('tr.execution-row, tr.test-row'));
     if (rows.length <= 1) return;
 
-    const isAsc = sortDirectionsMap[colIndex] = !sortDirectionsMap[colIndex];
+    let perTableMap = sortDirectionsMap;
+    if (tableSortDirectionsMap) {
+        perTableMap = tableSortDirectionsMap.get(table) || {};
+        tableSortDirectionsMap.set(table, perTableMap);
+    }
 
+    let isAsc;
+    if (perTableMap[colIndex] === undefined) {
+        const initialDir = isElementCall && typeof colIndexOrEl.getAttribute === 'function'
+            ? (colIndexOrEl.getAttribute('data-initial-sort') || '').toLowerCase()
+            : '';
+        isAsc = initialDir === 'asc' ? false : true;
+    } else {
+        isAsc = !perTableMap[colIndex];
+    }
+    perTableMap[colIndex] = isAsc;
+
+    const strictNumericRe = /^-?\d+(?:\.\d+)?$/;
     rows.sort(function(a, b) {
         const aCell = a.children[colIndex];
         const bCell = b.children[colIndex];
         if (!aCell || !bCell) return 0;
 
-        const aVal = aCell.getAttribute('data-sort') || aCell.textContent.trim();
-        const bVal = bCell.getAttribute('data-sort') || bCell.textContent.trim();
+        const aVal = (aCell.getAttribute('data-sort') ?? aCell.textContent).trim();
+        const bVal = (bCell.getAttribute('data-sort') ?? bCell.textContent).trim();
 
-        const aNum = parseFloat(aVal);
-        const bNum = parseFloat(bVal);
-
-        if (!isNaN(aNum) && !isNaN(bNum)) {
+        if (strictNumericRe.test(aVal) && strictNumericRe.test(bVal)) {
+            const aNum = Number(aVal);
+            const bNum = Number(bVal);
             return isAsc ? (aNum - bNum) : (bNum - aNum);
         }
         return isAsc ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
@@ -10769,6 +10864,18 @@ function sortTable(colIndex) {
     rows.forEach(function(row) {
         tbody.appendChild(row);
     });
+
+    if (typeof table.querySelectorAll === 'function') {
+        table.querySelectorAll('thead th .sort-icon').forEach(function(icon) {
+            icon.textContent = 'unfold_more';
+        });
+        if (isElementCall && typeof colIndexOrEl.querySelector === 'function') {
+            const activeIcon = colIndexOrEl.querySelector('.sort-icon');
+            if (activeIcon) {
+                activeIcon.textContent = isAsc ? 'arrow_upward' : 'arrow_downward';
+            }
+        }
+    }
 }
 
 window.filterByGlobalStatusBadge = filterByGlobalStatusBadge;

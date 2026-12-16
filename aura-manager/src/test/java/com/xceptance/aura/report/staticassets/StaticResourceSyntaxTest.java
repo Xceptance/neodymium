@@ -6239,6 +6239,114 @@ public final class StaticResourceSyntaxTest
 
         runNodeScript(verifNodeTestScript, "Semantic verification behavioral rendering test failed");
     }
+
+    @Test
+    public void testRunReportSortTableAndStatusCellMarkerPreservation() throws Exception
+    {
+        final String jsPath = Paths.get("src/main/resources/static/js/report-manager.js").toAbsolutePath().toString();
+        final String nodeScript =
+            "const fs = require('fs');\n" +
+            "const vm = require('vm');\n" +
+            "const assert = require('assert');\n" +
+            "const code = fs.readFileSync('" + jsPath.replace("\\", "\\\\") + "', 'utf8');\n" +
+            "const sandbox = {\n" +
+            "    console, setTimeout, clearTimeout, setInterval, clearInterval, URLSearchParams,\n" +
+            "    window: {},\n" +
+            "    localStorage: { getItem: () => null, setItem: () => {} },\n" +
+            "    document: {\n" +
+            "        getElementById: () => null,\n" +
+            "        querySelectorAll: () => [],\n" +
+            "        querySelector: () => null,\n" +
+            "        addEventListener: () => {},\n" +
+            "        body: { addEventListener: () => {}, contains: () => true }\n" +
+            "    }\n" +
+            "};\n" +
+            "sandbox.window = sandbox;\n" +
+            "vm.runInNewContext(code, sandbox);\n" +
+            "const makeClassList = (initial) => {\n" +
+            "    const set = new Set(initial || []);\n" +
+            "    return {\n" +
+            "        contains: (c) => set.has(c),\n" +
+            "        add: (c) => set.add(c),\n" +
+            "        remove: (c) => set.delete(c),\n" +
+            "        toggle: (c, force) => { if (force === undefined) { if (set.has(c)) set.delete(c); else set.add(c); } else if (force) set.add(c); else set.delete(c); }\n" +
+            "    };\n" +
+            "};\n" +
+            "const statusIcon = { textContent: 'unfold_more' };\n" +
+            "const testIcon = { textContent: 'unfold_more' };\n" +
+            "const makeCell = (sortVal) => ({\n" +
+            "    getAttribute: (k) => (k === 'data-sort' ? sortVal : null),\n" +
+            "    textContent: sortVal\n" +
+            "});\n" +
+            "const makeRow = (id, statusRank, testLabel) => ({\n" +
+            "    id,\n" +
+            "    children: [makeCell(statusRank), makeCell(testLabel)]\n" +
+            "});\n" +
+            "const rows = [makeRow('r1', '0', '2FA_LoginTest'), makeRow('r2', '4', '2CheckoutTest')];\n" +
+            "const tbody = {\n" +
+            "    querySelectorAll: () => rows.slice(),\n" +
+            "    appendChild: (r) => {\n" +
+            "        const idx = rows.indexOf(r);\n" +
+            "        if (idx >= 0) rows.splice(idx, 1);\n" +
+            "        rows.push(r);\n" +
+            "    }\n" +
+            "};\n" +
+            "const table = {\n" +
+            "    querySelector: (sel) => sel === 'tbody' ? tbody : null,\n" +
+            "    querySelectorAll: (sel) => sel === 'thead th .sort-icon' ? [statusIcon, testIcon] : []\n" +
+            "};\n" +
+            "const statusTh = {\n" +
+            "    closest: () => table,\n" +
+            "    getAttribute: (k) => k === 'data-initial-sort' ? 'asc' : null,\n" +
+            "    querySelector: () => statusIcon\n" +
+            "};\n" +
+            "const testTh = {\n" +
+            "    closest: () => table,\n" +
+            "    getAttribute: () => null,\n" +
+            "    querySelector: () => testIcon\n" +
+            "};\n" +
+            "// 1. First click on Status header (data-initial-sort='asc') must reverse order immediately\n" +
+            "sandbox.sortTable(statusTh, 0);\n" +
+            "assert.deepStrictEqual(rows.map(r => r.id), ['r2', 'r1'], 'First click on Status must reverse pre-sorted rows');\n" +
+            "assert.strictEqual(statusIcon.textContent, 'arrow_downward');\n" +
+            "// 2. Clicking Test header must compare 2CheckoutTest before 2FA_LoginTest alphabetically\n" +
+            "sandbox.sortTable(testTh, 1);\n" +
+            "assert.deepStrictEqual(rows.map(r => r.id), ['r2', 'r1'], 'Digit-prefixed test names must sort alphabetically');\n" +
+            "assert.strictEqual(testIcon.textContent, 'arrow_upward');\n" +
+            "assert.strictEqual(statusIcon.textContent, 'unfold_more');\n" +
+            "// 3. updateRowStatusAndMetrics must preserve .active-row-marker and style fixed bugs blue\n" +
+            "const markerEl = { className: 'active-row-marker' };\n" +
+            "const badgesBox = { innerHTML: '' };\n" +
+            "const statusTdAttrs = {};\n" +
+            "const statusTd = {\n" +
+            "    setAttribute: (k, v) => { statusTdAttrs[k] = v; },\n" +
+            "    querySelector: (sel) => sel === '.status-cell-badges' ? badgesBox : (sel === '.active-row-marker' ? markerEl : null)\n" +
+            "};\n" +
+            "const rowAttrs = {\n" +
+            "    'data-status': 'PASSED',\n" +
+            "    'data-status-raw': 'passed-clean',\n" +
+            "    'data-bugs': 'BUG-77',\n" +
+            "    'data-flaky': 'true',\n" +
+            "    'data-flaky-reason': 'Intermittent'\n" +
+            "};\n" +
+            "const mockExecRow = {\n" +
+            "    classList: makeClassList(['execution-row']),\n" +
+            "    closest: (sel) => sel === '.run-report-executions-table' ? table : null,\n" +
+            "    getAttribute: (k) => rowAttrs[k] || null,\n" +
+            "    setAttribute: (k, v) => { rowAttrs[k] = String(v); },\n" +
+            "    querySelector: (sel) => sel === '.col-status-badge' ? statusTd : null\n" +
+            "};\n" +
+            "sandbox.document.getElementById = (id) => id === 'exec-row-1' ? mockExecRow : null;\n" +
+            "sandbox.recalculateRunReportMetrics = () => {};\n" +
+            "sandbox.updateRowStatusAndMetrics('exec-row-1');\n" +
+            "assert.strictEqual(statusTdAttrs['data-sort'], '3');\n" +
+            "assert(badgesBox.innerHTML.includes('SUCCEEDED-FIXED'), 'Status badge must update to SUCCEEDED-FIXED');\n" +
+            "assert(badgesBox.innerHTML.includes('badge-bug-inline-fixed') && badgesBox.innerHTML.includes('#BUG-77'), 'Bug chip must use blue fixed styling');\n" +
+            "assert(badgesBox.innerHTML.includes('FLAKY'), 'FLAKY badge must be preserved on status update');\n" +
+            "assert.strictEqual(statusTd.querySelector('.active-row-marker'), markerEl, 'OPEN marker must stay untouched in statusTd');\n";
+
+        runNodeScript(nodeScript, "Run report sortTable and status marker preservation test failed");
+    }
 }
 
 
