@@ -1244,5 +1244,178 @@ public final class TestExecutionDtoTest
         sorted.sort(TestExecutionDto::compareForRunReport);
         Assertions.assertEquals(List.of("e-fail", "e-known", "e-pass", "e-classic"), sorted.stream().map(TestExecutionDto::getId).toList());
     }
+
+    @Test
+    public void testFailureSummaryAndDtoEdgeCasesPass2() throws Exception
+    {
+        // 1. Optional and expectedFailure steps are skipped while preserving 1-based step numbering; passed:false triggers failure
+        final String skippedAndBooleanFailJson = """
+            {
+                "id": "e-step-flags",
+                "status": "failed-unknown",
+                "errorMessage": "Step into checkout failed\\n\\tat com.example.CheckoutTest.run(CheckoutTest.java:42)",
+                "blocks": {
+                    "steps": [
+                        { "instruction": "Dismiss optional cookie banner", "status": "failed", "optional": true, "errorMessage": "Optional ignore" },
+                        { "instruction": "Expected probe failure", "status": "failed", "expectedFailure": true, "errorMessage": "Expected ignore" },
+                        { "instruction": "Proceed to payment", "passed": false }
+                    ]
+                }
+            }
+            """;
+        final TestExecutionDto stepFlagsDto = this.objectMapper.readValue(skippedAndBooleanFailJson, TestExecutionDto.class);
+        Assertions.assertEquals(
+            "Step 3 (Proceed to payment) — Step into checkout failed",
+            stepFlagsDto.getDisplayFailureSummary()
+        );
+
+        // 2. Existing Step N or Before/After prefixes are not double-prefixed
+        final String prePrefixedBeforeJson = """
+            {
+                "id": "e-before-prefixed",
+                "status": "failed-unknown",
+                "failureReason": "Before (Login) — Session expired",
+                "blocks": {
+                    "before": [
+                        { "instruction": "Login", "status": "failed" }
+                    ],
+                    "steps": []
+                }
+            }
+            """;
+        final TestExecutionDto beforePrefixedDto = this.objectMapper.readValue(prePrefixedBeforeJson, TestExecutionDto.class);
+        Assertions.assertEquals("Before (Login) — Session expired", beforePrefixedDto.getDisplayFailureSummary());
+
+        // 3. Stacked leading headers are stripped without truncating mid-sentence occurrences
+        final String stackedHeadersJson = """
+            {
+                "id": "e-stacked-headers",
+                "status": "failed-unknown",
+                "failureReason": "Visual Root Cause Analysis (RCA): **Root Cause Analysis:** Button missing; see **Root Cause Analysis:** section for screenshot\\nBuild info: version: '4.25'"
+            }
+            """;
+        final TestExecutionDto stackedDto = this.objectMapper.readValue(stackedHeadersJson, TestExecutionDto.class);
+        Assertions.assertEquals(
+            "Button missing; see **Root Cause Analysis:** section for screenshot",
+            stackedDto.getDisplayFailureSummary()
+        );
+
+        // 4. Exact BigDecimal ceiling rounding avoids 0.0004 -> $0.0005 IEEE-754 drift
+        final TestExecutionDto exactFourTenThousandths = this.objectMapper.readValue("""
+            { "id": "e-cost-4", "status": "passed-clean", "llmCallsCount": 1, "llmTotalTokens": 100, "llmCost": 0.0004 }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("0.0004", exactFourTenThousandths.getLlmCostFormatted());
+        Assertions.assertEquals("$0.0004", exactFourTenThousandths.getLlmCostDisplay());
+
+        final TestExecutionDto exactTwentyNine = this.objectMapper.readValue("""
+            { "id": "e-cost-29", "status": "passed-clean", "llmCallsCount": 1, "llmTotalTokens": 200, "llmCost": 0.0029 }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("0.0029", exactTwentyNine.getLlmCostFormatted());
+        Assertions.assertEquals("$0.0029", exactTwentyNine.getLlmCostDisplay());
+
+        // 5. Dataset with two bracketed groups preserves both intact
+        final TestExecutionDto multiBracketDataset = this.objectMapper.readValue("""
+            { "id": "e-brackets", "testClass": "com.example.CheckoutTest", "title": "[DEU] [Guest]" }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("[DEU] [Guest]", multiBracketDataset.getDisplayDataset());
+
+        // 6. AreaSummaryDto.getSortedExecutions() collects subArea executions cleanly
+        final TestClassSummaryDto subCls = new TestClassSummaryDto(
+            "com.example.SubTest", "subCls", "Default",
+            1, 0, 0, 0, 1, 0, 0, List.of(stepFlagsDto)
+        );
+        final SubAreaSummaryDto subArea = new SubAreaSummaryDto(
+            "@Checkout", "subGroupCheckout", 1, 0, 0, 0, 1, 0, 0, List.of(subCls)
+        );
+        final AreaSummaryDto areaWithSubAreas = new AreaSummaryDto(
+            "@Shop", "areaGroupShop", "Default",
+            1, 0, 0, 0, 1, 0, 0, List.of(), List.of(subArea)
+        );
+        Assertions.assertEquals(
+            List.of("e-step-flags"),
+            areaWithSubAreas.getSortedExecutions().stream().map(TestExecutionDto::getId).toList()
+        );
+
+        // 7. Overlapping area.testClasses and subAreas referencing same TestExecutionDto must NOT duplicate rows
+        final TestClassSummaryDto areaCls = new TestClassSummaryDto(
+            "com.example.SubTest", "areaCls", "Default",
+            1, 0, 0, 0, 1, 0, 0, List.of(stepFlagsDto)
+        );
+        final TestClassSummaryDto subWrappedCls = new TestClassSummaryDto(
+            "com.example.SubTest", "subWrappedCls", "Default",
+            1, 0, 0, 0, 1, 0, 0, List.of(stepFlagsDto)
+        );
+        final SubAreaSummaryDto wrappedSubArea = new SubAreaSummaryDto(
+            "@Checkout", "subGroupCheckoutDup", 1, 0, 0, 0, 1, 0, 0, List.of(subWrappedCls)
+        );
+        final AreaSummaryDto overlappingArea = new AreaSummaryDto(
+            "@Shop", "areaGroupShopDup", "Default",
+            1, 0, 0, 0, 1, 0, 0, List.of(areaCls), List.of(wrappedSubArea)
+        );
+        Assertions.assertEquals(
+            List.of("e-step-flags"),
+            overlappingArea.getSortedExecutions().stream().map(TestExecutionDto::getId).toList()
+        );
+
+        // 8. Healed/skipped steps with residual error text must not override the real failing step
+        final String healedBeforeRealFailJson = """
+            {
+                "id": "e-healed-then-fail",
+                "status": "failed-unknown",
+                "blocks": {
+                    "steps": [
+                        { "instruction": "Click login", "status": "healed", "passed": true, "errorMessage": "Old locator timed out before heal" },
+                        { "instruction": "Optional popup check", "status": "skipped", "errorMessage": "Skipped warning" },
+                        { "instruction": "Submit order", "status": "failed", "failureReason": "Order button remained disabled" }
+                    ]
+                }
+            }
+            """;
+        final TestExecutionDto healedThenFailDto = this.objectMapper.readValue(healedBeforeRealFailJson, TestExecutionDto.class);
+        Assertions.assertEquals(
+            "Step 3 (Submit order) — Order button remained disabled",
+            healedThenFailDto.getDisplayFailureSummary()
+        );
+        final String passedHealedJson = """
+            {
+                "id": "e-healed-pass",
+                "status": "passed-clean",
+                "healed": true,
+                "blocks": {
+                    "steps": [
+                        { "instruction": "Click login", "status": "healed", "passed": true, "errorMessage": "Old locator timed out before heal" }
+                    ]
+                }
+            }
+            """;
+        final TestExecutionDto passedHealedDto = this.objectMapper.readValue(passedHealedJson, TestExecutionDto.class);
+        Assertions.assertEquals("", passedHealedDto.getDisplayFailureSummary());
+
+        // 9. Root-level YAML wrapper names preserve underscores; subfolder YAML wrapper names strip lowercase folder prefix
+        final TestExecutionDto rootUnderscoreYaml = this.objectMapper.readValue("""
+            { "id": "e-yaml-root-1", "testClass": "com.example.Aura_tests_Checkout_Guest_Test_yaml_Test", "testMethod": "executeYamlTest", "status": "passed-clean" }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("Checkout_Guest_Test", rootUnderscoreYaml.getDisplayTestLabel());
+
+        final TestExecutionDto rootCodePrefixYaml = this.objectMapper.readValue("""
+            { "id": "e-yaml-root-2", "testClass": "com.example.Aura_tests_TC01_Login_DE_yaml_Test", "testMethod": "executeYamlTest", "status": "passed-clean" }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("TC01_Login_DE", rootCodePrefixYaml.getDisplayTestLabel());
+
+        final TestExecutionDto subfolderYaml = this.objectMapper.readValue("""
+            { "id": "e-yaml-sub", "testClass": "com.example.Aura_tests_account_checkout_TC01_Login_DE_yaml_Test", "testMethod": "executeYamlTest", "status": "passed-clean" }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("TC01_Login_DE", subfolderYaml.getDisplayTestLabel());
+
+        // 10. Versioned JDK 21 module stack frames are stripped from failure summaries
+        final TestExecutionDto jpmsFrameDto = this.objectMapper.readValue("""
+            {
+                "id": "e-jpms-frame",
+                "status": "failed-unknown",
+                "errorMessage": "Assertion failed: total mismatch\\n\\tat java.base@21.0.2/java.lang.Thread.run(Thread.java:1583)"
+            }
+            """, TestExecutionDto.class);
+        Assertions.assertEquals("Assertion failed: total mismatch", jpmsFrameDto.getDisplayFailureSummary());
+    }
 }
 

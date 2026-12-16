@@ -37,12 +37,15 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xceptance.aura.report.service.AuraReportDataService;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.neodymium.util.TagUtils;
@@ -61,17 +64,37 @@ public final class TestExecutionDto
     private static final Pattern YAML_WRAPPER_CLASS_PATTERN =
         Pattern.compile("(?i)^Aura_(?:tests_)?(.+?)_(?:yaml|yml)_Test$");
 
-    private static final Pattern UNDERSCORE_UPPERCASE_BOUNDARY_PATTERN =
-        Pattern.compile("_([A-Z])");
+    private static final Pattern LOWERCASE_FOLDER_PREFIX_PATTERN =
+        Pattern.compile("^[a-z0-9]+(?:_[a-z0-9]+)*_([A-Z].*)$");
+
+    private static final Set<String> NON_FAILING_STEP_STATUSES = Set.of(
+        "passed",
+        "success",
+        "succeeded",
+        "healed",
+        "passed-healed",
+        "passed-clean",
+        "skipped",
+        "ignored",
+        "warning"
+    );
 
     private static final Pattern FQCN_EXCEPTION_PATTERN =
         Pattern.compile("^([a-z][a-z0-9_]*\\.)+([A-Z][A-Za-z0-9_$]*(?:Exception|Error)|ElementNotFound|ElementShould|ElementShouldNot|UIAssertionError):\\s*");
 
     private static final Pattern WHITESPACE_RUN_PATTERN = Pattern.compile("\\s+");
 
-    private static final List<String> FAILURE_BOILERPLATE_MARKERS = List.of(
+    private static final Pattern STEP_PREFIX_PATTERN = Pattern.compile("^Step\\s+\\d+\\b", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern STACK_FRAME_PATTERN =
+        Pattern.compile("\\r?\\n\\s*at\\s+(?:[A-Za-z0-9_.$@-]+/+)?[A-Za-z0-9_.$]+\\.[A-Za-z0-9_$<>]+\\([^)]*\\)");
+
+    private static final List<String> FAILURE_LEADING_HEADERS = List.of(
         "visual root cause analysis (rca):",
-        "**root cause analysis:**",
+        "**root cause analysis:**"
+    );
+
+    private static final List<String> FAILURE_TAIL_FOOTERS = List.of(
         "build info:",
         "system info:",
         "driver info:",
@@ -1661,8 +1684,11 @@ public final class TestExecutionDto
     public String getLlmCostFormatted()
     {
         final double cost = getLlmCost();
-        final double roundedUp = Math.ceil(cost * 10000.0) / 10000.0;
-        return String.format(Locale.ROOT, "%.4f", roundedUp);
+        if (Double.isNaN(cost) || Double.isInfinite(cost) || cost <= 0.0)
+        {
+            return "0.0000";
+        }
+        return BigDecimal.valueOf(cost).setScale(4, RoundingMode.CEILING).toPlainString();
     }
 
     public String getFailureSnippet()
@@ -2529,10 +2555,10 @@ public final class TestExecutionDto
         if (wrapperMatcher.matches())
         {
             final String inner = wrapperMatcher.group(1);
-            final Matcher segMatcher = UNDERSCORE_UPPERCASE_BOUNDARY_PATTERN.matcher(inner);
-            if (segMatcher.find() && segMatcher.start() + 1 < inner.length())
+            final Matcher folderPrefixMatcher = LOWERCASE_FOLDER_PREFIX_PATTERN.matcher(inner);
+            if (folderPrefixMatcher.matches())
             {
-                return inner.substring(segMatcher.start() + 1);
+                return folderPrefixMatcher.group(1);
             }
             return inner;
         }
@@ -2585,7 +2611,7 @@ public final class TestExecutionDto
             return "";
         }
         String cleaned = this.title.trim();
-        if (cleaned.startsWith("[") && cleaned.endsWith("]") && cleaned.length() >= 2)
+        if (cleaned.startsWith("[") && cleaned.endsWith("]") && cleaned.indexOf(']') == cleaned.length() - 1 && cleaned.length() >= 2)
         {
             cleaned = cleaned.substring(1, cleaned.length() - 1).trim();
         }
@@ -2701,7 +2727,10 @@ public final class TestExecutionDto
         {
             return "";
         }
-        final String[] stepContext = extractFirstFailedStepContext(execNode.path("blocks"));
+        final JsonNode stepContainer = (execNode.has("blocks") && execNode.path("blocks").isObject())
+            ? execNode.path("blocks")
+            : execNode;
+        final String[] stepContext = extractFirstFailedStepContext(stepContainer);
         final String stepPrefix = stepContext[0];
         final String stepInstruction = stepContext[1];
         final String stepError = stepContext[2];
@@ -2742,9 +2771,17 @@ public final class TestExecutionDto
             return truncateWithEllipsis(stepPrefix, MAX_FAILURE_SUMMARY_CHARS);
         }
 
+        final boolean alreadyHasStepPrefix = STEP_PREFIX_PATTERN.matcher(distilled).find()
+            || distilled.regionMatches(true, 0, "Before (", 0, 8)
+            || distilled.regionMatches(true, 0, "Before —", 0, 8)
+            || distilled.regionMatches(true, 0, "Before -", 0, 8)
+            || distilled.regionMatches(true, 0, "After (", 0, 7)
+            || distilled.regionMatches(true, 0, "After —", 0, 7)
+            || distilled.regionMatches(true, 0, "After -", 0, 7);
+
         final String combined;
         if (!stepPrefix.isEmpty()
-            && !distilled.regionMatches(true, 0, "Step ", 0, 5)
+            && !alreadyHasStepPrefix
             && (stepInstruction.isEmpty() || !distilled.toLowerCase(Locale.ROOT).contains(stepInstruction.toLowerCase(Locale.ROOT))))
         {
             combined = stepPrefix + " — " + distilled;
@@ -2756,7 +2793,13 @@ public final class TestExecutionDto
         return truncateWithEllipsis(combined, MAX_FAILURE_SUMMARY_CHARS);
     }
 
-    private static boolean isMeaningfulFailureText(final String candidate)
+    /**
+     * Checks whether {@code candidate} contains non-blank failure text other than the {@code NONE} placeholder.
+     *
+     * @param candidate raw failure text or snippet
+     * @return {@code true} when meaningful failure text is present
+     */
+    public static boolean isMeaningfulFailureText(final String candidate)
     {
         return candidate != null && !candidate.isBlank() && !"NONE".equalsIgnoreCase(candidate.trim());
     }
@@ -2808,6 +2851,11 @@ public final class TestExecutionDto
                 stepCounter[0]++;
             }
 
+            if (stepNode.path("optional").asBoolean(false) || stepNode.path("expectedFailure").asBoolean(false))
+            {
+                continue;
+            }
+
             final String currentLabel = inheritedLabel != null
                 ? inheritedLabel
                 : ("steps".equals(blockKey)
@@ -2815,11 +2863,16 @@ public final class TestExecutionDto
                     : (blockKey.substring(0, 1).toUpperCase(Locale.ROOT) + blockKey.substring(1)));
 
             final String stepStatus = stepNode.path("status").asText("").trim();
-            final boolean isOptional = stepNode.path("optional").asBoolean(false);
+            final String stepStatusLower = stepStatus.toLowerCase(Locale.ROOT);
+            final boolean hasPassedFlag = stepNode.has("passed") && stepNode.path("passed").isBoolean();
+            final boolean explicitPassedTrue = hasPassedFlag && stepNode.path("passed").asBoolean(false);
+            final boolean explicitNotPassed = hasPassedFlag && !stepNode.path("passed").asBoolean(true);
             final String stepErr = extractStepErrorText(stepNode);
+            final boolean isNonFailingStatus = !stepStatusLower.isEmpty() && NON_FAILING_STEP_STATUSES.contains(stepStatusLower);
             final boolean stepFailed = "failed".equalsIgnoreCase(stepStatus)
                 || stepNode.path("failed").asBoolean(false)
-                || (!isOptional && !"passed".equalsIgnoreCase(stepStatus) && !"success".equalsIgnoreCase(stepStatus) && isMeaningfulFailureText(stepErr));
+                || explicitNotPassed
+                || (!isNonFailingStatus && !explicitPassedTrue && isMeaningfulFailureText(stepErr));
 
             final JsonNode subSteps = stepNode.has("subSteps") ? stepNode.path("subSteps") : stepNode.path("sub_steps");
             if (subSteps.isArray() && !subSteps.isEmpty())
@@ -2881,16 +2934,31 @@ public final class TestExecutionDto
             return "";
         }
         String text = raw.trim();
-        for (final String marker : FAILURE_BOILERPLATE_MARKERS)
+        final Matcher stackMatcher = STACK_FRAME_PATTERN.matcher(text);
+        if (stackMatcher.find() && stackMatcher.start() > 0)
         {
-            if (text.toLowerCase(Locale.ROOT).startsWith(marker))
+            text = text.substring(0, stackMatcher.start()).trim();
+        }
+        boolean strippedHeader;
+        do
+        {
+            strippedHeader = false;
+            final String lowerStart = text.toLowerCase(Locale.ROOT);
+            for (final String marker : FAILURE_LEADING_HEADERS)
             {
-                text = text.substring(marker.length()).trim();
+                if (lowerStart.startsWith(marker))
+                {
+                    text = text.substring(marker.length()).trim();
+                    strippedHeader = true;
+                    break;
+                }
             }
         }
+        while (strippedHeader && !text.isEmpty());
+
         final String lower = text.toLowerCase(Locale.ROOT);
         int earliestCut = text.length();
-        for (final String marker : FAILURE_BOILERPLATE_MARKERS)
+        for (final String marker : FAILURE_TAIL_FOOTERS)
         {
             final int idx = lower.indexOf(marker);
             if (idx > 0 && idx < earliestCut)
@@ -2935,16 +3003,16 @@ public final class TestExecutionDto
         {
             return "";
         }
-        final double roundedUp = Math.ceil(cost * 10000.0) / 10000.0;
-        if (roundedUp >= 0.01)
+        if (Double.isNaN(cost) || Double.isInfinite(cost) || cost <= 0.0)
         {
-            return String.format(Locale.US, "$%.2f", roundedUp);
+            return "$0.00";
         }
-        if (cost > 0.0)
+        final BigDecimal roundedUp = BigDecimal.valueOf(cost).setScale(4, RoundingMode.CEILING);
+        if (roundedUp.compareTo(new BigDecimal("0.0100")) >= 0)
         {
-            return String.format(Locale.US, "$%.4f", roundedUp);
+            return String.format(Locale.US, "$%.2f", roundedUp.doubleValue());
         }
-        return "$0.00";
+        return "$" + roundedUp.toPlainString();
     }
 
     /**

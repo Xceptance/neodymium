@@ -6877,6 +6877,12 @@ public class AuraReportViewControllerTest
         Assertions.assertTrue(html.contains("badge-bug-inline-fixed") && html.contains("#BUG-999"),
             "Bug chip on SUCCEEDED-FIXED row must use blue fixed styling");
         Assertions.assertTrue(html.contains("$0.42") && html.contains("733k tok"), "Compact cost and tokens must render in AI Cost cell");
+        Assertions.assertTrue(html.contains("data-initial-sort=\"asc\"") && html.contains(">arrow_upward</span></th>"),
+            "Status column must render initial ascending arrow icon matching default sort order");
+        Assertions.assertTrue(html.contains("data-search=") && html.contains("#BUG-4821"),
+            "Row data-search attribute must include linked bug IDs for search filtering");
+        Assertions.assertTrue(html.contains("data-est-cost-raw=\"0.418\""),
+            "Row must emit exact unrounded data-est-cost-raw attribute");
     }
 
     @Test

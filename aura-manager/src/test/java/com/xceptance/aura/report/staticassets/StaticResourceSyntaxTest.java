@@ -6343,7 +6343,99 @@ public final class StaticResourceSyntaxTest
             "assert(badgesBox.innerHTML.includes('SUCCEEDED-FIXED'), 'Status badge must update to SUCCEEDED-FIXED');\n" +
             "assert(badgesBox.innerHTML.includes('badge-bug-inline-fixed') && badgesBox.innerHTML.includes('#BUG-77'), 'Bug chip must use blue fixed styling');\n" +
             "assert(badgesBox.innerHTML.includes('FLAKY'), 'FLAKY badge must be preserved on status update');\n" +
-            "assert.strictEqual(statusTd.querySelector('.active-row-marker'), markerEl, 'OPEN marker must stay untouched in statusTd');\n";
+            "assert.strictEqual(statusTd.querySelector('.active-row-marker'), markerEl, 'OPEN marker must stay untouched in statusTd');\n" +
+            "// 4. Clicking Status after sorting another column starts ascending cleanly\n" +
+            "sandbox.sortTable(statusTh, 0);\n" +
+            "assert.strictEqual(statusIcon.textContent, 'arrow_upward', 'Switching back to Status must start ascending');\n" +
+            "// 5. Scientific notation cost values must sort numerically rather than lexicographically\n" +
+            "const costIcon = { textContent: 'unfold_more' };\n" +
+            "const costRows = [\n" +
+            "    { id: 'c1', children: [{ getAttribute: () => '0.002', textContent: '$0.0020' }] },\n" +
+            "    { id: 'c2', children: [{ getAttribute: () => '4.0E-4', textContent: '$0.0004' }] }\n" +
+            "];\n" +
+            "const costTbody = {\n" +
+            "    querySelectorAll: () => costRows.slice(),\n" +
+            "    appendChild: (r) => {\n" +
+            "        const idx = costRows.indexOf(r);\n" +
+            "        if (idx >= 0) costRows.splice(idx, 1);\n" +
+            "        costRows.push(r);\n" +
+            "    }\n" +
+            "};\n" +
+            "const costTable = {\n" +
+            "    querySelector: (sel) => sel === 'tbody' ? costTbody : null,\n" +
+            "    querySelectorAll: () => [costIcon]\n" +
+            "};\n" +
+            "const costTh = { closest: () => costTable, getAttribute: () => null, querySelector: () => costIcon };\n" +
+            "sandbox.sortTable(costTh, 0);\n" +
+            "assert.deepStrictEqual(costRows.map(r => r.id), ['c2', 'c1'], '4.0E-4 must sort before 0.002 numerically');\n" +
+            "// 6. syncRowAiUsage must read data-est-cost-raw and avoid IEEE-754 0.0004 -> $0.0005 drift\n" +
+            "const costCellAttrs = {};\n" +
+            "const aiCostCell = {\n" +
+            "    classList: makeClassList(['col-ai-cost']),\n" +
+            "    innerHTML: '',\n" +
+            "    setAttribute: (k, v) => { costCellAttrs[k] = v; }\n" +
+            "};\n" +
+            "const aiRowAttrs = {\n" +
+            "    'data-llm-calls': '1',\n" +
+            "    'data-total-tokens': '100',\n" +
+            "    'data-est-cost-raw': '0.0004',\n" +
+            "    'data-est-cost': '0.0004'\n" +
+            "};\n" +
+            "const aiRow = {\n" +
+            "    getAttribute: (k) => aiRowAttrs[k] ?? null,\n" +
+            "    setAttribute: (k, v) => { aiRowAttrs[k] = String(v); },\n" +
+            "    querySelector: (sel) => sel === '.col-ai-cost' ? aiCostCell : null\n" +
+            "};\n" +
+            "sandbox.syncRowAiUsage(aiRow);\n" +
+            "assert(aiCostCell.innerHTML.includes('$0.0004'), '0.0004 cost must format as $0.0004 without IEEE-754 drift');\n" +
+            "// 7. Multi-poll live cost updates (0.0 -> 0.0142 -> 0.0520) must not get overwritten by stale data-est-cost-raw\n" +
+            "const liveCostCell = { classList: makeClassList(['col-ai-cost']), innerHTML: '', setAttribute: () => {} };\n" +
+            "const liveRowAttrs = {\n" +
+            "    'data-llm-calls': '2',\n" +
+            "    'data-total-tokens': '2000',\n" +
+            "    'data-est-cost': '$0.0142',\n" +
+            "    'data-est-cost-raw': '0.0142'\n" +
+            "};\n" +
+            "const liveRow = {\n" +
+            "    getAttribute: (k) => liveRowAttrs[k] ?? null,\n" +
+            "    setAttribute: (k, v) => { liveRowAttrs[k] = String(v); },\n" +
+            "    querySelector: (sel) => sel === '.col-ai-cost' ? liveCostCell : null\n" +
+            "};\n" +
+            "sandbox.syncRowAiUsage(liveRow);\n" +
+            "assert(liveCostCell.innerHTML.includes('$0.01'), 'First live poll must show $0.01');\n" +
+            "// Simulate live poll updating both data-est-cost and data-est-cost-raw as report-manager.js does\n" +
+            "liveRow.setAttribute('data-est-cost', '$0.0520');\n" +
+            "liveRow.setAttribute('data-est-cost-raw', '0.052');\n" +
+            "sandbox.syncRowAiUsage(liveRow);\n" +
+            "assert(liveCostCell.innerHTML.includes('$0.05'), 'Subsequent live poll must advance to $0.05 instead of freezing');\n" +
+            "// 8. updateRowStatusAndMetrics must update data-search when bugs are linked or unlinked\n" +
+            "const makeSearchRow = (id, bugsVal, statusVal, initialSearch) => {\n" +
+            "    const attrs = {\n" +
+            "        'data-search-base': 'LoginTest DEU CHROME',\n" +
+            "        'data-search': initialSearch,\n" +
+            "        'data-bugs': bugsVal,\n" +
+            "        'data-status': statusVal,\n" +
+            "        'data-status-raw': 'failed-unknown'\n" +
+            "    };\n" +
+            "    const td = { setAttribute: () => {}, querySelector: () => ({ innerHTML: '' }) };\n" +
+            "    return {\n" +
+            "        attrs,\n" +
+            "        row: {\n" +
+            "            classList: makeClassList(['execution-row']),\n" +
+            "            closest: (sel) => sel === '.run-report-executions-table' ? table : null,\n" +
+            "            getAttribute: (k) => attrs[k] ?? null,\n" +
+            "            setAttribute: (k, v) => { attrs[k] = String(v); },\n" +
+            "            querySelector: (sel) => sel === '.col-status-badge' ? td : null\n" +
+            "        }\n" +
+            "    };\n" +
+            "};\n" +
+            "const linkedSearch = makeSearchRow('exec-row-link', 'BUG-101', 'FAILED_KNOWN', 'LoginTest DEU CHROME');\n" +
+            "const unlinkedSearch = makeSearchRow('exec-row-unlink', 'NONE', 'FAILED_UNKNOWN', 'LoginTest DEU CHROME #BUG-101 BUG-101');\n" +
+            "sandbox.document.getElementById = (id) => id === 'exec-row-link' ? linkedSearch.row : (id === 'exec-row-unlink' ? unlinkedSearch.row : null);\n" +
+            "sandbox.updateRowStatusAndMetrics('exec-row-link');\n" +
+            "assert(linkedSearch.attrs['data-search'].includes('#BUG-101'), 'Linking a bug must append #BUG-101 to data-search');\n" +
+            "sandbox.updateRowStatusAndMetrics('exec-row-unlink');\n" +
+            "assert(!unlinkedSearch.attrs['data-search'].includes('BUG-101'), 'Unlinking a bug must remove old bug tokens from data-search');\n";
 
         runNodeScript(nodeScript, "Run report sortTable and status marker preservation test failed");
     }

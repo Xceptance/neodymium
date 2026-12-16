@@ -47,7 +47,6 @@ import com.xceptance.aura.report.dto.TestBaseSubAreaDto;
 import com.xceptance.aura.report.dto.ContributingRunCostDto;
 import com.xceptance.aura.report.dto.DistributionRatioDto;
 import com.xceptance.aura.report.dto.widget.WidgetPointScope;
-import java.util.Locale;
 import com.xceptance.aura.report.dto.RunReportDto;
 import com.xceptance.aura.report.dto.TestBaseVariationHistoryDto;
 import com.xceptance.aura.report.dto.TestClassSummaryDto;
@@ -4425,22 +4424,22 @@ public class AuraReportDataService
                 final String eff = computeEffectiveStatus(exec.getStatus(), exec.getTotalStepsCount(), exec.getFailedStepsCount(), hasBugs, failureText, isInProgress);
                 exec.setStatus(eff);
 
-                if (("failed-unknown".equals(eff) || "failed-known".equals(eff)) && exec.getDisplayFailureSummary().isEmpty())
-                {
-                    final TestExecutionDto detailed = getExecutionDetails(effectiveRunId, exec.getId());
-                    if (detailed != null)
-                    {
-                        detailed.cacheFailedStepContextIfNeeded();
-                        detailed.setStatus(eff);
-                        final String summary = detailed.getDisplayFailureSummary();
-                        if (!summary.isEmpty())
-                        {
-                            exec.setFailureSnippet(summary);
-                        }
-                    }
-                }
-
                 executions.add(exec);
+            }
+
+            final List<TestExecutionDto> missingSummaryExecs = new ArrayList<>();
+            for (final TestExecutionDto candidate : executions)
+            {
+                final String effStatus = candidate.getStatus();
+                if (("failed-unknown".equals(effStatus) || "failed-known".equals(effStatus))
+                    && candidate.getDisplayFailureSummary().isEmpty())
+                {
+                    missingSummaryExecs.add(candidate);
+                }
+            }
+            if (!missingSummaryExecs.isEmpty())
+            {
+                hydrateMissingFailureSummaries(effectiveRunId, missingSummaryExecs, !isInProgress);
             }
 
             annotateFlakyExecutions(effectiveRunId, runEntity, executions);
@@ -4898,6 +4897,7 @@ public class AuraReportDataService
             // Pass 1: Scan for exact matches (FQCN keys, execution IDs, and specific file names). Simple-class-name
             // matches are gathered as ambiguity-checked candidates.
             final List<JsonNode> simpleKeyCandidates = new ArrayList<>();
+            final String executionIdLower = executionId.toLowerCase(Locale.ROOT);
             for (final File f : files)
             {
                 final JsonNode node = readJsonNodeWithRetry(f);
@@ -4905,101 +4905,15 @@ public class AuraReportDataService
                 {
                     try
                     {
-                        final String parentFolder = (f.getParentFile() != null && !f.getParentFile().getName().equals(effectiveRunId))
-                                ? f.getParentFile().getName() : "";
-                        final String rawTestFile = node.path("testFile").asText("");
-                        final String testFileClass = rawTestFile.contains("#") ? rawTestFile.substring(0, rawTestFile.indexOf('#')) : rawTestFile;
-                        final String testFileMethod = rawTestFile.contains("#") ? rawTestFile.substring(rawTestFile.indexOf('#') + 1) : "";
-
-                        String testClass = node.path("testClass").asText("");
-                        if (testClass.isEmpty() || "DefaultClass".equalsIgnoreCase(testClass))
-                        {
-                            if (!parentFolder.isEmpty())
-                            {
-                                testClass = parentFolder;
-                            }
-                            else if (!testFileClass.isEmpty())
-                            {
-                                testClass = testFileClass;
-                            }
-                            else
-                            {
-                                testClass = "DefaultClass";
-                            }
-                        }
-
-                        String testMethod = LocalRunJsonStorageService.extractTestMethod(node);
-                        if (testMethod.isEmpty() && !testFileMethod.isEmpty())
-                        {
-                            testMethod = testFileMethod;
-                        }
-
-                        String title = node.path("title").asText("");
-                        if (title.isEmpty() || "Default".equalsIgnoreCase(title))
-                        {
-                            if (node.hasNonNull("datasetId"))
-                            {
-                                title = node.path("datasetId").asText();
-                            }
-                            else if (node.hasNonNull("dataSet"))
-                            {
-                                title = node.path("dataSet").asText();
-                            }
-                            else if (node.hasNonNull("testId"))
-                            {
-                                title = node.path("testId").asText();
-                            }
-                            else
-                            {
-                                title = "Default";
-                            }
-                        }
-
-                        final String id = node.path("id").asText(f.getName().replaceAll("\\.json$", ""));
-                        final String browser = node.path("browser").asText("Chrome");
-                        final String nodeDatasetId = node.path("datasetId").asText("");
-                        final String nodeTestId = node.path("testId").asText("");
-
-                        final String simpleClass = testClass.contains(".") ? testClass.substring(testClass.lastIndexOf('.') + 1) : testClass;
-
-                        final String execKey = LocalRunJsonStorageService.buildExecutionKey(testClass, testMethod, title, browser);
-                        final String execKeyNoMethod = LocalRunJsonStorageService.buildExecutionKey(testClass, null, title, browser);
-                        final String simpleExecKey = LocalRunJsonStorageService.buildExecutionKey(simpleClass, testMethod, title, browser);
-                        final String fullKey = testClass + "#" + id + "#" + browser;
-                        final String simpleFullKey = simpleClass + "#" + id + "#" + browser;
-                        final String fullKeyDatasetId = !nodeDatasetId.isBlank() ? testClass + "#" + nodeDatasetId + "#" + browser : "";
-                        final String fullKeyTestId = !nodeTestId.isBlank() ? testClass + "#" + nodeTestId + "#" + browser : "";
-                        final String execKeyWithId = execKey + "#" + id;
-                        final String simpleExecKeyWithId = simpleExecKey + "#" + id;
-                        final String classMethodBrowser = testClass + "#" + testMethod + "#" + browser;
-                        final String simpleClassMethodBrowser = simpleClass + "#" + testMethod + "#" + browser;
-                        final String fileName = f.getName();
-                        final String fileNameNoExt = fileName.replaceAll("\\.json$", "");
-                        final String parentWithFileName = !parentFolder.isEmpty() ? parentFolder + "/" + fileName : "";
-                        final String parentWithId = !parentFolder.isEmpty() ? parentFolder + "#" + id : "";
-
-                        if (executionId.equalsIgnoreCase(id)
-                                || executionId.equalsIgnoreCase(fullKey)
-                                || (!fullKeyDatasetId.isEmpty() && executionId.equalsIgnoreCase(fullKeyDatasetId))
-                                || (!fullKeyTestId.isEmpty() && executionId.equalsIgnoreCase(fullKeyTestId))
-                                || executionId.equalsIgnoreCase(execKey)
-                                || executionId.equalsIgnoreCase(execKeyNoMethod)
-                                || executionId.equalsIgnoreCase(execKeyWithId)
-                                || executionId.equalsIgnoreCase(classMethodBrowser)
-                                || executionId.equalsIgnoreCase(fileNameNoExt)
-                                || executionId.equalsIgnoreCase(fileName)
-                                || (!parentWithFileName.isEmpty() && executionId.equalsIgnoreCase(parentWithFileName))
-                                || (!parentWithId.isEmpty() && executionId.equalsIgnoreCase(parentWithId)))
+                        final ExecutionMatchKeys keys = extractExecutionMatchKeys(f, node, effectiveRunId);
+                        if (keys.exactKeys().contains(executionIdLower))
                         {
                             return buildExecutionDetailsDto(node, executionId, effectiveRunId);
                         }
 
                         // Simple-class-name keys are only a weaker match: two classes in different packages may share a
                         // simple name, so such hits are collected and only used if they are unambiguous.
-                        if (executionId.equalsIgnoreCase(simpleFullKey)
-                                || executionId.equalsIgnoreCase(simpleExecKey)
-                                || executionId.equalsIgnoreCase(simpleExecKeyWithId)
-                                || executionId.equalsIgnoreCase(simpleClassMethodBrowser))
+                        if (keys.simpleKeys().contains(executionIdLower))
                         {
                             simpleKeyCandidates.add(node);
                         }
@@ -5183,6 +5097,399 @@ public class AuraReportDataService
         }
 
         return null;
+    }
+
+    private record ExecutionMatchKeys(String parentFolder, Set<String> exactKeys, Set<String> simpleKeys)
+    {
+    }
+
+    /**
+     * Derives all lowercased exact and simple-class execution lookup keys for an execution JSON file.
+     */
+    private ExecutionMatchKeys extractExecutionMatchKeys(
+        final File f,
+        final JsonNode node,
+        final String effectiveRunId)
+    {
+        final String parentFolder = (f.getParentFile() != null && !f.getParentFile().getName().equals(effectiveRunId))
+            ? f.getParentFile().getName()
+            : "";
+        final String rawTestFile = node.path("testFile").asText("");
+        final String testFileClass = rawTestFile.contains("#") ? rawTestFile.substring(0, rawTestFile.indexOf('#')) : rawTestFile;
+        final String testFileMethod = rawTestFile.contains("#") ? rawTestFile.substring(rawTestFile.indexOf('#') + 1) : "";
+
+        String testClass = node.path("testClass").asText("");
+        if (testClass.isEmpty() || "DefaultClass".equalsIgnoreCase(testClass))
+        {
+            if (!parentFolder.isEmpty())
+            {
+                testClass = parentFolder;
+            }
+            else if (!testFileClass.isEmpty())
+            {
+                testClass = testFileClass;
+            }
+            else
+            {
+                testClass = "DefaultClass";
+            }
+        }
+
+        String testMethod = LocalRunJsonStorageService.extractTestMethod(node);
+        if (testMethod.isEmpty() && !testFileMethod.isEmpty())
+        {
+            testMethod = testFileMethod;
+        }
+
+        String title = node.path("title").asText("");
+        if (title.isEmpty() || "Default".equalsIgnoreCase(title))
+        {
+            if (node.hasNonNull("datasetId"))
+            {
+                title = node.path("datasetId").asText();
+            }
+            else if (node.hasNonNull("dataSet"))
+            {
+                title = node.path("dataSet").asText();
+            }
+            else if (node.hasNonNull("testId"))
+            {
+                title = node.path("testId").asText();
+            }
+            else
+            {
+                title = "Default";
+            }
+        }
+
+        final String id = node.path("id").asText(f.getName().replaceAll("\\.json$", ""));
+        final String browser = node.path("browser").asText("Chrome");
+        final String nodeDatasetId = node.path("datasetId").asText("");
+        final String nodeTestId = node.path("testId").asText("");
+
+        final String simpleClass = testClass.contains(".") ? testClass.substring(testClass.lastIndexOf('.') + 1) : testClass;
+
+        final String execKey = LocalRunJsonStorageService.buildExecutionKey(testClass, testMethod, title, browser);
+        final String execKeyNoMethod = LocalRunJsonStorageService.buildExecutionKey(testClass, null, title, browser);
+        final String simpleExecKey = LocalRunJsonStorageService.buildExecutionKey(simpleClass, testMethod, title, browser);
+        final String fullKey = testClass + "#" + id + "#" + browser;
+        final String simpleFullKey = simpleClass + "#" + id + "#" + browser;
+        final String fullKeyDatasetId = !nodeDatasetId.isBlank() ? testClass + "#" + nodeDatasetId + "#" + browser : "";
+        final String fullKeyTestId = !nodeTestId.isBlank() ? testClass + "#" + nodeTestId + "#" + browser : "";
+        final String execKeyWithId = execKey + "#" + id;
+        final String simpleExecKeyWithId = simpleExecKey + "#" + id;
+        final String classMethodBrowser = testClass + "#" + testMethod + "#" + browser;
+        final String simpleClassMethodBrowser = simpleClass + "#" + testMethod + "#" + browser;
+        final String fileName = f.getName();
+        final String fileNameNoExt = fileName.replaceAll("\\.json$", "");
+        final String parentWithFileName = !parentFolder.isEmpty() ? parentFolder + "/" + fileName : "";
+        final String parentWithId = !parentFolder.isEmpty() ? parentFolder + "#" + id : "";
+
+        final Set<String> exactKeys = new HashSet<>();
+        addLowerKey(exactKeys, id);
+        addLowerKey(exactKeys, fullKey);
+        addLowerKey(exactKeys, fullKeyDatasetId);
+        addLowerKey(exactKeys, fullKeyTestId);
+        addLowerKey(exactKeys, execKey);
+        addLowerKey(exactKeys, execKeyNoMethod);
+        addLowerKey(exactKeys, execKeyWithId);
+        addLowerKey(exactKeys, classMethodBrowser);
+        addLowerKey(exactKeys, fileNameNoExt);
+        addLowerKey(exactKeys, fileName);
+        addLowerKey(exactKeys, parentWithFileName);
+        addLowerKey(exactKeys, parentWithId);
+
+        final Set<String> simpleKeys = new HashSet<>();
+        addLowerKey(simpleKeys, simpleFullKey);
+        addLowerKey(simpleKeys, simpleExecKey);
+        addLowerKey(simpleKeys, simpleExecKeyWithId);
+        addLowerKey(simpleKeys, simpleClassMethodBrowser);
+
+        return new ExecutionMatchKeys(parentFolder, exactKeys, simpleKeys);
+    }
+
+    private static void addLowerKey(final Set<String> target, final String key)
+    {
+        if (key != null && !key.isBlank())
+        {
+            target.add(key.toLowerCase(Locale.ROOT));
+        }
+    }
+
+    /**
+     * Scans execution JSON files for {@code effectiveRunId} in a single pass to hydrate missing failure
+     * summaries on failed {@link TestExecutionDto} entries and backfills them into {@code run.json}.
+     */
+    private void hydrateMissingFailureSummaries(
+        final String effectiveRunId,
+        final List<TestExecutionDto> missingExecs,
+        final boolean allowBackfill)
+    {
+        final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId);
+        if (!Files.exists(runDir) || !Files.isDirectory(runDir))
+        {
+            return;
+        }
+
+        final List<File> files = new ArrayList<>();
+        localRunJsonStorageService.scanForTestExecJsonFiles(runDir.toFile(), files);
+        if (files.isEmpty())
+        {
+            return;
+        }
+
+        final Set<String> wantedIdsLower = new HashSet<>();
+        for (final TestExecutionDto exec : missingExecs)
+        {
+            if (exec.getId() != null && !exec.getId().isBlank())
+            {
+                wantedIdsLower.add(exec.getId().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (wantedIdsLower.isEmpty())
+        {
+            return;
+        }
+
+        final Map<String, Integer> folderCounts = new HashMap<>();
+        for (final File f : files)
+        {
+            final String parentFolder = (f.getParentFile() != null && !f.getParentFile().getName().equals(effectiveRunId))
+                ? f.getParentFile().getName()
+                : "";
+            if (!parentFolder.isEmpty())
+            {
+                folderCounts.merge(parentFolder, 1, Integer::sum);
+            }
+        }
+
+        final Map<String, String> exactSummaries = new HashMap<>();
+        final Map<String, String> simpleSummaries = new HashMap<>();
+        final Map<String, Integer> simpleCounts = new HashMap<>();
+        final Map<String, String> fuzzySummaries = new HashMap<>();
+
+        for (final File f : files)
+        {
+            final JsonNode node = readJsonNodeWithRetry(f);
+            if (node == null)
+            {
+                continue;
+            }
+            try
+            {
+                final ExecutionMatchKeys keys = extractExecutionMatchKeys(f, node, effectiveRunId);
+                String fileSummary = null;
+
+                for (final String exactKey : keys.exactKeys())
+                {
+                    if (wantedIdsLower.contains(exactKey) && !exactSummaries.containsKey(exactKey))
+                    {
+                        if (fileSummary == null)
+                        {
+                            fileSummary = TestExecutionDto.extractFailureSummaryFromJson(node);
+                        }
+                        if (!fileSummary.isEmpty())
+                        {
+                            exactSummaries.put(exactKey, fileSummary);
+                        }
+                    }
+                }
+
+                for (final String simpleKey : keys.simpleKeys())
+                {
+                    if (wantedIdsLower.contains(simpleKey))
+                    {
+                        simpleCounts.merge(simpleKey, 1, Integer::sum);
+                        if (!simpleSummaries.containsKey(simpleKey))
+                        {
+                            if (fileSummary == null)
+                            {
+                                fileSummary = TestExecutionDto.extractFailureSummaryFromJson(node);
+                            }
+                            if (!fileSummary.isEmpty())
+                            {
+                                simpleSummaries.put(simpleKey, fileSummary);
+                            }
+                        }
+                    }
+                }
+
+                if (!keys.parentFolder().isEmpty() && folderCounts.getOrDefault(keys.parentFolder(), 0) == 1)
+                {
+                    for (final TestExecutionDto exec : missingExecs)
+                    {
+                        final String execId = exec.getId();
+                        if (execId == null || execId.isBlank())
+                        {
+                            continue;
+                        }
+                        if ((execId.startsWith(keys.parentFolder() + "#") || execId.equalsIgnoreCase(keys.parentFolder()))
+                            && isIdentityCompatible(node, execId))
+                        {
+                            if (fileSummary == null)
+                            {
+                                fileSummary = TestExecutionDto.extractFailureSummaryFromJson(node);
+                            }
+                            if (!fileSummary.isEmpty())
+                            {
+                                fuzzySummaries.putIfAbsent(execId.toLowerCase(Locale.ROOT), fileSummary);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (final Exception e)
+            {
+                LOG.debug("Skipping execution file {} while hydrating failure summaries: {}", f.getName(), e.getMessage());
+            }
+        }
+
+        final Map<String, String> hydratedByIdLower = new HashMap<>();
+        for (final TestExecutionDto exec : missingExecs)
+        {
+            final String execId = exec.getId();
+            if (execId == null || execId.isBlank())
+            {
+                continue;
+            }
+            final String keyLower = execId.toLowerCase(Locale.ROOT);
+            String summary = exactSummaries.get(keyLower);
+            if (summary == null && simpleCounts.getOrDefault(keyLower, 0) == 1)
+            {
+                summary = simpleSummaries.get(keyLower);
+            }
+            if (summary == null)
+            {
+                summary = fuzzySummaries.get(keyLower);
+            }
+            if (summary != null && !summary.isEmpty())
+            {
+                exec.setFailureSnippet(summary);
+                hydratedByIdLower.put(keyLower, summary);
+            }
+        }
+
+        if (allowBackfill && !hydratedByIdLower.isEmpty())
+        {
+            backfillFailureSnippetsInRunJson(effectiveRunId, hydratedByIdLower);
+        }
+    }
+
+    /**
+     * Persists newly hydrated {@code failureSnippet} summaries back into compact {@code run.json} so subsequent
+     * report loads do not need to re-scan execution JSON files.
+     */
+    private void backfillFailureSnippetsInRunJson(
+        final String effectiveRunId,
+        final Map<String, String> hydratedByIdLower)
+    {
+        final Optional<String> runJsonOpt = localRunJsonStorageService.readRunJson(effectiveRunId);
+        if (runJsonOpt.isEmpty())
+        {
+            return;
+        }
+        try
+        {
+            final JsonNode root = objectMapper.readTree(runJsonOpt.get());
+            if (!(root instanceof ObjectNode rootObj))
+            {
+                return;
+            }
+
+            boolean updated = false;
+            final Set<String> nonFailedStatuses = Set.of(
+                "passed", "passed-clean", "succeeded", "succeeded-fixed", "fixed", "healed", "ignored", "skipped", "cancelled"
+            );
+            final JsonNode execMetrics = rootObj.path("executionMetrics");
+            if (execMetrics.isObject() && !execMetrics.isEmpty())
+            {
+                final Set<String> seenIds = new HashSet<>();
+                for (final Entry<String, JsonNode> entry : (Iterable<Entry<String, JsonNode>>) () -> execMetrics.fields())
+                {
+                    if (entry.getValue() instanceof ObjectNode metricObj)
+                    {
+                        final String entryKey = entry.getKey() != null ? entry.getKey().trim() : "";
+                        final String rawId = metricObj.path("id").asText("").trim();
+                        final String effectiveId;
+                        if (rawId.isEmpty() || seenIds.contains(rawId)
+                            || "bad".equalsIgnoreCase(rawId)
+                            || "perfect".equalsIgnoreCase(rawId)
+                            || "default".equalsIgnoreCase(rawId))
+                        {
+                            effectiveId = entryKey;
+                        }
+                        else
+                        {
+                            effectiveId = rawId;
+                        }
+                        if (!effectiveId.isEmpty())
+                        {
+                            seenIds.add(effectiveId);
+                        }
+
+                        final String statusLower = metricObj.path("status").asText("").trim().toLowerCase(Locale.ROOT);
+                        if (!statusLower.isEmpty() && nonFailedStatuses.contains(statusLower))
+                        {
+                            continue;
+                        }
+                        if (TestExecutionDto.isMeaningfulFailureText(metricObj.path("failureSnippet").asText("")))
+                        {
+                            continue;
+                        }
+
+                        final String summary = !effectiveId.isEmpty()
+                            ? hydratedByIdLower.get(effectiveId.toLowerCase(Locale.ROOT))
+                            : null;
+                        if (summary != null && !summary.isEmpty())
+                        {
+                            metricObj.put("failureSnippet", summary);
+                            updated = true;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                final JsonNode execArray = rootObj.path("executions");
+                if (execArray.isArray())
+                {
+                    for (final JsonNode elem : execArray)
+                    {
+                        if (elem instanceof ObjectNode execObj)
+                        {
+                            final String statusLower = execObj.path("status").asText("").trim().toLowerCase(Locale.ROOT);
+                            if (!statusLower.isEmpty() && nonFailedStatuses.contains(statusLower))
+                            {
+                                continue;
+                            }
+                            if (TestExecutionDto.isMeaningfulFailureText(execObj.path("failureSnippet").asText("")))
+                            {
+                                continue;
+                            }
+                            final String execIdLower = execObj.path("id").asText("").trim().toLowerCase(Locale.ROOT);
+                            final String summary = !execIdLower.isEmpty() ? hydratedByIdLower.get(execIdLower) : null;
+                            if (summary != null && !summary.isEmpty())
+                            {
+                                execObj.put("failureSnippet", summary);
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (updated)
+            {
+                localRunJsonStorageService.writeRunJson(
+                    effectiveRunId,
+                    objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(rootObj)
+                );
+            }
+        }
+        catch (final Exception e)
+        {
+            LOG.warn("Failed to backfill failure snippets into run.json for runId {}: {}", effectiveRunId, e.getMessage());
+        }
     }
 
     /**

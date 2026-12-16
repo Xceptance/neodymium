@@ -3234,10 +3234,18 @@ function updateRowStatusAndMetrics(rowId) {
     row.setAttribute('data-status', newStatus);
     row.setAttribute('data-status-raw', newRawStatus);
     row.setAttribute('data-bugs', activeBugs.length > 0 ? activeBugs.join(',') : 'NONE');
+    const searchBase = row.getAttribute('data-search-base');
+    if (searchBase !== null) {
+        const bugTokens = activeBugs.length > 0
+            ? ' #' + activeBugs.join(' #') + ' ' + activeBugs.join(' ')
+            : '';
+        row.setAttribute('data-search', searchBase + bugTokens);
+    }
 
     const normalizedRowStatus = normalizeExecutionStatusKey(newStatus, activeBugs.length > 0);
+    const effectiveRowStatus = normalizedRowStatus || newStatus;
     if (rowId && currentActiveRowId && rowId.trim().toLowerCase() === currentActiveRowId.trim().toLowerCase()) {
-        currentExecutionStatusKey = normalizedRowStatus || newStatus;
+        currentExecutionStatusKey = effectiveRowStatus;
     }
 
     // Update Status Cell (.col-status-badge)
@@ -3252,12 +3260,12 @@ function updateRowStatusAndMetrics(rowId) {
         SKIPPED: '5'
     };
     if (isUnifiedRunTable) {
-        row.classList.toggle('execution-row-failed', newStatus === 'FAILED_UNKNOWN' || newStatus === 'failed-unknown');
-        row.classList.toggle('execution-row-known-fail', newStatus === 'FAILED_KNOWN' || newStatus === 'failed-known');
+        row.classList.toggle('execution-row-failed', effectiveRowStatus === 'FAILED_UNKNOWN');
+        row.classList.toggle('execution-row-known-fail', effectiveRowStatus === 'FAILED_KNOWN');
     }
     if (statusTd) {
         if (typeof statusTd.setAttribute === 'function') {
-            statusTd.setAttribute('data-sort', statusSortRankMap[normalizedRowStatus || newStatus] || '6');
+            statusTd.setAttribute('data-sort', statusSortRankMap[effectiveRowStatus] || '6');
         }
         const statusBadgeHtml = buildExecutionStatusBadgeHtml(normalizedRowStatus);
         if (statusBadgeHtml) {
@@ -4391,11 +4399,13 @@ function syncRowAiUsage(row) {
         calcInputTokens = Number(row.getAttribute('data-input-tokens') || '0');
         calcOutputTokens = Number(row.getAttribute('data-output-tokens') || '0');
         calcCachedTokens = Number(row.getAttribute('data-cached-tokens') || '0');
-        const rawCostAttr = row.getAttribute('data-est-cost') || '0';
-        calcTotalCost = Number(rawCostAttr.replace('$', '')) || 0;
+        const rawCostAttr = row.getAttribute('data-est-cost-raw');
+        const fallbackCostAttr = rawCostAttr != null && rawCostAttr !== '' ? rawCostAttr : (row.getAttribute('data-est-cost') || '0');
+        calcTotalCost = Number(String(fallbackCostAttr).replace('$', '')) || 0;
     }
 
-    const calcCostFormatted = '$' + (Math.ceil(calcTotalCost * 10000) / 10000).toFixed(4);
+    const roundedCost = calcTotalCost > 0 ? (Math.ceil((calcTotalCost * 10000) - 1e-9) / 10000) : 0;
+    const calcCostFormatted = '$' + roundedCost.toFixed(4);
 
     row.setAttribute('data-llm-calls', calcLlmCalls);
     row.setAttribute('data-total-tokens', calcTotalTokens);
@@ -4403,6 +4413,7 @@ function syncRowAiUsage(row) {
     row.setAttribute('data-output-tokens', calcOutputTokens);
     row.setAttribute('data-cached-tokens', calcCachedTokens);
     row.setAttribute('data-est-cost', calcCostFormatted);
+    row.setAttribute('data-est-cost-raw', String(calcTotalCost));
 
     const aiUsageCell = row.querySelector('.col-ai-cost') || row.querySelector('td:last-child');
     if (aiUsageCell) {
@@ -4411,7 +4422,6 @@ function syncRowAiUsage(row) {
                 aiUsageCell.setAttribute('data-sort', String(calcTotalCost));
             }
             if (calcLlmCalls > 0 || calcTotalTokens > 0 || calcTotalCost > 0) {
-                const roundedCost = Math.ceil(calcTotalCost * 10000) / 10000;
                 const compactCost = roundedCost >= 0.01
                     ? ('$' + roundedCost.toFixed(2))
                     : (calcTotalCost > 0 ? calcCostFormatted : '$0.00');
@@ -4802,6 +4812,8 @@ function startLiveStepRefreshTimer(activeRow) {
                     if (execDto.totalTokensCount !== undefined && execDto.totalTokensCount !== null) currentActiveEl.setAttribute('data-total-tokens', execDto.totalTokensCount);
                     if (execDto.llmCallsCount !== undefined && execDto.llmCallsCount !== null) currentActiveEl.setAttribute('data-llm-calls', execDto.llmCallsCount);
                     if (execDto.estimatedCostUsd) currentActiveEl.setAttribute('data-est-cost', execDto.estimatedCostUsd);
+                    if (execDto.llmCost !== undefined && execDto.llmCost !== null) currentActiveEl.setAttribute('data-est-cost-raw', String(execDto.llmCost));
+                    else if (execDto.estimatedCostUsd) currentActiveEl.setAttribute('data-est-cost-raw', String(execDto.estimatedCostUsd).replace('$', ''));
 
                     const liveWarnings = extractWarningsArray(execDto.warnings).length > 0
                         ? extractWarningsArray(execDto.warnings)
@@ -6522,6 +6534,8 @@ function renderStepsForExecution(activeRow) {
                         if (execDto.totalTokensCount !== undefined && execDto.totalTokensCount !== null) activeRow.setAttribute('data-total-tokens', execDto.totalTokensCount);
                         if (execDto.llmCallsCount !== undefined && execDto.llmCallsCount !== null) activeRow.setAttribute('data-llm-calls', execDto.llmCallsCount);
                         if (execDto.estimatedCostUsd) activeRow.setAttribute('data-est-cost', execDto.estimatedCostUsd);
+                        if (execDto.llmCost !== undefined && execDto.llmCost !== null) activeRow.setAttribute('data-est-cost-raw', String(execDto.llmCost));
+                        else if (execDto.estimatedCostUsd) activeRow.setAttribute('data-est-cost-raw', String(execDto.estimatedCostUsd).replace('$', ''));
 
                         const warningsArray = extractWarningsArray(execDto.warnings).length > 0
                             ? extractWarningsArray(execDto.warnings)
@@ -10963,24 +10977,27 @@ function sortTable(colIndexOrEl, maybeColIndex) {
     }
 
     let isAsc;
-    if (perTableMap[colIndex] === undefined) {
+    if (perTableMap._activeCol === colIndex) {
+        isAsc = !perTableMap[colIndex];
+    } else if (perTableMap._activeCol === undefined && perTableMap[colIndex] === undefined) {
         const initialDir = isElementCall && typeof colIndexOrEl.getAttribute === 'function'
             ? (colIndexOrEl.getAttribute('data-initial-sort') || '').toLowerCase()
             : '';
         isAsc = initialDir === 'asc' ? false : true;
     } else {
-        isAsc = !perTableMap[colIndex];
+        isAsc = true;
     }
     perTableMap[colIndex] = isAsc;
+    perTableMap._activeCol = colIndex;
 
-    const strictNumericRe = /^-?\d+(?:\.\d+)?$/;
+    const strictNumericRe = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
     rows.sort(function(a, b) {
         const aCell = a.children[colIndex];
         const bCell = b.children[colIndex];
         if (!aCell || !bCell) return 0;
 
-        const aVal = (aCell.getAttribute('data-sort') ?? aCell.textContent).trim();
-        const bVal = (bCell.getAttribute('data-sort') ?? bCell.textContent).trim();
+        const aVal = ((aCell.getAttribute('data-sort') ?? aCell.textContent) || '').trim();
+        const bVal = ((bCell.getAttribute('data-sort') ?? bCell.textContent) || '').trim();
 
         if (strictNumericRe.test(aVal) && strictNumericRe.test(bVal)) {
             const aNum = Number(aVal);

@@ -703,7 +703,7 @@
             <table class="executions-table aura-table run-report-executions-table">
                 <thead>
                     <tr>
-                        <th onclick="sortTable(this, 0)" data-initial-sort="asc" style="cursor: pointer;">Status <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
+                        <th onclick="sortTable(this, 0)" data-initial-sort="asc" style="cursor: pointer;">Status <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">arrow_upward</span></th>
                         <th onclick="sortTable(this, 1)" style="cursor: pointer;">Test <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
                         <th onclick="sortTable(this, 2)" class="col-duration-hdr" style="cursor: pointer; text-align: right;">Duration <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
                         <th onclick="sortTable(this, 3)" class="col-ai-cost-hdr" style="cursor: pointer; text-align: right;">AI Cost <span class="material-symbols-outlined sort-icon" style="font-size: 0.8rem; vertical-align: middle;">unfold_more</span></th>
@@ -724,7 +724,8 @@
                         th:data-status-raw="${exec.status}"
                         th:data-mode="${exec.displayMode}"
                         th:data-test-method="${exec.testMethod ?: ''}"
-                        th:data-search="${(exec.displayTestLabel ?: '') + ' ' + (exec.testClass ?: '') + ' ' + (exec.testMethod ?: '') + ' ' + (exec.title ?: '') + ' ' + (exec.location ?: '') + ' ' + (exec.browser ?: '') + ' ' + (exec.displayMode ?: '') + ' ' + (exec.displayFailureSummary ?: '')}"
+                        th:data-search-base="${(exec.displayTestLabel ?: '') + ' ' + (exec.testClass ?: '') + ' ' + (exec.testMethod ?: '') + ' ' + (exec.title ?: '') + ' ' + (exec.location ?: '') + ' ' + (exec.browser ?: '') + ' ' + (exec.displayMode ?: '') + ' ' + (exec.displayFailureSummary ?: '')}"
+                        th:data-search="${(exec.displayTestLabel ?: '') + ' ' + (exec.testClass ?: '') + ' ' + (exec.testMethod ?: '') + ' ' + (exec.title ?: '') + ' ' + (exec.location ?: '') + ' ' + (exec.browser ?: '') + ' ' + (exec.displayMode ?: '') + ' ' + (exec.displayFailureSummary ?: '') + (exec.bugs != null and not #lists.isEmpty(exec.bugs) ? ' #' + #strings.arrayJoin(exec.bugs, ' #') + ' ' + #strings.arrayJoin(exec.bugs, ' ') : '')}"
                         th:data-location="${exec.location}"
                         th:data-browser="${exec.browser}"
                         th:data-tags="${exec.tagsSummary}"
@@ -751,6 +752,7 @@
                         th:data-output-tokens="${exec.outputTokensCount}"
                         th:data-cached-tokens="${exec.cachedTokensCount}"
                         th:data-est-cost="${exec.llmCostFormatted}"
+                        th:data-est-cost-raw="${exec.llmCost}"
                         th:data-has-visual-changes="${exec.hasVisualChanges ?: false}"
                         th:data-video="${exec.videoPath ?: ''}"
                         th:data-log-path="${exec.logPath ?: ''}"

@@ -2697,13 +2697,20 @@ body[data-bs-theme="dark"] .timeline-tooltip { box-shadow: 0 12px 28px rgba(0, 0
     overflow: hidden;
 }
 
-.run-report-executions-table td {
+.area-group-body .run-report-table-wrap,
+.sub-area-body .run-report-table-wrap {
+    border: none;
+    border-radius: 0;
+}
+
+table.aura-table.run-report-executions-table td {
     vertical-align: top;
 }
 
 .run-report-executions-table td.col-status-badge {
-    width: 1%;
-    white-space: nowrap;
+    min-width: 110px;
+    max-width: 240px;
+    white-space: normal;
 }
 
 .status-cell-badges {
@@ -2739,6 +2746,11 @@ body[data-bs-theme="dark"] .timeline-tooltip { box-shadow: 0 12px 28px rgba(0, 0
 
 .run-report-executions-table tr.execution-row-known-fail td:first-child {
     box-shadow: inset 3px 0 0 0 var(--status-known-fail);
+}
+
+.run-report-executions-table tr.clickable-row.selected td:first-child,
+.run-report-executions-table tr.clickable-row.active-selected-row td:first-child {
+    box-shadow: none;
 }
 
 .test-inline-env {
