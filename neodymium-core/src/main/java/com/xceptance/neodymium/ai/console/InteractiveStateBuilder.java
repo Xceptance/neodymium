@@ -52,6 +52,7 @@ import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.StepStats;
 import org.neodymium.ai.playbook.linter.PlaybookLinterFinding;
 import org.neodymium.ai.prompt.VerificationResult;
+import org.neodymium.ai.report.SystemPromptDeduplicator;
 import org.neodymium.ai.report.TestExecutionReport;
 import org.neodymium.ai.report.TestExecutionReport.CategoryTokenUsage;
 import org.neodymium.ai.report.TestExecutionReport.ReportActionEntry;
@@ -916,6 +917,7 @@ public final class InteractiveStateBuilder
             }
         }
 
+        SystemPromptDeduplicator.deduplicateGson(state);
         return GSON.toJson(state);
     }
 

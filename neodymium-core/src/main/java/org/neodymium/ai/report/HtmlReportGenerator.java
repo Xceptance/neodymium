@@ -23,12 +23,15 @@
  */
 package org.neodymium.ai.report;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -1161,10 +1164,16 @@ public final class HtmlReportGenerator
 
     private static void appendClientScript(final StringBuilder sb, final TestExecutionReport report)
     {
+        Map<String, String> systemPrompts = Collections.emptyMap();
         sb.append("<script id=\"stepDataPayload\" type=\"application/json\">\n");
         try
         {
-            final String json = OBJECT_MAPPER.writeValueAsString(report.getSteps());
+            final JsonNode stepsNode = OBJECT_MAPPER.valueToTree(report.getSteps());
+            if (stepsNode instanceof ArrayNode stepsArray)
+            {
+                systemPrompts = SystemPromptDeduplicator.deduplicateStepsArray(stepsArray);
+            }
+            final String json = OBJECT_MAPPER.writeValueAsString(stepsNode);
             sb.append(escapeJsonScriptPayload(json));
         }
         catch (final Exception e)
@@ -1172,6 +1181,21 @@ public final class HtmlReportGenerator
             sb.append("[]");
         }
         sb.append("\n</script>\n");
+
+        if (!systemPrompts.isEmpty())
+        {
+            sb.append("<script id=\"systemPromptsPayload\" type=\"application/json\">\n");
+            try
+            {
+                final String promptsJson = OBJECT_MAPPER.writeValueAsString(systemPrompts);
+                sb.append(escapeJsonScriptPayload(promptsJson));
+            }
+            catch (final Exception e)
+            {
+                sb.append("{}");
+            }
+            sb.append("\n</script>\n");
+        }
 
         sb.append("""
         <script>
@@ -1183,6 +1207,37 @@ public final class HtmlReportGenerator
             } catch(e) {
                 console.error("Failed to parse steps payload", e);
             }
+            var sysPromptsEl = document.getElementById('systemPromptsPayload');
+            var systemPrompts = {};
+            if (sysPromptsEl) {
+                try {
+                    systemPrompts = JSON.parse(sysPromptsEl.textContent) || {};
+                } catch(e) {
+                    console.error("Failed to parse systemPrompts payload", e);
+                }
+            }
+
+            function hydrateStepSystemPrompts(stepList) {
+                if (!Array.isArray(stepList)) return;
+                for (var i = 0; i < stepList.length; i++) {
+                    var step = stepList[i];
+                    if (!step) continue;
+                    if (Array.isArray(step.llmCalls)) {
+                        for (var j = 0; j < step.llmCalls.length; j++) {
+                            var call = step.llmCalls[j];
+                            if (call && !(typeof call.systemPrompt === 'string' && call.systemPrompt.trim().length > 0) && call.systemPromptId
+                                    && Object.prototype.hasOwnProperty.call(systemPrompts, call.systemPromptId)
+                                    && typeof systemPrompts[call.systemPromptId] === 'string') {
+                                call.systemPrompt = systemPrompts[call.systemPromptId];
+                            }
+                        }
+                    }
+                    if (Array.isArray(step.subSteps)) {
+                        hydrateStepSystemPrompts(step.subSteps);
+                    }
+                }
+            }
+            hydrateStepSystemPrompts(steps);
 
             var currentParentIdx = 0;
             var currentSubIdx = -1;

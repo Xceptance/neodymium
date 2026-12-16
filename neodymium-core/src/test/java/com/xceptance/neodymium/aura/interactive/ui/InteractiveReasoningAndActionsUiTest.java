@@ -30,6 +30,7 @@ import static com.codeborne.selenide.Selenide.sleep;
 import java.io.IOException;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import com.codeborne.selenide.CollectionCondition;
@@ -232,6 +233,101 @@ public class InteractiveReasoningAndActionsUiTest
         $("#bigScreenStepDetails .llm-subsection-body")
             .shouldBe(Condition.visible)
             .shouldHave(Condition.text("You are an automated web agent."));
+    }
+
+    @NeodymiumTest
+    public void testLlmDetailsSectionResolvesDeduplicatedSystemPromptId()
+    {
+        final JsonObject state = new JsonObject();
+        state.addProperty("runId", this.consoleEngine.getRunId());
+        state.addProperty("status", "paused");
+        state.addProperty("pauseId", "pause-llm-dedup");
+        state.addProperty("activeStepIndex", 0);
+
+        final JsonObject systemPrompts = new JsonObject();
+        systemPrompts.addProperty("sp-1", "Deduplicated automated web agent prompt.");
+        state.add("systemPrompts", systemPrompts);
+
+        final JsonObject blocks = new JsonObject();
+        blocks.add("before", new JsonArray());
+
+        final JsonArray steps = new JsonArray();
+        final JsonObject step0 = new JsonObject();
+        step0.addProperty("index", 0);
+        step0.addProperty("status", "running");
+        step0.addProperty("instruction", "Search for products");
+
+        final JsonArray llmCalls = new JsonArray();
+        final JsonObject call0 = new JsonObject();
+        call0.addProperty("capability", "TEXT");
+        call0.addProperty("modelName", "gemini-3.6-flash");
+        call0.addProperty("durationMs", 900);
+        call0.addProperty("totalTokens", 1100);
+        call0.addProperty("systemPromptId", "sp-1");
+        call0.addProperty("userPrompt", "Locate search input field.");
+        call0.addProperty("responseContent", "[{\"type\":\"type\",\"target\":\"input#search\",\"value\":\"shoes\"}]");
+        llmCalls.add(call0);
+
+        step0.add("llmCalls", llmCalls);
+        steps.add(step0);
+        blocks.add("steps", steps);
+        blocks.add("after", new JsonArray());
+        state.add("blocks", blocks);
+
+        this.consoleEngine.broadcastSseEvent("state", state.toString());
+        Selenide.executeJavaScript("if (window.applyState) window.applyState(" + state.toString() + ");");
+        sleep(300);
+
+        if ($("#bigScreenStepDetails .step-more-details-btn").is(Condition.exist))
+        {
+            $("#bigScreenStepDetails .step-more-details-btn").click();
+        }
+
+        $("#bigScreenStepDetails .llm-subsection-header").click();
+        $("#bigScreenStepDetails .llm-subsection-body")
+            .shouldBe(Condition.visible)
+            .shouldHave(Condition.text("Deduplicated automated web agent prompt."));
+    }
+
+    @NeodymiumTest
+    public void testTopLevelStepsAndWhitespaceSystemPromptHydration()
+    {
+        final JsonObject topLevelState = new JsonObject();
+        topLevelState.addProperty("runId", this.consoleEngine.getRunId());
+        topLevelState.addProperty("status", "paused");
+        topLevelState.addProperty("pauseId", "pause-llm-dedup-top");
+        topLevelState.addProperty("activeStepIndex", 0);
+        final JsonObject topPrompts = new JsonObject();
+        topPrompts.addProperty("sp-1", "Top-level steps hydrated prompt.");
+        topLevelState.add("systemPrompts", topPrompts);
+
+        final JsonArray topSteps = new JsonArray();
+        final JsonObject topStep0 = new JsonObject();
+        topStep0.addProperty("index", 0);
+        topStep0.addProperty("status", "running");
+        topStep0.addProperty("instruction", "Top-level step");
+        final JsonArray topCalls = new JsonArray();
+        final JsonObject topCall0 = new JsonObject();
+        topCall0.addProperty("capability", "TEXT");
+        topCall0.addProperty("modelName", "gemini-3.6-flash");
+        topCall0.addProperty("systemPrompt", "   ");
+        topCall0.addProperty("systemPromptId", "sp-1");
+        topCall0.addProperty("userPrompt", "Check header.");
+        topCalls.add(topCall0);
+        topStep0.add("llmCalls", topCalls);
+        topSteps.add(topStep0);
+        topLevelState.add("steps", topSteps);
+
+        this.consoleEngine.broadcastSseEvent("state", topLevelState.toString());
+        Selenide.executeJavaScript("if (window.applyState) window.applyState(" + topLevelState.toString() + ");");
+        sleep(300);
+
+        $("#stepsSteps .step-card").shouldBe(Condition.visible);
+        final String renderedPrompt = Selenide.executeJavaScript(
+            "return document.querySelector('#stepsSteps .llm-subsection-body')?.textContent || '';");
+        Assertions.assertTrue(
+            renderedPrompt.contains("Top-level steps hydrated prompt."),
+            "Top-level state.steps with whitespace-only systemPrompt must hydrate into step card DOM");
     }
 
     @NeodymiumTest
