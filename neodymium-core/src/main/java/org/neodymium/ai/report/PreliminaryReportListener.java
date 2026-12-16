@@ -41,8 +41,10 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.aeonbits.owner.Accessible;
@@ -126,6 +128,7 @@ public final class PreliminaryReportListener implements ExecutionListener
     private final JsonReportGenerator jsonGenerator = new JsonReportGenerator();
     private final HtmlIndexReportGenerator indexGenerator = new HtmlIndexReportGenerator();
 
+    private final Map<String, String> canonicalSystemPrompts = new ConcurrentHashMap<>();
     private TestExecutionReport.ReportStepEntry currentStep;
     private TestExecutionReport.ReportStepEntry currentParentStep;
     private final AtomicBoolean reportFlushed = new AtomicBoolean(false);
@@ -1133,7 +1136,15 @@ public final class PreliminaryReportListener implements ExecutionListener
 
             if (llmReceived.getRequest() != null)
             {
-                callEntry.setSystemPrompt(llmReceived.getRequest().systemMessage());
+                final String rawSystemPrompt = llmReceived.getRequest().systemMessage();
+                if (rawSystemPrompt != null && !rawSystemPrompt.isBlank())
+                {
+                    callEntry.setSystemPrompt(this.canonicalSystemPrompts.computeIfAbsent(rawSystemPrompt, Function.identity()));
+                }
+                else
+                {
+                    callEntry.setSystemPrompt(rawSystemPrompt);
+                }
                 if (llmReceived.getRequest().isMultiTurn())
                 {
                     callEntry.setUserPrompt(llmReceived.getRequest().dialogueConversationFormatted());

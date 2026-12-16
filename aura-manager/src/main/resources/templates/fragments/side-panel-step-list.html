@@ -187,10 +187,18 @@
 
             <!-- Status Header Line & Action Buttons -->
             <div class="flex-between" style="flex-wrap: wrap; gap: 0.5rem; align-items: center;">
-                <div id="sidePageStatusBadge" th:fragment="sidePanelBugSection" style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+                <div id="sidePageStatusBadge" th:fragment="sidePanelBugSection" th:data-row-id="${exec?.id ?: rowId ?: ''}" style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+                    <th:block th:if="${exec != null}" th:switch="${exec.displayStatusKey}">
+                        <span th:case="'RUNNING'" class="badge-status badge-running"><span class="material-symbols-outlined spin" style="font-size: 0.85rem; vertical-align: middle;">sync</span> RUNNING</span>
+                        <span th:case="'PASSED'" class="badge-status badge-pass"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>
+                        <span th:case="'SUCCEEDED_FIXED'" class="badge-status badge-fixed"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>
+                        <span th:case="'FAILED_KNOWN'" class="badge-status badge-known-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>
+                        <span th:case="'SKIPPED'" class="badge-status badge-ignored"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>
+                        <span th:case="*" class="badge-status badge-unknown-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>
+                    </th:block>
                     <th:block th:if="${exec?.bugDetails != null and not #lists.isEmpty(exec.bugDetails)}">
                         <span th:each="bugDetail : ${exec.bugDetails}"
-                              class="badge-status badge-known-fail"
+                              th:class="|badge-status ${(exec?.displayStatusKey == 'PASSED' or exec?.displayStatusKey == 'SUCCEEDED_FIXED') ? 'badge-fixed' : 'badge-known-fail'}|"
                               th:classappend="'badge-severity-' + ${#strings.toLowerCase(bugDetail.severity ?: 'major')}"
                               style="font-family: var(--font-family); display: inline-flex; align-items: center; gap: 0.35rem;"
                               th:data-bug-ticket="${bugDetail.bugTicket}"
@@ -209,7 +217,9 @@
                         </span>
                     </th:block>
                     <th:block th:if="${(exec?.bugDetails == null or #lists.isEmpty(exec.bugDetails)) and (exec?.bugs != null and not #lists.isEmpty(exec.bugs))}">
-                        <span th:each="bug : ${exec.bugs}" class="badge-status badge-known-fail" style="font-family: var(--font-family);" th:data-bug-ticket="${bug}">
+                        <span th:each="bug : ${exec.bugs}"
+                              th:class="|badge-status ${(exec?.displayStatusKey == 'PASSED' or exec?.displayStatusKey == 'SUCCEEDED_FIXED') ? 'badge-fixed' : 'badge-known-fail'}|"
+                              style="font-family: var(--font-family);" th:data-bug-ticket="${bug}">
                             <span class="material-symbols-outlined">bug_report</span> <span th:text="${bug.startsWith('#') ? bug : '#' + bug}">#BUG-4821</span>
                             <button class="btn-danger-subtle" type="button" th:title="'Unlink #' + ${bug}"
                                     th:hx-delete="|/fragments/test-side-panel/bugs?runId=${#uris.escapeQueryParam(#strings.replace(runId ?: '#RUN_ID', '#', ''))}&rowId=${#uris.escapeQueryParam(exec?.id ?: rowId ?: 'row-ds-1')}&bugTicket=${#uris.escapeQueryParam(bug)}|"
@@ -218,7 +228,9 @@
                             </button>
                         </span>
                     </th:block>
-                    <span th:if="${(exec?.bugDetails == null or #lists.isEmpty(exec.bugDetails)) and (exec?.bugs == null or #lists.isEmpty(exec.bugs))}" class="badge-status badge-pass" style="font-size: 0.75rem;">Clean / No Linked Bugs</span>
+                    <span th:if="${(exec?.bugDetails == null or #lists.isEmpty(exec.bugDetails)) and (exec?.bugs == null or #lists.isEmpty(exec.bugs))}"
+                          class="side-panel-no-bugs-label"
+                          style="font-size: 0.75rem; color: var(--text-muted); font-weight: 500;">No linked bugs</span>
 
                     <!-- Inactive bugs for this test variation with non-matching tag criteria -->
                     <div th:if="${exec?.inactiveBugDetails != null and not #lists.isEmpty(exec.inactiveBugDetails)}"

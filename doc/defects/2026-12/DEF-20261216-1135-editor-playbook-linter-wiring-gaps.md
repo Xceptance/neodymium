@@ -1,0 +1,36 @@
+# [DEF-20261216-1135] PlaybookLinter Wiring Gaps in Aura Manager Editor AI Review
+
+- **Status:** `Resolved`
+- **Opened:** 2026-12-16 05:25
+- **Closed:** 2026-12-16 11:35
+- **Component:** `neodymium-core` (`PlaybookLinter`, `PlaybookLinterResult`, `MissingApiKeyException`, `AiConfiguration`, `LlmRegistry`, `LlmProviderFactory`, `GeminiLlmProvider`, `OpenAiLlmProvider`, `MistralLlmProvider`, `VertexAiLlamaProvider`, `AuraSettingsService`, `LocalFileResourceManager`, `YamlPlaybookParser`, `AuraFileService`) & `aura-manager` (`AuraTestEditorController`, `AuraServiceConfiguration`, `AuraManagerProperties`, `editor.html`, `dashboard-editor.js`)
+- **Scope:** `Framework` & `UI`
+- **Issue:** GitLab #231 (MCP `lint_playbook` split to GitLab #241)
+- **Symptom:**
+  1. Disabling automatic test pre-flight linting (`neodymium.ai.linter.enabled=false`) caused manual **AI Review** clicks in the Aura Manager editor to fail with `"Playbook pre-flight linter is disabled"`.
+  2. Updating API keys, providers, or models in Aura Manager's Settings modal did not take effect for subsequent AI Review runs without restarting the server, and saving `credentials.properties` or `neodymium.properties` did not reset `AiConfiguration`.
+  3. Linter-specific overrides (`neodymium.ai.linter.model`, `neodymium.ai.linter.apiKey`, `neodymium.ai.llm.linter.*`) were ignored by instantiated providers because `LlmProviderFactory` invoked no-arg constructors.
+  4. Launching Aura Manager against an external workspace (`aura.workspace.root` / `aura.workspace.config-dir`) caused `AiConfiguration` to still load `config/*.properties` from the JVM working directory rather than the workspace config directory.
+  5. Subdirectory playbooks using relative `_include:` paths (e.g. `billing.steps`, `../fragments/auth.steps`) failed local validation and AI Review parsing because `AuraTestEditorController.aiReview()` parsed buffers under synthetic `"inline.yaml"`.
+  6. Data-only YAML files (which open in Raw mode without parse errors) initially rendered `#aiReviewBtn` enabled, and missing API keys showed only a generic error toast without guiding the user to Settings.
+- **Root Cause:**
+  1. `PlaybookLinter` lacked an on-demand mode bypassing `neodymium.ai.linter.enabled` and cached `standaloneRegistry` indefinitely instead of resolving configuration and the lightweight `"linter"` provider freshly per on-demand call.
+  2. `AuraSettingsService.savePropertyFile()` only called `AiConfiguration.resetInstance()` for `ai.properties`, omitting `credentials.properties` and `neodymium.properties`.
+  3. `LlmRegistry.bootstrap()` skipped `neodymium.ai.llm.<role>.*` keys and `LlmProviderFactory.createProvider()` invoked no-arg provider constructors that ignored role-specific `model`/`apiKey` overrides; `AiConfiguration` lacked an explicit config-directory constructor wired from `AuraManagerProperties.resolveConfigDir()`.
+  4. `AuraTestEditorController.aiReview()` parsed content via `YamlPlaybookParser.parseString(content, resourceManager)` with hardcoded `"inline.yaml"`, wrapped `ClasspathResourceManager` with read/write/delete delegation instead of a confined read-only `LocalFileResourceManager`, `AuraFileService.validateFileContent()` only checked root-relative includes, and `editor.html` omitted `'raw'.equals(editorMode)` on `#aiReviewBtn`.
+- **Detection Gap ("What did we miss?"):**
+  Existing unit tests mocked `PlaybookLinter` in `AuraTestEditorControllerTest`, only tested standalone re-bootstrap after failure in `PlaybookLinterTest`, tested root-level playbooks for include validation, and did not test role-specific property propagation through `LlmProviderFactory` or external `aura.workspace.root` configuration loading.
+- **Resolution:**
+  1. Removed `standaloneRegistry` caching from `PlaybookLinter` completely and added `PlaybookLinter.forOnDemand(Supplier<AiConfiguration>)` (bypassing `neodymium.ai.linter.enabled` and instantiating the `"linter"` provider directly via `LlmProviderFactory.createProvider("linter", config)` on each run, with `AiConfiguration::new` for default workspaces so Settings modal and manual config file edits take effect immediately). Updated `AuraSettingsService.savePropertyFile()` to also reset `AiConfiguration` when saving `credentials.properties` or `neodymium.properties`.
+  2. Added `new AiConfiguration(Path)` for instance-scoped external config loading wired into Spring via `AuraServiceConfiguration.playbookLinter(AuraManagerProperties)`. Updated `AiConfiguration`, `LlmRegistry`, `LlmProviderFactory`, `MissingApiKeyException`, and the four built-in providers (`GeminiLlmProvider`, `OpenAiLlmProvider`, `MistralLlmProvider`, `VertexAiLlamaProvider`) to support `(String role, AiConfiguration config)` constructors honoring role-specific overrides and `neodymium.ai.global.provider` fallback while preserving blank runtime env-var masks in tests.
+  3. Hardened `LocalFileResourceManager` with symlink-safe `toRealPath()` confinement, self-target rejection, and read-only mode, added `YamlPlaybookParser.parseString(content, sourceIdentifier, manager)`, added `AuraFileService.isSafeRelativePath` + `buildSafeIncludeCandidates` for exact subdirectory/parent-relative/root-relative/`ai-playbooks/`-relative include validation without fuzzy basename fallback, and switched `AuraTestEditorController.aiReview()` to a confined read-only resource manager.
+  4. Disabled `#aiReviewBtn` on initial Raw-mode render in `editor.html` and added structured `PlaybookLinterResult.ERROR_CODE_API_KEY_MISSING` propagation (`MissingApiKeyException`) wired to a Settings prompt in `dashboard-editor.js` pointing to `openSettingsForApiKey()` (`config/dev-neodymium.properties`).
+- **Safety Net Added:**
+  - `LocalAndInMemoryResourceManagerTest`: confinement against traversal/absolute paths and read-only `write`/`delete` enforcement.
+  - `LlmRegistryTest`: role-specific linter override propagation across all four built-in providers, `MissingApiKeyException` wrapping, and isolated `new AiConfiguration(Path)` workspace loading.
+  - `PlaybookLinterTest`: `forOnDemand()` execution when `neodymium.ai.linter.enabled=false`, immediate refresh on external `configDir` file edits without `resetInstance()`, linter-only config without global key, and structured `ERROR_CODE_API_KEY_MISSING` vs generic error discrimination.
+  - `AuraSettingsServiceTest`: `credentials.properties` and `neodymium.properties` saves reset `AiConfiguration`.
+  - `AuraFileServiceTest`: `validateFileContent` sibling, parent-relative, root-relative, and `ai-playbooks/`-relative resolution plus traversal and misspelled-directory rejection.
+  - `AuraTestEditorControllerTest`: real `AuraFileService` subdirectory relative includes, transitive traversal blocking, structured `API_KEY_MISSING` vs rate-limit error message discrimination, and default-constructor on-demand linter behavior.
+  - `AuraManagerCustomDirectoriesIntegrationTest`: workspace-scoped `PlaybookLinter` Spring bean verification without mutating global `AiConfiguration`.
+  - `AuraManagerEditorAiReviewToolbarTest`: data-only YAML Raw-mode initial `#aiReviewBtn` disabled state and `API_KEY_MISSING` Configure API Key dialog rendering.

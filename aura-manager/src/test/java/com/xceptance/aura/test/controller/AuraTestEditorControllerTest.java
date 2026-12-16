@@ -28,12 +28,17 @@ import com.xceptance.neodymium.aura.AuraFileService.IssueSeverity;
 import com.xceptance.neodymium.aura.AuraFileService.ValidationIssue;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
+import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.playbook.linter.LinterCategory;
 import org.neodymium.ai.playbook.linter.LinterSeverity;
@@ -758,5 +763,116 @@ public class AuraTestEditorControllerTest
         Assertions.assertEquals(false, model.getAttribute("activeEditingFileExecutable"));
         Assertions.assertEquals("raw", model.getAttribute("editorMode"));
         Mockito.verify(fileService).parsePlaybookSections(includeYaml, resolvedFile);
+    }
+
+    @Test
+    public final void testAiReviewWithRealFileServiceResolvesSubdirectoryIncludesAndBlocksTraversal(@TempDir final Path tempRoot) throws Exception
+    {
+        final Path resourcesDir = tempRoot.resolve("resources");
+        Files.createDirectories(resourcesDir.resolve("tests/checkout"));
+        Files.createDirectories(resourcesDir.resolve("tests/shared"));
+        Files.createDirectories(resourcesDir.resolve("wrongdir"));
+        Files.writeString(resourcesDir.resolve("tests/checkout/billing.steps"), "steps:\n  - Enter billing address\n", StandardCharsets.UTF_8);
+        Files.writeString(resourcesDir.resolve("tests/shared/auth.steps"), "steps:\n  - Login user\n", StandardCharsets.UTF_8);
+        Files.writeString(resourcesDir.resolve("wrongdir/only-by-basename.steps"), "steps:\n  - Wrong file\n", StandardCharsets.UTF_8);
+        Files.writeString(tempRoot.resolve("outside.steps"), "steps:\n  - Secret outside step\n", StandardCharsets.UTF_8);
+
+        final AuraFileService realFileService = new AuraFileService(resourcesDir.toFile(), true);
+        final PlaybookLinter mockLinter = Mockito.mock(PlaybookLinter.class);
+        Mockito.when(mockLinter.lintWithResult(Mockito.anyList(), Mockito.any())).thenAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            final List<PlaybookStep> stepsArg = invocation.getArgument(0);
+            Assertions.assertEquals(3, stepsArg.size());
+            return PlaybookLinterResult.success(List.of(
+                    new PlaybookLinterFinding(1, 1, "billing.steps", "Enter billing address", "Enter billing address",
+                            LinterCategory.VAGUE_TARGET, LinterSeverity.WARNING, "Needs target", "Enter billing address in form", null),
+                    new PlaybookLinterFinding(3, 5, "tests/checkout/order.yaml", "Click Submit", "Click Submit",
+                            LinterCategory.VAGUE_TARGET, LinterSeverity.WARNING, "Ambiguous", "Click #submit", null)
+            ));
+        });
+
+        final AuraTestEditorController realController = new AuraTestEditorController(realFileService, mockLinter);
+        final HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(request.getParameter("file")).thenReturn("tests/checkout/order.yaml");
+        Mockito.when(request.getParameter("content")).thenReturn("""
+                steps:
+                  - _include: billing.steps
+                  - _include: ../shared/auth.steps
+                  - Click Submit
+                """);
+
+        final ResponseEntity<Map<String, Object>> response = realController.aiReview(request);
+        Assertions.assertEquals("OK", response.getBody().get("status"));
+        @SuppressWarnings("unchecked")
+        final List<Map<String, Object>> findings = (List<Map<String, Object>>) response.getBody().get("findings");
+        Assertions.assertEquals(2, findings.size());
+        Assertions.assertEquals("billing.steps", findings.get(0).get("sourceFile"));
+        Assertions.assertEquals("tests/checkout/order.yaml", findings.get(1).get("sourceFile"));
+
+        // Verify transitive traversal inside an existing valid include is blocked
+        Files.writeString(resourcesDir.resolve("tests/checkout/evil-include.steps"), "steps:\n  - _include: ../../../outside.steps\n", StandardCharsets.UTF_8);
+        final HttpServletRequest traversalRequest = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(traversalRequest.getParameter("file")).thenReturn("tests/checkout/order.yaml");
+        Mockito.when(traversalRequest.getParameter("content")).thenReturn("steps:\n  - _include: evil-include.steps\n");
+        final ResponseEntity<Map<String, Object>> traversalResponse = realController.aiReview(traversalRequest);
+        Assertions.assertEquals("ERROR", traversalResponse.getBody().get("status"));
+    }
+
+    @Test
+    public final void testAiReviewErrorCodeApiKeyMissingDiscrimination() throws Exception
+    {
+        final String validYaml = "steps:\n  - Click button";
+        Mockito.when(fileService.validateFileContent("valid.yaml", validYaml)).thenReturn(List.of());
+
+        final PlaybookLinter mockLinter = Mockito.mock(PlaybookLinter.class);
+        final AuraTestEditorController customController = new AuraTestEditorController(fileService, mockLinter);
+
+        // Structured API_KEY_MISSING error code must propagate
+        final HttpServletRequest missingKeyReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(missingKeyReq.getParameter("file")).thenReturn("valid.yaml");
+        Mockito.when(missingKeyReq.getParameter("content")).thenReturn(validYaml);
+        Mockito.when(mockLinter.lintWithResult(Mockito.anyList(), Mockito.any())).thenReturn(
+                PlaybookLinterResult.failure("Gemini API key is missing.", PlaybookLinterResult.ERROR_CODE_API_KEY_MISSING));
+        final ResponseEntity<Map<String, Object>> missingKeyResp = customController.aiReview(missingKeyReq);
+        Assertions.assertEquals("ERROR", missingKeyResp.getBody().get("status"));
+        Assertions.assertEquals("API_KEY_MISSING", missingKeyResp.getBody().get("errorCode"));
+
+        // Generic rate-limit error mentioning "API key" without structured errorCode must NOT set API_KEY_MISSING
+        final HttpServletRequest rateLimitReq = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(rateLimitReq.getParameter("file")).thenReturn("valid.yaml");
+        Mockito.when(rateLimitReq.getParameter("content")).thenReturn(validYaml);
+        Mockito.when(mockLinter.lintWithResult(Mockito.anyList(), Mockito.any())).thenReturn(
+                PlaybookLinterResult.failure("HTTP 429 rate limit exceeded for your API key quota"));
+        final ResponseEntity<Map<String, Object>> rateLimitResp = customController.aiReview(rateLimitReq);
+        Assertions.assertEquals("ERROR", rateLimitResp.getBody().get("status"));
+        Assertions.assertNull(rateLimitResp.getBody().get("errorCode"));
+    }
+
+    @Test
+    public final void testDefaultConstructorOnDemandLinterRunsWhenGlobalLinterDisabled() throws Exception
+    {
+        final String validYaml = "steps:\n  - Click button";
+        Mockito.when(fileService.validateFileContent("valid.yaml", validYaml)).thenReturn(List.of());
+
+        final HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(request.getParameter("file")).thenReturn("valid.yaml");
+        Mockito.when(request.getParameter("content")).thenReturn(validYaml);
+
+        System.setProperty("neodymium.ai.linter.enabled", "false");
+        System.setProperty("neodymium.ai.provider", "mock");
+        System.setProperty("neodymium.ai.linter.provider", "mock");
+        AiConfiguration.resetInstance();
+        try
+        {
+            final ResponseEntity<Map<String, Object>> response = controller.aiReview(request);
+            Assertions.assertEquals("OK", response.getBody().get("status"));
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.linter.enabled");
+            System.clearProperty("neodymium.ai.provider");
+            System.clearProperty("neodymium.ai.linter.provider");
+            AiConfiguration.resetInstance();
+        }
     }
 }

@@ -29,6 +29,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import com.xceptance.neodymium.aura.AuraFileService.IssueSeverity;
@@ -1738,6 +1739,65 @@ public class AuraFileServiceTest
         {
             AuraQueueService.deleteDirRecursively(tempDir);
             fileService.clearYamlFilesCache();
+        }
+    }
+
+    @Test
+    public void testValidateFileContentResolvesSiblingAndParentRelativeIncludesFromSubdirectory() throws IOException
+    {
+        final Path tempRoot = Files.createTempDirectory("aura-file-service-include-test");
+        try
+        {
+            final Path resourcesDir = tempRoot.resolve("resources");
+            Files.createDirectories(resourcesDir.resolve("tests/checkout"));
+            Files.createDirectories(resourcesDir.resolve("fragments"));
+            Files.createDirectories(resourcesDir.resolve("ai-playbooks/shared"));
+            Files.createDirectories(resourcesDir.resolve("wrongdir"));
+
+            Files.writeString(resourcesDir.resolve("tests/checkout/billing.steps"), "steps:\n  - Enter billing address\n", StandardCharsets.UTF_8);
+            Files.writeString(resourcesDir.resolve("fragments/auth.steps"), "steps:\n  - Login user\n", StandardCharsets.UTF_8);
+            Files.writeString(resourcesDir.resolve("ai-playbooks/shared/header.steps"), "steps:\n  - Check header\n", StandardCharsets.UTF_8);
+            Files.writeString(resourcesDir.resolve("wrongdir/only-by-basename.steps"), "steps:\n  - Wrong file\n", StandardCharsets.UTF_8);
+            Files.writeString(tempRoot.resolve("outside.steps"), "steps:\n  - Secret outside step\n", StandardCharsets.UTF_8);
+
+            final AuraFileService fileService = new AuraFileService(resourcesDir.toFile(), true);
+            final String content = """
+                steps:
+                  - _include: billing.steps
+                  - _include: ../../fragments/auth.steps
+                  - _include: shared/header.steps
+                """;
+            final List<ValidationIssue> issues = fileService.validateFileContent("tests/checkout/order.yaml", content);
+            Assertions.assertFalse(
+                issues.stream().anyMatch(i -> i.severity() == IssueSeverity.ERROR),
+                "Expected sibling, parent-relative, and ai-playbooks/-relative includes to resolve without errors, got: " + issues
+            );
+
+            // Misspelled directory must not resolve via fuzzy basename fallback
+            final List<ValidationIssue> misspelledIssues = fileService.validateFileContent(
+                "tests/checkout/order.yaml",
+                "steps:\n  - _include: misspelled/only-by-basename.steps\n"
+            );
+            Assertions.assertTrue(
+                misspelledIssues.stream().anyMatch(i -> i.severity() == IssueSeverity.ERROR && i.message().contains("Included file does not exist")),
+                "Misspelled directory must fail include validation instead of fuzzy basename matching"
+            );
+
+            // Path traversal and self-directory references must be rejected
+            Assertions.assertFalse(AuraFileService.isSafeRelativePath("."));
+            Assertions.assertFalse(AuraFileService.isSafeRelativePath("tests/.."));
+            final List<ValidationIssue> traversalIssues = fileService.validateFileContent(
+                "tests/checkout/order.yaml",
+                "steps:\n  - _include: ../../../outside.steps\n"
+            );
+            Assertions.assertTrue(
+                traversalIssues.stream().anyMatch(i -> i.severity() == IssueSeverity.ERROR && i.message().contains("Included file does not exist")),
+                "Traversal outside resources directory must be rejected"
+            );
+        }
+        finally
+        {
+            AuraQueueService.deleteDirRecursively(tempRoot.toFile());
         }
     }
 }

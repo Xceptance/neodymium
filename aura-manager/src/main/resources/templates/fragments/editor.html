@@ -87,7 +87,9 @@
             <button class="btn-editor btn-validate" id="reviewStepsBtn" onclick="runValidateFile()" title="Validate file: check YAML syntax, include paths, and variable definitions" th:disabled="${hasParseError != null and hasParseError}">
                 <span class="material-symbols-outlined">verified</span> Validate File
             </button>
-            <button class="btn-editor btn-ai-review" id="aiReviewBtn" onclick="runAiReview()" title="AI Review: Analyze playbook steps for ambiguity, missing assertions, and design best practices with PlaybookLinter" th:disabled="${hasParseError != null and hasParseError}">
+            <button class="btn-editor btn-ai-review" id="aiReviewBtn" onclick="runAiReview()"
+                    th:title="${'raw'.equals(editorMode) ? 'Switch to Visual Editor to run AI Review and interactively apply suggestions' : 'AI Review: Analyze playbook steps for ambiguity, missing assertions, and design best practices with PlaybookLinter'}"
+                    th:disabled="${(hasParseError != null and hasParseError) or 'raw'.equals(editorMode)}">
                 <span class="material-symbols-outlined">auto_awesome</span> AI Review
             </button>
             <button type="button"

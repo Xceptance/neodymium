@@ -6837,6 +6837,9 @@ function runAiReview() {
         }
 
         if (data.status === 'ERROR') {
+            if (data.errorCode === 'API_KEY_MISSING') {
+                showAiReviewApiKeyMissingDialog(data.error || 'AI Review requires a configured LLM API key.');
+            }
             if (typeof showToast === 'function') {
                 showToast(data.error || '⚠️ AI Review failed.', 'error');
             }
@@ -7087,6 +7090,52 @@ function closeAiReviewPromptCard(btnOrElement) {
     }
 }
 window.closeAiReviewPromptCard = closeAiReviewPromptCard;
+
+function showAiReviewApiKeyMissingDialog(errorMessage) {
+    let container = document.getElementById('varPromptContainer');
+    if (!container) {
+        container = document.createElement('div');
+        container.id = 'varPromptContainer';
+        container.className = 'var-prompt-container';
+        const panel = document.getElementById('editorPanel') || document.body;
+        panel.appendChild(container);
+    }
+
+    const existingCard = container.querySelector('.var-prompt-card[data-type="ai-review-report"]');
+    if (existingCard) {
+        existingCard.remove();
+    }
+
+    const card = document.createElement('div');
+    card.className = 'var-prompt-card';
+    card.setAttribute('data-type', 'ai-review-report');
+    card.style.borderLeftColor = '#f59e0b';
+
+    card.innerHTML = `
+        <div class="var-prompt-header">
+            <span class="material-symbols-outlined" style="color: #f59e0b;">key</span>
+            <span>LLM API Key Required for AI Review</span>
+        </div>
+        <div class="var-prompt-body">
+            <div style="font-size: 12.5px; line-height: 1.5; color: var(--text-primary);">
+                ${escapeHtml(errorMessage || 'No LLM API key is configured for PlaybookLinter.')}
+            </div>
+            <div style="margin-top: 6px; font-size: 11.5px; color: var(--text-secondary);">
+                Open Settings to configure <code>neodymium.ai.apiKey</code> in <code>config/dev-neodymium.properties</code> (or set a role key), then run AI Review again.
+            </div>
+        </div>
+        <div class="var-prompt-actions">
+            <button type="button" class="btn-prompt-cancel" onclick="closeAiReviewPromptCard(this)">Dismiss</button>
+            <button type="button" class="btn-prompt-confirm" id="aiReviewConfigureApiKeyBtn"
+                    onclick="closeAiReviewPromptCard(this); if (typeof openSettingsForApiKey === 'function') openSettingsForApiKey(); else if (typeof openSettingsModal === 'function') openSettingsModal();">
+                Configure API Key
+            </button>
+        </div>
+    `;
+
+    container.appendChild(card);
+}
+window.showAiReviewApiKeyMissingDialog = showAiReviewApiKeyMissingDialog;
 
 
 

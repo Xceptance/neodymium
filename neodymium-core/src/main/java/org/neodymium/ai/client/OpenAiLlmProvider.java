@@ -82,18 +82,37 @@ public final class OpenAiLlmProvider implements LlmProvider
      */
     public OpenAiLlmProvider()
     {
-        this.config = AiConfiguration.getInstance();
+        this(null, AiConfiguration.getInstance());
+    }
 
-        final String resolvedKey = this.config.getProperty("neodymium.ai.openai.apiKey", this.config.getApiKey("openai"));
-        this.apiKey = resolvedKey != null ? resolvedKey : System.getenv("OPENAI_API_KEY");
+    /**
+     * Constructs an OpenAiLlmProvider bound to a specific configuration role.
+     *
+     * @param role   optional configuration role (e.g. "linter", "execution")
+     * @param config configuration instance to resolve properties from
+     */
+    public OpenAiLlmProvider(final String role, final AiConfiguration config)
+    {
+        this.config = config != null ? config : AiConfiguration.getInstance();
+        this.apiKey = LlmProviderFactory.resolveRoleApiKey(role, this.config, "openai", "OPENAI_API_KEY", true);
 
         if (this.apiKey == null || this.apiKey.isBlank())
         {
-            throw new IllegalArgumentException("OpenAI API key is missing. Please configure neodymium.ai.openai.apiKey or set OPENAI_API_KEY.");
+            throw new MissingApiKeyException("OpenAI API key is missing. Please configure neodymium.ai.openai.apiKey or set OPENAI_API_KEY.");
         }
 
-        this.modelName = this.config.getProperty("neodymium.ai.openai.model", this.config.getModel("openai") != null ? this.config.getModel("openai") : "gpt-4o");
+        this.modelName = LlmProviderFactory.resolveRoleModel(role, this.config, "openai", "gpt-4o", true);
         this.baseUrl = this.config.getProperty("neodymium.ai.openai.baseUrl", "https://api.openai.com/v1");
+    }
+
+    String getModelName()
+    {
+        return this.modelName;
+    }
+
+    String getApiKey()
+    {
+        return this.apiKey;
     }
 
     /**

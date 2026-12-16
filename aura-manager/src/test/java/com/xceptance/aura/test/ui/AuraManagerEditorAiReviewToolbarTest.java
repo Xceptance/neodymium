@@ -527,4 +527,48 @@ public final class AuraManagerEditorAiReviewToolbarTest
         aiReviewBtn.shouldBe(Condition.enabled);
         validateBtn.shouldBe(Condition.enabled);
     }
+
+    @Test
+    public final void testDataOnlyYamlOpensInRawModeWithAiReviewInitiallyDisabled() throws Exception
+    {
+        final String dataOnlyYaml = "data:\n  - testId: first\n    username: alice\n";
+        this.fileService.saveYamlFileContent(TEST_PLAYBOOK, dataOnlyYaml);
+
+        open("http://localhost:" + this.port + "/?file=" + TEST_PLAYBOOK);
+        $("#editorPanel").shouldBe(Condition.visible);
+        $("#editorPanel").shouldHave(Condition.attribute("data-mode", "raw"));
+        $("#aiReviewBtn").shouldBe(Condition.disabled);
+        $("#aiReviewBtn").shouldHave(Condition.attributeMatching("title", ".*Switch to Visual Editor.*"));
+    }
+
+    @Test
+    public final void testAiReviewApiKeyMissingRendersConfigureSettingsButton() throws Exception
+    {
+        final String initialPlaybook = "steps: |\n"
+                                     + "  Open https://example.com/test\n"
+                                     + "  Validate headline is visible\n";
+        this.fileService.saveYamlFileContent(TEST_PLAYBOOK, initialPlaybook);
+
+        open("http://localhost:" + this.port + "/?file=" + TEST_PLAYBOOK);
+        $("#editorPanel").shouldBe(Condition.visible);
+
+        Selenide.executeJavaScript(
+            "window.fetch = function() {\n"
+            + "  return Promise.resolve({\n"
+            + "    json: function() {\n"
+            + "      return Promise.resolve({\n"
+            + "        status: 'ERROR',\n"
+            + "        errorCode: 'API_KEY_MISSING',\n"
+            + "        error: 'AI Review unavailable: Gemini API key is missing.'\n"
+            + "      });\n"
+            + "    }\n"
+            + "  });\n"
+            + "};\n"
+            + "runAiReview();\n"
+        );
+
+        final SelenideElement card = $(".var-prompt-card[data-type='ai-review-report']");
+        card.shouldBe(Condition.visible);
+        $("#aiReviewConfigureApiKeyBtn").shouldBe(Condition.visible);
+    }
 }

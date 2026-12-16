@@ -383,4 +383,46 @@ public class BrowserToolProviderInspectSanitizationTest
         Assertions.assertEquals(ToolResult.Status.ERROR, hoverRes.status());
         Assertions.assertEquals("ERROR", MAPPER.readTree(hoverRes.content()).path("status").asText());
     }
+
+    @Test
+    public void testQueryDomReportsZeroHeightEmptyWrapperAsHiddenAndNonZeroElementAsVisible() throws Exception
+    {
+        Configuration.browser = "chrome";
+        Configuration.headless = true;
+        Selenide.open("about:blank");
+
+        Selenide.executeJavaScript(
+                "document.body.innerHTML = '"
+                        + "<div class=\"js-cookies\" style=\"width: 1500px; height: 0px;\"></div>"
+                        + "<div class=\"js-cookies-visible\" style=\"width: 200px; height: 40px;\">Visible Banner</div>"
+                        + "';");
+
+        final AiTool queryDomTool = this.registry.getTool("query_dom").orElseThrow();
+        final ToolResult result = queryDomTool.execute(
+                new ToolCall("call-qdom-zero-area", "query_dom",
+                        MAPPER.createObjectNode().put("selector", "[class*='cookies']")),
+                null);
+
+        Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status(), result.content());
+        final JsonNode json = MAPPER.readTree(result.content());
+        final JsonNode matches = json.path("matches");
+        Assertions.assertEquals(2, matches.size(), result.content());
+
+        boolean sawEmptyWrapperHidden = false;
+        boolean sawVisibleBanner = false;
+        for (final JsonNode match : matches)
+        {
+            final String selector = match.path("selector").asText();
+            if (selector.contains("js-cookies-visible"))
+            {
+                sawVisibleBanner = match.path("visible").asBoolean();
+            }
+            else if (selector.contains("js-cookies"))
+            {
+                sawEmptyWrapperHidden = !match.path("visible").asBoolean();
+            }
+        }
+        Assertions.assertTrue(sawEmptyWrapperHidden, "Zero-height empty wrapper must report visible=false: " + result.content());
+        Assertions.assertTrue(sawVisibleBanner, "Non-zero banner must report visible=true: " + result.content());
+    }
 }

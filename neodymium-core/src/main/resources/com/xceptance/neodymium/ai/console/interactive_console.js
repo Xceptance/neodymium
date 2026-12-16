@@ -436,8 +436,49 @@ function dismissInitialLoadingOverlay() {
 
 const activeBreakpoints = new Set();
 
+function hydrateStateSystemPrompts(state) {
+    if (!state || !state.systemPrompts || typeof state.systemPrompts !== 'object') return;
+    const prompts = state.systemPrompts;
+
+    function resolveId(obj) {
+        if (!obj || (typeof obj.systemPrompt === 'string' && obj.systemPrompt.trim().length > 0)) return;
+        const pid = obj.systemPromptId || obj.system_prompt_id;
+        if (pid && Object.prototype.hasOwnProperty.call(prompts, pid) && typeof prompts[pid] === 'string') {
+            obj.systemPrompt = prompts[pid];
+        }
+    }
+
+    function hydrateCalls(calls) {
+        if (!Array.isArray(calls)) return;
+        for (let i = 0; i < calls.length; i++) {
+            resolveId(calls[i]);
+        }
+    }
+
+    function hydrateSteps(steps) {
+        if (!Array.isArray(steps)) return;
+        for (let i = 0; i < steps.length; i++) {
+            const step = steps[i];
+            if (!step) continue;
+            resolveId(step);
+            hydrateCalls(step.llmCalls);
+            hydrateSteps(step.subSteps);
+        }
+    }
+
+    hydrateCalls(state.llmCalls);
+    hydrateSteps(state.steps);
+    if (state.blocks && typeof state.blocks === 'object') {
+        hydrateSteps(state.blocks.before);
+        hydrateSteps(state.blocks.steps);
+        hydrateSteps(state.blocks.after);
+        hydrateCalls(state.blocks.llmCalls);
+    }
+}
+
 function applyState(state) {
     if (!state || Object.keys(state).length === 0) return;
+    hydrateStateSystemPrompts(state);
 
     // Capture editing state to prevent mid-flight re-renders from wiping out user input
     let activeEditStepIdx = null;

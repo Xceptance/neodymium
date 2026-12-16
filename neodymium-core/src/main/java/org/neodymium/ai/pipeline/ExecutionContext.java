@@ -136,6 +136,10 @@ public final class ExecutionContext
     public static final String KEY_STEP_INTERACTIVE_PAUSE_MS = "stepInteractivePauseMs";
     public static final String KEY_TOTAL_JUDGE_DURATION_MS = "totalJudgeDurationMs";
     public static final String KEY_STEP_JUDGE_DURATION_MS = "stepJudgeDurationMs";
+    /**
+     * Bounded list of recent completed steps' observed DOM selectors for cross-step reference.
+     */
+    public static final String KEY_RECENT_STEP_TARGETS = "recentStepTargets";
 
     /**
      * The LIFO execution stack containing steps yet to be processed.

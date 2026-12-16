@@ -426,8 +426,8 @@ public final class StaticResourceSyntaxTest
         Assertions.assertTrue(Files.exists(indexPath), "index.html must exist: " + indexPath.toAbsolutePath());
         final String indexContent = Files.readString(indexPath, StandardCharsets.UTF_8);
         Assertions.assertTrue(
-            indexContent.contains("report-manager.js?v=1.1.11"),
-            "index.html must reference report-manager.js with cache buster ?v=1.1.11"
+            indexContent.contains("report-manager.js?v=1.1.12"),
+            "index.html must reference report-manager.js with cache buster ?v=1.1.12"
         );
         Assertions.assertTrue(
             indexContent.contains("dashboard-styles.css?v=1.2.11"),
@@ -6346,6 +6346,250 @@ public final class StaticResourceSyntaxTest
             "assert.strictEqual(statusTd.querySelector('.active-row-marker'), markerEl, 'OPEN marker must stay untouched in statusTd');\n";
 
         runNodeScript(nodeScript, "Run report sortTable and status marker preservation test failed");
+    }
+
+    @Test
+    public void testSidePanelStatusAndBugsDecoupledBehavior() throws Exception
+    {
+        if (!isNodeAvailable())
+        {
+            return;
+        }
+
+        final Path jsPath = Paths.get("src/main/resources/static/js/report-manager.js");
+        Assertions.assertTrue(Files.exists(jsPath), "report-manager.js must exist: " + jsPath.toAbsolutePath());
+
+        final String nodeTestScript =
+            "const vm = require('vm');\n" +
+            "const fs = require('fs');\n" +
+            "const assert = require('assert');\n" +
+            "const code = fs.readFileSync('" + jsPath.toAbsolutePath().toString().replace("\\", "/") + "', 'utf8');\n" +
+            "const makeAttrs = (init) => {\n" +
+            "    const attrs = Object.assign({}, init || {});\n" +
+            "    return {\n" +
+            "        attrs,\n" +
+            "        getAttribute: (k) => (k in attrs ? attrs[k] : null),\n" +
+            "        setAttribute: (k, v) => { attrs[k] = String(v); },\n" +
+            "        removeAttribute: (k) => { delete attrs[k]; },\n" +
+            "        hasAttribute: (k) => (k in attrs)\n" +
+            "    };\n" +
+            "};\n" +
+            "const makeRow = (id, status, rawStatus, bugs) => {\n" +
+            "    const base = makeAttrs({\n" +
+            "        id,\n" +
+            "        'data-row-id': id,\n" +
+            "        'data-status': status,\n" +
+            "        'data-status-raw': rawStatus,\n" +
+            "        'data-bugs': bugs || 'NONE',\n" +
+            "        'data-run-id': 'run-1'\n" +
+            "    });\n" +
+            "    const statusTd = {\n" +
+            "        innerHTML: '',\n" +
+            "        _flakyEl: null,\n" +
+            "        querySelector: (sel) => sel === '.badge-flaky' ? statusTd._flakyEl : null\n" +
+            "    };\n" +
+            "    const bugTd = { innerHTML: '' };\n" +
+            "    const classes = new Set(['execution-row', 'clickable-row']);\n" +
+            "    return Object.assign(base, {\n" +
+            "        id,\n" +
+            "        style: {},\n" +
+            "        classList: {\n" +
+            "            add: (...c) => c.forEach(x => classes.add(x)),\n" +
+            "            remove: (...c) => c.forEach(x => classes.delete(x)),\n" +
+            "            contains: (c) => classes.has(c)\n" +
+            "        },\n" +
+            "        closest: () => null,\n" +
+            "        querySelector: (sel) => {\n" +
+            "            if (sel === '.col-status-badge') return statusTd;\n" +
+            "            if (sel === '.col-bug-info') return bugTd;\n" +
+            "            return null;\n" +
+            "        },\n" +
+            "        querySelectorAll: () => [],\n" +
+            "        _statusTd: statusTd,\n" +
+            "        _bugTd: bugTd\n" +
+            "    });\n" +
+            "};\n" +
+            "const rowFail = makeRow('row-fail-1', 'FAILED_UNKNOWN', 'failed-unknown', 'NONE');\n" +
+            "const rowPass = makeRow('row-pass-1', 'PASSED', 'passed-clean', 'NONE');\n" +
+            "const rowFixed = makeRow('row-fixed-1', 'SUCCEEDED_FIXED', 'succeeded-fixed', 'BUG-9001');\n" +
+            "const rowKnown = makeRow('row-known-1', 'FAILED_KNOWN', 'failed-known', 'BUG-4821');\n" +
+            "const rowRun = makeRow('row-run-1', 'RUNNING', 'running', 'NONE');\n" +
+            "const rowSkip = makeRow('row-skip-1', 'SKIPPED', 'ignored', 'NONE');\n" +
+            "const rowsById = {\n" +
+            "    'row-fail-1': rowFail,\n" +
+            "    'row-pass-1': rowPass,\n" +
+            "    'row-fixed-1': rowFixed,\n" +
+            "    'row-known-1': rowKnown,\n" +
+            "    'row-run-1': rowRun,\n" +
+            "    'row-skip-1': rowSkip\n" +
+            "};\n" +
+            "let capturedQuerySelectorAllArg = null;\n" +
+            "let mockBugBadgeEls = [];\n" +
+            "let mockNonBugBadgeEls = [];\n" +
+            "const statusBadgeEl = Object.assign(makeAttrs({ id: 'sidePageStatusBadge' }), {\n" +
+            "    id: 'sidePageStatusBadge',\n" +
+            "    innerHTML: '',\n" +
+            "    style: {},\n" +
+            "    closest: (sel) => sel === '#sidePageStatusBadge' ? statusBadgeEl : null,\n" +
+            "    querySelectorAll: (sel) => {\n" +
+            "        capturedQuerySelectorAllArg = sel;\n" +
+            "        if (sel === '[data-bug-ticket]') return mockBugBadgeEls;\n" +
+            "        return mockBugBadgeEls.concat(mockNonBugBadgeEls);\n" +
+            "    }\n" +
+            "});\n" +
+            "const listeners = {};\n" +
+            "const htmxCalls = [];\n" +
+            "let previewHtmlAtAjaxTime = '';\n" +
+            "const sandbox = {\n" +
+            "    console,\n" +
+            "    URLSearchParams,\n" +
+            "    CSS: { escape: (s) => String(s) },\n" +
+            "    localStorage: { getItem: () => null, setItem: () => {} },\n" +
+            "    innerWidth: 1440,\n" +
+            "    htmx: {\n" +
+            "        ajax: (m, url, opts) => {\n" +
+            "            previewHtmlAtAjaxTime = statusBadgeEl.innerHTML;\n" +
+            "            htmxCalls.push({ m, url, opts });\n" +
+            "        }\n" +
+            "    },\n" +
+            "    window: {},\n" +
+            "    document: {\n" +
+            "        getElementById: (id) => {\n" +
+            "            if (id === 'sidePageStatusBadge') return statusBadgeEl;\n" +
+            "            return rowsById[id] || null;\n" +
+            "        },\n" +
+            "        createElement: (tag) => Object.assign(makeAttrs({}), { tagName: tag, style: {}, appendChild: () => {}, innerText: '' }),\n" +
+            "        querySelectorAll: () => [],\n" +
+            "        querySelector: () => null,\n" +
+            "        addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); },\n" +
+            "        body: { addEventListener: () => {} }\n" +
+            "    }\n" +
+            "};\n" +
+            "sandbox.window = sandbox;\n" +
+            "vm.runInNewContext(code, sandbox);\n" +
+            "\n" +
+            "// 1. Decoupled rendering across canonical statuses (preview rendered before htmx.ajax)\n" +
+            "sandbox.openTestSidePagePanel('TestA', 'DS', 'FAILED_UNKNOWN', 'NONE', 'row-fail-1', 'run-1');\n" +
+            "assert(htmxCalls.length === 1 && previewHtmlAtAjaxTime.includes('badge-unknown-fail'), 'Preview must render before htmx.ajax');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('badge-unknown-fail') && statusBadgeEl.innerHTML.includes('FAIL'));\n" +
+            "assert(statusBadgeEl.innerHTML.includes('No linked bugs'));\n" +
+            "assert(!statusBadgeEl.innerHTML.includes('badge-pass') && !statusBadgeEl.innerHTML.includes('Clean / No Linked Bugs'));\n" +
+            "\n" +
+            "sandbox.openTestSidePagePanel('TestB', 'DS', 'PASSED', 'NONE', 'row-pass-1', 'run-1');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('badge-pass') && statusBadgeEl.innerHTML.includes('PASSED'));\n" +
+            "assert(statusBadgeEl.innerHTML.includes('No linked bugs'));\n" +
+            "\n" +
+            "sandbox.openTestSidePagePanel('TestC', 'DS', 'RUNNING', 'NONE', 'row-run-1', 'run-1');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('badge-running') && statusBadgeEl.innerHTML.includes('RUNNING'));\n" +
+            "assert(statusBadgeEl.innerHTML.includes('No linked bugs'));\n" +
+            "\n" +
+            "sandbox.openTestSidePagePanel('TestD', 'DS', 'SKIPPED', 'NONE', 'row-skip-1', 'run-1');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('badge-ignored') && statusBadgeEl.innerHTML.includes('SKIPPED'));\n" +
+            "assert(statusBadgeEl.innerHTML.includes('No linked bugs'));\n" +
+            "\n" +
+            "sandbox.openTestSidePagePanel('TestE', 'DS', 'SUCCEEDED_FIXED', 'BUG-9001', 'row-fixed-1', 'run-1');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('badge-fixed') && statusBadgeEl.innerHTML.includes('SUCCEEDED-FIXED'));\n" +
+            "assert(statusBadgeEl.innerHTML.includes('data-bug-ticket=\"BUG-9001\"'));\n" +
+            "assert(!statusBadgeEl.innerHTML.includes('badge-known-fail'), 'Passed/fixed bug chip must use badge-fixed, not badge-known-fail');\n" +
+            "\n" +
+            "// Cross-run refresh: updating DOM row data-bugs refreshes preview instead of keeping old cached bugs\n" +
+            "rowFixed.setAttribute('data-bugs', 'NONE');\n" +
+            "sandbox.openTestSidePagePanel('TestE', 'DS', 'PASSED', '', 'row-fixed-1', 'run-2');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('No linked bugs'), 'Reopening same rowId in another run must reflect DOM row bugs');\n" +
+            "rowFixed.setAttribute('data-bugs', 'BUG-9001');\n" +
+            "\n" +
+            "sandbox.openTestSidePagePanel('TestF', 'DS', 'FAILED_KNOWN', 'BUG-4821', 'row-known-1', 'run-1');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('badge-known-fail') && statusBadgeEl.innerHTML.includes('KNOWN FAIL'));\n" +
+            "assert(statusBadgeEl.innerHTML.includes('data-bug-ticket=\"BUG-4821\"'));\n" +
+            "\n" +
+            "// 1b. XSS / quote breakout safety on bug tickets in onclick\n" +
+            "const xssRow = makeRow('row-xss-1', 'FAILED_KNOWN', 'failed-known', 'BUG-1\" onmouseover=\"alert(1)');\n" +
+            "rowsById['row-xss-1'] = xssRow;\n" +
+            "sandbox.openTestSidePagePanel('TestXss', 'DS', 'FAILED_KNOWN', '', 'row-xss-1', 'run-1');\n" +
+            "assert(statusBadgeEl.innerHTML.includes('&quot;'), 'Quotes in bug ticket must be HTML escaped');\n" +
+            "assert(!statusBadgeEl.innerHTML.includes('\" onmouseover=\"alert(1)'), 'Unescaped attribute breakout must never appear');\n" +
+            "assert(statusBadgeEl.innerHTML.includes(\"this.closest('[data-bug-ticket]').getAttribute('data-bug-ticket')\"));\n" +
+            "\n" +
+            "// 2. onSidePageBugsUpdated must query strictly [data-bug-ticket], preserve .badge-flaky, and ignore status/inactive badges\n" +
+            "rowFail._statusTd._flakyEl = { outerHTML: '<span class=\"badge-status badge-flaky\">FLAKY</span>' };\n" +
+            "sandbox.openTestSidePagePanel('TestA', 'DS', 'FAILED_UNKNOWN', 'NONE', 'row-fail-1', 'run-1');\n" +
+            "statusBadgeEl.setAttribute('data-row-id', 'row-fail-1');\n" +
+            "mockBugBadgeEls = [makeAttrs({ 'data-bug-ticket': 'BUG-101' })];\n" +
+            "mockNonBugBadgeEls = [\n" +
+            "    Object.assign(makeAttrs({ 'data-inactive-bug-ticket': 'BUG-OTHER' }), { innerText: '#BUG-OTHER' }),\n" +
+            "    Object.assign(makeAttrs({}), { innerText: '#123-STATUS' })\n" +
+            "];\n" +
+            "sandbox.onSidePageBugsUpdated();\n" +
+            "assert.strictEqual(capturedQuerySelectorAllArg, '[data-bug-ticket]');\n" +
+            "assert.strictEqual(rowFail.getAttribute('data-bugs'), 'BUG-101');\n" +
+            "assert(rowFail._statusTd.innerHTML.includes('badge-flaky'), 'updateRowStatusAndMetrics must preserve .badge-flaky');\n" +
+            "\n" +
+            "// 3. Stale fragment data-row-id must not overwrite currently active row\n" +
+            "sandbox.openTestSidePagePanel('TestB', 'DS', 'PASSED', 'NONE', 'row-pass-1', 'run-1');\n" +
+            "statusBadgeEl.setAttribute('data-row-id', 'row-fail-1');\n" +
+            "mockBugBadgeEls = [makeAttrs({ 'data-bug-ticket': 'BUG-STALE' })];\n" +
+            "sandbox.onSidePageBugsUpdated();\n" +
+            "assert.strictEqual(rowPass.getAttribute('data-bugs'), 'NONE', 'Stale fragment for row-fail-1 must not mutate row-pass-1');\n" +
+            "\n" +
+            "// 4. htmx:beforeSwap must reject stale /fragments/test-side-panel/bugs responses across query, params, entity-encoded HTML, and closed panel\n" +
+            "const beforeSwapHandlers = listeners['htmx:beforeSwap'] || [];\n" +
+            "assert(beforeSwapHandlers.length > 0, 'htmx:beforeSwap listener must be registered');\n" +
+            "const staleEvt = {\n" +
+            "    detail: {\n" +
+            "        target: statusBadgeEl,\n" +
+            "        pathInfo: { requestPath: '/fragments/test-side-panel/bugs?runId=run-1&rowId=row-fail-1' },\n" +
+            "        shouldSwap: true\n" +
+            "    }\n" +
+            "};\n" +
+            "beforeSwapHandlers.forEach(fn => fn(staleEvt));\n" +
+            "assert.strictEqual(staleEvt.detail.shouldSwap, false, 'Stale HTMX swap for row-fail-1 must be cancelled when row-pass-1 is active');\n" +
+            "\n" +
+            "const paramStaleEvt = {\n" +
+            "    detail: {\n" +
+            "        target: statusBadgeEl,\n" +
+            "        requestConfig: { parameters: { rowId: 'row-fail-1' } },\n" +
+            "        shouldSwap: true\n" +
+            "    }\n" +
+            "};\n" +
+            "beforeSwapHandlers.forEach(fn => fn(paramStaleEvt));\n" +
+            "assert.strictEqual(paramStaleEvt.detail.shouldSwap, false, 'Stale HTMX swap via requestConfig.parameters must be cancelled');\n" +
+            "\n" +
+            "const ampRow = makeRow('row&amp-1', 'PASSED', 'passed-clean', 'NONE');\n" +
+            "rowsById['row&amp-1'] = ampRow;\n" +
+            "sandbox.openTestSidePagePanel('TestAmp', 'DS', 'PASSED', 'NONE', 'row&amp-1', 'run-1');\n" +
+            "const encodedActiveEvt = {\n" +
+            "    detail: {\n" +
+            "        target: statusBadgeEl,\n" +
+            "        serverResponse: '<div id=\"sidePageStatusBadge\" data-row-id=\"row&amp;amp-1\"></div>',\n" +
+            "        shouldSwap: true\n" +
+            "    }\n" +
+            "};\n" +
+            "beforeSwapHandlers.forEach(fn => fn(encodedActiveEvt));\n" +
+            "assert.strictEqual(encodedActiveEvt.detail.shouldSwap, true, 'HTML-entity-decoded serverResponse rowId must match active row');\n" +
+            "\n" +
+            "sandbox.openTestSidePagePanel('TestB', 'DS', 'PASSED', 'NONE', 'row-pass-1', 'run-1');\n" +
+            "const activeEvt = {\n" +
+            "    detail: {\n" +
+            "        target: statusBadgeEl,\n" +
+            "        pathInfo: { requestPath: '/fragments/test-side-panel/bugs?runId=run-1&rowId=row-pass-1' },\n" +
+            "        shouldSwap: true\n" +
+            "    }\n" +
+            "};\n" +
+            "beforeSwapHandlers.forEach(fn => fn(activeEvt));\n" +
+            "assert.strictEqual(activeEvt.detail.shouldSwap, true, 'Matching HTMX swap for active row-pass-1 must proceed');\n" +
+            "\n" +
+            "sandbox.closeTestSidePagePanel();\n" +
+            "const closedPanelEvt = {\n" +
+            "    detail: {\n" +
+            "        target: statusBadgeEl,\n" +
+            "        pathInfo: { requestPath: '/fragments/test-side-panel/bugs?runId=run-1&rowId=row-pass-1' },\n" +
+            "        shouldSwap: true\n" +
+            "    }\n" +
+            "};\n" +
+            "beforeSwapHandlers.forEach(fn => fn(closedPanelEvt));\n" +
+            "assert.strictEqual(closedPanelEvt.detail.shouldSwap, false, 'In-flight HTMX swap after panel close must be cancelled');\n";
+
+        runNodeScript(nodeTestScript, "Side panel decoupled status and bug behavior test failed");
     }
 }
 

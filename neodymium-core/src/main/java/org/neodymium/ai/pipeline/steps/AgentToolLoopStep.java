@@ -115,9 +115,11 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -338,6 +340,7 @@ public final class AgentToolLoopStep implements PipelineStep
 
         @SuppressWarnings("unchecked")
         final List<String> milestones = (List<String>) context.getTransientData().get(ExecutionContext.KEY_INTERNAL_MILESTONES);
+        Set<String> stepTemplateRefs = extractStepTemplateRefs(step, rawInstruction, instruction, milestones, context.getSessionData());
 
         final TargetExecutor executor = (TargetExecutor) context.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
 
@@ -365,13 +368,24 @@ public final class AgentToolLoopStep implements PipelineStep
         final SessionData activeSessionData = context.getSessionData();
         if (activeSessionData != null)
         {
-            final Map<String, Object> guardedData = activeSessionData.getGuardedDataMap();
-            if (!guardedData.isEmpty())
+            final Map<String, Object> promptVariables = new HashMap<>(activeSessionData.getGuardedDataMap());
+            final Set<String> stepSensitiveRefs = new HashSet<>();
+            for (final String key : stepTemplateRefs)
+            {
+                final SessionData.DataEntry entry = activeSessionData.getEntry(key);
+                if (entry != null && entry.sensitive())
+                {
+                    stepSensitiveRefs.add(key);
+                    promptVariables.put(key, "[SENSITIVE_VALUE]");
+                }
+            }
+
+            if (!promptVariables.isEmpty())
             {
                 final List<String> eligibleKeys = new ArrayList<>();
-                for (final String key : guardedData.keySet())
+                for (final String key : promptVariables.keySet())
                 {
-                    if (key != null && !key.startsWith("_") && !key.startsWith("neodymium."))
+                    if (key != null && ((!key.startsWith("_") && !key.startsWith("neodymium.")) || stepSensitiveRefs.contains(key)))
                     {
                         eligibleKeys.add(key);
                     }
@@ -382,21 +396,22 @@ public final class AgentToolLoopStep implements PipelineStep
                     Collections.sort(eligibleKeys);
                     for (final String key : eligibleKeys)
                     {
-                        userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(guardedData.get(key))).append("\"\n");
+                        userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(promptVariables.get(key))).append("\"\n");
                     }
                     userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n");
-                    final String templateInstruction = step != null
-                            ? (step.getRawInstruction() != null ? step.getRawInstruction() : step.getInstruction())
-                            : null;
-                    if (templateInstruction != null && !templateInstruction.isBlank())
+                    if (!stepTemplateRefs.isEmpty())
                     {
-                        final Set<String> templateRefs = activeSessionData.extractVariableNames(templateInstruction);
                         final List<String> referencedVars = new ArrayList<>();
+                        boolean hasSensitiveRef = false;
                         for (final String key : eligibleKeys)
                         {
-                            if (templateRefs.contains(key))
+                            if (stepTemplateRefs.contains(key))
                             {
                                 referencedVars.add(key);
+                                if (stepSensitiveRefs.contains(key))
+                                {
+                                    hasSensitiveRef = true;
+                                }
                             }
                         }
                         if (!referencedVars.isEmpty())
@@ -410,7 +425,12 @@ public final class AgentToolLoopStep implements PipelineStep
                                 }
                                 userPrompt.append("${").append(referencedVars.get(i)).append("}");
                             }
-                            userPrompt.append(". For count assertions against a stored variable, pass compareToVariable: \"<variableName>\" in 'assert_count' instead of hardcoding its numeric value in 'count'.\n");
+                            userPrompt.append(". For count assertions against a stored variable, pass compareToVariable: \"<variableName>\" in 'assert_count' instead of hardcoding its numeric value in 'count'.");
+                            if (hasSensitiveRef)
+                            {
+                                userPrompt.append(" Pass sensitive ${variableName} placeholders verbatim with ${...} braces in tool arguments (never strip ${} or substitute placeholder text).");
+                            }
+                            userPrompt.append("\n");
                         }
                     }
                     userPrompt.append("\n");
@@ -432,6 +452,21 @@ public final class AgentToolLoopStep implements PipelineStep
                 userPrompt.append("### Target Selector Hint:\n")
                         .append("Target element selector: `").append(selectorHint).append("`\n\n");
             }
+        }
+
+        if (!isVisualAssertion
+                && context.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS) instanceof final List<?> recentTargets
+                && !recentTargets.isEmpty())
+        {
+            userPrompt.append("### Previously Observed Selectors (Prior Steps):\n");
+            for (final Object entry : recentTargets)
+            {
+                if (entry != null)
+                {
+                    userPrompt.append(entry).append("\n");
+                }
+            }
+            userPrompt.append("(Reference only — reuse a matching prior selector when verifying that a previously shown element is now hidden/absent or interacting with the same component. Do not re-execute prior steps.)\n\n");
         }
 
         userPrompt.append("### Test Instruction:\n");
@@ -596,7 +631,7 @@ public final class AgentToolLoopStep implements PipelineStep
         systemPrompt.append("1. SCOPE & FAIL-FAST DISCIPLINE: Execute only the explicit action or assertion described in the instruction or milestones. Do not anticipate subsequent steps, invent off-script 'navigate' URLs, or click unrelated menus/links when a target is missing. If the page displays an error (e.g. 404/500) or active CAPTCHA/bot challenge: execute normally if the instructed target or check is present on that page; otherwise, if the target is missing or blocked (ignoring passive footer badges), invoke 'fail_step' with a clear QA reason.\n");
         systemPrompt.append("2. GROUNDING & EXECUTION: Selectors are evaluated via Selenide (standard CSS, XPath, or text matching). Selenide auto-scrolls elements into view during actions; use 'scroll' only to trigger lazy-loaded content or to reposition elements for visual verification. To inspect DOM, use 'query_dom'. Prior DOM snapshots are pruned after Turn 1 to minimize token context; if you need DOM details or element selectors in subsequent turns, invoke 'query_dom' (for specific element subtrees) or 'request_context' (for a fresh DOM snapshot). When querying DOM with 'query_dom', specify distinctive multi-word phrases or specific selectors from the instruction (rather than generic single words) to locate the exact target element directly. When targeting an element specified by an ordinal or position (e.g. 'the first item', 'second row', '3rd element', 'nth element', 'the last row', or checking order after sorting), you MUST preserve that positional targeting using parent-scoped positional selectors (prefer 0-based Playwright indexing on the item or data-row selector, such as `ul >> li >> nth=2` or `#table .data-row >> nth=2 >> button`; avoid `.row-class:nth-of-type(N)` or `:nth-child(N)` in `<div>`-based tables/grids with header or mixed sibling elements, since CSS `:nth-of-type`/`:nth-child` count by HTML tag rather than class) rather than substituting an ID, text, or class of the element found at that position during recording. When targeting an element described by a dynamic name or parameter in a container (e.g. 'table row with item name X', 'the card for product Y'), you MUST scope the selector to the matching container (e.g. `tr[title=\"X\"] td.price` or `tr:has-text(\"X\") >> td.price`) rather than using an un-scoped selector (such as bare `tr td.price`) that matches multiple rows or relies on accidental row ordering. NEVER click interactive controls via generic wrapper tags with `:has-text(...)` (such as `div:has-text(\"...\")` or `div:has-text(\"...\") >> nth=0`), because `:has-text(...)` matches enclosing ancestor `<div>` wrappers; prefer specific classes, attributes, roles, or exact-text `:text-is(\"...\")` targeting the interactive leaf element. Remember that Playwright '>> nth=N' indexes across ALL matches in DOM order (including hidden elements such as closed header menus/drawers) and flattens descendants across all matched containers; when chaining '>> nth=N' after a generic container selector, scope to a unique visible ancestor or append ':visible' before '>> nth=N' (e.g. 'div:has(> span:text-is(\"...\")):visible >> span >> nth=1'). If target elements lack distinctive text, IDs, or stable classes (e.g. icon-only buttons, SVG/canvas controls, or CSS-in-JS obfuscated soup), invoke 'mark_elements' to overlay visual markers and target by marker index (e.g. click(target: \"marker:3\")). Never propose the exact same failing tool call without changing selector or state.\n");
         systemPrompt.append("3. ACTION STEPS: For action instructions (such as clicking buttons or links, filling fields, selecting dropdowns, checking checkboxes/radios, or navigating), once all actions and field values explicitly requested by the instruction are executed, the step goal is completely satisfied. When interacting with form controls, use 'fill' for text inputs, 'select' for dropdown menus, and 'check' for checkboxes and radio buttons (which is idempotent and sets the target state) rather than 'click'. Propose [action, complete_step] in the same turn if only a single action was requested, or call 'complete_step' once all requested actions have succeeded. DO NOT execute uncommanded assertions, probe unrelated elements, or verify downstream side-effects that belong to subsequent steps. If the target element is missing (including when 'query_dom' returns 0 matches) or an action fails (e.g., target element is disabled, missing, or non-interactable), DO NOT substitute uncommanded assertions (such as 'assert_element_state') and DO NOT call 'complete_step' to skip the step; invoke 'fail_step' instead (even if the wording calls the target optional—only explicit conditional clauses under Rule 6 may complete without acting). Cohesive multi-field operations: When an instruction commands setting multiple form fields or values (e.g. entering card number, expiry date, and CVV), you may propose the sequential [fill/type, ..., complete_step] calls in the same turn to execute all requested fields cohesively. Do not batch actions across navigation or state-changing page transitions. You may also precede a single action with read-only 'store' call(s) in the same turn (e.g. [store, scroll, complete_step]) to capture pre-action state.\n");
-        systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively. For relative or dynamic element count checks, use 'store' with mode: 'count' before the action and 'assert_count' with 'GT'/'LT' and 'compareToVariable' referencing the stored variable name.\n");
+        systemPrompt.append("4. VERIFICATION STEPS: For verification or check instructions (such as asserting text, checking counts, validating attributes/values, or confirming expected state like visible, editable, readonly, checked, disabled), you MUST invoke an assertion tool ('assert_text', 'assert_element_state', 'assert_attribute', 'assert_count', 'assert_url', 'assert_title') before calling 'complete_step'. Propose [assertion, complete_step] in the same turn once the verification condition is satisfied. Directly assert the commanded property or content rather than splitting verification into separate intermediate visibility checks. To assert multiple states on the same element (e.g. 'displayed and enabled'), combine them into a single 'assert_element_state' call using compound states (e.g. state: 'visible, enabled' or states: ['visible', 'enabled']) rather than executing multiple separate tool calls. If 'query_dom' returns 0 matches for an expected verification element or text, DO NOT repeatedly re-execute previous action milestones (such as re-submitting forms). Immediately invoke the commanded assertion tool on the expected target/text so that any verification failure or expected defect is definitively asserted and recorded. For negative visibility checks ('hidden', 'absent', or negated 'visible'), because Turn 1 LEAN DOM omits hidden elements, prefer a matching selector from 'Previously Observed Selectors (Prior Steps)' or a Target Selector Hint if available, or inspect with 'query_dom' first rather than guessing broad wildcard selectors like '[class*=\"...\"], [id*=\"...\"]' that can match persistent wrapper containers. When validating that an option, setting, country, language, or currency is selected, first check if the active trigger or header element reflects this (via text, title, or attributes like aria-label); assert on it directly without opening menus. If you perform temporary interactions (such as expanding dropdowns, opening modals/dialogs, or switching tabs) to reveal hidden content to verify, you MUST restore the initial page state before completing the step: close the opened modal/dialog/overlay (e.g. clicking the close button or pressing Escape) or collapse the dropdown so that ephemeral dialogs and backdrops do not leak into and block subsequent steps. Never invoke 'complete_step' while a temporary verification modal or overlay remains open on screen. Cohesive multi-assertion operations: When an instruction commands verifying multiple elements or conditions, you may propose all commanded [assert_*, ..., complete_step] calls in the same turn to execute all verifications cohesively. For relative or dynamic element count checks, use 'store' with mode: 'count' before the action and 'assert_count' with 'GT'/'LT' and 'compareToVariable' referencing the stored variable name.\n");
         if (isVisual)
         {
             systemPrompt.append("5. VISUAL CHECKS: When verifying visual appearance or when a screenshot is provided, inspect the screenshot visually to verify whether the condition is met on screen, then invoke 'complete_step'. Do not query DOM or escalate context for visual checks.\n");
@@ -1005,6 +1040,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     instruction = preparedInstruction;
                     safeInstruction = LlmSanitizerHelper.maskSensitiveForDisplay(instruction, context.getSessionData());
                     rawInstruction = updatedInstruction;
+                    stepTemplateRefs = extractStepTemplateRefs(step, rawInstruction, instruction, milestones, context.getSessionData());
 
                     if (step != null)
                     {
@@ -1075,7 +1111,10 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                     }
 
-                    conversation.add(ChatMessage.user("Updated Test Instruction:\n" + preparedInstruction, attachments));
+                    final List<String> editSensitiveRefs = extractVisibleSensitivePlaceholders(
+                            preparedInstruction, milestones, context.getSessionData());
+                    final String editReminder = formatSensitivePlaceholderReminder(editSensitiveRefs);
+                    conversation.add(ChatMessage.user(editReminder + "Updated Test Instruction:\n" + preparedInstruction, attachments));
 
                     if (interactiveListener != null && step != null)
                     {
@@ -1094,7 +1133,6 @@ public final class AgentToolLoopStep implements PipelineStep
                     logToolCall(singleShotCall, context.getSessionData());
                     final InterceptionVerdict verdict = this.interceptor.intercept(singleShotCall, toolContext);
                     final ToolCall rawEffectiveCall = verdict.getEffectiveCall(singleShotCall);
-                    final ToolCall effectiveCall = ToolCallVariableResolver.normalizePlaceholders(rawEffectiveCall, context.getSessionData());
                     if (!verdict.isAllowed())
                     {
                         final ToolResult rejResult = verdict.rejectionResult();
@@ -1113,6 +1151,8 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         throw new AssertionError("Policy violation: " + LlmSanitizerHelper.maskSensitiveForDisplay(feedback, context.getSessionData()));
                     }
+                    final ToolCall effectiveCall = ToolCallVariableResolver.normalizePlaceholders(
+                            rawEffectiveCall, context.getSessionData(), stepTemplateRefs);
                     final Optional<AiTool> toolOpt = resolveTool(context, effectiveCall.toolName());
                     if (toolOpt.isPresent())
                     {
@@ -1526,12 +1566,12 @@ public final class AgentToolLoopStep implements PipelineStep
                 // Pre-invocation Guard (Quality Judge & Journey Fidelity)
                 final InterceptionVerdict verdict = this.interceptor.intercept(currentCall, toolContext);
                 final ToolCall rawEffectiveCall = verdict.getEffectiveCall(currentCall);
-                final ToolCall effectiveCall = ToolCallVariableResolver.normalizePlaceholders(rawEffectiveCall, context.getSessionData());
-                lastEffectiveCall = effectiveCall;
-
+                final ToolCall effectiveCall;
                 final ToolResult result;
                 if (!verdict.isAllowed())
                 {
+                    effectiveCall = rawEffectiveCall;
+                    lastEffectiveCall = effectiveCall;
                     if (verdict.decision() == InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK)
                     {
                         result = verdict.rejectionResult() != null
@@ -1553,6 +1593,9 @@ public final class AgentToolLoopStep implements PipelineStep
                 }
                 else
                 {
+                    effectiveCall = ToolCallVariableResolver.normalizePlaceholders(
+                            rawEffectiveCall, context.getSessionData(), stepTemplateRefs);
+                    lastEffectiveCall = effectiveCall;
                     if (isVisualAssertion && !hasInteractive && ("scroll".equals(effectiveCall.toolName()) || "browser_scroll".equals(effectiveCall.toolName())))
                     {
                         visualScrollCount++;
@@ -2679,10 +2722,20 @@ public final class AgentToolLoopStep implements PipelineStep
 
     private void finishLoop(final ExecutionContext context, final List<ToolCall> executedCalls, final String summary)
     {
-        finalizeStepExecution(context, executedCalls, summary);
+        finalizeStepExecution(context, executedCalls, summary,
+                !"Skipped by user".equals(summary) && !"Rescheduled".equals(summary));
     }
 
     private void finalizeStepExecution(final ExecutionContext context, final List<ToolCall> executedCalls, final String summary)
+    {
+        finalizeStepExecution(context, executedCalls, summary, false);
+    }
+
+    private void finalizeStepExecution(
+            final ExecutionContext context,
+            final List<ToolCall> executedCalls,
+            final String summary,
+            final boolean recordTargets)
     {
         if (Boolean.TRUE.equals(context.getTransientData().put("KEY_STEP_EXECUTION_FINALIZED", Boolean.TRUE)))
         {
@@ -2693,7 +2746,8 @@ public final class AgentToolLoopStep implements PipelineStep
             context.getTransientData().put(KEY_TOOL_LOOP_SUMMARY, summary);
         }
         final Object stepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
-        if (stepObj instanceof final PlaybookStep currentStep)
+        final PlaybookStep currentStep = stepObj instanceof final PlaybookStep ps ? ps : null;
+        if (currentStep != null)
         {
             final SessionData sessionData = context.getSessionData();
             final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
@@ -2798,6 +2852,19 @@ public final class AgentToolLoopStep implements PipelineStep
                     }
                 }
             }
+        }
+
+        if (recordTargets
+                && (currentStep == null || (!currentStep.isFailed() && currentStep.getStatus() != PlaybookStepStatus.SKIPPED)))
+        {
+            final String stepInstr = currentStep != null
+                    ? (currentStep.getRawInstruction() != null && !currentStep.getRawInstruction().isBlank()
+                            ? currentStep.getRawInstruction()
+                            : currentStep.getInstruction())
+                    : Objects.toString(context.getTransientData().get(ExecutionContext.KEY_CURRENT_INSTRUCTION), "");
+            final List<ToolCall> callsForMemory = currentStep != null ? currentStep.getToolCalls() : executedCalls;
+            final List<Action> recordedActions = currentStep != null ? currentStep.getActions() : Collections.emptyList();
+            recordObservedStepTargets(context, stepInstr, callsForMemory, recordedActions);
         }
 
         context.getTransientData().remove(ExecutionContext.KEY_INTERNAL_MILESTONES);
@@ -5715,5 +5782,377 @@ public final class AgentToolLoopStep implements PipelineStep
         final AssertionError sanitized = new AssertionError(masked);
         sanitized.setStackTrace(error.getStackTrace());
         return sanitized;
+    }
+
+    private static final int MAX_RECENT_STEP_TARGETS = 15;
+    private static final int MAX_TARGETS_PER_STEP = 4;
+    private static final int MAX_TARGET_INSTRUCTION_CHARS = 120;
+    private static final int MAX_TARGET_SELECTOR_CHARS = 160;
+
+    /**
+     * Records up to {@value #MAX_TARGETS_PER_STEP} observed DOM selectors from a completed step into
+     * {@link ExecutionContext#KEY_RECENT_STEP_TARGETS} for cross-step reference (e.g., negative visibility checks).
+     *
+     * @param context active execution context
+     * @param stepInstruction instruction text of the completed step
+     * @param executedCalls executed tool calls for the step (may be null/empty)
+     * @param executedActions fallback executed actions for replay/mock flows (may be null/empty)
+     */
+    public static void recordObservedStepTargets(
+            final ExecutionContext context,
+            final String stepInstruction,
+            final List<ToolCall> executedCalls,
+            final List<Action> executedActions)
+    {
+        if (context == null)
+        {
+            return;
+        }
+
+        final Set<String> formattedTargets = new LinkedHashSet<>();
+        final SessionData sessionData = context.getSessionData();
+
+        final boolean hasExecutedCalls = executedCalls != null && !executedCalls.isEmpty();
+        if (hasExecutedCalls)
+        {
+            for (final ToolCall call : executedCalls)
+            {
+                if (formattedTargets.size() >= MAX_TARGETS_PER_STEP)
+                {
+                    break;
+                }
+                final String entry = formatObservedToolTarget(call, sessionData);
+                if (entry != null)
+                {
+                    formattedTargets.add(entry);
+                }
+            }
+        }
+        else if (executedActions != null)
+        {
+            for (final Action action : executedActions)
+            {
+                if (formattedTargets.size() >= MAX_TARGETS_PER_STEP)
+                {
+                    break;
+                }
+                final String entry = formatObservedActionTarget(action, sessionData);
+                if (entry != null)
+                {
+                    formattedTargets.add(entry);
+                }
+            }
+        }
+
+        if (formattedTargets.isEmpty())
+        {
+            return;
+        }
+
+        final String rawInstr = stepInstruction != null ? stepInstruction : "";
+        final String maskedInstr = LlmSanitizerHelper.maskSensitiveForDisplay(rawInstr, sessionData);
+        final String compactInstr = compactAndTruncate(maskedInstr, MAX_TARGET_INSTRUCTION_CHARS);
+        final String label = compactInstr.isEmpty() ? "prior step" : compactInstr;
+        final String line = "- \"" + label + "\" -> " + String.join("; ", formattedTargets);
+
+        synchronized (context.getTransientData())
+        {
+            @SuppressWarnings("unchecked")
+            final List<String> existing = context.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS) instanceof final List<?> list
+                    ? (List<String>) list
+                    : null;
+            final List<String> updated = existing != null ? new ArrayList<>(existing) : new ArrayList<>();
+            if (!updated.isEmpty() && line.equals(updated.get(updated.size() - 1)))
+            {
+                return;
+            }
+            updated.add(line);
+            while (updated.size() > MAX_RECENT_STEP_TARGETS)
+            {
+                updated.remove(0);
+            }
+            context.getTransientData().put(ExecutionContext.KEY_RECENT_STEP_TARGETS, Collections.unmodifiableList(updated));
+        }
+    }
+
+    private static String formatObservedToolTarget(final ToolCall call, final SessionData sessionData)
+    {
+        if (call == null || call.toolName() == null || call.arguments() == null || !call.arguments().isObject())
+        {
+            return null;
+        }
+        final String rawName = call.toolName().trim().toLowerCase(Locale.ROOT);
+        final String cleanName = rawName.startsWith("browser_") ? rawName.substring("browser_".length()) : rawName;
+        if ("navigate".equals(cleanName)
+                || "complete_step".equals(cleanName)
+                || "fail_step".equals(cleanName)
+                || "screenshot".equals(cleanName)
+                || "take_screenshot".equals(cleanName)
+                || "execute_script".equals(cleanName)
+                || "store".equals(cleanName)
+                || "include".equals(cleanName)
+                || "switch_tab".equals(cleanName)
+                || "close_tab".equals(cleanName)
+                || "assert_url".equals(cleanName)
+                || "assert_title".equals(cleanName)
+                || "wait".equals(cleanName)
+                || isDiscoveryTool(cleanName))
+        {
+            return null;
+        }
+
+        final String selector = extractTargetSelector(call.arguments());
+        if (selector == null || selector.startsWith("coord:") || selector.startsWith("marker:"))
+        {
+            return null;
+        }
+        final String safeSelector = compactAndTruncate(
+                LlmSanitizerHelper.maskSensitiveForDisplay(selector, sessionData),
+                MAX_TARGET_SELECTOR_CHARS);
+        if (safeSelector.isEmpty())
+        {
+            return null;
+        }
+
+        if ("assert_element_state".equals(cleanName) || "assert_state".equals(cleanName))
+        {
+            final String stateSummary = extractCompactAssertionState(call.arguments());
+            if (!stateSummary.isEmpty())
+            {
+                return "assert_element_state(" + stateSummary + "): " + safeSelector;
+            }
+        }
+        return cleanName + ": " + safeSelector;
+    }
+
+    private static String formatObservedActionTarget(final Action action, final SessionData sessionData)
+    {
+        if (action == null || action.getType() == null || action.getTarget() == null || action.getTarget().isBlank())
+        {
+            return null;
+        }
+        final String type = action.getType().trim();
+        final String upperType = type.toUpperCase(Locale.ROOT);
+        if ("NAVIGATE".equals(upperType)
+                || "WAIT".equals(upperType)
+                || "SCREENSHOT".equals(upperType)
+                || "EXECUTE_SCRIPT".equals(upperType)
+                || "STORE".equals(upperType)
+                || "INCLUDE".equals(upperType)
+                || "FILL_FORM".equals(upperType)
+                || "ASSERT_URL".equals(upperType)
+                || "ASSERT_TITLE".equals(upperType)
+                || "SWITCH_TAB".equals(upperType)
+                || "CLOSE_TAB".equals(upperType)
+                || "QUERY_DOM".equals(upperType)
+                || "INSPECT".equals(upperType)
+                || "REQUEST_CONTEXT".equals(upperType)
+                || "MARK_ELEMENTS".equals(upperType))
+        {
+            return null;
+        }
+        final String target = action.getTarget().trim();
+        if (target.startsWith("coord:") || target.startsWith("marker:"))
+        {
+            return null;
+        }
+        final String safeTarget = compactAndTruncate(
+                LlmSanitizerHelper.maskSensitiveForDisplay(target, sessionData),
+                MAX_TARGET_SELECTOR_CHARS);
+        if (safeTarget.isEmpty())
+        {
+            return null;
+        }
+        return type + ": " + safeTarget;
+    }
+
+    private static String extractTargetSelector(final JsonNode args)
+    {
+        for (final String field : List.of("selector", "target", "locator"))
+        {
+            if (args.hasNonNull(field))
+            {
+                final String val = args.path(field).asText().trim();
+                if (!val.isEmpty())
+                {
+                    return val;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String extractCompactAssertionState(final JsonNode args)
+    {
+        final String raw;
+        if (args.has("states") && args.path("states").isArray())
+        {
+            final List<String> items = new ArrayList<>();
+            for (final JsonNode item : args.path("states"))
+            {
+                if (item.isTextual() && !item.asText().isBlank())
+                {
+                    items.add(item.asText().trim());
+                }
+            }
+            raw = String.join(", ", items);
+        }
+        else if (args.hasNonNull("state") && !args.path("state").asText().isBlank())
+        {
+            raw = args.path("state").asText().trim();
+        }
+        else if (args.hasNonNull("expectedState") && !args.path("expectedState").asText().isBlank())
+        {
+            raw = args.path("expectedState").asText().trim();
+        }
+        else if (args.hasNonNull("value") && !args.path("value").asText().isBlank())
+        {
+            raw = args.path("value").asText().trim();
+        }
+        else
+        {
+            raw = "";
+        }
+        if (raw.isEmpty())
+        {
+            return "";
+        }
+        final boolean negated = args.path("negated").asBoolean(false) || args.path("not").asBoolean(false);
+        return negated ? "not " + raw : raw;
+    }
+
+    private static String compactAndTruncate(final String value, final int maxLen)
+    {
+        if (value == null)
+        {
+            return "";
+        }
+        final String collapsed = value.replaceAll("\\s+", " ").trim();
+        if (collapsed.length() <= maxLen)
+        {
+            return collapsed;
+        }
+        return collapsed.substring(0, maxLen) + "...";
+    }
+
+    private static Set<String> extractStepTemplateRefs(
+            final PlaybookStep step,
+            final String rawInstruction,
+            final String instruction,
+            final List<String> milestones,
+            final SessionData sessionData)
+    {
+        if (sessionData == null)
+        {
+            return Collections.emptySet();
+        }
+        final Set<String> refs = new HashSet<>();
+        if (step != null)
+        {
+            if (step.getRawInstruction() != null && !step.getRawInstruction().isBlank())
+            {
+                refs.addAll(sessionData.extractVariableNames(step.getRawInstruction()));
+            }
+            if (step.getInstruction() != null && !step.getInstruction().isBlank())
+            {
+                refs.addAll(sessionData.extractVariableNames(step.getInstruction()));
+            }
+            if (step.hasSubSteps())
+            {
+                for (final PlaybookStep sub : step.getSubSteps())
+                {
+                    if (sub == null)
+                    {
+                        continue;
+                    }
+                    if (sub.getRawInstruction() != null && !sub.getRawInstruction().isBlank())
+                    {
+                        refs.addAll(sessionData.extractVariableNames(sub.getRawInstruction()));
+                    }
+                    if (sub.getInstruction() != null && !sub.getInstruction().isBlank())
+                    {
+                        refs.addAll(sessionData.extractVariableNames(sub.getInstruction()));
+                    }
+                }
+            }
+        }
+        final String fallbackTemplate = rawInstruction != null && !rawInstruction.isBlank()
+                ? rawInstruction
+                : instruction;
+        if (fallbackTemplate != null && !fallbackTemplate.isBlank())
+        {
+            refs.addAll(sessionData.extractVariableNames(fallbackTemplate));
+        }
+        if (milestones != null)
+        {
+            for (final String milestone : milestones)
+            {
+                if (milestone != null && !milestone.isBlank())
+                {
+                    refs.addAll(sessionData.extractVariableNames(milestone));
+                }
+            }
+        }
+        return refs;
+    }
+
+    private static List<String> extractVisibleSensitivePlaceholders(
+            final String displayInstruction,
+            final List<String> milestones,
+            final SessionData sessionData)
+    {
+        if (sessionData == null)
+        {
+            return Collections.emptyList();
+        }
+        final Set<String> visibleRefs = new HashSet<>();
+        if (displayInstruction != null && !displayInstruction.isBlank())
+        {
+            visibleRefs.addAll(sessionData.extractVariableNames(displayInstruction));
+        }
+        if (milestones != null)
+        {
+            for (final String milestone : milestones)
+            {
+                if (milestone != null && !milestone.isBlank())
+                {
+                    visibleRefs.addAll(sessionData.extractVariableNames(milestone));
+                }
+            }
+        }
+        if (visibleRefs.isEmpty())
+        {
+            return Collections.emptyList();
+        }
+        final List<String> sensitiveRefs = new ArrayList<>();
+        for (final String key : visibleRefs)
+        {
+            final SessionData.DataEntry entry = sessionData.getEntry(key);
+            if (entry != null && entry.sensitive())
+            {
+                sensitiveRefs.add(key);
+            }
+        }
+        Collections.sort(sensitiveRefs);
+        return sensitiveRefs;
+    }
+
+    private static String formatSensitivePlaceholderReminder(final List<String> sensitiveRefs)
+    {
+        if (sensitiveRefs == null || sensitiveRefs.isEmpty())
+        {
+            return "";
+        }
+        final StringBuilder sb = new StringBuilder("Sensitive placeholder(s) referenced in this step: ");
+        for (int i = 0; i < sensitiveRefs.size(); i++)
+        {
+            if (i > 0)
+            {
+                sb.append(", ");
+            }
+            sb.append("${").append(sensitiveRefs.get(i)).append("}");
+        }
+        sb.append(" — pass these placeholders verbatim with ${...} braces in tool arguments (do not strip ${} or substitute placeholder text).\n\n");
+        return sb.toString();
     }
 }

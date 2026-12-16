@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -4155,6 +4156,111 @@ public class PreliminaryReportListenerTest
         assertEquals(1, stepOnlyActions.size());
         assertEquals("span[data-cse=\"encryptedCardNumber\"] iframe", stepOnlyActions.get(0).path("frame").asText(),
             "InteractiveStateBuilder console JSON must serialize action frame directly from PlaybookStep.getActions()");
+    }
+
+    @Test
+    @DisplayName("Verify systemPrompt is interned in memory, deduplicated on write, and hydrated on parse across JSON and console state")
+    public void testSystemPromptDeduplicationAcrossJsonReportAndConsoleState(@TempDir final Path tempDir) throws Exception
+    {
+        final PreliminaryReportListener listener = new PreliminaryReportListener(
+            tempDir, EnumSet.of(DiskReportFormat.JSON), true);
+        listener.getReport().setTestClass("org.neodymium.ai.DedupTest");
+        listener.getReport().setTestMethod("verifySystemPromptDedup");
+
+        final ExecutionEventBus bus = new ExecutionEventBus();
+        bus.registerListener(listener);
+
+        final String agentPrompt = new String("YOU ARE A DETERMINISTIC PLAYBOOK EXECUTION AGENT WITH A VERY LONG SHARED PROMPT.");
+        final String agentPromptCopy = new String("YOU ARE A DETERMINISTIC PLAYBOOK EXECUTION AGENT WITH A VERY LONG SHARED PROMPT.");
+        final String visualPrompt = "YOU ARE A VISUAL VERIFICATION AGENT WITH RULE 5 ENABLED.";
+
+        final PlaybookStep step1 = new PlaybookStep("Step 1");
+        final PlaybookStep step2 = new PlaybookStep("Step 2");
+        final ExecutionContext ctx = new ExecutionContext(new SessionData());
+        ctx.getTransientData().put("playbook.steps", List.of(step1, step2));
+        ctx.getTransientData().put("playbook.flatSteps", List.of(step1, step2));
+
+        bus.dispatch(new StepStartedEvent(step1, 0));
+        final LlmRequest req1 = new LlmRequest(
+            List.of(ChatMessage.system(agentPrompt), ChatMessage.user("Turn 1")),
+            Collections.emptyList(), 0.0, 30, ReasoningEffort.LOW);
+        final LlmRequest req2 = new LlmRequest(
+            List.of(ChatMessage.system(agentPromptCopy), ChatMessage.user("Turn 2")),
+            Collections.emptyList(), 0.0, 30, ReasoningEffort.LOW);
+        bus.dispatch(new LlmResponseReceivedEvent(req1, new LlmResponse("resp1", new TokenUsage(10, 5, 15, 0), "gemini-flash"), 50, "ACTION"));
+        bus.dispatch(new LlmResponseReceivedEvent(req2, new LlmResponse("resp2", new TokenUsage(12, 6, 18, 0), "gemini-flash"), 60, "ACTION"));
+        bus.dispatch(new StepFinishedEvent(step1, PlaybookStepStatus.SUCCESS));
+
+        bus.dispatch(new StepStartedEvent(step2, 1));
+        final LlmRequest req3 = new LlmRequest(
+            List.of(ChatMessage.system(visualPrompt), ChatMessage.user("Turn 3")),
+            Collections.emptyList(), 0.0, 30, ReasoningEffort.LOW);
+        bus.dispatch(new LlmResponseReceivedEvent(req3, new LlmResponse("resp3", new TokenUsage(20, 8, 28, 0), "gemini-flash"), 70, "VISION"));
+        bus.dispatch(new StepFinishedEvent(step2, PlaybookStepStatus.SUCCESS));
+
+        final TestExecutionReport report = listener.getReport();
+        assertEquals(3, report.getLlmCalls().size());
+
+        final TestExecutionReport.ReportLlmCallEntry c0 = report.getLlmCalls().get(0);
+        final TestExecutionReport.ReportLlmCallEntry c1 = report.getLlmCalls().get(1);
+        final TestExecutionReport.ReportLlmCallEntry c2 = report.getLlmCalls().get(2);
+        assertSame(c0.getSystemPrompt(), c1.getSystemPrompt(), "Identical prompts must be interned to the same String instance");
+        assertEquals(agentPrompt, c0.getSystemPrompt());
+        assertEquals(visualPrompt, c2.getSystemPrompt());
+
+        // Also add a post-addStep call manually to ensure serialize-time deduplication catches late additions
+        final TestExecutionReport.ReportLlmCallEntry lateCall = new TestExecutionReport.ReportLlmCallEntry();
+        lateCall.setStepIndex(1);
+        lateCall.setCapability("TEXT");
+        lateCall.setSystemPrompt(agentPrompt);
+        lateCall.setUserPrompt("Late turn");
+        report.getSteps().get(1).addLlmCall(lateCall);
+
+        final JsonReportGenerator generator = new JsonReportGenerator();
+        final String jsonReport = generator.generate(report);
+        assertEquals(1, countOccurrences(jsonReport, agentPrompt), "Agent system prompt must appear only once in serialized JSON report");
+        assertEquals(1, countOccurrences(jsonReport, visualPrompt), "Visual system prompt must appear only once in serialized JSON report");
+
+        final ObjectMapper mapper = new ObjectMapper();
+        final JsonNode reportTree = mapper.readTree(jsonReport);
+        assertEquals(2, reportTree.path("systemPrompts").size());
+        assertEquals("sp-1", reportTree.path("steps").get(0).path("llmCalls").get(0).path("systemPromptId").asText());
+        assertTrue(reportTree.path("steps").get(0).path("llmCalls").get(0).path("systemPrompt").isMissingNode());
+        assertEquals("sp-1", reportTree.path("llmCalls").get(0).path("systemPromptId").asText());
+        assertTrue(reportTree.path("llmCalls").get(0).path("systemPrompt").isMissingNode());
+
+        // Round-trip via JsonReportGenerator.parse re-hydrates ReportLlmCallEntry.getSystemPrompt()
+        final TestExecutionReport parsed = generator.parse(jsonReport);
+        assertNotNull(parsed);
+        assertEquals(agentPrompt, parsed.getLlmCalls().get(0).getSystemPrompt());
+        assertEquals(agentPrompt, parsed.getLlmCalls().get(1).getSystemPrompt());
+        assertEquals(visualPrompt, parsed.getLlmCalls().get(2).getSystemPrompt());
+        assertEquals(agentPrompt, parsed.getSteps().get(1).getLlmCalls().get(1).getSystemPrompt());
+
+        // InteractiveStateBuilder console JSON deduplication
+        final String consoleJson = InteractiveStateBuilder.buildStateJson(
+            null, ctx, "run-dedup", 1, "passed", null, report);
+        assertEquals(1, countOccurrences(consoleJson, agentPrompt), "Agent system prompt must appear only once in console state JSON");
+        assertEquals(1, countOccurrences(consoleJson, visualPrompt), "Visual system prompt must appear only once in console state JSON");
+        final JsonNode consoleTree = mapper.readTree(consoleJson);
+        assertEquals(2, consoleTree.path("systemPrompts").size());
+        final String topId = consoleTree.path("llmCalls").get(0).path("systemPromptId").asText();
+        assertTrue(topId.startsWith("sp-"));
+        assertTrue(consoleTree.path("llmCalls").get(0).path("systemPrompt").isMissingNode());
+        assertEquals(topId, consoleTree.path("blocks").path("steps").get(0).path("llmCalls").get(0).path("systemPromptId").asText());
+        assertTrue(consoleTree.path("blocks").path("steps").get(0).path("llmCalls").get(0).path("systemPrompt").isMissingNode());
+    }
+
+    private static int countOccurrences(final String text, final String target)
+    {
+        int count = 0;
+        int idx = 0;
+        while ((idx = text.indexOf(target, idx)) >= 0)
+        {
+            count++;
+            idx += target.length();
+        }
+        return count;
     }
 
     /**

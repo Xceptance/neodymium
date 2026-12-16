@@ -118,20 +118,38 @@ public final class GeminiLlmProvider implements LlmProvider
      */
     public GeminiLlmProvider()
     {
-        this.config = AiConfiguration.getInstance();
+        this(null, AiConfiguration.getInstance());
+    }
 
-        // Resolve Gemini specific properties or fallback to globals
-        final String resolvedKey = this.config.getProperty("neodymium.ai.gemini.apiKey", this.config.getApiKey("gemini"));
-        this.apiKey = resolvedKey != null ? resolvedKey : System.getenv("GEMINI_API_KEY");
+    /**
+     * Constructs a GeminiLlmProvider bound to a specific configuration role.
+     *
+     * @param role   optional configuration role (e.g. "linter", "execution")
+     * @param config configuration instance to resolve properties from
+     */
+    public GeminiLlmProvider(final String role, final AiConfiguration config)
+    {
+        this.config = config != null ? config : AiConfiguration.getInstance();
+        this.apiKey = LlmProviderFactory.resolveRoleApiKey(role, this.config, "gemini", "GEMINI_API_KEY", true);
 
         if (this.apiKey == null || this.apiKey.isBlank())
         {
-            throw new IllegalArgumentException("Gemini API key is missing. Please configure neodymium.ai.gemini.apiKey or set GEMINI_API_KEY.");
+            throw new MissingApiKeyException("Gemini API key is missing. Please configure neodymium.ai.gemini.apiKey or set GEMINI_API_KEY.");
         }
 
-        this.modelName = this.config.getProperty("neodymium.ai.gemini.model", this.config.getModel("gemini"));
+        this.modelName = LlmProviderFactory.resolveRoleModel(role, this.config, "gemini", "gemini-3.5-flash-lite", true);
         this.includeThoughts = this.config.isIncludeThoughts();
         this.modelFactory = this::buildChatModel;
+    }
+
+    String getModelName()
+    {
+        return this.modelName;
+    }
+
+    String getApiKey()
+    {
+        return this.apiKey;
     }
 
     /**

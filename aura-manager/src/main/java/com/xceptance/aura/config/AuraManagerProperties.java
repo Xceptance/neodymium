@@ -265,6 +265,31 @@ public class AuraManagerProperties
     }
 
     /**
+     * Returns {@code true} if the user explicitly configured a config directory or a non-default
+     * workspace root (i.e. not {@code "."}).
+     *
+     * @return {@code true} when {@code AiConfiguration} should load from the explicit workspace config directory
+     */
+    public boolean hasExplicitConfigDirConfig()
+    {
+        if (workspace == null)
+        {
+            return false;
+        }
+        if (workspace.getConfigDir() != null && !workspace.getConfigDir().isBlank())
+        {
+            return true;
+        }
+        final String root = workspace.getRoot();
+        if (root == null || root.isBlank())
+        {
+            return false;
+        }
+        final String normalizedRoot = Paths.get(root.trim()).normalize().toString();
+        return !normalizedRoot.isEmpty() && !".".equals(normalizedRoot);
+    }
+
+    /**
      * Resolves an explicit override path (resolving relative paths against {@code base} so custom
      * {@code aura.home} or {@code aura.workspace.root} scopes apply consistently) or falls back to
      * {@code base.resolve(defaultRelative)}.

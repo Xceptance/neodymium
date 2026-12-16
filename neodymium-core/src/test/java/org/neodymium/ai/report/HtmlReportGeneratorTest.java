@@ -47,7 +47,7 @@ import org.neodymium.ai.prompt.VerificationResult;
 public class HtmlReportGeneratorTest
 {
     private static final Pattern SCRIPT_PATTERN = Pattern.compile(
-        "<script(?![^>]*id=\"stepDataPayload\")[^>]*>([\\s\\S]*?)</script>",
+        "<script(?![^>]*type=\"application/json\")[^>]*>([\\s\\S]*?)</script>",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -698,6 +698,141 @@ public class HtmlReportGeneratorTest
         Assertions.assertTrue(html.contains("Soft verification mismatch"));
         Assertions.assertTrue(html.contains("Hard verification failure"));
         Assertions.assertFalse(html.contains("title=\"Stale pass\""), "Stale passing verification must not render on failed step");
+    }
+
+    @Test
+    @DisplayName("Verify HTML report deduplicates system prompts into systemPromptsPayload and hydrates them in client script")
+    public void testSystemPromptDeduplicatedInPayloadAndHydratedInClient() throws Exception
+    {
+        final String sharedPrompt = "You are an autonomous agent. </script><script>alert('xss')</script>";
+        final TestExecutionReport report = new TestExecutionReport();
+        report.setTestName("SystemPrompt Dedup Test");
+        report.setStatus("PASSED");
+        report.setSuccess(true);
+
+        final TestExecutionReport.ReportStepEntry step0 = new TestExecutionReport.ReportStepEntry(0, "First step");
+        step0.setStatus("PASSED");
+        final TestExecutionReport.ReportStepEntry step1 = new TestExecutionReport.ReportStepEntry(1, "Second step");
+        step1.setStatus("PASSED");
+        report.addStep(step0);
+        report.addStep(step1);
+
+        // Add LLM calls AFTER report.addStep(...) to verify serialize-time deduplication catches them
+        final TestExecutionReport.ReportLlmCallEntry call0 = new TestExecutionReport.ReportLlmCallEntry();
+        call0.setStepIndex(0);
+        call0.setCapability("TEXT_ONLY");
+        call0.setModelName("gemini-flash");
+        call0.setSystemPrompt(sharedPrompt);
+        call0.setUserPrompt("Do step 1");
+        step0.addLlmCall(call0);
+
+        final TestExecutionReport.ReportLlmCallEntry call1 = new TestExecutionReport.ReportLlmCallEntry();
+        call1.setStepIndex(1);
+        call1.setCapability("TEXT_ONLY");
+        call1.setModelName("gemini-flash");
+        call1.setSystemPrompt(sharedPrompt);
+        call1.setUserPrompt("Do step 2");
+        step1.addLlmCall(call1);
+
+        final String html = new HtmlReportGenerator().generate(report);
+
+        final Pattern promptsPattern = Pattern.compile(
+            "<script id=\"systemPromptsPayload\" type=\"application/json\">([\\s\\S]*?)</script>");
+        final Matcher promptsMatcher = promptsPattern.matcher(html);
+        Assertions.assertTrue(promptsMatcher.find(), "HTML must contain systemPromptsPayload script element");
+        final String rawPromptsJson = promptsMatcher.group(1);
+        Assertions.assertFalse(rawPromptsJson.contains("</script>"),
+            "Raw </script> inside systemPrompt must be escaped inside JSON payload");
+
+        final ObjectMapper mapper = new ObjectMapper();
+        final JsonNode promptsNode = mapper.readTree(rawPromptsJson);
+        Assertions.assertEquals(1, promptsNode.size(), "Shared system prompt must be stored only once");
+        Assertions.assertEquals(sharedPrompt, promptsNode.path("sp-1").asText());
+
+        final Pattern stepsPattern = Pattern.compile(
+            "<script id=\"stepDataPayload\" type=\"application/json\">([\\s\\S]*?)</script>");
+        final Matcher stepsMatcher = stepsPattern.matcher(html);
+        Assertions.assertTrue(stepsMatcher.find(), "HTML must contain stepDataPayload script element");
+        final JsonNode stepsNode = mapper.readTree(stepsMatcher.group(1));
+        Assertions.assertEquals("sp-1", stepsNode.get(0).path("llmCalls").get(0).path("systemPromptId").asText());
+        Assertions.assertEquals("sp-1", stepsNode.get(1).path("llmCalls").get(0).path("systemPromptId").asText());
+        Assertions.assertTrue(stepsNode.get(0).path("llmCalls").get(0).path("systemPrompt").isMissingNode(),
+            "Inline systemPrompt must be omitted when systemPromptId is present");
+
+        final Matcher scriptMatcher = SCRIPT_PATTERN.matcher(html);
+        Assertions.assertTrue(scriptMatcher.find(), "Generated HTML must contain executable client script");
+        final String clientScript = scriptMatcher.group(1);
+        verifyScriptWithNodeIfAvailable(clientScript);
+
+        final String nodeBehaviorTest =
+            "const vm = require('vm');\n" +
+            "const assert = require('assert');\n" +
+            "const stepsRaw = process.argv[1];\n" +
+            "const promptsRaw = process.argv[2];\n" +
+            "const clientCode = process.argv[3];\n" +
+            "const expectedPrompt = process.argv[4];\n" +
+            "const copied = [];\n" +
+            "const stubEl = { textContent: '', innerHTML: '', classList: { add: () => {}, remove: () => {}, contains: () => false }, style: {}, addEventListener: () => {}, appendChild: () => {}, querySelectorAll: () => [], querySelector: () => null };\n" +
+            "const sandbox = {\n" +
+            "  console,\n" +
+            "  setTimeout: () => {},\n" +
+            "  navigator: { clipboard: { writeText: (val) => { copied.push(val); return Promise.resolve(); } } },\n" +
+            "  document: {\n" +
+            "    getElementById: (id) => {\n" +
+            "      if (id === 'stepDataPayload') return { textContent: stepsRaw };\n" +
+            "      if (id === 'systemPromptsPayload') return { textContent: promptsRaw };\n" +
+            "      return stubEl;\n" +
+            "    },\n" +
+            "    createElement: () => Object.assign({}, stubEl),\n" +
+            "    querySelectorAll: () => [],\n" +
+            "    querySelector: () => null,\n" +
+            "    addEventListener: () => {}\n" +
+            "  },\n" +
+            "  window: {}\n" +
+            "};\n" +
+            "sandbox.window = sandbox;\n" +
+            "vm.runInNewContext(clientCode, sandbox);\n" +
+            "sandbox.copyLlmField(0, 'systemPrompt', { textContent: 'Copy' });\n" +
+            "assert.strictEqual(copied[0], expectedPrompt, 'Hydrated call.systemPrompt must be copied cleanly');\n" +
+            "const parsedSteps = JSON.parse(stepsRaw);\n" +
+            "parsedSteps[0].llmCalls.push({ systemPromptId: 'toString', userPrompt: 'u' });\n" +
+            "parsedSteps[0].llmCalls.push({ systemPrompt: '   ', systemPromptId: 'sp-1', userPrompt: 'ws' });\n" +
+            "const protoCopied = [];\n" +
+            "const protoSandbox = Object.assign({}, sandbox, {\n" +
+            "  navigator: { clipboard: { writeText: (val) => { protoCopied.push(val); return Promise.resolve(); } } },\n" +
+            "  document: Object.assign({}, sandbox.document, {\n" +
+            "    getElementById: (id) => {\n" +
+            "      if (id === 'stepDataPayload') return { textContent: JSON.stringify(parsedSteps) };\n" +
+            "      if (id === 'systemPromptsPayload') return { textContent: promptsRaw };\n" +
+            "      return stubEl;\n" +
+            "    }\n" +
+            "  })\n" +
+            "});\n" +
+            "protoSandbox.window = protoSandbox;\n" +
+            "vm.runInNewContext(clientCode, protoSandbox);\n" +
+            "protoSandbox.copyLlmField(1, 'systemPrompt', { textContent: 'Copy' });\n" +
+            "assert.strictEqual(protoCopied[0], '', 'Prototype key systemPromptId must not resolve');\n" +
+            "protoSandbox.copyLlmField(2, 'systemPrompt', { textContent: 'Copy' });\n" +
+            "assert.strictEqual(protoCopied[1], expectedPrompt, 'Whitespace-only systemPrompt must hydrate from systemPromptId');\n";
+
+        try
+        {
+            final Process process = new ProcessBuilder(
+                "node", "-e", nodeBehaviorTest,
+                stepsMatcher.group(1), rawPromptsJson, clientScript, sharedPrompt)
+                .redirectErrorStream(true)
+                .start();
+            final int exitCode = process.waitFor();
+            if (exitCode != 0)
+            {
+                final String output = new String(process.getInputStream().readAllBytes());
+                Assertions.fail("Node.js client hydration verification failed: " + output);
+            }
+        }
+        catch (final IOException | InterruptedException ignored)
+        {
+            // Node not installed
+        }
     }
 }
 

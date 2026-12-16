@@ -29,8 +29,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Objects;
 
 /**
  * Concrete implementation of {@link PlaybookResourceManager} that reads,
@@ -45,6 +48,7 @@ public final class LocalFileResourceManager implements PlaybookResourceManager
      * The root base directory under which all relative file operations are resolved.
      */
     private final Path baseDirectory;
+    private final boolean readOnly;
 
     /**
      * Constructs a LocalFileResourceManager with the specified base directory.
@@ -53,7 +57,100 @@ public final class LocalFileResourceManager implements PlaybookResourceManager
      */
     public LocalFileResourceManager(final Path baseDirectory)
     {
-        this.baseDirectory = baseDirectory;
+        this(baseDirectory, false);
+    }
+
+    /**
+     * Constructs a LocalFileResourceManager with the specified base directory and optional read-only mode.
+     *
+     * @param baseDirectory the base directory for file operations
+     * @param readOnly      when {@code true}, {@link #write} and {@link #delete} throw {@link UnsupportedOperationException}
+     */
+    public LocalFileResourceManager(final Path baseDirectory, final boolean readOnly)
+    {
+        this.baseDirectory = Objects.requireNonNull(baseDirectory, "baseDirectory must not be null")
+                .toAbsolutePath()
+                .normalize();
+        this.readOnly = readOnly;
+    }
+
+    /**
+     * Checks whether a confined regular file exists for the given relative identifier.
+     *
+     * @param identifier relative path inside the base directory
+     * @return {@code true} if the path resolves safely inside {@link #baseDirectory} and is a regular file
+     */
+    public boolean exists(final String identifier)
+    {
+        try
+        {
+            return Files.isRegularFile(resolveConfined(identifier));
+        }
+        catch (final IOException e)
+        {
+            return false;
+        }
+    }
+
+    private Path resolveConfined(final String identifier) throws IOException
+    {
+        if (identifier == null || identifier.isBlank())
+        {
+            throw new IOException("Access denied: Blank path");
+        }
+        final String normalized = identifier.trim().replace('\\', '/');
+        if (normalized.startsWith("/"))
+        {
+            throw new IOException("Access denied: Path escapes base directory: " + identifier);
+        }
+        final Path parsed;
+        try
+        {
+            parsed = Path.of(normalized);
+        }
+        catch (final InvalidPathException e)
+        {
+            throw new IOException("Access denied: Invalid path: " + identifier, e);
+        }
+        if (parsed.isAbsolute())
+        {
+            throw new IOException("Access denied: Path escapes base directory: " + identifier);
+        }
+        final Path target = this.baseDirectory.resolve(parsed).normalize();
+        if (!target.startsWith(this.baseDirectory) || target.equals(this.baseDirectory))
+        {
+            throw new IOException("Access denied: Path escapes base directory: " + identifier);
+        }
+        final Path realBase = resolveRealPathViaExistingAncestor(this.baseDirectory, identifier);
+        final Path realTarget = resolveRealPathViaExistingAncestor(target, identifier);
+        if (!realTarget.startsWith(realBase) || realTarget.equals(realBase))
+        {
+            throw new IOException("Access denied: Path escapes base directory: " + identifier);
+        }
+        return target;
+    }
+
+    private static Path resolveRealPathViaExistingAncestor(final Path path, final String identifier) throws IOException
+    {
+        Path existingAncestor = path;
+        while (existingAncestor != null && !Files.exists(existingAncestor, LinkOption.NOFOLLOW_LINKS))
+        {
+            existingAncestor = existingAncestor.getParent();
+        }
+        if (existingAncestor == null)
+        {
+            return path;
+        }
+        final Path realAncestor;
+        try
+        {
+            realAncestor = existingAncestor.toRealPath();
+        }
+        catch (final IOException e)
+        {
+            throw new IOException("Access denied: Path escapes base directory: " + identifier, e);
+        }
+        return realAncestor.resolve(existingAncestor.relativize(path)).normalize();
     }
 
     /**
@@ -66,7 +163,7 @@ public final class LocalFileResourceManager implements PlaybookResourceManager
     @Override
     public InputStream read(final String identifier) throws IOException
     {
-        final Path target = this.baseDirectory.resolve(identifier).normalize();
+        final Path target = resolveConfined(identifier);
         if (!Files.exists(target))
         {
             throw new FileNotFoundException("File not found: " + target);
@@ -85,7 +182,11 @@ public final class LocalFileResourceManager implements PlaybookResourceManager
     @Override
     public void write(final String identifier, final String content) throws IOException
     {
-        final Path target = this.baseDirectory.resolve(identifier).normalize();
+        if (this.readOnly)
+        {
+            throw new UnsupportedOperationException("Read-only LocalFileResourceManager cannot write: " + identifier);
+        }
+        final Path target = resolveConfined(identifier);
         final Path parent = target.getParent();
         final Path dir = parent != null ? parent : this.baseDirectory;
         Files.createDirectories(dir);
@@ -112,7 +213,11 @@ public final class LocalFileResourceManager implements PlaybookResourceManager
     @Override
     public void delete(final String identifier) throws IOException
     {
-        final Path target = this.baseDirectory.resolve(identifier).normalize();
+        if (this.readOnly)
+        {
+            throw new UnsupportedOperationException("Read-only LocalFileResourceManager cannot delete: " + identifier);
+        }
+        final Path target = resolveConfined(identifier);
         Files.deleteIfExists(target);
     }
 
@@ -127,25 +232,30 @@ public final class LocalFileResourceManager implements PlaybookResourceManager
     @Override
     public String resolveInclude(final String parentIdentifier, final String relativePath)
     {
-        if (parentIdentifier == null || parentIdentifier.isEmpty()
-            || relativePath.startsWith("playbooks/") || relativePath.startsWith("ai-playbooks/") || relativePath.startsWith("src/") || relativePath.startsWith("/"))
+        if (relativePath == null || relativePath.isBlank())
         {
-            return Path.of(relativePath).normalize().toString().replace('\\', '/');
+            return relativePath;
         }
-        
-        final Path parent = Path.of(parentIdentifier);
+        final String cleanRel = relativePath.trim().replace('\\', '/');
+        if (parentIdentifier == null || parentIdentifier.isEmpty()
+            || cleanRel.startsWith("playbooks/") || cleanRel.startsWith("ai-playbooks/") || cleanRel.startsWith("src/") || cleanRel.startsWith("/"))
+        {
+            return Path.of(cleanRel).normalize().toString().replace('\\', '/');
+        }
+
+        final Path parent = Path.of(parentIdentifier.trim().replace('\\', '/'));
         final Path parentDir = parent.getParent();
-        
+
         final Path resolved;
         if (parentDir == null)
         {
-            resolved = Path.of(relativePath).normalize();
+            resolved = Path.of(cleanRel).normalize();
         }
         else
         {
-            resolved = parentDir.resolve(relativePath).normalize();
+            resolved = parentDir.resolve(cleanRel).normalize();
         }
-        
+
         return resolved.toString().replace('\\', '/');
     }
 }

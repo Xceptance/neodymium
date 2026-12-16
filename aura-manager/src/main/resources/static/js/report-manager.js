@@ -6,6 +6,7 @@
 // Global State Maps
 let currentActiveRowId = null;
 let currentExecutionIsFailed = true;
+let currentExecutionStatusKey = '';
 let activeTryMap = {}; 
 let currentTestNameStr = '';
 let currentDataSetStr = '';
@@ -3078,12 +3079,13 @@ function saveBugTicketLink() {
     const activeRunId = resolveActiveRunId(null, activeRow);
 
     if (currentActiveRowId) {
+        const targetRowId = currentActiveRowId;
         if (parsedBugs.length > 0) {
             executionBugMap[currentActiveRowId] = parsedBugs;
             parsedBugs.forEach(bugTicket => {
                 const params = new URLSearchParams({
                     runId: activeRunId,
-                    rowId: currentActiveRowId,
+                    rowId: targetRowId,
                     bugTicket: bugTicket,
                     severity: severityVal,
                     boundTags: boundTagsVal
@@ -3104,10 +3106,13 @@ function saveBugTicketLink() {
                             console.error('Failed to parse HX-Trigger:', e);
                         }
                     }
+                    if (!res.ok) return null;
                     return res.text();
                 }).then(html => {
+                    if (!html) return;
+                    if (!currentActiveRowId || currentActiveRowId.trim().toLowerCase() !== targetRowId.trim().toLowerCase()) return;
                     const section = document.getElementById('sidePageStatusBadge');
-                    if (section && html) section.outerHTML = html;
+                    if (section) section.outerHTML = html;
                     if (window.htmx) htmx.process(document.getElementById('sidePageStatusBadge') || document.body);
                 }).catch(err => console.error('Failed to link bug ticket:', err));
             });
@@ -3141,18 +3146,19 @@ function removeRunComment() {
 }
 
 function removeSpecificBugTicketLink(bugToRemove) {
-    if (!currentActiveRowId) return;
-    let existingBugs = executionBugMap[currentActiveRowId] || [];
+    if (!currentActiveRowId || !bugToRemove) return;
+    const targetRowId = currentActiveRowId;
+    let existingBugs = executionBugMap[targetRowId] || [];
     existingBugs = existingBugs.filter(b => b !== bugToRemove);
     if (existingBugs.length > 0) {
-        executionBugMap[currentActiveRowId] = existingBugs;
+        executionBugMap[targetRowId] = existingBugs;
     } else {
-        delete executionBugMap[currentActiveRowId];
+        delete executionBugMap[targetRowId];
     }
 
-    const activeRow = currentActiveRowId ? (document.getElementById(currentActiveRowId) || document.querySelector(`[data-row-id="${currentActiveRowId}"]`)) : null;
+    const activeRow = document.getElementById(targetRowId) || document.querySelector(`[data-row-id="${targetRowId}"]`);
     const activeRunId = resolveActiveRunId(null, activeRow);
-    fetch(`/fragments/test-side-panel/bugs?runId=${encodeURIComponent(activeRunId)}&rowId=${encodeURIComponent(currentActiveRowId)}&bugTicket=${encodeURIComponent(bugToRemove)}`, {
+    fetch(`/fragments/test-side-panel/bugs?runId=${encodeURIComponent(activeRunId)}&rowId=${encodeURIComponent(targetRowId)}&bugTicket=${encodeURIComponent(bugToRemove)}`, {
         method: 'DELETE',
         headers: { 'HX-Request': 'true' }
     }).then(res => {
@@ -3167,14 +3173,17 @@ function removeSpecificBugTicketLink(bugToRemove) {
                 console.error('Failed to parse HX-Trigger:', e);
             }
         }
+        if (!res.ok) return null;
         return res.text();
     }).then(html => {
+        if (!html) return;
+        if (!currentActiveRowId || currentActiveRowId.trim().toLowerCase() !== targetRowId.trim().toLowerCase()) return;
         const section = document.getElementById('sidePageStatusBadge');
-        if (section && html) section.outerHTML = html;
+        if (section) section.outerHTML = html;
         if (window.htmx) htmx.process(document.getElementById('sidePageStatusBadge') || document.body);
     }).catch(err => console.error('Failed to unlink bug ticket:', err));
 
-    updateRowStatusAndMetrics(currentActiveRowId);
+    updateRowStatusAndMetrics(targetRowId);
 }
 
 function updateRowStatusAndMetrics(rowId) {
@@ -3226,6 +3235,11 @@ function updateRowStatusAndMetrics(rowId) {
     row.setAttribute('data-status-raw', newRawStatus);
     row.setAttribute('data-bugs', activeBugs.length > 0 ? activeBugs.join(',') : 'NONE');
 
+    const normalizedRowStatus = normalizeExecutionStatusKey(newStatus, activeBugs.length > 0);
+    if (rowId && currentActiveRowId && rowId.trim().toLowerCase() === currentActiveRowId.trim().toLowerCase()) {
+        currentExecutionStatusKey = normalizedRowStatus || newStatus;
+    }
+
     // Update Status Cell (.col-status-badge)
     const isUnifiedRunTable = Boolean(row.closest && row.closest('.run-report-executions-table'));
     const statusTd = row.querySelector('.col-status-badge') || (isUnifiedRunTable ? row.querySelector('td:first-child') : row.querySelector('td:nth-child(2)'));
@@ -3242,43 +3256,42 @@ function updateRowStatusAndMetrics(rowId) {
         row.classList.toggle('execution-row-known-fail', newStatus === 'FAILED_KNOWN' || newStatus === 'failed-known');
     }
     if (statusTd) {
-        statusTd.setAttribute('data-sort', statusSortRankMap[newStatus] || '6');
-        let badgeHtml = '';
-        if (newStatus === 'PASSED' || newStatus === 'passed-clean') {
-            badgeHtml = `<span class="badge-status badge-pass"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>`;
-        } else if (newStatus === 'SUCCEEDED_FIXED' || newStatus === 'succeeded-fixed') {
-            badgeHtml = `<span class="badge-status badge-fixed"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>`;
-        } else if (newStatus === 'FAILED_KNOWN' || newStatus === 'failed-known') {
-            badgeHtml = `<span class="badge-status badge-known-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>`;
-        } else if (newStatus === 'FAILED_UNKNOWN' || newStatus === 'failed-unknown') {
-            badgeHtml = `<span class="badge-status badge-unknown-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>`;
-        } else if (newStatus === 'SKIPPED' || newStatus === 'ignored' || newStatus === 'skipped') {
-            badgeHtml = `<span class="badge-status badge-ignored"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>`;
+        if (typeof statusTd.setAttribute === 'function') {
+            statusTd.setAttribute('data-sort', statusSortRankMap[normalizedRowStatus || newStatus] || '6');
         }
-
-        if (badgeHtml) {
+        const statusBadgeHtml = buildExecutionStatusBadgeHtml(normalizedRowStatus);
+        if (statusBadgeHtml) {
             let extraHtml = '';
             if (isUnifiedRunTable && activeBugs.length > 0) {
-                const fixedClass = (newStatus === 'SUCCEEDED_FIXED' || newStatus === 'succeeded-fixed') ? ' badge-bug-inline-fixed' : '';
+                const fixedClass = normalizedRowStatus === 'SUCCEEDED_FIXED' ? ' badge-bug-inline-fixed' : '';
                 extraHtml += activeBugs.map(b => {
                     const label = b.startsWith('#') ? b : `#${b}`;
                     return `<span class="badge-bug-inline${fixedClass}">${escapeHtml(label)}</span>`;
                 }).join('');
             }
+            const existingFlaky = statusTd.querySelector ? statusTd.querySelector('.badge-flaky') : null;
             if (row.getAttribute('data-flaky') === 'true') {
                 const flakyReason = row.getAttribute('data-flaky-reason') || '';
                 extraHtml += `<span class="badge-status badge-flaky" title="${escapeHtml(flakyReason)}"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">shuffle</span> FLAKY</span>`;
+            } else if (existingFlaky && existingFlaky.outerHTML) {
+                extraHtml += existingFlaky.outerHTML;
             }
             if (isUnifiedRunTable && (row.getAttribute('data-mode') || '').toUpperCase() === 'HEALED') {
                 extraHtml += `<span class="badge-status badge-mode-healed" title="Self-healed during execution">HEALED</span>`;
             }
-            const badgesContainer = statusTd.querySelector('.status-cell-badges');
+            const badgesContainer = statusTd.querySelector ? statusTd.querySelector('.status-cell-badges') : null;
             if (badgesContainer) {
-                badgesContainer.innerHTML = `${badgeHtml}${extraHtml}`;
+                badgesContainer.innerHTML = `${statusBadgeHtml}${extraHtml}`;
             } else {
-                const existingMarker = statusTd.querySelector('.active-row-marker');
-                statusTd.innerHTML = `<div class="status-cell-badges">${badgeHtml}${extraHtml}</div>`;
-                if (existingMarker) {
+                const existingMarker = statusTd.querySelector ? statusTd.querySelector('.active-row-marker') : null;
+                if (isUnifiedRunTable) {
+                    statusTd.innerHTML = `<div class="status-cell-badges">${statusBadgeHtml}${extraHtml}</div>`;
+                } else if (extraHtml) {
+                    statusTd.innerHTML = `<div style="display: inline-flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;">${statusBadgeHtml}${extraHtml}</div>`;
+                } else {
+                    statusTd.innerHTML = statusBadgeHtml;
+                }
+                if (existingMarker && typeof statusTd.prepend === 'function') {
                     statusTd.prepend(existingMarker);
                 }
             }
@@ -3289,7 +3302,8 @@ function updateRowStatusAndMetrics(rowId) {
     const bugTd = row.querySelector('.col-bug-info');
     if (bugTd) {
         if (activeBugs.length > 0) {
-            const badgeStyle = currentExecutionIsFailed ? 'badge-known-fail' : 'badge-fixed';
+            const isPassed = (normalizedRowStatus === 'PASSED' || normalizedRowStatus === 'SUCCEEDED_FIXED');
+            const badgeStyle = isPassed ? 'badge-fixed' : 'badge-known-fail';
             bugTd.innerHTML = activeBugs.map(b => `<span class="badge-status ${badgeStyle}"><span class="material-symbols-outlined">bug_report</span> ${b}</span>`).join(' ');
         } else if (newStatus === 'FAILED_UNKNOWN' || newStatus === 'failed-unknown') {
             const failure = row.getAttribute('data-failure') || 'Exception';
@@ -3717,28 +3731,107 @@ function recalculateRunReportMetrics() {
     applyFilter();
 }
 
+function normalizeExecutionStatusKey(rawKey, hasBugs) {
+    const st = (rawKey || '').trim().toUpperCase();
+    if (!st) return '';
+    if (st === 'RUNNING' || st === 'IN_PROGRESS' || st === 'EXECUTING' || st === 'PENDING') {
+        return 'RUNNING';
+    }
+    if (st === 'SKIPPED' || st === 'IGNORED' || st === 'CANCELLED') {
+        return 'SKIPPED';
+    }
+    if (st === 'FAILED_KNOWN' || st === 'FAILED-KNOWN' || st === 'KNOWN') {
+        return 'FAILED_KNOWN';
+    }
+    if (st === 'FAILED_UNKNOWN' || st === 'FAILED-UNKNOWN' || st === 'FAILED' || st === 'FAIL' || st === 'ERROR' || st === 'FAILURE') {
+        return hasBugs ? 'FAILED_KNOWN' : 'FAILED_UNKNOWN';
+    }
+    if (st === 'SUCCEEDED_FIXED' || st === 'SUCCEEDED-FIXED' || st === 'FIXED') {
+        return 'SUCCEEDED_FIXED';
+    }
+    if (st === 'PASSED' || st === 'PASSED-CLEAN' || st === 'PASSED_CLEAN' || st === 'SUCCEEDED' || st === 'HEALED') {
+        return hasBugs ? 'SUCCEEDED_FIXED' : 'PASSED';
+    }
+    if (st.includes('FAIL') || st.includes('ERROR')) {
+        return hasBugs ? 'FAILED_KNOWN' : 'FAILED_UNKNOWN';
+    }
+    return '';
+}
+
+function buildExecutionStatusBadgeHtml(statusKey) {
+    switch (statusKey) {
+        case 'RUNNING':
+            return `<span class="badge-status badge-running"><span class="material-symbols-outlined spin" style="font-size: 0.85rem; vertical-align: middle;">sync</span> RUNNING</span>`;
+        case 'PASSED':
+            return `<span class="badge-status badge-pass"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">check_circle</span> PASSED</span>`;
+        case 'SUCCEEDED_FIXED':
+            return `<span class="badge-status badge-fixed"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> SUCCEEDED-FIXED</span>`;
+        case 'FAILED_KNOWN':
+            return `<span class="badge-status badge-known-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">bug_report</span> KNOWN FAIL</span>`;
+        case 'FAILED_UNKNOWN':
+            return `<span class="badge-status badge-unknown-fail"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">cancel</span> FAIL</span>`;
+        case 'SKIPPED':
+            return `<span class="badge-status badge-ignored"><span class="material-symbols-outlined" style="font-size: 0.85rem; vertical-align: middle;">skip_next</span> SKIPPED</span>`;
+        default:
+            return '';
+    }
+}
+
+function extractBugSwapRowId(evt) {
+    const detail = evt && evt.detail ? evt.detail : null;
+    if (!detail) return '';
+    const paramRowId = detail.requestConfig && detail.requestConfig.parameters && detail.requestConfig.parameters.rowId;
+    if (paramRowId) {
+        return String(paramRowId).trim();
+    }
+    const reqPath = (detail.pathInfo && detail.pathInfo.requestPath) || (detail.requestConfig && detail.requestConfig.path) || '';
+    if (reqPath && reqPath.includes('?')) {
+        try {
+            const qs = reqPath.substring(reqPath.indexOf('?') + 1);
+            const rowIdParam = new URLSearchParams(qs).get('rowId');
+            if (rowIdParam) {
+                return rowIdParam.trim();
+            }
+        } catch (e) {}
+    }
+    const serverResp = typeof detail.serverResponse === 'string' ? detail.serverResponse : '';
+    if (serverResp) {
+        const match = serverResp.match(/id="sidePageStatusBadge"[^>]*data-row-id="([^"]*)"/i) ||
+                      serverResp.match(/data-row-id="([^"]*)"[^>]*id="sidePageStatusBadge"/i);
+        if (match && match[1]) {
+            return match[1]
+                .replace(/&amp;/g, '&')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'")
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .trim();
+        }
+    }
+    return '';
+}
+
 function onSidePageBugsUpdated() {
     const statusContainer = document.getElementById('sidePageStatusBadge');
     if (!statusContainer) return;
 
-    const selectedRow = document.querySelector('tr.execution-row.selected') || 
-                        document.querySelector('tr.execution-row.active-selected-row') ||
-                        (currentActiveRowId ? document.getElementById(currentActiveRowId) : null);
+    const activeId = (currentActiveRowId || '').trim();
+    const fragmentRowId = statusContainer.getAttribute ? (statusContainer.getAttribute('data-row-id') || '').trim() : '';
+    if (!activeId || (fragmentRowId && fragmentRowId.toLowerCase() !== activeId.toLowerCase())) {
+        return;
+    }
+
+    const selectedRow = document.getElementById(activeId) ||
+                        document.querySelector('tr.execution-row.selected') ||
+                        document.querySelector('tr.execution-row.active-selected-row');
     if (!selectedRow) return;
 
-    const rowId = selectedRow.getAttribute('data-row-id') || selectedRow.id || currentActiveRowId;
+    const rowId = selectedRow.getAttribute('data-row-id') || selectedRow.id || activeId;
 
-    const bugElements = statusContainer.querySelectorAll('.badge-status, .badge-known-fail, .badge-fixed, [data-bug-ticket]');
+    const bugElements = statusContainer.querySelectorAll('[data-bug-ticket]');
     const bugs = [];
     bugElements.forEach(el => {
-        let ticket = el.getAttribute('data-bug-ticket');
-        if (!ticket) {
-            const text = (el.innerText || '').trim();
-            const match = text.match(/\bBUG-[\w-]+\b/i) || text.match(/#([\w-]+)/);
-            if (match) {
-                ticket = match[0];
-            }
-        }
+        const ticket = el.getAttribute('data-bug-ticket');
         if (ticket) {
             const clean = ticket.replace(/^#/, '').trim();
             if (clean && clean.toUpperCase() !== 'NONE' && !bugs.includes(clean)) {
@@ -3754,6 +3847,16 @@ function onSidePageBugsUpdated() {
     }
 }
 
+document.addEventListener('htmx:beforeSwap', function (evt) {
+    if (evt.detail && evt.detail.target && evt.detail.target.id === 'sidePageStatusBadge') {
+        const requestedRowId = extractBugSwapRowId(evt);
+        const activeId = (currentActiveRowId || '').trim();
+        if (requestedRowId && (!activeId || requestedRowId.toLowerCase() !== activeId.toLowerCase())) {
+            evt.detail.shouldSwap = false;
+        }
+    }
+});
+
 document.addEventListener('htmx:afterSwap', function (evt) {
     if (evt.detail && evt.detail.target && (evt.detail.target.id === 'sidePageStatusBadge' || evt.detail.target.closest('#sidePageStatusBadge'))) {
         onSidePageBugsUpdated();
@@ -3764,21 +3867,32 @@ function renderSidePanelStatusBugs() {
     const statusContainer = document.getElementById('sidePageStatusBadge');
     if (!statusContainer) return;
 
-    const activeBugs = currentActiveRowId ? (executionBugMap[currentActiveRowId] || []) : [];
-
-    if (activeBugs.length > 0) {
-        const badgeStyle = currentExecutionIsFailed ? 'badge-known-fail' : 'badge-fixed';
-        statusContainer.innerHTML = activeBugs.map(b => `
-            <span class="badge-status ${badgeStyle}" style="font-family: var(--font-family);" data-bug-ticket="${b}">
-                <span class="material-symbols-outlined">bug_report</span> ${b}
-                <button class="btn-danger-subtle" title="Unlink ${b}" onclick="removeSpecificBugTicketLink('${b}')"><span class="material-symbols-outlined">delete</span></button>
-            </span>
-        `).join(' ');
-    } else if (currentExecutionIsFailed) {
-        statusContainer.innerHTML = `<span class="badge-status badge-unknown-fail" style="font-family: var(--font-family);">Failed (Without Issue Info)</span>`;
-    } else {
-        statusContainer.innerHTML = `<span class="badge-status badge-pass" style="font-family: var(--font-family);">Passed Clean</span>`;
+    if (statusContainer.setAttribute) {
+        statusContainer.setAttribute('data-row-id', currentActiveRowId || '');
     }
+
+    const activeBugs = currentActiveRowId ? (executionBugMap[currentActiveRowId] || []) : [];
+    const normalizedStatus = normalizeExecutionStatusKey(currentExecutionStatusKey, activeBugs.length > 0);
+    const statusBadgeHtml = buildExecutionStatusBadgeHtml(normalizedStatus);
+
+    let bugsHtml;
+    if (activeBugs.length > 0) {
+        const isPassed = (normalizedStatus === 'PASSED' || normalizedStatus === 'SUCCEEDED_FIXED');
+        const badgeStyle = isPassed ? 'badge-fixed' : 'badge-known-fail';
+        bugsHtml = activeBugs.map(b => {
+            const escaped = escapeTextHelper(b);
+            const displayTicket = escaped.startsWith('#') ? escaped : `#${escaped}`;
+            return `
+            <span class="badge-status ${badgeStyle}" style="font-family: var(--font-family);" data-bug-ticket="${escaped}">
+                <span class="material-symbols-outlined">bug_report</span> ${displayTicket}
+                <button class="btn-danger-subtle" type="button" title="Unlink ${displayTicket}" onclick="removeSpecificBugTicketLink(this.closest('[data-bug-ticket]').getAttribute('data-bug-ticket'))"><span class="material-symbols-outlined">delete</span></button>
+            </span>`;
+        }).join(' ');
+    } else {
+        bugsHtml = `<span class="side-panel-no-bugs-label" style="font-size: 0.75rem; color: var(--text-muted); font-weight: 500;">No linked bugs</span>`;
+    }
+
+    statusContainer.innerHTML = [statusBadgeHtml, bugsHtml].filter(Boolean).join(' ');
 }
 
 function resolveTestMethod(activeRow, blocksObj) {
@@ -4024,6 +4138,22 @@ function openTestSidePagePanel(testName, dataSet, statusKey, issueTag, rowId, ru
 
     renderSelectedBugTags();
 
+    if (!isTestBaseRow) {
+        if (activeRowId) {
+            const rawBugs = ((activeRow ? activeRow.getAttribute('data-bugs') : '') || issueTag || '').trim();
+            if (rawBugs && rawBugs !== 'NONE') {
+                executionBugMap[activeRowId] = rawBugs.split(',').map(s => s.replace(/^#/, '').trim()).filter(s => s && s.toUpperCase() !== 'NONE');
+            } else {
+                executionBugMap[activeRowId] = [];
+            }
+        }
+        const activeBugsForRow = activeRowId ? (executionBugMap[activeRowId] || []) : [];
+        const normalizedStatus = normalizeExecutionStatusKey(statusKey, activeBugsForRow.length > 0);
+        currentExecutionStatusKey = normalizedStatus || (statusKey || '').trim().toUpperCase();
+        currentExecutionIsFailed = (normalizedStatus === 'FAILED_UNKNOWN' || normalizedStatus === 'FAILED_KNOWN');
+        renderSidePanelStatusBugs();
+    }
+
     // Dynamically load live bug badge section for the selected execution (only for single run reports, not Test Base)
     if (typeof htmx !== 'undefined' && document.getElementById('sidePageStatusBadge') && !isTestBaseRow && activeRunId !== '#RUN_ID') {
         htmx.ajax('GET', `/fragments/test-side-panel/bugs?runId=${encodeURIComponent(activeRunId)}&rowId=${encodeURIComponent(activeRowId)}`, {
@@ -4124,8 +4254,6 @@ function openTestSidePagePanel(testName, dataSet, statusKey, issueTag, rowId, ru
         if (testBaseControls) testBaseControls.style.display = 'none';
         if (singleRunControls) singleRunControls.style.display = 'flex';
 
-        currentExecutionIsFailed = statusKey ? statusKey.toLowerCase().includes('fail') : true;
-        renderSidePanelStatusBugs();
         const hasCachedSteps = activeRow && (activeRow.hasAttribute('data-steps-fetched') ||
             (activeRow.getAttribute('data-blocks') && activeRow.getAttribute('data-blocks') !== '{}' && activeRow.getAttribute('data-blocks') !== 'null') ||
             (activeRow.getAttribute('data-steps') && activeRow.getAttribute('data-steps') !== '{}' && activeRow.getAttribute('data-steps') !== 'null'));
@@ -8162,6 +8290,7 @@ function closeTestSidePagePanel() {
     if (varResizer) varResizer.classList.remove('active');
 
     currentActiveRowId = null;
+    currentExecutionStatusKey = '';
 
     document.querySelectorAll('tr.clickable-row').forEach(r => {
         r.classList.remove('selected', 'active-selected-row');

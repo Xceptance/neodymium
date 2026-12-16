@@ -1163,7 +1163,9 @@ public final class AuraSettingsService
 
         Files.write(path, newLines, StandardCharsets.UTF_8);
 
-        if ("ai.properties".equalsIgnoreCase(fileName))
+        if ("ai.properties".equalsIgnoreCase(fileName)
+                || "credentials.properties".equalsIgnoreCase(fileName)
+                || "neodymium.properties".equalsIgnoreCase(fileName))
         {
             resetAiConfigurationQuietly();
         }
