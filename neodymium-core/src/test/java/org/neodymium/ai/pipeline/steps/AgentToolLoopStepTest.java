@@ -62,7 +62,9 @@ import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.PlaybookStepStatus;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.tool.guard.CompositeToolInterceptor;
 import org.neodymium.ai.tool.guard.InterceptionVerdict;
+import org.neodymium.ai.tool.guard.NavigationProvenanceInterceptor;
 import org.neodymium.ai.tool.guard.ToolInterceptor;
 import org.neodymium.ai.pipeline.AgentThrashingException;
 import org.neodymium.ai.pipeline.ConclusiveFailureException;
@@ -8060,5 +8062,657 @@ public class AgentToolLoopStepTest
                 });
         Assertions.assertTrue(AgentToolLoopStep.recoverOpenWindow(closingDefaultRef[0]));
         Assertions.assertEquals(List.of("closing-tab", "surviving-main"), retrySwitchedHandles);
+    }
+
+    @Test
+    public void testCrossStepTargetMemoryRecordsAndSurfacesPriorSelectorsAndExcludesVisualChecks() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_element_state", "Asserts state", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\",\"matched\":true}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final ExecutionContext flowCtx = new ExecutionContext(new SessionData());
+        final PlaybookStep step1 = new PlaybookStep("Verify that the cookie privacy banner is displayed.");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step1);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, step1.getInstruction());
+
+        final AgentLoopLlmCaller step1Caller = (req, ctx) -> new LlmResponse(
+                "Verified visible",
+                new TokenUsage(10, 10, 20),
+                "mock",
+                List.of(
+                        new ToolCall("a-1", "assert_element_state",
+                                MAPPER.createObjectNode().put("selector", ".js-cookies [role=\"dialog\"]").put("state", "visible")),
+                        new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Visible"))));
+        new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(), step1Caller, 30).execute(flowCtx);
+
+        // Step 2: Non-visual negative verification sees prior observed selector in user prompt
+        final PlaybookStep step2 = new PlaybookStep("Verify that there is no cookie privacy banner visible.");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step2);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, step2.getInstruction());
+
+        final AtomicReference<String> step2Prompt = new AtomicReference<>();
+        final AgentLoopLlmCaller step2Caller = (req, ctx) ->
+        {
+            step2Prompt.set(req.messages().stream()
+                    .filter(m -> m.role() == Role.USER)
+                    .map(ChatMessage::content)
+                    .collect(Collectors.joining("\n")));
+            return new LlmResponse(
+                    "Verified hidden",
+                    new TokenUsage(10, 10, 20),
+                    "mock",
+                    List.of(
+                            new ToolCall("a-2", "assert_element_state",
+                                    MAPPER.createObjectNode().put("selector", ".js-cookies [role=\"dialog\"]").put("state", "hidden")),
+                            new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Hidden"))));
+        };
+        new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(), step2Caller, 30).execute(flowCtx);
+
+        Assertions.assertNotNull(step2Prompt.get());
+        Assertions.assertTrue(step2Prompt.get().contains("### Previously Observed Selectors (Prior Steps):"),
+                "Non-visual step must surface prior observed selectors: " + step2Prompt.get());
+        Assertions.assertTrue(step2Prompt.get().contains("assert_element_state(visible): .js-cookies [role=\"dialog\"]"),
+                "Prior assert_element_state selector must be listed: " + step2Prompt.get());
+
+        // Step 3: Visual-only assertion omits prior DOM selectors section
+        final PlaybookStep step3 = new PlaybookStep("Verify that the main content area is fully loaded (visual).");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step3);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, step3.getInstruction());
+
+        final AtomicReference<String> step3Prompt = new AtomicReference<>();
+        final AgentLoopLlmCaller step3Caller = (req, ctx) ->
+        {
+            step3Prompt.set(req.messages().stream()
+                    .filter(m -> m.role() == Role.USER)
+                    .map(ChatMessage::content)
+                    .collect(Collectors.joining("\n")));
+            return new LlmResponse("Visual OK", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("c-3", "complete_step", MAPPER.createObjectNode().put("summary", "Visual OK"))));
+        };
+        new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(), step3Caller, 30).execute(flowCtx);
+
+        Assertions.assertNotNull(step3Prompt.get());
+        Assertions.assertFalse(step3Prompt.get().contains("### Previously Observed Selectors (Prior Steps):"),
+                "Visual-only step must not include DOM target history");
+    }
+
+    @Test
+    public void testCrossStepTargetMemoryFiltersNonDomCallsMasksSecretsAndBoundsHistory()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("apiSecret", "TopSecret999!", true);
+        final ExecutionContext ctx = new ExecutionContext(sessionData);
+
+        // Non-DOM, ephemeral, and coord/marker targets are ignored and do NOT leak via executedActions fallback
+        final ToolCall scriptCall = new ToolCall("js-1", "execute_script", MAPPER.createObjectNode().put("script", "window.scrollTo(0,10)"));
+        final ToolCall fillFormCall = new ToolCall("ff-1", "fill_form", MAPPER.createObjectNode().set("fields", MAPPER.createObjectNode().put("#u", "val")));
+        final ToolCall urlCall = new ToolCall("u-1", "assert_url", MAPPER.createObjectNode().put("expectedUrl", "/home"));
+        final ToolCall tabCall = new ToolCall("t-1", "switch_tab", MAPPER.createObjectNode().put("target", "tab-2"));
+        final ToolCall markerCall = new ToolCall("m-1", "click", MAPPER.createObjectNode().put("target", "marker:3"));
+        AgentToolLoopStep.recordObservedStepTargets(
+                ctx,
+                "Navigate and inspect",
+                List.of(
+                        new ToolCall("n-1", "navigate", MAPPER.createObjectNode().put("url", "https://example.test")),
+                        new ToolCall("q-1", "query_dom", MAPPER.createObjectNode().put("selector", ".modal")),
+                        new ToolCall("s-1", "store", MAPPER.createObjectNode().put("variableName", "count").put("selector", ".row")),
+                        new ToolCall("c-1", "click", MAPPER.createObjectNode().put("target", "coord:10,20")),
+                        scriptCall,
+                        fillFormCall,
+                        urlCall,
+                        tabCall,
+                        markerCall,
+                        new ToolCall("done", "complete_step", MAPPER.createObjectNode())),
+                List.of(
+                        Action.fromToolCall(scriptCall),
+                        Action.fromToolCall(fillFormCall),
+                        Action.fromToolCall(urlCall),
+                        Action.fromToolCall(tabCall),
+                        Action.fromToolCall(markerCall)));
+        Assertions.assertNull(ctx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS),
+                "Only DOM-targeting actions/assertions should be recorded");
+
+        // Replay fallback (empty executedCalls) records valid DOM actions while excluding non-DOM/marker actions
+        AgentToolLoopStep.recordObservedStepTargets(
+                ctx,
+                "Replay click cookie accept",
+                Collections.emptyList(),
+                List.of(
+                        Action.fromToolCall(scriptCall),
+                        Action.fromToolCall(fillFormCall),
+                        Action.fromToolCall(markerCall),
+                        Action.fromToolCall(new ToolCall("r-1", "click", MAPPER.createObjectNode().put("selector", "#accept-cookies")))));
+        @SuppressWarnings("unchecked")
+        final List<String> afterReplay = (List<String>) ctx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS);
+        Assertions.assertNotNull(afterReplay);
+        Assertions.assertEquals(1, afterReplay.size());
+        Assertions.assertTrue(afterReplay.get(0).contains("#accept-cookies"), afterReplay.get(0));
+        Assertions.assertFalse(afterReplay.get(0).contains("scrollTo") || afterReplay.get(0).contains("marker:"), afterReplay.get(0));
+
+        // Secret masking and consecutive duplicate suppression for sanitized variable selectors
+        sessionData.putDynamic("itemName", "WidgetA", false);
+        final ToolCall sanitizedClick = new ToolCall("clk-var", "click",
+                MAPPER.createObjectNode().put("selector", "tr:has-text(\"${itemName}\") td.price"));
+        AgentToolLoopStep.recordObservedStepTargets(ctx, "Click WidgetA", List.of(sanitizedClick), Collections.emptyList());
+        AgentToolLoopStep.recordObservedStepTargets(ctx, "Click WidgetA", List.of(sanitizedClick), Collections.emptyList());
+
+        @SuppressWarnings("unchecked")
+        final List<String> afterVarDedup = (List<String>) ctx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS);
+        Assertions.assertNotNull(afterVarDedup);
+        Assertions.assertEquals(2, afterVarDedup.size(), "Consecutive duplicate sanitized entries must be suppressed");
+        Assertions.assertTrue(afterVarDedup.get(1).contains("${itemName}"), afterVarDedup.get(1));
+
+        final List<ToolCall> sensitiveCalls = List.of(
+                new ToolCall("f-1", "fill", MAPPER.createObjectNode().put("selector", "#input-TopSecret999!").put("text", "val")));
+        AgentToolLoopStep.recordObservedStepTargets(ctx, "Enter TopSecret999!", sensitiveCalls, Collections.emptyList());
+        AgentToolLoopStep.recordObservedStepTargets(ctx, "Enter TopSecret999!", sensitiveCalls, Collections.emptyList());
+
+        @SuppressWarnings("unchecked")
+        final List<String> afterDedup = (List<String>) ctx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS);
+        Assertions.assertNotNull(afterDedup);
+        Assertions.assertEquals(3, afterDedup.size(), "Consecutive duplicate entries must be suppressed");
+        Assertions.assertFalse(afterDedup.get(2).contains("TopSecret999!"), "Secret value must be masked in target memory");
+
+        // Eviction keeps at most 15 entries
+        for (int i = 0; i < 18; i++)
+        {
+            AgentToolLoopStep.recordObservedStepTargets(
+                    ctx,
+                    "Step " + i,
+                    List.of(new ToolCall("clk-" + i, "click", MAPPER.createObjectNode().put("selector", "#btn-" + i))),
+                    Collections.emptyList());
+        }
+
+        @SuppressWarnings("unchecked")
+        final List<String> bounded = (List<String>) ctx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS);
+        Assertions.assertNotNull(bounded);
+        Assertions.assertEquals(15, bounded.size(), "Target history must be capped at 15 entries");
+        Assertions.assertTrue(bounded.get(0).contains("#btn-3"), "Oldest entries should be evicted first: " + bounded.get(0));
+        Assertions.assertTrue(bounded.get(14).contains("#btn-17"));
+    }
+
+    @Test
+    public void testCrossStepTargetMemoryExcludesFailedStepsAndDeduplicatesSanitizedStepTargets() throws Exception
+    {
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("click", "Clicks", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("assert_element_state", "Asserts state", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                throw new AssertionError("Element should be hidden {.bad-wildcard}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fail_step", "Fails step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Failed");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Done");
+            }
+        });
+
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("productName", "RoadBikeX", false);
+        final ExecutionContext flowCtx = new ExecutionContext(sessionData);
+
+        // 1. Step ending via fail_step after an executed click must NOT pollute target memory
+        final PlaybookStep failStep = new PlaybookStep("Click missing target");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, failStep);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, failStep.getInstruction());
+        final AtomicInteger failTurn = new AtomicInteger(0);
+        final AgentLoopLlmCaller failCaller = (req, ctx) ->
+        {
+            if (failTurn.incrementAndGet() == 1)
+            {
+                return new LlmResponse("Click", new TokenUsage(10, 10, 20), "mock",
+                        List.of(new ToolCall("c-bad", "click", MAPPER.createObjectNode().put("selector", ".wrong-btn"))));
+            }
+            return new LlmResponse("Fail", new TokenUsage(10, 10, 20), "mock",
+                    List.of(new ToolCall("f-1", "fail_step", MAPPER.createObjectNode().put("reason", "Wrong control"))));
+        };
+        Assertions.assertThrows(ConclusiveFailureException.class,
+                () -> new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(), failCaller, 30).execute(flowCtx));
+        Assertions.assertNull(flowCtx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS),
+                "fail_step must not record targets into KEY_RECENT_STEP_TARGETS");
+
+        // 2. Step aborting via Stop Criterion 2 AssertionError must NOT record the failing assertion selector
+        final PlaybookStep assertFailStep = new PlaybookStep("Verify banner is hidden");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, assertFailStep);
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, assertFailStep.getInstruction());
+        final AgentLoopLlmCaller assertFailCaller = (req, ctx) -> new LlmResponse(
+                "Assert", new TokenUsage(10, 10, 20), "mock",
+                List.of(new ToolCall("a-bad", "assert_element_state",
+                        MAPPER.createObjectNode().put("selector", ".bad-wildcard").put("state", "hidden"))));
+        Assertions.assertThrows(AssertionError.class,
+                () -> new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(), assertFailCaller, 30).execute(flowCtx));
+        Assertions.assertNull(flowCtx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS),
+                "Failed assertion must not record .bad-wildcard into KEY_RECENT_STEP_TARGETS");
+
+        // 3. Successful step with sanitized selector deduplicates when ExecuteActionsStep replays post-hook with step.getToolCalls()
+        final PlaybookStep okStep = new PlaybookStep("Click '${productName}' card");
+        okStep.setRawInstruction("Click '${productName}' card");
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, okStep);
+        flowCtx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", okStep.getRawInstruction());
+        flowCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Click 'RoadBikeX' card");
+        final AgentLoopLlmCaller okCaller = (req, ctx) -> new LlmResponse(
+                "Clicked", new TokenUsage(10, 10, 20), "mock",
+                List.of(
+                        new ToolCall("c-ok", "click", MAPPER.createObjectNode().put("selector", "div:has-text(\"RoadBikeX\") button")),
+                        new ToolCall("done", "complete_step", MAPPER.createObjectNode().put("summary", "Clicked"))));
+        new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(), okCaller, 30).execute(flowCtx);
+
+        // Simulate ExecuteActionsStep endHookStep calling recordObservedStepTargets with sanitized step.getToolCalls()
+        AgentToolLoopStep.recordObservedStepTargets(flowCtx, okStep.getRawInstruction(), okStep.getToolCalls(), okStep.getActions());
+        @SuppressWarnings("unchecked")
+        final List<String> recorded = (List<String>) flowCtx.getTransientData().get(ExecutionContext.KEY_RECENT_STEP_TARGETS);
+        Assertions.assertNotNull(recorded);
+        Assertions.assertEquals(1, recorded.size(), "Post-step hook must deduplicate identical sanitized step targets: " + recorded);
+        Assertions.assertTrue(recorded.get(0).contains("${productName}"), recorded.get(0));
+    }
+
+    @Test
+    public void testBareSensitivePlaceholderRecoveredInNavigateAndPromptIncludesReminderWithoutLeakingSecret() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("publicUrl", "https://shop.example.test/home", false);
+        sessionData.putDynamic("storefront.auth.password", "TestSecret123!", true);
+        final ExecutionContext securedContext = new ExecutionContext(sessionData);
+
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        final AtomicReference<String> executedPassword = new AtomicReference<>();
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("navigate", "Navigates", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                executedPassword.set(call.arguments().path("password").asText());
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Navigated");
+            }
+        });
+
+        final String rawInstr = "Navigate to ${publicUrl} with basic auth username 'demoUser' and password '${storefront.auth.password}'.";
+        final PlaybookStep pbStep = new PlaybookStep(rawInstr);
+        pbStep.setRawInstruction(rawInstr);
+        securedContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, pbStep);
+        securedContext.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", rawInstr);
+        securedContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, sessionData.resolveNonSensitiveVariables(rawInstr));
+
+        final AtomicReference<String> capturedUserPrompt = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            capturedUserPrompt.set(req.messages().stream()
+                    .filter(m -> m.role() == Role.USER)
+                    .map(ChatMessage::content)
+                    .collect(Collectors.joining("\n")));
+            return new LlmResponse("Navigating with credentials", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("n-1", "navigate", MAPPER.createObjectNode()
+                                    .put("url", "https://shop.example.test/home")
+                                    .put("username", "demoUser")
+                                    .put("password", "storefront.auth.password")),
+                            new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Navigated"))));
+        };
+
+        final ToolInterceptor composite = new CompositeToolInterceptor(new NavigationProvenanceInterceptor());
+        final AgentToolLoopStep step = new AgentToolLoopStep(this.registry, composite, caller, 30);
+        step.execute(securedContext);
+
+        final String userPrompt = capturedUserPrompt.get();
+        Assertions.assertNotNull(userPrompt);
+        Assertions.assertFalse(userPrompt.contains("TestSecret123!"), "Secret value must never appear in LLM prompt");
+        Assertions.assertTrue(userPrompt.contains("- storefront.auth.password: \"[SENSITIVE_VALUE]\""),
+                "Active Session Variables must list referenced sensitive placeholder: " + userPrompt);
+        Assertions.assertTrue(userPrompt.contains("${storefront.auth.password}")
+                        && userPrompt.contains("Pass sensitive ${variableName} placeholders verbatim"),
+                "Prompt should remind LLM to pass referenced sensitive placeholder verbatim: " + userPrompt);
+
+        Assertions.assertEquals("TestSecret123!", executedPassword.get(),
+                "Recovered placeholder must resolve to actual secret before navigate execution");
+        Assertions.assertFalse(pbStep.getToolCalls().isEmpty());
+        Assertions.assertEquals("${storefront.auth.password}",
+                pbStep.getToolCalls().get(0).arguments().path("password").asText(),
+                "Recorded tool call must persist canonical ${...} placeholder");
+    }
+
+    @Test
+    public void testSystemPropertySensitivePlaceholdersIncludedInActiveSessionVariablesEvenWhenEmptySessionData() throws Exception
+    {
+        final String customPropKey = "storefront.auth.password";
+        final String neoKey = "neodymium.basicAuth.password";
+        final String prevCustomProp = System.getProperty(customPropKey);
+        final String prevNeo = System.getProperty(neoKey);
+        System.setProperty(customPropKey, "PropSecret987!");
+        System.setProperty(neoKey, "NeoBasicSecret654!");
+
+        try
+        {
+            final SessionData emptySessionData = new SessionData();
+            final ExecutionContext propCtx = new ExecutionContext(emptySessionData);
+
+            final ObjectNode schema = MAPPER.createObjectNode();
+            schema.put("type", "object");
+            final AtomicReference<String> executedPassword = new AtomicReference<>();
+            this.registry.register(new AiTool()
+            {
+                private final ToolDefinition def = new ToolDefinition("navigate", "Navigates", schema);
+
+                @Override
+                public ToolDefinition getDefinition()
+                {
+                    return this.def;
+                }
+
+                @Override
+                public ToolResult execute(final ToolCall call, final ToolContext ctx)
+                {
+                    executedPassword.set(call.arguments().path("password").asText());
+                    return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+                }
+            });
+            this.registry.register(new AiTool()
+            {
+                private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+                @Override
+                public ToolDefinition getDefinition()
+                {
+                    return this.def;
+                }
+
+                @Override
+                public ToolResult execute(final ToolCall call, final ToolContext ctx)
+                {
+                    return ToolResult.success(call.callId(), "Done");
+                }
+            });
+
+            // Case 1: Custom property secret (storefront.auth.password)
+            final String instr1 = "Navigate to https://shop.example.test/home with basic auth username 'storefront' and password '${storefront.auth.password}'.";
+            final PlaybookStep step1 = new PlaybookStep(instr1);
+            step1.setRawInstruction(instr1);
+            propCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step1);
+            propCtx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", instr1);
+            propCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, instr1);
+
+            final AtomicReference<String> prompt1 = new AtomicReference<>();
+            final AgentLoopLlmCaller caller1 = (req, ctx) ->
+            {
+                prompt1.set(req.messages().stream()
+                        .filter(m -> m.role() == Role.USER)
+                        .map(ChatMessage::content)
+                        .collect(Collectors.joining("\n")));
+                return new LlmResponse("Nav", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("n-1", "navigate", MAPPER.createObjectNode()
+                                        .put("url", "https://shop.example.test/home")
+                                        .put("username", "storefront")
+                                        .put("password", "storefront.auth.password")),
+                                new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Nav"))));
+            };
+            new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(new NavigationProvenanceInterceptor()), caller1, 30)
+                    .execute(propCtx);
+
+            Assertions.assertFalse(prompt1.get().contains("PropSecret987!"), "System property secret must never appear in prompt");
+            Assertions.assertTrue(prompt1.get().contains("- storefront.auth.password: \"[SENSITIVE_VALUE]\""),
+                    "Sensitive system property must appear in Active Session Variables: " + prompt1.get());
+            Assertions.assertTrue(prompt1.get().contains("Current step references session variable(s): ${storefront.auth.password}."),
+                    "Referenced sensitive property must appear in Current step references: " + prompt1.get());
+            Assertions.assertEquals("PropSecret987!", executedPassword.get());
+            Assertions.assertEquals("${storefront.auth.password}", step1.getToolCalls().get(0).arguments().path("password").asText());
+
+            // Case 2: neodymium.* sensitive key referenced in step must NOT be filtered out by neodymium. prefix check
+            final String instr2 = "Navigate to https://shop.example.test/home with basic auth username 'storefront' and password '${neodymium.basicAuth.password}'.";
+            final PlaybookStep step2 = new PlaybookStep(instr2);
+            step2.setRawInstruction(instr2);
+            propCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step2);
+            propCtx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", instr2);
+            propCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, instr2);
+
+            final AtomicReference<String> prompt2 = new AtomicReference<>();
+            final AgentLoopLlmCaller caller2 = (req, ctx) ->
+            {
+                prompt2.set(req.messages().stream()
+                        .filter(m -> m.role() == Role.USER)
+                        .map(ChatMessage::content)
+                        .collect(Collectors.joining("\n")));
+                return new LlmResponse("Nav", new TokenUsage(10, 10, 20), "mock",
+                        List.of(
+                                new ToolCall("n-2", "navigate", MAPPER.createObjectNode()
+                                        .put("url", "https://shop.example.test/home")
+                                        .put("username", "storefront")
+                                        .put("password", "${neodymium.basicAuth.password}")),
+                                new ToolCall("c-2", "complete_step", MAPPER.createObjectNode().put("summary", "Nav"))));
+            };
+            new AgentToolLoopStep(this.registry, new CompositeToolInterceptor(new NavigationProvenanceInterceptor()), caller2, 30)
+                    .execute(propCtx);
+
+            Assertions.assertFalse(prompt2.get().contains("NeoBasicSecret654!"), "Secret must never leak into prompt");
+            Assertions.assertTrue(prompt2.get().contains("- neodymium.basicAuth.password: \"[SENSITIVE_VALUE]\""),
+                    "Step-referenced neodymium.* sensitive key must not be hidden by prefix filter: " + prompt2.get());
+            Assertions.assertTrue(prompt2.get().contains("Current step references session variable(s): ${neodymium.basicAuth.password}."),
+                    prompt2.get());
+            Assertions.assertEquals("NeoBasicSecret654!", executedPassword.get());
+        }
+        finally
+        {
+            if (prevCustomProp == null)
+            {
+                System.clearProperty(customPropKey);
+            }
+            else
+            {
+                System.setProperty(customPropKey, prevCustomProp);
+            }
+            if (prevNeo == null)
+            {
+                System.clearProperty(neoKey);
+            }
+            else
+            {
+                System.setProperty(neoKey, prevNeo);
+            }
+        }
+    }
+
+    @Test
+    public void testCompoundStepSubStepsRecoverBareSensitivePlaceholderAndIncludeReminder() throws Exception
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("publicUser", "demoUser", false);
+        sessionData.putDynamic("storefront.auth.password", "TestSecret123!", true);
+        final ExecutionContext securedContext = new ExecutionContext(sessionData);
+
+        final ObjectNode schema = MAPPER.createObjectNode();
+        schema.put("type", "object");
+        final AtomicReference<String> executedPassword = new AtomicReference<>();
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("fill", "Fills input", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                if ("#password".equals(call.arguments().path("selector").asText()))
+                {
+                    executedPassword.set(call.arguments().path("text").asText());
+                }
+                return ToolResult.success(call.callId(), "{\"status\":\"SUCCESS\"}");
+            }
+        });
+        this.registry.register(new AiTool()
+        {
+            private final ToolDefinition def = new ToolDefinition("complete_step", "Completes step", schema);
+
+            @Override
+            public ToolDefinition getDefinition()
+            {
+                return this.def;
+            }
+
+            @Override
+            public ToolResult execute(final ToolCall call, final ToolContext ctx)
+            {
+                return ToolResult.success(call.callId(), "Filled");
+            }
+        });
+
+        final PlaybookStep parent = new PlaybookStep("Enter login credentials:");
+        final PlaybookStep sub1 = new PlaybookStep("Type 'demoUser' into username and verify > 12");
+        sub1.setRawInstruction("Type '${publicUser}' into username and verify > ${storedPreviousCount}");
+        final PlaybookStep sub2 = new PlaybookStep("Type '${storefront.auth.password}' into password");
+        sub2.setRawInstruction("Type '${storefront.auth.password}' into password");
+        parent.setSubSteps(List.of(sub1, sub2));
+        sessionData.putDynamic("storedPreviousCount", "12", false);
+        securedContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, parent);
+        securedContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Enter login credentials:");
+        securedContext.getTransientData().put(ExecutionContext.KEY_INTERNAL_MILESTONES,
+                List.of("Type 'demoUser' into username and verify > 12", "Type '${storefront.auth.password}' into password"));
+
+        final AtomicReference<String> capturedUserPrompt = new AtomicReference<>();
+        final AgentLoopLlmCaller caller = (req, ctx) ->
+        {
+            capturedUserPrompt.set(req.messages().stream()
+                    .filter(m -> m.role() == Role.USER)
+                    .map(ChatMessage::content)
+                    .collect(Collectors.joining("\n")));
+            return new LlmResponse("Filling password", new TokenUsage(10, 10, 20), "mock",
+                    List.of(
+                            new ToolCall("f-1", "fill", MAPPER.createObjectNode()
+                                    .put("selector", "#password")
+                                    .put("text", "storefront.auth.password")),
+                            new ToolCall("c-1", "complete_step", MAPPER.createObjectNode().put("summary", "Filled"))));
+        };
+
+        final AgentToolLoopStep step = new AgentToolLoopStep(
+                this.registry, new CompositeToolInterceptor(), caller, 30);
+        step.execute(securedContext);
+
+        final String userPrompt = capturedUserPrompt.get();
+        Assertions.assertNotNull(userPrompt);
+        Assertions.assertFalse(userPrompt.contains("TestSecret123!"), "Secret value must never leak into prompt");
+        Assertions.assertTrue(userPrompt.contains("- storefront.auth.password: \"[SENSITIVE_VALUE]\""),
+                "Milestone-referenced sensitive placeholder must appear in Active Session Variables: " + userPrompt);
+        Assertions.assertTrue(userPrompt.contains("${publicUser}") && userPrompt.contains("${storedPreviousCount}"),
+                "Non-sensitive rawInstruction refs inside compound sub-steps must be preserved: " + userPrompt);
+        Assertions.assertTrue(userPrompt.contains("${storefront.auth.password}")
+                        && userPrompt.contains("Pass sensitive ${variableName} placeholders verbatim"),
+                "Milestone-referenced sensitive placeholder must appear in reminder: " + userPrompt);
+        Assertions.assertEquals("TestSecret123!", executedPassword.get(),
+                "Bare sensitive placeholder inside compound step sub-step must be recovered and resolved");
+        Assertions.assertEquals("${storefront.auth.password}",
+                parent.getToolCalls().get(0).arguments().path("text").asText());
     }
 }
