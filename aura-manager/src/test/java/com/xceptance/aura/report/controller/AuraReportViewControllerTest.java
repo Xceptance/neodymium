@@ -43,6 +43,7 @@ import com.xceptance.aura.report.dto.TestBaseClassDto;
 import com.xceptance.aura.report.dto.TestBaseDataDto;
 import com.xceptance.aura.report.dto.TestClassSummaryDto;
 import com.xceptance.aura.report.dto.TestExecutionDto;
+import com.xceptance.aura.report.dto.TestExecutionDto.BugDetailDto;
 import com.xceptance.aura.report.dto.TokenCostPointGroupDto;
 import com.xceptance.aura.report.dto.TokenCostTrendDto;
 import com.xceptance.aura.report.dto.widget.DashboardPageConfigDto;
@@ -6695,6 +6696,211 @@ public class AuraReportViewControllerTest
         Assertions.assertEquals(1, responseJson.path("verificationFailedStepsCount").asInt());
         Assertions.assertFalse(
             responseJson.path("blocks").path("steps").get(0).path("verificationResult").path("passed").asBoolean(true));
+    }
+
+    @Test
+    public void testSidePanelBugSectionRendersDecoupledStatusAndLinkedBugs()
+    {
+        final SpringTemplateEngine engine = new SpringTemplateEngine();
+        final ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
+        resolver.setPrefix("templates/");
+        resolver.setSuffix(".html");
+        resolver.setTemplateMode(TemplateMode.HTML);
+        resolver.setCharacterEncoding("UTF-8");
+        resolver.setCacheable(false);
+        engine.setTemplateResolver(resolver);
+
+        final StandardLinkBuilder linkBuilder = new StandardLinkBuilder()
+        {
+            @Override
+            protected String computeContextPath(
+                final IExpressionContext expressionContext,
+                final String base,
+                final Map<String, Object> parameters)
+            {
+                return "";
+            }
+        };
+        engine.setLinkBuilder(linkBuilder);
+
+        // 1. Failed unknown without bugs -> FAIL badge + muted "No linked bugs", never green badge-pass
+        final TestExecutionDto failedExec = new TestExecutionDto();
+        failedExec.setId("row-fail-1");
+        failedExec.setStatus("failed-unknown");
+        failedExec.setBugs(List.of());
+
+        final Context failedCtx = new Context(Locale.ENGLISH);
+        failedCtx.setVariable("runId", "RUN-1");
+        failedCtx.setVariable("rowId", "row-fail-1");
+        failedCtx.setVariable("exec", failedExec);
+        final String failedHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), failedCtx);
+
+        Assertions.assertTrue(failedHtml.contains("data-row-id=\"row-fail-1\""));
+        Assertions.assertTrue(failedHtml.contains("badge-status badge-unknown-fail"));
+        Assertions.assertTrue(failedHtml.contains("FAIL"));
+        Assertions.assertTrue(failedHtml.contains("No linked bugs"));
+        Assertions.assertFalse(failedHtml.contains("Clean / No Linked Bugs"));
+        Assertions.assertFalse(failedHtml.contains("badge-pass"));
+
+        // 2. Failed known with linked bug -> KNOWN FAIL badge + linked bug chip (badge-known-fail)
+        final TestExecutionDto failedKnownWithBugExec = new TestExecutionDto();
+        failedKnownWithBugExec.setId("row-fail-known-bug-1");
+        failedKnownWithBugExec.setStatus("failed-known");
+        failedKnownWithBugExec.setBugs(List.of("BUG-4821"));
+
+        final Context failedKnownWithBugCtx = new Context(Locale.ENGLISH);
+        failedKnownWithBugCtx.setVariable("runId", "RUN-1");
+        failedKnownWithBugCtx.setVariable("rowId", "row-fail-known-bug-1");
+        failedKnownWithBugCtx.setVariable("exec", failedKnownWithBugExec);
+        final String failedKnownWithBugHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), failedKnownWithBugCtx);
+
+        Assertions.assertTrue(failedKnownWithBugHtml.contains("badge-status badge-known-fail"));
+        Assertions.assertTrue(failedKnownWithBugHtml.contains("KNOWN FAIL"));
+        Assertions.assertTrue(failedKnownWithBugHtml.contains("data-bug-ticket=\"BUG-4821\""));
+        Assertions.assertTrue(failedKnownWithBugHtml.contains("#BUG-4821"));
+        Assertions.assertFalse(failedKnownWithBugHtml.contains("No linked bugs"));
+        Assertions.assertFalse(failedKnownWithBugHtml.contains("badge-pass"));
+
+        // 3. Failed known with empty bugs -> KNOWN FAIL badge + muted "No linked bugs"
+        final TestExecutionDto failedKnownEmptyBugsExec = new TestExecutionDto();
+        failedKnownEmptyBugsExec.setId("row-fail-known-1");
+        failedKnownEmptyBugsExec.setStatus("failed-known");
+        failedKnownEmptyBugsExec.setBugs(List.of());
+
+        final Context failedKnownCtx = new Context(Locale.ENGLISH);
+        failedKnownCtx.setVariable("runId", "RUN-1");
+        failedKnownCtx.setVariable("rowId", "row-fail-known-1");
+        failedKnownCtx.setVariable("exec", failedKnownEmptyBugsExec);
+        final String failedKnownHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), failedKnownCtx);
+
+        Assertions.assertTrue(failedKnownHtml.contains("badge-status badge-known-fail"));
+        Assertions.assertTrue(failedKnownHtml.contains("KNOWN FAIL"));
+        Assertions.assertTrue(failedKnownHtml.contains("No linked bugs"));
+        Assertions.assertFalse(failedKnownHtml.contains("Clean / No Linked Bugs"));
+        Assertions.assertFalse(failedKnownHtml.contains("badge-pass"));
+
+        // 4. Passed clean without bugs -> PASSED badge + muted "No linked bugs"
+        final TestExecutionDto passedExec = new TestExecutionDto();
+        passedExec.setId("row-pass-1");
+        passedExec.setStatus("passed-clean");
+        passedExec.setBugs(List.of());
+
+        final Context passedCtx = new Context(Locale.ENGLISH);
+        passedCtx.setVariable("runId", "RUN-1");
+        passedCtx.setVariable("rowId", "row-pass-1");
+        passedCtx.setVariable("exec", passedExec);
+        final String passedHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), passedCtx);
+
+        Assertions.assertTrue(passedHtml.contains("badge-status badge-pass"));
+        Assertions.assertTrue(passedHtml.contains("PASSED"));
+        Assertions.assertTrue(passedHtml.contains("No linked bugs"));
+        Assertions.assertFalse(passedHtml.contains("Clean / No Linked Bugs"));
+        Assertions.assertFalse(passedHtml.contains("badge-unknown-fail"));
+
+        // 5. Succeeded-fixed with linked bug -> SUCCEEDED-FIXED badge + bug chip styled as badge-fixed (not badge-known-fail)
+        final TestExecutionDto fixedWithBugExec = new TestExecutionDto();
+        fixedWithBugExec.setId("row-fixed-bug-1");
+        fixedWithBugExec.setStatus("succeeded-fixed");
+        fixedWithBugExec.setBugs(List.of("BUG-9001"));
+
+        final Context fixedWithBugCtx = new Context(Locale.ENGLISH);
+        fixedWithBugCtx.setVariable("runId", "RUN-1");
+        fixedWithBugCtx.setVariable("rowId", "row-fixed-bug-1");
+        fixedWithBugCtx.setVariable("exec", fixedWithBugExec);
+        final String fixedWithBugHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), fixedWithBugCtx);
+
+        Assertions.assertTrue(fixedWithBugHtml.contains("badge-status badge-fixed"));
+        Assertions.assertTrue(fixedWithBugHtml.contains("SUCCEEDED-FIXED"));
+        Assertions.assertTrue(fixedWithBugHtml.contains("data-bug-ticket=\"BUG-9001\""));
+        Assertions.assertFalse(fixedWithBugHtml.contains("badge-known-fail"));
+        Assertions.assertFalse(fixedWithBugHtml.contains("No linked bugs"));
+
+        // 6. Succeeded-fixed with empty bugs -> SUCCEEDED-FIXED badge + muted "No linked bugs"
+        final TestExecutionDto fixedExec = new TestExecutionDto();
+        fixedExec.setId("row-fixed-1");
+        fixedExec.setStatus("succeeded-fixed");
+        fixedExec.setBugs(List.of());
+
+        final Context fixedCtx = new Context(Locale.ENGLISH);
+        fixedCtx.setVariable("runId", "RUN-1");
+        fixedCtx.setVariable("rowId", "row-fixed-1");
+        fixedCtx.setVariable("exec", fixedExec);
+        final String fixedHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), fixedCtx);
+
+        Assertions.assertTrue(fixedHtml.contains("badge-status badge-fixed"));
+        Assertions.assertTrue(fixedHtml.contains("SUCCEEDED-FIXED"));
+        Assertions.assertTrue(fixedHtml.contains("No linked bugs"));
+        Assertions.assertFalse(fixedHtml.contains("badge-unknown-fail"));
+
+        // 7. Running without bugs -> RUNNING badge + muted "No linked bugs"
+        final TestExecutionDto runningExec = new TestExecutionDto();
+        runningExec.setId("row-run-1");
+        runningExec.setStatus("running");
+        runningExec.setBugs(List.of());
+
+        final Context runningCtx = new Context(Locale.ENGLISH);
+        runningCtx.setVariable("runId", "RUN-1");
+        runningCtx.setVariable("rowId", "row-run-1");
+        runningCtx.setVariable("exec", runningExec);
+        final String runningHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), runningCtx);
+
+        Assertions.assertTrue(runningHtml.contains("badge-status badge-running"));
+        Assertions.assertTrue(runningHtml.contains("RUNNING"));
+        Assertions.assertTrue(runningHtml.contains("No linked bugs"));
+        Assertions.assertFalse(runningHtml.contains("badge-pass"));
+        Assertions.assertFalse(runningHtml.contains("badge-secondary"));
+
+        // 8. Skipped without bugs -> SKIPPED badge + muted "No linked bugs"
+        final TestExecutionDto skippedExec = new TestExecutionDto();
+        skippedExec.setId("row-skip-1");
+        skippedExec.setStatus("skipped");
+        skippedExec.setBugs(List.of());
+
+        final Context skippedCtx = new Context(Locale.ENGLISH);
+        skippedCtx.setVariable("runId", "RUN-1");
+        skippedCtx.setVariable("rowId", "row-skip-1");
+        skippedCtx.setVariable("exec", skippedExec);
+        final String skippedHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), skippedCtx);
+
+        Assertions.assertTrue(skippedHtml.contains("badge-status badge-ignored"));
+        Assertions.assertTrue(skippedHtml.contains("SKIPPED"));
+        Assertions.assertTrue(skippedHtml.contains("No linked bugs"));
+        Assertions.assertFalse(skippedHtml.contains("badge-pass"));
+        Assertions.assertFalse(skippedHtml.contains("badge-secondary"));
+
+        // 9. Null exec (initial shell / lookup miss) -> renders NO false verdict badge
+        final Context nullExecCtx = new Context(Locale.ENGLISH);
+        nullExecCtx.setVariable("runId", "RUN-1");
+        nullExecCtx.setVariable("rowId", "row-null-1");
+        nullExecCtx.setVariable("exec", null);
+        final String nullExecHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), nullExecCtx);
+
+        Assertions.assertTrue(nullExecHtml.contains("data-row-id=\"row-null-1\""));
+        Assertions.assertTrue(nullExecHtml.contains("No linked bugs"));
+        Assertions.assertFalse(nullExecHtml.contains("badge-pass"));
+        Assertions.assertFalse(nullExecHtml.contains("PASSED"));
+        Assertions.assertFalse(nullExecHtml.contains("badge-unknown-fail"));
+        Assertions.assertFalse(nullExecHtml.contains("Clean / No Linked Bugs"));
+
+        // 10. Inactive tag-bound bug with empty active bugs -> FAIL + "No linked bugs" + inactive chip (not data-bug-ticket)
+        final TestExecutionDto inactiveBugExec = new TestExecutionDto();
+        inactiveBugExec.setId("row-inactive-1");
+        inactiveBugExec.setStatus("failed-unknown");
+        inactiveBugExec.setBugs(List.of());
+        inactiveBugExec.setInactiveBugDetails(List.of(new BugDetailDto("BUG-4886", "CRITICAL", "environment: DEV")));
+
+        final Context inactiveCtx = new Context(Locale.ENGLISH);
+        inactiveCtx.setVariable("runId", "RUN-1");
+        inactiveCtx.setVariable("rowId", "row-inactive-1");
+        inactiveCtx.setVariable("exec", inactiveBugExec);
+        final String inactiveHtml = engine.process("fragments/side-panel-step-list", Set.of("sidePanelBugSection"), inactiveCtx);
+
+        Assertions.assertTrue(inactiveHtml.contains("badge-status badge-unknown-fail"));
+        Assertions.assertTrue(inactiveHtml.contains("FAIL"));
+        Assertions.assertTrue(inactiveHtml.contains("No linked bugs"));
+        Assertions.assertTrue(inactiveHtml.contains("data-inactive-bug-ticket=\"BUG-4886\""));
+        Assertions.assertFalse(inactiveHtml.contains("data-bug-ticket=\"BUG-4886\""));
+        Assertions.assertFalse(inactiveHtml.contains("badge-pass"));
     }
 }
 
