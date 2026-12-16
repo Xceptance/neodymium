@@ -23,8 +23,10 @@
  */
 package org.neodymium.ai.report;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 
 /**
@@ -59,6 +61,30 @@ public final class JsonReportGenerator
         {
             return "{}";
         }
-        return this.mapper.writeValueAsString(report);
+        final JsonNode tree = this.mapper.valueToTree(report);
+        if (tree instanceof ObjectNode objectNode)
+        {
+            SystemPromptDeduplicator.deduplicate(objectNode);
+        }
+        return this.mapper.writeValueAsString(tree);
+    }
+
+    /**
+     * Parses a JSON report string back into a {@link TestExecutionReport}, re-hydrating any
+     * deduplicated {@code systemPromptId} references from the top-level {@code systemPrompts} map.
+     *
+     * @param json JSON report string
+     * @return parsed report instance, or {@code null} when {@code json} is null or blank
+     * @throws IOException if parsing fails
+     */
+    public TestExecutionReport parse(final String json) throws IOException
+    {
+        if (json == null || json.isBlank())
+        {
+            return null;
+        }
+        final JsonNode tree = this.mapper.readTree(json);
+        SystemPromptDeduplicator.hydrate(tree);
+        return this.mapper.treeToValue(tree, TestExecutionReport.class);
     }
 }

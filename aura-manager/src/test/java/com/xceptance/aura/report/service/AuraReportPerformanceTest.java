@@ -23,11 +23,13 @@
  */
 package com.xceptance.aura.report.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xceptance.aura.report.dto.BatchOverviewDataDto;
 import com.xceptance.aura.report.dto.RunReportDto;
+import com.xceptance.aura.report.dto.TestExecutionDto;
 import com.xceptance.aura.report.entity.TestBatchEntity;
 import com.xceptance.aura.report.entity.TestRunEntity;
 import com.xceptance.aura.report.repository.TestBaseBugRepository;
@@ -202,5 +204,115 @@ public class AuraReportPerformanceTest
 
         // Batch overview load should take well under 300 ms (previously took ~1000ms+)
         Assertions.assertTrue(durationMs < 300, "getBatchOverviewData took " + durationMs + "ms, expected < 300ms");
+    }
+
+    @Test
+    public void testGetExecutionDetailsHydratesDeduplicatedSystemPromptsWhileKeepingDiskDeduplicated() throws IOException
+    {
+        final Path runDir = storageService.getRunDir(TEST_RUN_ID);
+        final Path testDir = runDir.resolve("PerfTestClass1");
+        Files.createDirectories(testDir);
+
+        final ObjectMapper mapper = new ObjectMapper();
+        final ObjectNode execNode = mapper.createObjectNode();
+        execNode.put("id", "exec-row-1");
+        execNode.put("runId", TEST_RUN_ID);
+        execNode.put("testClass", "PerfTestClass1");
+        execNode.put("title", "testScenario_1");
+        execNode.put("status", "passed-clean");
+        execNode.putObject("systemPrompts").put("sp-1", "Deduplicated system prompt");
+        execNode.putArray("llmCalls").addObject()
+            .put("systemPromptId", "sp-1")
+            .put("userPrompt", "Top-level call");
+
+        final ObjectNode blocksNode = execNode.putObject("blocks");
+        final ObjectNode stepNode = blocksNode.putArray("steps").addObject();
+        stepNode.put("index", 0);
+        stepNode.put("instruction", "Open page");
+        stepNode.putArray("llmCalls").addObject()
+            .put("systemPromptId", "sp-1")
+            .put("userPrompt", "Step call");
+
+        final Path execFile = testDir.resolve("console-execution-1.json");
+        mapper.writerWithDefaultPrettyPrinter().writeValue(execFile.toFile(), execNode);
+        dataService.clearCache();
+
+        final TestExecutionDto details = dataService.getExecutionDetails(TEST_RUN_ID, "exec-row-1");
+        Assertions.assertNotNull(details);
+        Assertions.assertEquals(
+            "Deduplicated system prompt",
+            details.getLlmCalls().get(0).path("systemPrompt").asText(),
+            "Top-level llmCalls must be hydrated for side-panel rendering");
+        Assertions.assertEquals(
+            "Deduplicated system prompt",
+            details.getBlocks().path("steps").get(0).path("llmCalls").get(0).path("systemPrompt").asText(),
+            "Step llmCalls must be hydrated for side-panel rendering");
+
+        final JsonNode diskNode = mapper.readTree(execFile.toFile());
+        Assertions.assertTrue(
+            diskNode.path("blocks").path("steps").get(0).path("llmCalls").get(0).path("systemPrompt").isMissingNode(),
+            "Disk execution JSON must remain deduplicated after reading");
+
+        final RunReportDto report = dataService.getRunReport(TEST_RUN_ID);
+        Assertions.assertNotNull(report);
+        Assertions.assertFalse(report.getExecutions().isEmpty());
+    }
+
+    @Test
+    public void testGetRunReportHydratesNonCompactExecutionsAndSaveRunReportDeduplicatesOnDisk() throws IOException
+    {
+        final String fallbackRunId = "perf-run-noncompact";
+        final Path runDir = storageService.getRunDir(fallbackRunId);
+        Files.createDirectories(runDir);
+
+        final ObjectMapper mapper = new ObjectMapper();
+        final ObjectNode nonCompactRunJson = mapper.createObjectNode();
+        nonCompactRunJson.put("status", "COMPLETED");
+        final ObjectNode execNode = nonCompactRunJson.putArray("executions").addObject();
+        execNode.put("id", "exec-noncompact-1");
+        execNode.put("runId", fallbackRunId);
+        execNode.put("testClass", "NonCompactTest");
+        execNode.put("title", "scenario1");
+        execNode.put("status", "passed-clean");
+        execNode.putObject("systemPrompts").put("sp-1", "Non-compact prompt text");
+        execNode.putArray("llmCalls").addObject()
+            .put("systemPromptId", "sp-1")
+            .put("userPrompt", "Verify header");
+        mapper.writerWithDefaultPrettyPrinter().writeValue(runDir.resolve("run.json").toFile(), nonCompactRunJson);
+
+        try
+        {
+            dataService.clearCache();
+            final Path runJsonFile = runDir.resolve("run.json");
+            final RunReportDto report = dataService.getRunReport(fallbackRunId);
+            Assertions.assertNotNull(report);
+            Assertions.assertEquals(1, report.getExecutions().size());
+            Assertions.assertEquals(
+                "Non-compact prompt text",
+                report.getExecutions().get(0).getLlmCalls().get(0).path("systemPrompt").asText(),
+                "getRunReport must hydrate non-compact run.json executions before stripping systemPrompts");
+
+            // Remove run.json so saveRunReportToDisk exercises its !updated console-execution fallback path
+            Files.deleteIfExists(runJsonFile);
+            dataService.saveRunReportToDisk(fallbackRunId, report);
+            final Path fallbackExecFile = runDir.resolve("Default").resolve("NonCompactTest").resolve("console-execution-1.json");
+            Assertions.assertTrue(Files.exists(fallbackExecFile), "Fallback saveRunReportToDisk must persist execution file");
+            final JsonNode savedDiskNode = mapper.readTree(fallbackExecFile.toFile());
+            Assertions.assertEquals("Non-compact prompt text", savedDiskNode.path("systemPrompts").path("sp-1").asText());
+            Assertions.assertEquals("sp-1", savedDiskNode.path("llmCalls").get(0).path("systemPromptId").asText());
+            Assertions.assertTrue(savedDiskNode.path("llmCalls").get(0).path("systemPrompt").isMissingNode(),
+                "Fallback saveRunReportToDisk must deduplicate systemPrompt on disk");
+        }
+        finally
+        {
+            dataService.clearCache();
+            if (Files.exists(runDir))
+            {
+                try (var walk = Files.walk(runDir))
+                {
+                    walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
+                }
+            }
+        }
     }
 }

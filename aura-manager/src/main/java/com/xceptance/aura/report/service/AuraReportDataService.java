@@ -66,6 +66,7 @@ import com.xceptance.aura.report.repository.TestBatchRepository;
 import com.xceptance.aura.report.repository.TestRunRepository;
 import com.xceptance.aura.report.repository.TestRunTagRepository;
 import com.xceptance.aura.report.util.CategoricalColorPalette;
+import org.neodymium.ai.report.SystemPromptDeduplicator;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -4266,6 +4267,7 @@ public class AuraReportDataService
                                         }
                                     }
                                 }
+                                SystemPromptDeduplicator.hydrate(valueNode);
                                 final TestExecutionDto exec = objectMapper.treeToValue(valueNode, TestExecutionDto.class);
                                 if (exec.getId() == null || exec.getId().isBlank() || seenIds.contains(exec.getId())
                                         || "bad".equalsIgnoreCase(exec.getId()) || "perfect".equalsIgnoreCase(exec.getId()) || "default".equalsIgnoreCase(exec.getId()))
@@ -4287,10 +4289,13 @@ public class AuraReportDataService
                         final JsonNode execArray = root.path("executions");
                         if (execArray.isArray())
                         {
-                            rawExecutions = objectMapper.readValue(
-                                execArray.traverse(objectMapper),
-                                objectMapper.getTypeFactory().constructCollectionType(List.class, TestExecutionDto.class)
-                            );
+                            final List<TestExecutionDto> parsedExecs = new ArrayList<>(execArray.size());
+                            for (final JsonNode execNode : execArray)
+                            {
+                                SystemPromptDeduplicator.hydrate(execNode);
+                                parsedExecs.add(objectMapper.treeToValue(execNode, TestExecutionDto.class));
+                            }
+                            rawExecutions = parsedExecs;
                         }
                     }
                 }
@@ -5058,6 +5063,7 @@ public class AuraReportDataService
 
                         if (executionId.equalsIgnoreCase(id) || executionId.equalsIgnoreCase(key))
                         {
+                            SystemPromptDeduplicator.hydrate(node);
                             final TestExecutionDto dto = objectMapper.treeToValue(node, TestExecutionDto.class);
                             resolveBugsForExecution(effectiveRunId, dto);
                             return dto;
@@ -5069,7 +5075,9 @@ public class AuraReportDataService
                     }
                     if (simpleKeyHits.size() == 1)
                     {
-                        final TestExecutionDto dto = objectMapper.treeToValue(simpleKeyHits.get(0), TestExecutionDto.class);
+                        final JsonNode hitNode = simpleKeyHits.get(0);
+                        SystemPromptDeduplicator.hydrate(hitNode);
+                        final TestExecutionDto dto = objectMapper.treeToValue(hitNode, TestExecutionDto.class);
                         resolveBugsForExecution(effectiveRunId, dto);
                         return dto;
                     }
@@ -5080,6 +5088,7 @@ public class AuraReportDataService
                     final List<TestExecutionDto> parsed = new ArrayList<>();
                     for (final JsonNode execNode : execArray)
                     {
+                        SystemPromptDeduplicator.hydrate(execNode);
                         parsed.add(objectMapper.treeToValue(execNode, TestExecutionDto.class));
                     }
                     final TestExecutionDto match = findUniqueExecution(parsed, executionId);
@@ -5104,6 +5113,7 @@ public class AuraReportDataService
                 try
                 {
                     final JsonNode node = objectMapper.readTree(liveJson);
+                    SystemPromptDeduplicator.hydrate(node);
                     final String liveRunId = node.path("runId").asText("");
                     if (effectiveRunId.equalsIgnoreCase(liveRunId) || runId.equalsIgnoreCase(liveRunId) || liveRunId.isEmpty())
                     {
@@ -5166,6 +5176,7 @@ public class AuraReportDataService
     private TestExecutionDto buildExecutionDetailsDto(final JsonNode node, final String executionId, final String effectiveRunId)
         throws JsonProcessingException
     {
+        SystemPromptDeduplicator.hydrate(node);
         if (node.has("llmCalls") && node.path("blocks").isObject())
         {
             final ObjectNode blk = (ObjectNode) node.path("blocks");
@@ -5949,7 +5960,9 @@ public class AuraReportDataService
         TestExecutionDto previousDto = null;
         try
         {
-            final TestExecutionDto dto = objectMapper.convertValue(payload, TestExecutionDto.class);
+            final JsonNode payloadNode = payload != null ? objectMapper.valueToTree(payload) : null;
+            SystemPromptDeduplicator.hydrate(payloadNode);
+            final TestExecutionDto dto = payloadNode != null ? objectMapper.treeToValue(payloadNode, TestExecutionDto.class) : null;
             final String execId = dto.getId();
             final String varId = generateVariationId(dto.getTestClass(), dto.getTestMethod(), dto.getTitle(), dto.getLocation(), dto.getBrowser());
             final String varIdNoMethod = generateVariationId(dto.getTestClass(), null, dto.getTitle(), dto.getLocation(), dto.getBrowser());
@@ -7389,6 +7402,7 @@ public class AuraReportDataService
                         final ObjectNode execNode = objectMapper.valueToTree(exec);
                         execNode.put("areaName", area);
                         execNode.put("testClass", testCls);
+                        SystemPromptDeduplicator.deduplicate(execNode);
                         objectMapper.writerWithDefaultPrettyPrinter().writeValue(execFile.toFile(), execNode);
                     }
                     index++;
