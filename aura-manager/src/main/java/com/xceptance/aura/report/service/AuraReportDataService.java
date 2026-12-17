@@ -4888,8 +4888,8 @@ public class AuraReportDataService
             return null;
         }
 
-        final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId);
-        if (Files.exists(runDir) && Files.isDirectory(runDir))
+        final Path runDir = resolveRunDir(effectiveRunId);
+        if (runDir != null && Files.exists(runDir) && Files.isDirectory(runDir))
         {
             final List<File> files = new ArrayList<>();
             localRunJsonStorageService.scanForTestExecJsonFiles(runDir.toFile(), files);
@@ -4974,7 +4974,9 @@ public class AuraReportDataService
             }
         }
 
-        final Optional<String> runJsonOpt = localRunJsonStorageService.readRunJson(effectiveRunId);
+        final Optional<String> runJsonOpt = localRunJsonStorageService != null
+            ? localRunJsonStorageService.readRunJson(effectiveRunId)
+            : Optional.empty();
         if (runJsonOpt.isPresent())
         {
             try
@@ -5217,6 +5219,17 @@ public class AuraReportDataService
     }
 
     /**
+     * Resolves the on-disk run directory for {@code runId}, returning {@code null} when storage is unavailable
+     * or returns no directory path (for example in unit tests with a mocked {@link LocalRunJsonStorageService}).
+     */
+    private Path resolveRunDir(final String runId)
+    {
+        return (localRunJsonStorageService != null && runId != null)
+            ? localRunJsonStorageService.getRunDir(runId)
+            : null;
+    }
+
+    /**
      * Scans execution JSON files for {@code effectiveRunId} in a single pass to hydrate missing failure
      * summaries on failed {@link TestExecutionDto} entries and backfills them into {@code run.json}.
      */
@@ -5225,8 +5238,8 @@ public class AuraReportDataService
         final List<TestExecutionDto> missingExecs,
         final boolean allowBackfill)
     {
-        final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId);
-        if (!Files.exists(runDir) || !Files.isDirectory(runDir))
+        final Path runDir = resolveRunDir(effectiveRunId);
+        if (runDir == null || !Files.exists(runDir) || !Files.isDirectory(runDir))
         {
             return;
         }
@@ -5512,8 +5525,9 @@ public class AuraReportDataService
         {
             try
             {
-                final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId).toAbsolutePath().normalize();
-                if (Files.exists(runDir))
+                final Path rawRunDir = resolveRunDir(effectiveRunId);
+                final Path runDir = rawRunDir != null ? rawRunDir.toAbsolutePath().normalize() : null;
+                if (runDir != null && Files.exists(runDir))
                 {
                     final String rawTestClass = objNode.path("testClass").asText("");
                     final String cleanClass = rawTestClass.contains("#")
@@ -5572,13 +5586,13 @@ public class AuraReportDataService
         }
 
         // Verify and populate attachments based on disk existence
-        final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId);
+        final Path runDir = resolveRunDir(effectiveRunId);
         final List<TestExecutionDto.ExecutionAttachmentDto> resolvedAttachments = new ArrayList<>();
         final String testClass = dto.getTestClass();
         final String simpleClass = dto.getSimpleClassName();
 
         final List<Path> candidateDirs = new ArrayList<>();
-        if (Files.exists(runDir))
+        if (runDir != null && Files.exists(runDir))
         {
             final String areaName = dto.getAreaName();
             final String cleanClass = (testClass != null && !testClass.isBlank())
@@ -7297,8 +7311,8 @@ public class AuraReportDataService
                     }
                 });
 
-                final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId);
-                if (Files.isDirectory(runDir))
+                final Path runDir = resolveRunDir(effectiveRunId);
+                if (runDir != null && Files.isDirectory(runDir))
                 {
                     final boolean isRunActive = runOpt.map(r -> "IN_PROGRESS".equalsIgnoreCase(r.getStatus())).orElse(false);
                     localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), effectiveRunId, true, isRunActive);
@@ -7435,8 +7449,8 @@ public class AuraReportDataService
                     }
                 });
 
-                final Path runDir = localRunJsonStorageService.getRunDir(effectiveRunId);
-                if (Files.isDirectory(runDir))
+                final Path runDir = resolveRunDir(effectiveRunId);
+                if (runDir != null && Files.isDirectory(runDir))
                 {
                     final boolean isRunActive = runOpt.map(r -> "IN_PROGRESS".equalsIgnoreCase(r.getStatus())).orElse(false);
                     localRunJsonStorageService.buildRunJsonContent(runDir.toFile(), effectiveRunId, true, isRunActive);
@@ -7668,7 +7682,12 @@ public class AuraReportDataService
             final int total = report.getTotalCount();
             final double passRate = total > 0 ? Math.round((report.getPassCount() + report.getFixedCount()) * 100.0 / total * 10.0) / 10.0 : 0.0;
 
-            final Path runDir = localRunJsonStorageService.getRunDir(runId);
+            final Path runDir = resolveRunDir(runId);
+            if (runDir == null)
+            {
+                LOG.debug("Skipping saveRunReportToDisk for runId {} because run directory could not be resolved.", runId);
+                return;
+            }
             Files.createDirectories(runDir);
 
             if (report.getExecutions() != null && !report.getExecutions().isEmpty())
@@ -9496,8 +9515,8 @@ public class AuraReportDataService
         {
             try
             {
-                final Path runDir = localRunJsonStorageService.getRunDir(runId.trim());
-                if (Files.exists(runDir))
+                final Path runDir = resolveRunDir(runId.trim());
+                if (runDir != null && Files.exists(runDir))
                 {
                     final Path batchFile = runDir.resolve("batch.json");
                     if (Files.exists(batchFile))
