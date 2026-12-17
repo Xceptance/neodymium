@@ -153,6 +153,13 @@ public final class BrowserToolProvider
             "(?i)(data:[^,\"'\\s)>]*?;base64,)([A-Za-z0-9+/=%_-]+(?:[\\r\\n]+[ \\t]*[A-Za-z0-9+/=%_-]+)*)");
 
     /**
+     * Matches runs of Unicode whitespace characters (ASCII whitespace plus Unicode {@code White_Space}
+     * separators such as NBSP {@code \u00A0}, narrow no-break space {@code \u202F}, and thin space {@code \u2009})
+     * without matching zero-width format characters (e.g. {@code \u200B}, {@code \u00AD}, {@code \uFEFF}).
+     */
+    private static final Pattern UNICODE_WHITESPACE_RUN = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
+
+    /**
      * Domain-neutral CSS selector list matching single-field form wrappers for guarded
      * {@code assert_text} container fallback via browser-native {@code Element.closest(...)}.
      */
@@ -2498,6 +2505,30 @@ public final class BrowserToolProvider
                 || lower.contains("element not found");
     }
 
+    /**
+     * Collapses any run of ASCII or Unicode whitespace characters into a single ASCII space.
+     *
+     * @param text non-null input string
+     * @return string with whitespace runs normalized to single ASCII spaces
+     */
+    private static String collapseWhitespace(final String text)
+    {
+        return UNICODE_WHITESPACE_RUN.matcher(text).replaceAll(" ");
+    }
+
+    /**
+     * Checks whether a string is empty or contains only ASCII or Unicode whitespace characters
+     * (including non-breaking spaces such as {@code \u00A0}, {@code \u2007}, and {@code \u202F},
+     * which {@link String#isBlank()} excludes).
+     *
+     * @param text non-null input string
+     * @return {@code true} if the string is empty or consists solely of whitespace
+     */
+    private static boolean isUnicodeBlank(final String text)
+    {
+        return text.isBlank() || UNICODE_WHITESPACE_RUN.matcher(text).matches();
+    }
+
     public static boolean matchesCandidate(final String candidate, final String expectedText, final boolean regex, final boolean exact)
     {
         if (candidate == null)
@@ -2510,7 +2541,7 @@ public final class BrowserToolProvider
         }
         if (expectedText.isEmpty())
         {
-            return candidate.isBlank();
+            return isUnicodeBlank(candidate);
         }
 
         if (regex)
@@ -2518,7 +2549,7 @@ public final class BrowserToolProvider
             final String cleanPattern = cleanRegexPattern(expectedText);
             if (cleanPattern.isEmpty())
             {
-                return candidate.isBlank();
+                return isUnicodeBlank(candidate);
             }
 
             Pattern pattern;
@@ -2531,12 +2562,12 @@ public final class BrowserToolProvider
                 pattern = Pattern.compile(Pattern.quote(cleanPattern), Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
             }
             return pattern.matcher(candidate).find()
-                    || pattern.matcher(candidate.replaceAll("\\s+", " ")).find();
+                    || pattern.matcher(collapseWhitespace(candidate)).find();
         }
 
-        if (candidate.isBlank())
+        if (isUnicodeBlank(candidate))
         {
-            return expectedText.isBlank();
+            return isUnicodeBlank(expectedText);
         }
 
         final String unescaped = unescapeLiteralText(expectedText);
@@ -2551,7 +2582,7 @@ public final class BrowserToolProvider
         }
         else
         {
-            if (unescaped.isEmpty() ? candidate.isBlank() : candidate.toLowerCase(Locale.ROOT).contains(unescaped.toLowerCase(Locale.ROOT)))
+            if (unescaped.isEmpty() ? isUnicodeBlank(candidate) : candidate.toLowerCase(Locale.ROOT).contains(unescaped.toLowerCase(Locale.ROOT)))
             {
                 return true;
             }
@@ -2578,8 +2609,8 @@ public final class BrowserToolProvider
         }
 
         // Tier 3: Whitespace-collapsed fallback (normalizes multiple whitespace and literal escapes to single space)
-        final String collapsedExpected = unescaped.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ").replaceAll("\\s+", " ").trim();
-        final String collapsedCandidate = candidate.replaceAll("\\s+", " ").trim();
+        final String collapsedExpected = collapseWhitespace(unescaped.replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")).trim();
+        final String collapsedCandidate = collapseWhitespace(candidate).trim();
         if (collapsedExpected.isEmpty())
         {
             return collapsedCandidate.isEmpty();
