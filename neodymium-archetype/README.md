@@ -40,6 +40,8 @@ The generated project contains everything required to begin testing immediately:
    - `config/ai.properties`: AI provider settings, Gemini model selection, and agent flags.
 5. **Project Documentation**:
    - Generated project README rendered from [src/main/resources/archetype-resources/README.md](src/main/resources/archetype-resources/README.md).
+6. **AI Coding Assistant Skill & Instructions**:
+   - `AGENTS.md`, `CLAUDE.md`, `.agents/skills/neodymium-test-authoring/SKILL.md`, `.claude/`, `.cursor/`, and `.github/` providing framework-specific authoring guardrails, modality tag rules, and Maven verification commands for AI coding assistants.
 
 ---
 

@@ -1,0 +1,10 @@
+---
+description: Rules for authoring and stabilizing Neodymium AI YAML playbooks and step fragments
+globs:
+  - "src/test/resources/tests/**/*.yaml"
+  - "src/test/resources/tests/**/*.yml"
+  - "src/test/resources/tests/**/*.steps"
+alwaysApply: false
+---
+
+Before creating, editing, reviewing, or debugging any Neodymium AI YAML playbook or `.steps` fragment under `src/test/resources/tests/`, read and follow `.agents/skills/neodymium-test-authoring/SKILL.md` and `AGENTS.md`.
