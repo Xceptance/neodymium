@@ -56,6 +56,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
     private static final String REDACTED_TOKEN = "[REDACTED]";
     private static final String SENSITIVE_SENTINEL = "[SENSITIVE_VALUE]";
     private static final int MIN_UNSCOPED_NON_SECRET_LEN = 4;
+    private static final int MAX_DOM_DIGIT_SPLICE_SECRET_LEN = 6;
 
     private record Candidate(String key, String rawValue, boolean sensitive, boolean redactOnly, boolean explicitStepVar)
     {
@@ -98,6 +99,10 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         if (pos >= 5 && text.startsWith("%25", pos - 5))
         {
             final int code = decodeHexAscii(text, pos - 2);
+            if (code == '%' && decodeHexByte(text, pos) >= 0)
+            {
+                return false;
+            }
             return code >= 0 && !Character.isLetterOrDigit(code);
         }
         return false;
@@ -129,6 +134,49 @@ public final class DefaultActionSanitizer implements ActionSanitizer
     static boolean isPercentEncodedHexAt(final String text, final int hexStart)
     {
         return decodeHexByte(text, hexStart) >= 0;
+    }
+
+    static boolean isBackslashEscapeDelimiterBefore(final String text, final int pos)
+    {
+        if (text == null || pos < 2 || pos > text.length())
+        {
+            return false;
+        }
+        final char prev = text.charAt(pos - 1);
+        if ((prev == 'n' || prev == 'r' || prev == 't' || prev == 'b' || prev == 'f')
+            && hasOddBackslashRunEndingAt(text, pos - 2))
+        {
+            return true;
+        }
+        if (pos >= 6
+            && text.charAt(pos - 5) == 'u'
+            && hasOddBackslashRunEndingAt(text, pos - 6))
+        {
+            final int hiByte = decodeHexByte(text, pos - 4);
+            final int loByte = decodeHexByte(text, pos - 2);
+            if (hiByte >= 0 && loByte >= 0)
+            {
+                final int codePoint = (hiByte << 8) | loByte;
+                return !Character.isLetterOrDigit(codePoint);
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasOddBackslashRunEndingAt(final String text, final int idx)
+    {
+        if (idx < 0 || text.charAt(idx) != '\\')
+        {
+            return false;
+        }
+        int count = 0;
+        int p = idx;
+        while (p >= 0 && text.charAt(p) == '\\')
+        {
+            count++;
+            p--;
+        }
+        return (count & 1) == 1;
     }
 
     private static int decodeHexAscii(final String text, final int hexStart)
@@ -492,17 +540,32 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         final List<Candidate> candidates = excluded.isEmpty()
             ? prebuiltCandidates
             : buildCandidatesWithStoreRedaction(data, ctx, excluded, storeTarget, meta.storeLiteralValue(), sensitiveOnly);
-        if (candidates == null || candidates.isEmpty())
+        final boolean fieldSecretsOnly = sensitiveOnly || role == FieldRole.SKIP;
+        final boolean mayNeedSpliceUnwind = !fieldSecretsOnly && ctx.strictStepScoped() && input.contains("${") && data != null;
+        if ((candidates == null || candidates.isEmpty()) && !mayNeedSpliceUnwind)
         {
             return input;
         }
 
-        final boolean fieldSecretsOnly = sensitiveOnly || role == FieldRole.SKIP;
+        final Map<String, String> rawSensitiveData = mayNeedSpliceUnwind ? data.getRawSensitiveData() : Collections.emptyMap();
+        final Set<String> storedVariableNames = mayNeedSpliceUnwind ? data.getStoredVariableNames() : Collections.emptySet();
         final List<Span> selectorSpans = role == FieldRole.SELECTOR
             ? SelectorQuoteHelper.findValueSpans(input)
             : Collections.emptyList();
+        final List<Span> structuralSelectorSpans = role == FieldRole.SELECTOR
+            ? SelectorQuoteHelper.findStructuralEnumAttributeSpans(input)
+            : Collections.emptyList();
 
-        return applyCandidatesSinglePass(input, role, selectorSpans, candidates, ctx, fieldSecretsOnly);
+        return applyCandidatesSinglePass(
+            input,
+            role,
+            selectorSpans,
+            structuralSelectorSpans,
+            candidates,
+            ctx,
+            rawSensitiveData,
+            storedVariableNames,
+            fieldSecretsOnly);
     }
 
     private static boolean isPureDefinedPlaceholder(
@@ -676,14 +739,19 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final String text,
             final FieldRole role,
             final List<Span> selectorSpans,
+            final List<Span> structuralSelectorSpans,
             final List<Candidate> candidates,
             final SanitizationContext ctx,
+            final Map<String, String> rawSensitiveData,
+            final Set<String> storedVariableNames,
             final boolean fieldSecretsOnly)
     {
         final StringBuilder result = new StringBuilder(text.length());
         final int len = text.length();
+        final int urlAuthorityEnd = role == FieldRole.URL ? findUrlAuthorityEnd(text) : 0;
         int i = 0;
         boolean modified = false;
+        boolean unwoundAny = false;
 
         while (i < len)
         {
@@ -692,13 +760,29 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 final int closeIdx = text.indexOf('}', i + 2);
                 if (closeIdx > i + 2 && isValidPlaceholderKey(text, i + 2, closeIdx))
                 {
+                    final String placeholderKey = text.substring(i + 2, closeIdx);
+                    final String unwoundSecret = !fieldSecretsOnly
+                        ? tryUnwindProvenWireSplice(
+                            text, i, closeIdx + 1, placeholderKey, rawSensitiveData, storedVariableNames, ctx)
+                        : null;
+                    if (unwoundSecret != null)
+                    {
+                        result.append(unwoundSecret);
+                        i = closeIdx + 1;
+                        modified = true;
+                        unwoundAny = true;
+                        continue;
+                    }
                     result.append(text, i, closeIdx + 1);
                     i = closeIdx + 1;
                     continue;
                 }
             }
 
-            final Candidate matched = findBestCandidateAt(text, i, role, selectorSpans, candidates, ctx, fieldSecretsOnly);
+            final Candidate matched = candidates != null && !candidates.isEmpty()
+                ? findBestCandidateAt(
+                    text, i, role, selectorSpans, structuralSelectorSpans, urlAuthorityEnd, candidates, ctx, fieldSecretsOnly)
+                : null;
             if (matched != null)
             {
                 result.append(matched.replacement());
@@ -712,7 +796,188 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             }
         }
 
-        return modified ? result.toString() : text;
+        final String firstPass = modified ? result.toString() : text;
+        if (unwoundAny && !fieldSecretsOnly && candidates != null && !candidates.isEmpty())
+        {
+            final List<Span> unwoundSelectorSpans = role == FieldRole.SELECTOR
+                ? SelectorQuoteHelper.findValueSpans(firstPass)
+                : Collections.emptyList();
+            final List<Span> unwoundStructuralSpans = role == FieldRole.SELECTOR
+                ? SelectorQuoteHelper.findStructuralEnumAttributeSpans(firstPass)
+                : Collections.emptyList();
+            return applyCandidatesSinglePass(
+                firstPass,
+                role,
+                unwoundSelectorSpans,
+                unwoundStructuralSpans,
+                candidates,
+                ctx,
+                Collections.emptyMap(),
+                Collections.emptySet(),
+                fieldSecretsOnly);
+        }
+        return firstPass;
+    }
+
+    private static String tryUnwindProvenWireSplice(
+            final String text,
+            final int start,
+            final int end,
+            final String key,
+            final Map<String, String> rawSensitiveData,
+            final Set<String> storedVariableNames,
+            final SanitizationContext ctx)
+    {
+        if (!ctx.strictStepScoped()
+            || ctx.allowedVariables().contains(key)
+            || (storedVariableNames != null && storedVariableNames.contains(key))
+            || rawSensitiveData == null
+            || rawSensitiveData.isEmpty())
+        {
+            return null;
+        }
+        final String rawVal = rawSensitiveData.get(key);
+        if (rawVal == null || rawVal.isEmpty())
+        {
+            return null;
+        }
+        final boolean startsAlnum = Character.isLetterOrDigit(rawVal.charAt(0));
+        final boolean endsAlnum = Character.isLetterOrDigit(rawVal.charAt(rawVal.length() - 1));
+        final boolean leftNotDelimiterEscape = !isPercentEncodedDelimiterBefore(text, start)
+            && !isBackslashEscapeDelimiterBefore(text, start);
+        final boolean leftAlnumSplice = startsAlnum
+            && start > 0
+            && Character.isLetterOrDigit(text.charAt(start - 1))
+            && leftNotDelimiterEscape;
+        final boolean rightAlnumSplice = endsAlnum
+            && end < text.length()
+            && (Character.isLetterOrDigit(text.charAt(end)) || isPercentEncodedAlnumAt(text, end));
+        if (!leftAlnumSplice && !rightAlnumSplice)
+        {
+            return null;
+        }
+
+        int tokStart = start;
+        while (tokStart > 0
+            && Character.isLetterOrDigit(text.charAt(tokStart - 1))
+            && !isPercentEncodedDelimiterBefore(text, tokStart)
+            && !isBackslashEscapeDelimiterBefore(text, tokStart))
+        {
+            tokStart--;
+        }
+        int tokEnd = end;
+        while (tokEnd < text.length() && Character.isLetterOrDigit(text.charAt(tokEnd)))
+        {
+            tokEnd++;
+        }
+        final String unwoundToken = text.substring(tokStart, start) + rawVal + text.substring(end, tokEnd);
+        if (unwoundToken.length() > rawVal.length()
+            && containsBoundedLiteralToken(ctx.stepTemplates(), unwoundToken))
+        {
+            return rawVal;
+        }
+
+        final boolean leftDigitSplice = start > 0 && isAsciiDigit(text.charAt(start - 1)) && leftNotDelimiterEscape;
+        final boolean rightDigitSplice = end < text.length() && isAsciiDigit(text.charAt(end));
+        if (rawVal.length() <= MAX_DOM_DIGIT_SPLICE_SECRET_LEN
+            && isAllAsciiDigits(rawVal)
+            && leftDigitSplice
+            && rightDigitSplice)
+        {
+            return rawVal;
+        }
+        return null;
+    }
+
+    private static boolean isAsciiDigit(final char c)
+    {
+        return c >= '0' && c <= '9';
+    }
+
+    private static boolean isAllAsciiDigits(final String s)
+    {
+        if (s == null || s.isEmpty())
+        {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++)
+        {
+            if (!isAsciiDigit(s.charAt(i)))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean containsBoundedLiteralToken(final List<String> templates, final String token)
+    {
+        if (templates == null || templates.isEmpty() || token == null || token.isEmpty())
+        {
+            return false;
+        }
+        final int tokenLen = token.length();
+        final boolean startsAlnum = Character.isLetterOrDigit(token.charAt(0));
+        final boolean endsAlnum = Character.isLetterOrDigit(token.charAt(tokenLen - 1));
+        for (final String template : templates)
+        {
+            if (template == null || template.length() < tokenLen)
+            {
+                continue;
+            }
+            int fromIdx = 0;
+            while (fromIdx <= template.length() - tokenLen)
+            {
+                final int idx = template.indexOf(token, fromIdx);
+                if (idx < 0)
+                {
+                    break;
+                }
+                final int tEnd = idx + tokenLen;
+                final boolean leftOk = !startsAlnum
+                    || idx == 0
+                    || (!Character.isLetterOrDigit(template.charAt(idx - 1))
+                        && !(template.charAt(idx - 1) == '%' && isPercentEncodedHexAt(template, idx)))
+                    || isPercentEncodedDelimiterBefore(template, idx)
+                    || isBackslashEscapeDelimiterBefore(template, idx);
+                final boolean rightOk = !endsAlnum
+                    || tEnd == template.length()
+                    || (!Character.isLetterOrDigit(template.charAt(tEnd)) && !isPercentEncodedAlnumAt(template, tEnd));
+                if (leftOk && rightOk)
+                {
+                    return true;
+                }
+                fromIdx = idx + 1;
+            }
+        }
+        return false;
+    }
+
+    private static int findUrlAuthorityEnd(final String text)
+    {
+        final int authorityStart;
+        final int schemeSep = text.indexOf("://");
+        if (schemeSep >= 0)
+        {
+            authorityStart = schemeSep + 3;
+        }
+        else if (text.startsWith("//"))
+        {
+            authorityStart = 2;
+        }
+        else
+        {
+            return 0;
+        }
+        for (int i = authorityStart; i < text.length(); i++)
+        {
+            final char c = text.charAt(i);
+            if (c == '/' || c == '?' || c == '#')
+            {
+                return i;
+            }
+        }
+        return text.length();
     }
 
     private static boolean isValidPlaceholderKey(final String text, final int start, final int end)
@@ -733,6 +998,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
             final int pos,
             final FieldRole role,
             final List<Span> selectorSpans,
+            final List<Span> structuralSelectorSpans,
+            final int urlAuthorityEnd,
             final List<Candidate> candidates,
             final SanitizationContext ctx,
             final boolean fieldSecretsOnly)
@@ -756,8 +1023,34 @@ public final class DefaultActionSanitizer implements ActionSanitizer
                 continue;
             }
 
+            if (!candidate.sensitive() && ctx.strictStepScoped() && candidate.explicitStepVar())
+            {
+                final String trimmedVal = rawVal.trim();
+                final boolean isBool = "true".equalsIgnoreCase(trimmedVal) || "false".equalsIgnoreCase(trimmedVal);
+                final boolean isShortUnder4 = trimmedVal.length() < MIN_UNSCOPED_NON_SECRET_LEN;
+                if (isShortUnder4 || isBool)
+                {
+                    if (text.contains("${" + candidate.key() + "}"))
+                    {
+                        continue;
+                    }
+                    if (role == FieldRole.URL && !text.equals(rawVal) && pos < urlAuthorityEnd)
+                    {
+                        continue;
+                    }
+                    if (role == FieldRole.DATA && (trimmedVal.length() < 3 || isBool) && !text.equals(rawVal))
+                    {
+                        continue;
+                    }
+                }
+            }
+
             if (role == FieldRole.SELECTOR)
             {
+                if (SelectorQuoteHelper.isWithinSpan(structuralSelectorSpans, pos, pos + valLen))
+                {
+                    continue;
+                }
                 final boolean exactSpanMatch = SelectorQuoteHelper.matchesExactValueSpan(selectorSpans, pos, pos + valLen);
                 final boolean secretTokenLeak = candidate.sensitive()
                     && passesAlnumBoundaries(text, pos, valLen, candidate);
@@ -796,7 +1089,7 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         }
         if (ctx.strictStepScoped() && candidate.explicitStepVar())
         {
-            return role != FieldRole.PROSE || rawVal.length() >= MIN_UNSCOPED_NON_SECRET_LEN;
+            return role != FieldRole.PROSE || meetsMinLengthAndNonBoolean(rawVal);
         }
         return meetsMinLengthAndNonBoolean(rawVal);
     }
@@ -817,7 +1110,8 @@ public final class DefaultActionSanitizer implements ActionSanitizer
         if (startsAlnum
             && pos > 0
             && Character.isLetterOrDigit(text.charAt(pos - 1))
-            && !isPercentEncodedDelimiterBefore(text, pos))
+            && !isPercentEncodedDelimiterBefore(text, pos)
+            && !isBackslashEscapeDelimiterBefore(text, pos))
         {
             return false;
         }

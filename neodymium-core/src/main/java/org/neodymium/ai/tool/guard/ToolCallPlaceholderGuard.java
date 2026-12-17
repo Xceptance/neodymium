@@ -54,9 +54,11 @@ public final class ToolCallPlaceholderGuard implements ToolInterceptor
     private static final Set<String> EXEMPT_TOOLS = Set.of(
         "complete_step", "fail_step", "screenshot", "take_screenshot", "list_tabs", "request_context");
 
+    private static final String REDACTED_MARKER = "[REDACTED]";
+
     private static final List<String> SENTINEL_MARKERS = List.of(
         "[SENSITIVE_VALUE]",
-        "[REDACTED]",
+        REDACTED_MARKER,
         "[MASKED_VAR_",
         "[MASKED_URL_PASSWORD_");
 
@@ -87,9 +89,10 @@ public final class ToolCallPlaceholderGuard implements ToolInterceptor
 
         final ExecutionContext execContext = resolveExecutionContext(context);
         final SessionData sessionData = execContext != null ? execContext.getSessionData() : null;
-        final SanitizationContext sanitizationContext = sessionData != null
+        final SanitizationContext sanitizationContext = execContext != null
             ? SanitizationContext.forExecutionContext(execContext, sessionData, true)
             : SanitizationContext.unscoped(null);
+        final boolean allowLiteralRedacted = isLiteralRedactedAuthoredInStep(sanitizationContext);
         final AtomicReference<Rejection> rejectionRef = new AtomicReference<>();
         final AtomicBoolean rewrittenRef = new AtomicBoolean(false);
 
@@ -99,7 +102,8 @@ public final class ToolCallPlaceholderGuard implements ToolInterceptor
             {
                 return value;
             }
-            return inspectAndMaybeRewriteField(value, role, meta, sanitizationContext, rejectionRef, rewrittenRef);
+            return inspectAndMaybeRewriteField(
+                value, role, meta, sanitizationContext, allowLiteralRedacted, rejectionRef, rewrittenRef);
         });
 
         final Rejection rejection = rejectionRef.get();
@@ -119,10 +123,11 @@ public final class ToolCallPlaceholderGuard implements ToolInterceptor
             final FieldRole role,
             final FieldMeta meta,
             final SanitizationContext ctx,
+            final boolean allowLiteralRedacted,
             final AtomicReference<Rejection> rejectionRef,
             final AtomicBoolean rewrittenRef)
     {
-        if (role != FieldRole.PROSE && containsSentinel(value))
+        if (role != FieldRole.PROSE && containsSentinel(value, allowLiteralRedacted))
         {
             rejectionRef.set(new Rejection(
                 "Tool argument '" + meta.fieldName() + "' contains a literal masking sentinel instead of a concrete value or placeholder.",
@@ -198,16 +203,32 @@ public final class ToolCallPlaceholderGuard implements ToolInterceptor
         return null;
     }
 
-    private static boolean containsSentinel(final String value)
+    private static boolean isLiteralRedactedAuthoredInStep(final SanitizationContext ctx)
+    {
+        if (ctx == null || ctx.stepTemplates().isEmpty())
+        {
+            return false;
+        }
+        for (final String template : ctx.stepTemplates())
+        {
+            if (template != null && template.toUpperCase(Locale.ROOT).contains(REDACTED_MARKER))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsSentinel(final String value, final boolean allowLiteralRedacted)
     {
         String current = value;
         for (int pass = 0; pass <= 2; pass++)
         {
-            if (hasSentinelMarker(current))
+            if (hasSentinelMarker(current, allowLiteralRedacted))
             {
                 return true;
             }
-            if (current.indexOf('%') < 0)
+            if (pass == 2 || current.indexOf('%') < 0)
             {
                 break;
             }
@@ -221,11 +242,15 @@ public final class ToolCallPlaceholderGuard implements ToolInterceptor
         return false;
     }
 
-    private static boolean hasSentinelMarker(final String value)
+    private static boolean hasSentinelMarker(final String value, final boolean allowLiteralRedacted)
     {
         final String upper = value.toUpperCase(Locale.ROOT);
         for (final String marker : SENTINEL_MARKERS)
         {
+            if (allowLiteralRedacted && REDACTED_MARKER.equals(marker))
+            {
+                continue;
+            }
             if (upper.contains(marker))
             {
                 return true;

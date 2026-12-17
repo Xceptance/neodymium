@@ -486,5 +486,48 @@ public class PlaybookRecorderTest
             assertTrue(json.contains("[REDACTED]"));
         }
     }
+
+    @Test
+    public void testRecorderNeverUnwindsStoredSensitiveVariableToPlaintext() throws IOException
+    {
+        for (final ExecutionMode mode : List.of(ExecutionMode.LLM_RECORDING, ExecutionMode.REPLAY_WITH_HEALING))
+        {
+            final InMemoryResourceManager manager = new InMemoryResourceManager();
+            final SessionData sessionData = new SessionData();
+            sessionData.putStored("secretToken", "TopSecret99", true);
+            sessionData.putStored("storedPin", "9017", true);
+            final ExecutionContext execCtx = new ExecutionContext(sessionData);
+
+            final PlaybookStep storeStep = new PlaybookStep("Store runtime secret");
+            storeStep.setRawInstruction("Store runtime secret");
+
+            final PlaybookStep useStep = new PlaybookStep("Submit order");
+            useStep.setRawInstruction("Submit order");
+            useStep.addToolCall(new ToolCall("tc1", "fill", JsonNodeFactory.instance.objectNode()
+                .put("selector", "#tok").put("text", "tok${secretToken}")));
+            useStep.addToolCall(new ToolCall("tc2", "fill", JsonNodeFactory.instance.objectNode()
+                .put("selector", "#pin").put("text", "82${storedPin}49")));
+            useStep.setActions(new ArrayList<>(List.of(
+                new Action("TYPE", "#tok", List.of("tok${secretToken}"), "Enter tok${secretToken}", ""),
+                new Action("TYPE", "#pin", List.of("82${storedPin}49"), "Enter 82${storedPin}49", ""))));
+
+            final PlaybookRecorder recorder = new PlaybookRecorder(
+                manager, "recordings/stored_no_unwind_" + mode.name() + ".json", List.of(storeStep, useStep), mode);
+            recorder.writeRecording(execCtx);
+
+            try (final InputStream in = manager.read("recordings/stored_no_unwind_" + mode.name() + ".json"))
+            {
+                final String json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(json.contains("tok${secretToken}"),
+                    "Recorder must preserve ${secretToken} placeholder in mode " + mode);
+                assertTrue(json.contains("82${storedPin}49"),
+                    "Recorder must preserve ${storedPin} placeholder in mode " + mode);
+                assertFalse(json.contains("TopSecret99"),
+                    "Recorder must NEVER unwind stored secretToken to plaintext in mode " + mode);
+                assertFalse(json.contains("82901749"),
+                    "Recorder must NEVER unwind storedPin to plaintext in mode " + mode);
+            }
+        }
+    }
 }
 

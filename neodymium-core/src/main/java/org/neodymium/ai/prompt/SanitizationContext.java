@@ -72,13 +72,17 @@ public final class SanitizationContext
     /** Unreferenced sensitive variables mapped to raw secret values for one-way {@code [REDACTED]} scrubbing. */
     private final Map<String, String> redactOnlySecrets;
 
+    /** Non-synthetic raw/display step instruction templates scoped to this context. */
+    private final List<String> stepTemplates;
+
     private SanitizationContext(
             final boolean strictStepScoped,
             final Set<String> explicitStepVariables,
             final Set<String> storedVariables,
             final Set<String> allowedVariables,
             final Set<String> sensitiveAllowedVariables,
-            final Map<String, String> redactOnlySecrets)
+            final Map<String, String> redactOnlySecrets,
+            final List<String> stepTemplates)
     {
         this.strictStepScoped = strictStepScoped;
         this.explicitStepVariables = Collections.unmodifiableSet(new LinkedHashSet<>(explicitStepVariables));
@@ -86,6 +90,9 @@ public final class SanitizationContext
         this.allowedVariables = Collections.unmodifiableSet(new LinkedHashSet<>(allowedVariables));
         this.sensitiveAllowedVariables = Collections.unmodifiableSet(new LinkedHashSet<>(sensitiveAllowedVariables));
         this.redactOnlySecrets = Collections.unmodifiableMap(new LinkedHashMap<>(redactOnlySecrets));
+        this.stepTemplates = stepTemplates != null
+            ? Collections.unmodifiableList(new ArrayList<>(stepTemplates))
+            : Collections.emptyList();
     }
 
     /**
@@ -224,7 +231,8 @@ public final class SanitizationContext
             stored,
             stored,
             sensitiveKeys,
-            Collections.emptyMap());
+            Collections.emptyMap(),
+            Collections.emptyList());
     }
 
     /**
@@ -391,12 +399,14 @@ public final class SanitizationContext
             final boolean includeStoredVariables)
     {
         final Set<String> explicit = new LinkedHashSet<>();
+        final List<String> nonBlankTemplates = new ArrayList<>();
         if (templates != null)
         {
             for (final String template : templates)
             {
                 if (template != null && !template.isBlank())
                 {
+                    nonBlankTemplates.add(template);
                     scanPlaceholders(template, explicit);
                 }
             }
@@ -469,7 +479,8 @@ public final class SanitizationContext
             stored,
             allowed,
             sensitiveAllowed,
-            redactOnly);
+            redactOnly,
+            nonBlankTemplates);
     }
 
     /**
@@ -550,6 +561,16 @@ public final class SanitizationContext
     public Map<String, String> redactOnlySecrets()
     {
         return this.redactOnlySecrets;
+    }
+
+    /**
+     * Returns the non-synthetic raw/display step instruction templates scoped to this context.
+     *
+     * @return unmodifiable list of step instruction templates
+     */
+    public List<String> stepTemplates()
+    {
+        return this.stepTemplates;
     }
 
     private static void collectNonSyntheticStepTemplates(
@@ -661,7 +682,8 @@ public final class SanitizationContext
                 || idx == 0
                 || (!Character.isLetterOrDigit(text.charAt(idx - 1))
                     && !(text.charAt(idx - 1) == '%' && DefaultActionSanitizer.isPercentEncodedHexAt(text, idx)))
-                || DefaultActionSanitizer.isPercentEncodedDelimiterBefore(text, idx);
+                || DefaultActionSanitizer.isPercentEncodedDelimiterBefore(text, idx)
+                || DefaultActionSanitizer.isBackslashEscapeDelimiterBefore(text, idx);
             final boolean rightOk = !endsAlnum
                 || end >= text.length()
                 || (!Character.isLetterOrDigit(text.charAt(end))

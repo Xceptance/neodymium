@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.model.UnresolvableVariableException;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.tool.ToolCallFieldWalker.FieldRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -185,7 +186,7 @@ public final class ToolCallVariableResolver
                 return value;
             }
             final DataEntry entry = sessionData.getEntry(trimmed);
-            if (entry != null && entry.sensitive())
+            if (entry != null && SanitizationContext.embedsSensitiveData(entry, sessionData))
             {
                 LOGGER.warn("Recovered bare sensitive placeholder '{}' in tool '{}' parameter '{}' -> '{}'",
                     trimmed, baseNormalized.toolName(), meta.fieldName(), "${" + trimmed + "}");

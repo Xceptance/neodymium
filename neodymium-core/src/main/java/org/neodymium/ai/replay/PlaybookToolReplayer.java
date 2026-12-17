@@ -583,10 +583,6 @@ public final class PlaybookToolReplayer
                     act.getSubStepIndex(),
                     scrubbedBase.getSubStepInstruction(),
                     sanitizedHealedVector);
-                if (persistedAction.getToolCall() != null && callIndex < step.getToolCalls().size())
-                {
-                    persistedAction.setToolCall(step.getToolCalls().get(callIndex));
-                }
             }
             else
             {
@@ -596,6 +592,10 @@ public final class PlaybookToolReplayer
                     act.getSubStepIndex(),
                     act.getSubStepInstruction(),
                     healedVector);
+            }
+            if (persistedAction.getToolCall() != null && callIndex < step.getToolCalls().size())
+            {
+                persistedAction.setToolCall(step.getToolCalls().get(callIndex));
             }
             step.getActions().set(callIndex, persistedAction);
             if (callIndex == 0 && healedVector != null && step.getDomFeatureVector() != null)

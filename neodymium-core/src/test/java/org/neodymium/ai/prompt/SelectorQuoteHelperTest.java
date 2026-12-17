@@ -130,4 +130,73 @@ public final class SelectorQuoteHelperTest
         Assertions.assertTrue(SelectorQuoteHelper.findValueSpans("div.product > span.price").isEmpty());
         Assertions.assertFalse(SelectorQuoteHelper.matchesExactValueSpan(null, 0, 1));
     }
+
+    @Test
+    public void testStructuralEnumAttributesExcludedWhileUserTextAttributesPreserved()
+    {
+        final String cssStructural = "input[type='password'][autocomplete=\"current-password\"]";
+        Assertions.assertTrue(SelectorQuoteHelper.findValueSpans(cssStructural).isEmpty(),
+            "Structural enum attributes [type]/[autocomplete] must not be treated as parameterizable value spans");
+        final List<Span> structuralSpans = SelectorQuoteHelper.findStructuralEnumAttributeSpans(cssStructural);
+        Assertions.assertEquals(List.of("password", "current-password"), extractSpanStrings(cssStructural, structuralSpans));
+        final int pwdStart = cssStructural.indexOf("password");
+        Assertions.assertTrue(SelectorQuoteHelper.isWithinSpan(structuralSpans, pwdStart, pwdStart + "password".length()));
+
+        final String cssMixed = "button[type='submit'][aria-label='submit'] >> input[type^='pass'][placeholder='search'] >> div[role='table']";
+        Assertions.assertEquals(List.of("submit", "search"),
+            extractSpanStrings(cssMixed, SelectorQuoteHelper.findValueSpans(cssMixed)));
+        Assertions.assertEquals(List.of("submit", "pass", "table"),
+            extractSpanStrings(cssMixed, SelectorQuoteHelper.findStructuralEnumAttributeSpans(cssMixed)));
+
+        final String cssUserText = "input[value='submit'] >> text=\"submit\" >> button:has-text('submit')";
+        Assertions.assertEquals(List.of("submit", "submit", "submit"),
+            extractSpanStrings(cssUserText, SelectorQuoteHelper.findValueSpans(cssUserText)));
+        Assertions.assertTrue(SelectorQuoteHelper.findStructuralEnumAttributeSpans(cssUserText).isEmpty());
+
+        final String xpathStructural = "//input[@type='password']";
+        Assertions.assertTrue(SelectorQuoteHelper.findValueSpans(xpathStructural).isEmpty());
+        Assertions.assertEquals(List.of("password"),
+            extractSpanStrings(xpathStructural, SelectorQuoteHelper.findStructuralEnumAttributeSpans(xpathStructural)));
+
+        final String xpathMixed = "//button[@role='button' and @title='submit'] >> //button[text()='submit']";
+        Assertions.assertEquals(List.of("submit", "submit"),
+            extractSpanStrings(xpathMixed, SelectorQuoteHelper.findValueSpans(xpathMixed)));
+        Assertions.assertEquals(List.of("button"),
+            extractSpanStrings(xpathMixed, SelectorQuoteHelper.findStructuralEnumAttributeSpans(xpathMixed)));
+    }
+
+    @Test
+    public void testNeodymiumTripleAngleFrameDelimiterWithXPathAndTextEngines()
+    {
+        final String frameXPathStructural = "#frame >>> //input[@type='password']";
+        Assertions.assertTrue(SelectorQuoteHelper.findValueSpans(frameXPathStructural).isEmpty());
+        Assertions.assertEquals(List.of("password"),
+            extractSpanStrings(frameXPathStructural, SelectorQuoteHelper.findStructuralEnumAttributeSpans(frameXPathStructural)));
+
+        final String frameXPathDoubledQuote = "#frame >>> //a[text()='O''Brien']";
+        Assertions.assertEquals(List.of("O''Brien"),
+            extractSpanStrings(frameXPathDoubledQuote, SelectorQuoteHelper.findValueSpans(frameXPathDoubledQuote)));
+
+        final String frameTextEngine = "#frame >>> text=table";
+        Assertions.assertEquals(List.of("table"),
+            extractSpanStrings(frameTextEngine, SelectorQuoteHelper.findValueSpans(frameTextEngine)));
+
+        final String nestedFrameTextEngine = "#frame1 >>> #frame2 >>> text=table";
+        Assertions.assertEquals(List.of("table"),
+            extractSpanStrings(nestedFrameTextEngine, SelectorQuoteHelper.findValueSpans(nestedFrameTextEngine)));
+
+        final String textBeforeFrame = "text=foo >>> #btn";
+        Assertions.assertEquals(List.of("foo"),
+            extractSpanStrings(textBeforeFrame, SelectorQuoteHelper.findValueSpans(textBeforeFrame)));
+
+        final String unclosedParenBeforeFrame = "div:has-text(unclosed >>> #frame2 >>> text=table";
+        Assertions.assertEquals(List.of("table"),
+            extractSpanStrings(unclosedParenBeforeFrame, SelectorQuoteHelper.findValueSpans(unclosedParenBeforeFrame)));
+
+        final String frameCssExplicit = "#frame >>> css=input[type='password'][aria-label='table']";
+        Assertions.assertEquals(List.of("table"),
+            extractSpanStrings(frameCssExplicit, SelectorQuoteHelper.findValueSpans(frameCssExplicit)));
+        Assertions.assertEquals(List.of("password"),
+            extractSpanStrings(frameCssExplicit, SelectorQuoteHelper.findStructuralEnumAttributeSpans(frameCssExplicit)));
+    }
 }

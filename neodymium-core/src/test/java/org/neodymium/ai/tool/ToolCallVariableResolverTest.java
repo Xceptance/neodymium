@@ -620,6 +620,15 @@ public class ToolCallVariableResolverTest
             pwdFill, sessionData, Set.of("password"));
         Assertions.assertEquals("${password}", recovered.arguments().path("text").asText());
 
+        // Transitively sensitive composite variable key IS also recovered when in step scope
+        sessionData.putDynamic("api.token", "SecretTok99", true);
+        sessionData.putDynamic("authHeader", "Bearer ${api.token}", false);
+        final ToolCall compositeFill = new ToolCall("p2", "fill",
+            MAPPER.createObjectNode().put("selector", "#auth").put("text", "authHeader"));
+        final ToolCall recoveredComposite = ToolCallVariableResolver.normalizePlaceholders(
+            compositeFill, sessionData, Set.of("authHeader"));
+        Assertions.assertEquals("${authHeader}", recoveredComposite.arguments().path("text").asText());
+
         // Pass 3 M4: UI tool PROSE fields must NOT expand secrets, while custom non-UI tool message (DATA) resolves
         sessionData.putDynamic("outSecret", "TopSecret99!", true);
         sessionData.putDynamic("userName", "alice", false);

@@ -134,6 +134,30 @@ public final class ToolCallPlaceholderGuardTest
             MAPPER.createObjectNode().put("selector", "#pwd").put("text", "[SENSITIVE_VALUE]"));
         final InterceptionVerdict nullDataVerdict = this.guard.intercept(nullDataBadFill, nullDataCtx);
         Assertions.assertEquals(Decision.RETRY_WITH_FEEDBACK, nullDataVerdict.decision());
+
+        // Step-authored literal [REDACTED] is allowed on that step (both with and without SessionData), while other sentinels remain blocked
+        final SimpleToolContext redactedAuthoredCtx = createContext(data, "Verify \".ssn-mask\" shows \"[REDACTED]\"");
+        final SimpleToolContext redactedNullDataCtx = createContext(null, "Verify \".ssn-mask\" shows \"[REDACTED]\"");
+        final ToolCall verifyRedacted = new ToolCall("c-redacted-ui", "assert_text",
+            MAPPER.createObjectNode().put("selector", ".ssn-mask").put("expectedText", "[REDACTED]"));
+        Assertions.assertEquals(Decision.ALLOW, this.guard.intercept(verifyRedacted, redactedAuthoredCtx).decision());
+        Assertions.assertEquals(Decision.ALLOW, this.guard.intercept(verifyRedacted, redactedNullDataCtx).decision());
+
+        for (final String stillBlocked : new String[]{"[SENSITIVE_VALUE]", "[MASKED_VAR_serviceSecret]", "[REDACTED] [SENSITIVE_VALUE]"})
+        {
+            final ToolCall badCall = new ToolCall("c-still-blocked", "assert_text",
+                MAPPER.createObjectNode().put("selector", ".ssn-mask").put("expectedText", stillBlocked));
+            Assertions.assertEquals(Decision.RETRY_WITH_FEEDBACK, this.guard.intercept(badCall, redactedAuthoredCtx).decision(),
+                "Non-[REDACTED] sentinels must remain blocked even when [REDACTED] is authored: " + stillBlocked);
+        }
+
+        final SimpleToolContext plainCtx = createContext(data, "Verify \".ssn-mask\" shows masked data");
+        for (final String unauthoredRedacted : new String[]{"[REDACTED]", "%5BREDACTED%5D"})
+        {
+            final ToolCall call = new ToolCall("c-unauthored", "assert_text",
+                MAPPER.createObjectNode().put("selector", ".ssn-mask").put("expectedText", unauthoredRedacted));
+            Assertions.assertEquals(Decision.RETRY_WITH_FEEDBACK, this.guard.intercept(call, plainCtx).decision());
+        }
     }
 
     @Test

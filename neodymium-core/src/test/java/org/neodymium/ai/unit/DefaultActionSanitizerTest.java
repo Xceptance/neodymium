@@ -974,4 +974,263 @@ public class DefaultActionSanitizerTest
         Assertions.assertEquals("/caf%C3%A9?d=%25C3%25A9&v=${code}",
             sanitizer.sanitizeToolCall(utfNav, utfData, utfCtx).arguments().path("url").asText());
     }
+
+    @Test
+    public void testLiveSpliceUnwindingShortExplicitUrlAndStructuralSelectorEnumGuards()
+    {
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+        final ObjectMapper mapper = new ObjectMapper();
+
+        // 1. Mid-alnum unreferenced secret splice from LlmSanitizerHelper unwinds back to literal SKU, while standalone/delimited secrets stay masked
+        final SessionData spliceData = new SessionData();
+        spliceData.putDynamic("secret.pin", "9017", true);
+        spliceData.putDynamic("short.pin", "901", true);
+        final SanitizationContext unrefCtx = SanitizationContext.fromInstruction("Verify SKU and click button", spliceData);
+
+        final ToolCall splicedFill = new ToolCall("sp-1", "fill", mapper.createObjectNode()
+            .put("selector", "#sku-82${secret.pin}49")
+            .put("text", "82${secret.pin}49"));
+        final ToolCall unwoundFill = sanitizer.sanitizeToolCall(splicedFill, spliceData, unrefCtx);
+        Assertions.assertEquals("#sku-82901749", unwoundFill.arguments().path("selector").asText());
+        Assertions.assertEquals("82901749", unwoundFill.arguments().path("text").asText());
+
+        // Short (<4) unreferenced secret splice still unwinds even when candidate list is empty
+        final ToolCall shortSpliced = new ToolCall("sp-short", "fill", mapper.createObjectNode()
+            .put("selector", "#sku")
+            .put("text", "82${short.pin}49"));
+        Assertions.assertEquals("8290149",
+            sanitizer.sanitizeToolCall(shortSpliced, spliceData, unrefCtx).arguments().path("text").asText());
+
+        // Standalone or delimited unreferenced secret placeholders must NOT be unwound to plaintext
+        final ToolCall standaloneUnref = new ToolCall("sp-2", "fill", mapper.createObjectNode()
+            .put("selector", "#pin")
+            .put("text", "${secret.pin}"));
+        Assertions.assertEquals("${secret.pin}",
+            sanitizer.sanitizeToolCall(standaloneUnref, spliceData, unrefCtx).arguments().path("text").asText());
+        final ToolCall delimitedUnref = new ToolCall("sp-3", "navigate", mapper.createObjectNode()
+            .put("url", "https://example.com/?pin=${secret.pin}"));
+        Assertions.assertEquals("https://example.com/?pin=${secret.pin}",
+            sanitizer.sanitizeToolCall(delimitedUnref, spliceData, unrefCtx).arguments().path("url").asText());
+
+        // Allowed step-scoped secret placeholder inside text remains untouched
+        final SanitizationContext allowedPinCtx = SanitizationContext.fromInstruction("Enter ${secret.pin}", spliceData);
+        final ToolCall allowedSplice = new ToolCall("sp-4", "fill", mapper.createObjectNode()
+            .put("selector", "#sku")
+            .put("text", "82${secret.pin}49"));
+        Assertions.assertEquals("82${secret.pin}49",
+            sanitizer.sanitizeToolCall(allowedSplice, spliceData, allowedPinCtx).arguments().path("text").asText());
+
+        // 2. Short & boolean explicit step variables must not corrupt loopback IPs, authority segments, or multi-number text
+        final SessionData shortData = new SessionData();
+        shortData.putDynamic("page", "1", false);
+        shortData.putDynamic("debug", "true", false);
+        shortData.putDynamic("host", "127.0.0.1", false);
+        shortData.putDynamic("port", "8080", false);
+
+        final SanitizationContext pageCtx = SanitizationContext.fromInstruction(
+            "Open http://127.0.0.1:8080/shop?page=${page} and check Showing ${page}", shortData);
+        final ToolCall navExistingPlaceholder = new ToolCall("u-1", "navigate", mapper.createObjectNode()
+            .put("url", "http://127.0.0.1:8080/shop?page=${page}"));
+        Assertions.assertEquals("http://127.0.0.1:8080/shop?page=${page}",
+            sanitizer.sanitizeToolCall(navExistingPlaceholder, shortData, pageCtx).arguments().path("url").asText());
+
+        final ToolCall navResolvedPage = new ToolCall("u-2", "navigate", mapper.createObjectNode()
+            .put("url", "http://127.0.0.1:8080/shop?page=1"));
+        Assertions.assertEquals("http://127.0.0.1:8080/shop?page=${page}",
+            sanitizer.sanitizeToolCall(navResolvedPage, shortData, pageCtx).arguments().path("url").asText());
+
+        final SanitizationContext hostPortCtx = SanitizationContext.fromInstruction(
+            "Open http://${host}:${port}/shop", shortData);
+        final ToolCall navHostPort = new ToolCall("u-3", "navigate", mapper.createObjectNode()
+            .put("url", "http://127.0.0.1:8080/shop"));
+        Assertions.assertEquals("http://${host}:${port}/shop",
+            sanitizer.sanitizeToolCall(navHostPort, shortData, hostPortCtx).arguments().path("url").asText());
+
+        final ToolCall multiNumAssert = new ToolCall("d-1", "assert_text", mapper.createObjectNode()
+            .put("selector", "#summary")
+            .put("expectedText", "Showing 1 - 10 of 1 items"));
+        Assertions.assertEquals("Showing 1 - 10 of 1 items",
+            sanitizer.sanitizeToolCall(multiNumAssert, shortData, pageCtx).arguments().path("expectedText").asText());
+        final ToolCall exactPageFill = new ToolCall("d-2", "fill", mapper.createObjectNode()
+            .put("selector", "#page")
+            .put("text", "1"));
+        Assertions.assertEquals("${page}",
+            sanitizer.sanitizeToolCall(exactPageFill, shortData, pageCtx).arguments().path("text").asText());
+
+        final SanitizationContext debugCtx = SanitizationContext.fromInstruction("Verify debug=${debug}", shortData);
+        final ToolCall debugNav = new ToolCall("b-1", "navigate", mapper.createObjectNode()
+            .put("url", "http://localhost:8080/app?active=true&debug=${debug}"));
+        Assertions.assertEquals("http://localhost:8080/app?active=true&debug=${debug}",
+            sanitizer.sanitizeToolCall(debugNav, shortData, debugCtx).arguments().path("url").asText());
+        final ToolCall statusAssert = new ToolCall("b-2", "assert_text", mapper.createObjectNode()
+            .put("selector", "#status")
+            .put("expectedText", "Status true"));
+        Assertions.assertEquals("Status true",
+            sanitizer.sanitizeToolCall(statusAssert, shortData, debugCtx).arguments().path("expectedText").asText());
+        final ToolCall debugFill = new ToolCall("b-3", "fill", mapper.createObjectNode()
+            .put("selector", "#debug")
+            .put("text", "true"));
+        Assertions.assertEquals("${debug}",
+            sanitizer.sanitizeToolCall(debugFill, shortData, debugCtx).arguments().path("text").asText());
+        Assertions.assertEquals("Verified true result",
+            sanitizer.sanitizeText("Verified true result", shortData, debugCtx));
+
+        // 3. Structural HTML enum attributes remain literal while user-text attributes parameterize cleanly
+        final SessionData enumData = new SessionData();
+        enumData.putDynamic("submitTerm", "submit", false);
+        enumData.putDynamic("searchTerm", "search", false);
+        enumData.putDynamic("tableTerm", "table", false);
+        enumData.putDynamic("user.password", "password", true);
+
+        final SanitizationContext enumCtx = SanitizationContext.fromInstruction(
+            "Use ${submitTerm}, ${searchTerm}, and ${tableTerm}", enumData);
+        Assertions.assertEquals("button[type='submit']",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("e-1", "click", mapper.createObjectNode().put("selector", "button[type='submit']")),
+                enumData, enumCtx).arguments().path("selector").asText());
+        Assertions.assertEquals("input[type='search']",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("e-2", "click", mapper.createObjectNode().put("selector", "input[type='search']")),
+                enumData, enumCtx).arguments().path("selector").asText());
+        Assertions.assertEquals("div[role='table']",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("e-3", "click", mapper.createObjectNode().put("selector", "div[role='table']")),
+                enumData, enumCtx).arguments().path("selector").asText());
+        Assertions.assertEquals("input[aria-label='${submitTerm}']",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("e-4", "click", mapper.createObjectNode().put("selector", "input[aria-label='submit']")),
+                enumData, enumCtx).arguments().path("selector").asText());
+        Assertions.assertEquals("text=${submitTerm}",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("e-5", "click", mapper.createObjectNode().put("selector", "text=submit")),
+                enumData, enumCtx).arguments().path("selector").asText());
+
+        final SanitizationContext loginCtx = SanitizationContext.fromInstruction("Enter ${user.password}", enumData);
+        final SanitizationContext otherCtx = SanitizationContext.fromInstruction("Click login", enumData);
+        final ToolCall pwdCss = new ToolCall("e-6", "fill", mapper.createObjectNode()
+            .put("selector", "input[type='password']")
+            .put("text", "password"));
+        final ToolCall sanitizedPwdCss = sanitizer.sanitizeToolCall(pwdCss, enumData, loginCtx);
+        Assertions.assertEquals("input[type='password']", sanitizedPwdCss.arguments().path("selector").asText());
+        Assertions.assertEquals("${user.password}", sanitizedPwdCss.arguments().path("text").asText());
+        Assertions.assertEquals("//input[@type='password']",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("e-7", "click", mapper.createObjectNode().put("selector", "//input[@type='password']")),
+                enumData, otherCtx).arguments().path("selector").asText());
+
+        // 4. Triple-encoded percent-encoded percent (%25253D) symmetry guard
+        Assertions.assertFalse(DefaultActionSanitizer.isPercentEncodedDelimiterBefore("%25253D", 5));
+    }
+
+    @Test
+    public void testWireSpliceUnwindingNeverLeaksSecretsAcrossScrubbersStoredVarsAndEscapes()
+    {
+        final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+        final ObjectMapper mapper = new ObjectMapper();
+
+        final SessionData data = new SessionData();
+        data.putDynamic("secret.pin", "9017", true);
+        data.putDynamic("longPin", "1234567", true);
+        data.putDynamic("user.password", "MySecretPass123", true);
+        data.putDynamic("secretWord", "tab", true);
+        data.putStored("secretToken", "TopSecret99", true);
+        data.putStored("storedPin", "9017", true);
+
+        final PlaybookStep unrefStep = new PlaybookStep("Click button");
+        unrefStep.setRawInstruction("Click button");
+        final SanitizationContext unrefCtx = SanitizationContext.forStep(unrefStep, data);
+        final SanitizationContext noStoredCtx = SanitizationContext.forStepWithoutStoredVariables(unrefStep, data);
+
+        // 1. Secret-scrubbing APIs must NEVER unwind ${secret} back into raw plaintext
+        final ToolCall splicedTool = new ToolCall("s-1", "fill", mapper.createObjectNode()
+            .put("selector", "#sku")
+            .put("text", "82${secret.pin}49 old${user.password}"));
+        Assertions.assertEquals("82${secret.pin}49 old${user.password}",
+            sanitizer.sanitizeSecretsOnly(splicedTool, data, unrefCtx).arguments().path("text").asText());
+
+        final Action splicedAction = new Action("TYPE", "#sku", List.of("82${secret.pin}49 old${user.password}"), "Type", "");
+        Assertions.assertEquals("82${secret.pin}49 old${user.password}",
+            sanitizer.sanitizeSecretsOnly(splicedAction, data, unrefCtx).getValue());
+
+        Assertions.assertEquals("Err: 82${secret.pin}49 old${user.password}",
+            sanitizer.sanitizeSecretsOnlyText("Err: 82${secret.pin}49 old${user.password}", data, unrefCtx));
+
+        final DomFeatureVector vec = new DomFeatureVector(
+            "input", "82${secret.pin}49 old${user.password}", Set.of("cls"), Map.of(), "textbox", "", "div", 0, 0, 0, 10, 10);
+        Assertions.assertEquals("82${secret.pin}49 old${user.password}",
+            sanitizer.sanitizeDomFeatureVector(vec, data, unrefCtx).getText());
+
+        // 2. Stored sensitive variables are NEVER unwound even under forStepWithoutStoredVariables
+        final ToolCall storedTokCall = new ToolCall("st-1", "fill", mapper.createObjectNode()
+            .put("selector", "#tok")
+            .put("text", "tok${secretToken}"));
+        Assertions.assertEquals("tok${secretToken}",
+            sanitizer.sanitizeToolCall(storedTokCall, data, noStoredCtx).arguments().path("text").asText());
+        final ToolCall storedPinCall = new ToolCall("st-2", "fill", mapper.createObjectNode()
+            .put("selector", "#pin")
+            .put("text", "82${storedPin}49"));
+        Assertions.assertEquals("82${storedPin}49",
+            sanitizer.sanitizeToolCall(storedPinCall, data, noStoredCtx).arguments().path("text").asText());
+
+        // 3. One-sided, long-password, non-digit, percent-delimited, and escape-delimited splices NEVER unwind without step provenance
+        for (final String blockedSplice : List.of(
+            "old${user.password}",
+            "x${user.password}y",
+            "old${secret.pin}",
+            "x${secret.pin}y",
+            "8${longPin}9",
+            "\\n${user.password}",
+            "\\u003d${user.password}",
+            "%20${secret.pin}49",
+            "\\u0020${secret.pin}49"))
+        {
+            final ToolCall tc = new ToolCall("blk", "fill", mapper.createObjectNode()
+                .put("selector", "#f")
+                .put("text", blockedSplice));
+            Assertions.assertEquals(blockedSplice,
+                sanitizer.sanitizeToolCall(tc, data, unrefCtx).arguments().path("text").asText(),
+                "Sensitive placeholder must NOT unwind for: " + blockedSplice);
+        }
+
+        // 4. Step-instruction provenance unwinds exact step tokens (e.g. one-sided 82${secret.pin} or Edi${secretWord}e)
+        final SanitizationContext stepPinCtx = SanitizationContext.fromInstruction("Enter \"829017\" into #search", data);
+        Assertions.assertEquals("829017",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("prov-1", "fill", mapper.createObjectNode().put("selector", "#search").put("text", "82${secret.pin}")),
+                data, stepPinCtx).arguments().path("text").asText());
+
+        final SanitizationContext stepWordCtx = SanitizationContext.fromInstruction("Verify \"Editable\"", data);
+        Assertions.assertEquals("Editable",
+            sanitizer.sanitizeToolCall(
+                new ToolCall("prov-2", "assert_text", mapper.createObjectNode().put("selector", "#c").put("expectedText", "Edi${secretWord}le")),
+                data, stepWordCtx).arguments().path("expectedText").asText());
+
+        // 5. Backslash escape delimiter awareness in passesAlnumBoundaries
+        Assertions.assertEquals("\\n[REDACTED]",
+            sanitizer.sanitizeText("\\nMySecretPass123", data, unrefCtx));
+        Assertions.assertEquals("\\u003d[REDACTED]",
+            sanitizer.sanitizeText("\\u003dMySecretPass123", data, unrefCtx));
+        Assertions.assertEquals("\\\\nMySecretPass123",
+            sanitizer.sanitizeText("\\\\nMySecretPass123", data, unrefCtx));
+        Assertions.assertEquals("\\u0041MySecretPass123",
+            sanitizer.sanitizeText("\\u0041MySecretPass123", data, unrefCtx));
+
+        // 6. Enclosing explicit step variable re-parameterizes on follow-up pass after wire-splice unwind, and >>> frame delimiter works end-to-end
+        data.putDynamic("orderId", "82901749", false);
+        final SanitizationContext enclosingCtx = SanitizationContext.fromInstruction("Verify \"${orderId}\"", data);
+        final ToolCall enclosedOrderCall = new ToolCall("enc-1", "assert_text", mapper.createObjectNode()
+            .put("selector", "td:has-text('82${secret.pin}49')")
+            .put("expectedText", "82${secret.pin}49"));
+        final ToolCall sanitizedEnclosed = sanitizer.sanitizeToolCall(enclosedOrderCall, data, enclosingCtx);
+        Assertions.assertEquals("td:has-text('${orderId}')", sanitizedEnclosed.arguments().path("selector").asText());
+        Assertions.assertEquals("${orderId}", sanitizedEnclosed.arguments().path("expectedText").asText());
+
+        final SessionData framePwdData = new SessionData();
+        framePwdData.putDynamic("user.password", "password", true);
+        final SanitizationContext frameCtx = SanitizationContext.fromInstruction("Click password field", framePwdData);
+        final ToolCall frameXpathCall = new ToolCall("fr-1", "click", mapper.createObjectNode()
+            .put("selector", "#frame >>> //input[@type='password']"));
+        Assertions.assertEquals("#frame >>> //input[@type='password']",
+            sanitizer.sanitizeToolCall(frameXpathCall, framePwdData, frameCtx).arguments().path("selector").asText());
+    }
 }

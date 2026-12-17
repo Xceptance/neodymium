@@ -54,7 +54,6 @@ import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.junit.AiMode;
 import org.neodymium.ai.junit.AiPlaybook;
 import org.neodymium.ai.junit.NeodymiumAiTest;
-import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.testing.BaseAiTest;
 import org.neodymium.ai.tool.ToolCall;
@@ -64,11 +63,11 @@ import org.neodymium.util.Neodymium;
 /**
  * End-to-end mock integration test reproducing GitHub issue #487 and GitLab #225 sentinel safety
  * across recording and strict replay.
- * Verifies that step-scoped sanitization parameterizes the referenced search variable cleanly without
- * corrupting {@code .products table}, {@code "Editable"}, {@code "82901749"}, or {@code "82743000"}
- * against unrelated session variables or secrets, and verifies that sentinel-free prompts plus
- * {@code ToolCallPlaceholderGuard} reject literal {@code [SENSITIVE_VALUE]} while persisting valid
- * Basic Auth placeholders across record and strict replay.
+ * Verifies that step-scoped sanitization ({@code DefaultActionSanitizer}) parameterizes the referenced
+ * search variable cleanly without corrupting {@code .products table}, {@code "Editable"}, {@code "82901749"},
+ * or {@code "82743000"} against unrelated session variables or secrets, and verifies that sentinel-free
+ * prompts plus {@code ToolCallPlaceholderGuard} reject literal {@code [SENSITIVE_VALUE]} while persisting
+ * valid Basic Auth placeholders across record and strict replay.
  *
  * @author AI-generated: GPT-5.4
  * @author Xceptance GmbH 2026
@@ -465,7 +464,7 @@ public class ActionSanitizerScopingMockTest extends BaseAiTest
     /**
      * Verifies literal-fallback symmetry: when the LLM emits resolved literals
      * ({@code locator: ".cart-item:has-text('Running Shoes')"}, {@code value: "Running Shoes"}),
-     * {@link DefaultActionSanitizer} parameterizes both exact quoted selector span and assertion value
+     * {@code DefaultActionSanitizer} parameterizes both exact quoted selector span and assertion value
      * so strict replay succeeds for a second dataset row.
      *
      * @param session the thread-isolated AiSession
@@ -671,5 +670,124 @@ public class ActionSanitizerScopingMockTest extends BaseAiTest
 
         Assertions.assertFalse(recordedJson.contains(BASIC_AUTH_PASS), "Recorded playbook must never persist plaintext password");
         Assertions.assertFalse(recordedJson.contains("[SENSITIVE_VALUE]"), "Recorded playbook must never persist sentinel");
+    }
+
+    /**
+     * Verifies GitHub #487 Issue 1 end-to-end through the real {@code LlmSanitizerHelper} wire masking
+     * and unmasking path inside {@code MockLlmProvider}: when an unreferenced secret {@code secret.pin="9017"}
+     * causes outbound wire masking to rewrite {@code "82901749"} into {@code "82[MASKED_VAR_secret.pin]49"}
+     * and the LLM echoes that masked token back in tool calls (unmasked to {@code "82${secret.pin}49"}),
+     * execution still uses {@code "82901749"} while the recorded playbook unwinds the mid-alphanumeric splice
+     * back to concrete {@code "82901749"} so strict replay succeeds even under a different dataset secret.
+     *
+     * @param session the thread-isolated AiSession
+     */
+    @AiPlaybook(value = "programmatic", recordingFileName = "issue487_live_wire_echo_playbook")
+    @AiMode({ExecutionMode.FORCE_RECORDING, ExecutionMode.REPLAY_STRICT})
+    public void testLiveLlmWireMaskingEchoRoundTripPreservesOrderNumberAcrossRecordAndStrictReplay(final AiSession session) throws Exception
+    {
+        final String pageUrl = String.format("http://127.0.0.1:%d/issue487", fixturePort);
+        final boolean isReplay = session.getExecutionMode() == ExecutionMode.REPLAY_STRICT;
+
+        session.data().putDynamic("issue487.url", pageUrl, false);
+        session.data().putDynamic("secret.pin", isReplay ? "5555" : "9017", true);
+
+        final List<LlmRequest> capturedWireRequests = new ArrayList<>();
+        if (!isReplay)
+        {
+            final MockLlmProvider mock = (MockLlmProvider) session.getLlmRegistry().getProvider(LlmCapability.TEXT_ONLY);
+            session.data().putDynamic("neodymium.ai.linter.enabled", "false", false);
+            mock.clearResponses();
+            final LlmProvider recordingDelegate = new LlmProvider()
+            {
+                @Override
+                public LlmResponse chat(final LlmRequest request) throws IOException
+                {
+                    final LlmResponse res = mock.chat(request);
+                    if (mock.getLastRequest() != null)
+                    {
+                        capturedWireRequests.add(mock.getLastRequest());
+                    }
+                    return res;
+                }
+
+                @Override
+                public Set<LlmCapability> getCapabilities()
+                {
+                    return mock.getCapabilities();
+                }
+            };
+            session.getLlmRegistry().setDefaultProvider(recordingDelegate);
+            session.getLlmRegistry().registerProvider(recordingDelegate);
+
+            // Step 1: Open ${issue487.url}
+            mock.addResponse(new LlmResponse("Navigate to fixture", new TokenUsage(10, 10, 20), "mock",
+                List.of(
+                    new ToolCall("nav-1", "navigate", MAPPER.createObjectNode().put("url", "${issue487.url}")),
+                    new ToolCall("done-1", "complete_step", MAPPER.createObjectNode().put("summary", "Opened")))));
+
+            // Step 2 Turn 1: Enter "82901749" -> echo exact wire-masked token 82[MASKED_VAR_secret.pin]49
+            mock.addResponse(new LlmResponse("Enter order 82[MASKED_VAR_secret.pin]49", new TokenUsage(10, 10, 20), "mock",
+                List.of(
+                    new ToolCall("fill-1", "fill", MAPPER.createObjectNode()
+                        .put("selector", "#search")
+                        .put("text", "82[MASKED_VAR_secret.pin]49")))));
+
+            // Step 2 Turn 2: Click #apply-btn and complete Step 2
+            mock.addResponse(new LlmResponse("Click apply button", new TokenUsage(10, 10, 20), "mock",
+                List.of(
+                    new ToolCall("click-1", "click", MAPPER.createObjectNode().put("selector", "#apply-btn")),
+                    new ToolCall("done-2", "complete_step", MAPPER.createObjectNode().put("summary", "Entered")))));
+
+            // Step 3: Assert #order-id shows 82901749 -> echo exact wire-masked token 82[MASKED_VAR_secret.pin]49
+            mock.addResponse(new LlmResponse("Verify order 82[MASKED_VAR_secret.pin]49", new TokenUsage(10, 10, 20), "mock",
+                List.of(
+                    new ToolCall("assert-1", "assert_text", MAPPER.createObjectNode()
+                        .put("selector", "#order-id")
+                        .put("expectedText", "82[MASKED_VAR_secret.pin]49")),
+                    new ToolCall("done-3", "complete_step", MAPPER.createObjectNode().put("summary", "Verified")))));
+        }
+
+        session.execute("""
+            data:
+              - testId: issue487WireEchoData
+            steps:
+              - Open ${issue487.url} in the browser
+              - 'Enter "82901749" into #search and click #apply-btn'
+              - 'Verify that #order-id shows "82901749"'
+            """);
+
+        $("#search-echo").shouldHave(text("82901749"));
+        $("#order-id").shouldHave(text("82901749"));
+
+        flushRecording(session);
+
+        if (!isReplay)
+        {
+            Assertions.assertTrue(capturedWireRequests.size() >= 2,
+                "Expected at least 2 wire requests captured");
+            Assertions.assertTrue(capturedWireRequests.get(1).userMessage().contains("82[MASKED_VAR_secret.pin]49"),
+                "Mock wire request must reproduce real LlmSanitizerHelper masking of 9017 inside 82901749");
+        }
+
+        final String browserProfile = Neodymium.getBrowserProfileName();
+        final File recordingFile = getTestResourceFile("playbooks/integration/programmatic/issue487_live_wire_echo_playbook_" + browserProfile + ".json");
+        Assertions.assertTrue(recordingFile.exists(), "Recorded wire-echo playbook file should exist on disk");
+
+        final String recordedJson = Files.readString(recordingFile.toPath(), StandardCharsets.UTF_8);
+        final JsonNode stepsNode = MAPPER.readTree(recordedJson);
+        Assertions.assertTrue(stepsNode.isArray() && stepsNode.size() == 3,
+            "Recorded wire-echo playbook should contain 3 steps");
+        Assertions.assertEquals("82901749",
+            stepsNode.get(1).path("toolCalls").get(0).path("arguments").path("text").asText(),
+            "Recorded fill text must unwind mid-alnum wire splice back to 82901749");
+        Assertions.assertEquals("82901749",
+            stepsNode.get(1).path("actions").get(0).path("value").asText());
+        Assertions.assertEquals("82901749",
+            stepsNode.get(2).path("toolCalls").get(0).path("arguments").path("expectedText").asText());
+        Assertions.assertFalse(recordedJson.contains("${secret.pin}"),
+            "Recorded playbook must never persist leaked ${secret.pin} partial placeholder");
+        Assertions.assertFalse(recordedJson.contains("[MASKED_VAR_"),
+            "Recorded playbook must never persist wire masking tokens");
     }
 }
