@@ -23,4 +23,27 @@ assert pomText.contains("<maven.build.timestamp.format>yyyyMMdd_HHmmss</maven.bu
 assert pomText.contains("<neodymium.defaultRunId>run_\${maven.build.timestamp}</neodymium.defaultRunId>") : "Generated pom.xml must configure neodymium.defaultRunId"
 assert pomText.contains("<surefire.forkNumber>\${surefire.forkNumber}</surefire.forkNumber>") : "Generated pom.xml must forward surefire.forkNumber"
 
+File agentsSkill = new File(projectDir, ".agents/skills/neodymium-test-authoring/SKILL.md")
+assert agentsSkill.exists() : ".agents/skills/neodymium-test-authoring/SKILL.md must exist in generated project"
+String skillText = agentsSkill.getText("UTF-8")
+assert skillText.contains("\${neodymium.url}") : "SKILL.md must preserve literal \${neodymium.url} placeholder"
+assert skillText.contains("\${var}") : "SKILL.md must preserve literal \${var} placeholder"
+
+File claudeSkill = new File(projectDir, ".claude/skills/neodymium-test-authoring/SKILL.md")
+assert claudeSkill.exists() : ".claude/skills/neodymium-test-authoring/SKILL.md must exist in generated project"
+
+File cursorRule = new File(projectDir, ".cursor/rules/neodymium-tests.mdc")
+assert cursorRule.exists() : ".cursor/rules/neodymium-tests.mdc must exist in generated project"
+
+File copilotInstructions = new File(projectDir, ".github/copilot-instructions.md")
+assert copilotInstructions.exists() : ".github/copilot-instructions.md must exist in generated project"
+
+File agentsMd = new File(projectDir, "AGENTS.md")
+assert agentsMd.exists() : "AGENTS.md must exist in generated project"
+assert agentsMd.getText("UTF-8").contains("\${neodymium.url}") : "AGENTS.md must preserve literal \${neodymium.url} placeholder"
+
+File claudeMd = new File(projectDir, "CLAUDE.md")
+assert claudeMd.exists() : "CLAUDE.md must exist in generated project"
+assert claudeMd.getText("UTF-8").contains("@AGENTS.md") : "CLAUDE.md must reference @AGENTS.md"
+
 

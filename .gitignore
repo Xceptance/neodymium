@@ -36,7 +36,7 @@ aura-allure-results-temp/
 
 # IDE/AI helper folders
 .idea
-.agents/
+/.agents/
 .gemini/
 .specify/
 .vscode/
