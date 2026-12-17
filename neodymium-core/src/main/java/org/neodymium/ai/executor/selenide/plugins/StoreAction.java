@@ -25,6 +25,8 @@ package org.neodymium.ai.executor.selenide.plugins;
 
 import java.util.List;
 import org.neodymium.ai.action.Action;
+import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import com.codeborne.selenide.SelenideElement;
@@ -75,6 +77,11 @@ public final class StoreAction implements BrowserActionPlugin
             throw new IllegalArgumentException("STORE action requires a 'value' indicating the variable name to store the captured text.");
         }
 
+        final SessionData sessionData = this.context != null ? this.context.getSessionData() : null;
+        final String trimmedVarName = variableName.trim();
+        final DataEntry existing = sessionData != null ? sessionData.getEntry(trimmedVarName) : null;
+        final boolean isSensitive = SessionData.isSensitiveKey(trimmedVarName)
+            || (existing != null && existing.sensitive());
         final List<String> values = action.getValues();
         final String valueToStore;
 
@@ -89,7 +96,8 @@ public final class StoreAction implements BrowserActionPlugin
             {
                 valueToStore = literalValue;
             }
-            LOG.debug("   ✅ STORED literal variable '{}' with value '{}'", variableName, valueToStore);
+            LOG.debug("   ✅ STORED literal variable '{}' with value '{}'",
+                trimmedVarName, isSensitive ? "${" + trimmedVarName + "}" : valueToStore);
         }
         else
         {
@@ -107,19 +115,19 @@ public final class StoreAction implements BrowserActionPlugin
                 {
                     valueToStore = trimmedText;
                 }
-                LOG.debug("   ✅ STORED element variable '{}' with value '{}'", variableName, valueToStore);
+                LOG.debug("   ✅ STORED element variable '{}' with value '{}'",
+                    trimmedVarName, isSensitive ? "${" + trimmedVarName + "}" : valueToStore);
             }
             else
             {
                 valueToStore = "";
-                LOG.debug("   ✅ STORED element variable '{}' with empty value (element text was null)", variableName);
+                LOG.debug("   ✅ STORED element variable '{}' with empty value (element text was null)", trimmedVarName);
             }
         }
 
-        if (this.context != null && this.context.getSessionData() != null)
+        if (sessionData != null)
         {
-            final boolean isSensitive = variableName.toLowerCase().contains("password") || variableName.toLowerCase().contains("secret");
-            this.context.getSessionData().putDynamic(variableName, valueToStore, isSensitive);
+            sessionData.putStored(trimmedVarName, valueToStore, isSensitive);
         }
     }
 }

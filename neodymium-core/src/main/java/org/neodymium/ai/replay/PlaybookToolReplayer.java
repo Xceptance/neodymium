@@ -49,10 +49,12 @@ import org.neodymium.ai.pipeline.ConclusiveFailureException;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.pipeline.steps.AgentToolLoopStep;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.tool.AiTool;
 import org.neodymium.ai.tool.SimpleToolContext;
 import org.neodymium.ai.tool.ToolCall;
+import org.neodymium.ai.tool.ToolCallFieldWalker;
 import org.neodymium.ai.tool.ToolCallVariableResolver;
 import org.neodymium.ai.tool.ToolContext;
 import org.neodymium.ai.tool.ToolRegistry;
@@ -167,9 +169,16 @@ public final class PlaybookToolReplayer
 
         final ToolRegistry effectiveRegistry = registry != null ? registry : createDefaultRegistry();
         final ToolContext effectiveContext = context != null ? context : new SimpleToolContext(effectiveRegistry);
-        if (sessionData != null && effectiveContext.getVariable("neodymium.sessionData", SessionData.class).isEmpty())
+        final AiSession session = effectiveContext.getVariable("neodymium.session", AiSession.class).orElse(null);
+        final SessionData effectiveSessionData = sessionData != null
+            ? sessionData
+            : effectiveContext.getVariable("neodymium.sessionData", SessionData.class)
+                .or(() -> effectiveContext.getVariable("neodymium.executionContext", ExecutionContext.class)
+                    .map(ExecutionContext::getSessionData))
+                .orElseGet(() -> session != null ? session.getSessionData() : null);
+        if (effectiveSessionData != null && effectiveContext.getVariable("neodymium.sessionData", SessionData.class).isEmpty())
         {
-            effectiveContext.setVariable("neodymium.sessionData", sessionData);
+            effectiveContext.setVariable("neodymium.sessionData", effectiveSessionData);
         }
         final TargetExecutor effectiveExecutor = targetExecutor != null
             ? targetExecutor
@@ -185,7 +194,6 @@ public final class PlaybookToolReplayer
 
         LOGGER.info("▶ Replaying {} tool calls for step: \"{}\"", toolCalls.size(), step.getInstruction());
 
-        final AiSession session = effectiveContext.getVariable("neodymium.session", AiSession.class).orElse(null);
         final ExecutionMode executionMode = effectiveContext.getVariable("neodymium.executionMode", ExecutionMode.class)
                 .orElseGet(() -> {
                     if (session != null && session.getExecutionMode() != null)
@@ -200,7 +208,7 @@ public final class PlaybookToolReplayer
         for (int i = 0; i < toolCalls.size(); i++)
         {
             final ToolCall rawCall = toolCalls.get(i);
-            final ToolCall variableResolvedCall = resolveVariables(rawCall, sessionData);
+            final ToolCall variableResolvedCall = resolveVariables(rawCall, effectiveSessionData);
 
             // Attempt locator self-healing if candidates or DomFeatureVector are available,
             // strictly bypassing in REPLAY_STRICT or when healing is unsupported
@@ -250,12 +258,12 @@ public final class PlaybookToolReplayer
                 try
                 {
                     result = toolOpt.get().execute(finalCall, effectiveContext);
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, true);
-                    syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed);
+                    dispatchActionEvent(step, session, effectiveSessionData, rawCall, finalCall, isToolHealed, true);
+                    syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed, effectiveSessionData);
                 }
                 catch (final AssertionError e)
                 {
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
+                    dispatchActionEvent(step, session, effectiveSessionData, rawCall, finalCall, isToolHealed, false);
                     step.setStatus(PlaybookStepStatus.FAILED);
                     step.setFailed(true);
                     step.setFailureReason(e.getMessage());
@@ -290,8 +298,8 @@ public final class PlaybookToolReplayer
                             try
                             {
                                 retryResult = toolOpt.get().execute(reactiveHealedCall, effectiveContext);
-                                dispatchActionEvent(session, sessionData, rawCall, reactiveHealedCall, true, true);
-                                syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, reactiveHealedCall, true);
+                                dispatchActionEvent(step, session, effectiveSessionData, rawCall, reactiveHealedCall, true, true);
+                                syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, reactiveHealedCall, true, effectiveSessionData);
                                 anyHealed = true;
                             }
                             catch (final Exception retryEx)
@@ -307,7 +315,7 @@ public final class PlaybookToolReplayer
                     }
                     else
                     {
-                        dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
+                        dispatchActionEvent(step, session, effectiveSessionData, rawCall, finalCall, isToolHealed, false);
                         step.setStatus(PlaybookStepStatus.FAILED);
                         step.setFailed(true);
                         step.setFailureReason(e.getMessage());
@@ -326,12 +334,12 @@ public final class PlaybookToolReplayer
                 {
                     effectiveExecutor.execute(mapped);
                     result = ToolResult.success(finalCall.callId(), "Action executed via TargetExecutor");
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, true);
-                    syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed);
+                    dispatchActionEvent(step, session, effectiveSessionData, rawCall, finalCall, isToolHealed, true);
+                    syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, finalCall, isToolHealed, effectiveSessionData);
                 }
                 catch (final AssertionError e)
                 {
-                    dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
+                    dispatchActionEvent(step, session, effectiveSessionData, rawCall, finalCall, isToolHealed, false);
                     step.setStatus(PlaybookStepStatus.FAILED);
                     step.setFailed(true);
                     step.setFailureReason(e.getMessage());
@@ -367,8 +375,8 @@ public final class PlaybookToolReplayer
                             {
                                 effectiveExecutor.execute(reactiveMapped);
                                 retryResult = ToolResult.success(reactiveHealedCall.callId(), "Action executed via TargetExecutor after reactive self-healing");
-                                dispatchActionEvent(session, sessionData, rawCall, reactiveHealedCall, true, true);
-                                syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, reactiveHealedCall, true);
+                                dispatchActionEvent(step, session, effectiveSessionData, rawCall, reactiveHealedCall, true, true);
+                                syncStepActionOnSuccess(step, i, rawCall, variableResolvedCall, reactiveHealedCall, true, effectiveSessionData);
                                 anyHealed = true;
                             }
                             catch (final Exception retryEx)
@@ -384,7 +392,7 @@ public final class PlaybookToolReplayer
                     }
                     else
                     {
-                        dispatchActionEvent(session, sessionData, rawCall, finalCall, isToolHealed, false);
+                        dispatchActionEvent(step, session, effectiveSessionData, rawCall, finalCall, isToolHealed, false);
                         step.setStatus(PlaybookStepStatus.FAILED);
                         step.setFailed(true);
                         step.setFailureReason(e.getMessage());
@@ -440,6 +448,7 @@ public final class PlaybookToolReplayer
     }
 
     private static void dispatchActionEvent(
+        final PlaybookStep step,
         final AiSession session,
         final SessionData sessionData,
         final ToolCall rawCall,
@@ -456,12 +465,18 @@ public final class PlaybookToolReplayer
         final SessionData effectiveSessionData = sessionData != null ? sessionData : session.getSessionData();
         final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
         final ToolCall baseCall = rawCall != null ? rawCall : finalCall;
+        final SanitizationContext stepCtx = effectiveSessionData != null && step != null
+            ? SanitizationContext.forStep(step, effectiveSessionData)
+            : null;
         final ToolCall normalizedCanonical = effectiveSessionData != null && baseCall != null
-            ? ToolCallVariableResolver.normalizePlaceholders(baseCall, effectiveSessionData)
+            ? (stepCtx != null
+                ? ToolCallVariableResolver.normalizePlaceholders(
+                    baseCall, effectiveSessionData, stepCtx.explicitStepVariables())
+                : ToolCallVariableResolver.normalizePlaceholders(baseCall, effectiveSessionData))
             : baseCall;
         final Action mappedCanonical = AgentToolLoopStep.mapToolCallToAction(normalizedCanonical);
         final Action canonicalAction = effectiveSessionData != null
-            ? sanitizer.sanitize(mappedCanonical, effectiveSessionData)
+            ? sanitizer.sanitize(mappedCanonical, effectiveSessionData, stepCtx)
             : mappedCanonical;
 
         ToolCall safeResolvedCall = baseCall;
@@ -484,7 +499,7 @@ public final class PlaybookToolReplayer
         Action resolvedAction = AgentToolLoopStep.mapToolCallToAction(safeResolvedCall);
         if (effectiveSessionData != null)
         {
-            resolvedAction = sanitizer.sanitizeSensitiveOnly(resolvedAction, effectiveSessionData);
+            resolvedAction = sanitizer.sanitizeSecretsOnly(resolvedAction, effectiveSessionData, stepCtx);
         }
 
         if (isHealed && canonicalAction != null)
@@ -508,7 +523,8 @@ public final class PlaybookToolReplayer
         final ToolCall rawCall,
         final ToolCall canonicalCall,
         final ToolCall finalCall,
-        final boolean isHealed
+        final boolean isHealed,
+        final SessionData sessionData
     )
     {
         if (step == null)
@@ -518,7 +534,7 @@ public final class PlaybookToolReplayer
 
         if (isHealed)
         {
-            syncHealedToolCall(step, callIndex, rawCall, finalCall);
+            syncHealedToolCall(step, callIndex, rawCall, finalCall, sessionData);
         }
 
         if (step.getActions() == null || callIndex < 0 || callIndex >= step.getActions().size())
@@ -532,27 +548,59 @@ public final class PlaybookToolReplayer
             return;
         }
 
-        if (isHealed && canonicalCall != null)
+        if (isHealed && (rawCall != null || canonicalCall != null))
         {
-            final Action canonicalAction = AgentToolLoopStep.mapToolCallToAction(canonicalCall);
+            final Action rawMappedAction = AgentToolLoopStep.mapToolCallToAction(rawCall != null ? rawCall : canonicalCall);
             final Action resolvedAction = AgentToolLoopStep.mapToolCallToAction(finalCall);
-            final String origTarget = canonicalAction.getExpectedTarget() != null && !canonicalAction.getExpectedTarget().isBlank()
-                ? canonicalAction.getExpectedTarget()
-                : canonicalAction.getTarget();
-            final Action updated = act.withTarget(resolvedAction.getTarget());
-            updated.setExpectedTarget(origTarget);
-            updated.setOriginalTarget(origTarget);
-            updated.setHealedFrom(origTarget);
-            updated.setHealed(true);
+            final String origTarget = act.getExpectedTarget() != null && !act.getExpectedTarget().isBlank()
+                ? act.getExpectedTarget()
+                : (rawMappedAction.getExpectedTarget() != null && !rawMappedAction.getExpectedTarget().isBlank()
+                    ? rawMappedAction.getExpectedTarget()
+                    : rawMappedAction.getTarget());
             final DomFeatureVector healedVector = parseDomFeatureVector(finalCall);
-            if (healedVector != null)
+            final Action persistedAction;
+            if (sessionData != null)
             {
-                updated.setDomFeatureVector(healedVector);
+                final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+                final SanitizationContext stepCtx = SanitizationContext.forStep(step, sessionData);
+                final Action scrubbedBase = sanitizer.sanitizeSecretsOnly(act, sessionData, stepCtx);
+                final List<String> tempValues = "store".equals(ToolCallFieldWalker.normalizeToolName(act.getType())) && act.getValues() != null
+                    ? act.getValues()
+                    : List.of();
+                final Action tempOrig = new Action(act.getType(), origTarget != null ? origTarget : "", tempValues, "", "");
+                tempOrig.setDomFeatureVector(healedVector);
+                final Action scrubbedHealedMeta = sanitizer.sanitizeSecretsOnly(tempOrig, sessionData, stepCtx);
+                final String scrubbedOrig = origTarget != null ? scrubbedHealedMeta.getTarget() : null;
+                final String sanitizedHealedTarget = sanitizer.sanitize(
+                    new Action(act.getType(), resolvedAction.getTarget(), tempValues, "", ""),
+                    sessionData, stepCtx).getTarget();
+                final DomFeatureVector sanitizedHealedVector = healedVector != null
+                    ? scrubbedHealedMeta.getDomFeatureVector()
+                    : scrubbedBase.getDomFeatureVector();
+                persistedAction = applyHealedActionMetadata(
+                    scrubbedBase.withTarget(sanitizedHealedTarget),
+                    scrubbedOrig,
+                    act.getSubStepIndex(),
+                    scrubbedBase.getSubStepInstruction(),
+                    sanitizedHealedVector);
+                if (persistedAction.getToolCall() != null && callIndex < step.getToolCalls().size())
+                {
+                    persistedAction.setToolCall(step.getToolCalls().get(callIndex));
+                }
             }
-            step.getActions().set(callIndex, updated);
+            else
+            {
+                persistedAction = applyHealedActionMetadata(
+                    act.withTarget(resolvedAction.getTarget()),
+                    origTarget,
+                    act.getSubStepIndex(),
+                    act.getSubStepInstruction(),
+                    healedVector);
+            }
+            step.getActions().set(callIndex, persistedAction);
             if (callIndex == 0 && healedVector != null && step.getDomFeatureVector() != null)
             {
-                step.setDomFeatureVector(healedVector);
+                step.setDomFeatureVector(persistedAction.getDomFeatureVector());
             }
         }
         else if (!isHealed && act.isHealed())
@@ -565,11 +613,32 @@ public final class PlaybookToolReplayer
         }
     }
 
+    private static Action applyHealedActionMetadata(
+            final Action targetAction,
+            final String origTarget,
+            final Integer subStepIndex,
+            final String subStepInstruction,
+            final DomFeatureVector healedVector)
+    {
+        targetAction.setExpectedTarget(origTarget);
+        targetAction.setOriginalTarget(origTarget);
+        targetAction.setHealedFrom(origTarget);
+        targetAction.setHealed(true);
+        targetAction.setSubStepIndex(subStepIndex);
+        targetAction.setSubStepInstruction(subStepInstruction);
+        if (healedVector != null)
+        {
+            targetAction.setDomFeatureVector(healedVector);
+        }
+        return targetAction;
+    }
+
     private static void syncHealedToolCall(
         final PlaybookStep step,
         final int callIndex,
         final ToolCall rawCall,
-        final ToolCall finalCall
+        final ToolCall finalCall,
+        final SessionData sessionData
     )
     {
         final List<ToolCall> updatedCalls = new ArrayList<>(step.getToolCalls());
@@ -578,8 +647,51 @@ public final class PlaybookToolReplayer
             return;
         }
 
-        // Preserve variable placeholders in rawCall (e.g. ${searchPhrase}) while syncing only locator/DOM identity
-        updatedCalls.set(callIndex, overlayHealedLocatorArgs(rawCall, finalCall));
+        // Preserve variable placeholders and unchanged literals in rawCall while sanitizing only newly healed locator/DOM args
+        final ToolCall sanitizedCall;
+        if (sessionData != null)
+        {
+            final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+            final SanitizationContext stepCtx = SanitizationContext.forStep(step, sessionData);
+            final ToolCall scrubbedRawCall = sanitizer.sanitizeSecretsOnly(rawCall, sessionData, stepCtx);
+            final ObjectNode healedOnlyArgs = MAPPER.createObjectNode();
+            final JsonNode rawArgs = rawCall.arguments();
+            final JsonNode finalArgs = finalCall.arguments();
+            if ("store".equals(ToolCallFieldWalker.normalizeToolName(rawCall.toolName())))
+            {
+                for (final String storeCtxKey : List.of("variableName", "variable", "name", "key", "values", "value"))
+                {
+                    if (rawArgs != null && rawArgs.hasNonNull(storeCtxKey))
+                    {
+                        healedOnlyArgs.set(storeCtxKey, rawArgs.get(storeCtxKey).deepCopy());
+                    }
+                    else if (finalArgs != null && finalArgs.hasNonNull(storeCtxKey))
+                    {
+                        healedOnlyArgs.set(storeCtxKey, finalArgs.get(storeCtxKey).deepCopy());
+                    }
+                }
+            }
+            if (finalArgs != null)
+            {
+                for (final String key : List.of("selector", "target", "x", "y", "domFeatureVector"))
+                {
+                    if (finalArgs.hasNonNull(key))
+                    {
+                        healedOnlyArgs.set(key, finalArgs.get(key).deepCopy());
+                    }
+                }
+            }
+            final ToolCall sanitizedHealedOnly = sanitizer.sanitizeToolCall(
+                new ToolCall(rawCall.callId(), rawCall.toolName(), healedOnlyArgs),
+                sessionData,
+                stepCtx);
+            sanitizedCall = overlayHealedLocatorArgs(scrubbedRawCall, sanitizedHealedOnly);
+        }
+        else
+        {
+            sanitizedCall = overlayHealedLocatorArgs(rawCall, finalCall);
+        }
+        updatedCalls.set(callIndex, sanitizedCall);
         step.setToolCalls(updatedCalls);
     }
 

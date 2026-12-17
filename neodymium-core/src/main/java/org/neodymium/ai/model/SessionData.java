@@ -71,6 +71,23 @@ public final class SessionData
     private final Map<Integer, Map<String, DataEntry>> dynamicHistory = new ConcurrentHashMap<>();
 
     /**
+     * Synchronization lock coordinating multi-collection mutations ({@code dynamicData},
+     * {@code storedVariableKeys}, and step snapshots).
+     */
+    private final Object stateLock = new Object();
+
+    /**
+     * Tracks runtime variables explicitly captured via {@code STORE} actions/tools, keeping them separate from
+     * pre-populated static/dynamic dataset variables while preserving insertion order.
+     */
+    private final Set<String> storedVariableKeys = new LinkedHashSet<>();
+
+    /**
+     * History mapping step index to an ordered snapshot copy of stored variable names at the start of that step.
+     */
+    private final Map<Integer, Set<String>> storedVariableHistory = new ConcurrentHashMap<>();
+
+    /**
      * Tracks sensitive fallback keys (from Neodymium test data, JVM system properties, or Neodymium configuration)
      * actually resolved via {@link #getEntry(String)} during this session so their exact referenced key names
      * remain visible to sanitizers while still resolving live values dynamically.
@@ -127,7 +144,44 @@ public final class SessionData
      */
     public void putDynamic(final String key, final Object value, final boolean sensitive)
     {
-        this.dynamicData.put(key, new DataEntry(value, sensitive));
+        synchronized (this.stateLock)
+        {
+            this.dynamicData.put(key, new DataEntry(value, sensitive));
+        }
+    }
+
+    /**
+     * Puts a runtime variable captured via a {@code STORE} action/tool into the dynamic data layer
+     * and records its key name so step-scoped sanitizers can recognize stored variables cleanly.
+     *
+     * @param key the variable key name
+     * @param value the variable object value
+     * @param sensitive true if the value is sensitive and must be masked, false otherwise
+     */
+    public void putStored(final String key, final Object value, final boolean sensitive)
+    {
+        if (key == null || key.isBlank())
+        {
+            return;
+        }
+        synchronized (this.stateLock)
+        {
+            putDynamic(key, value, sensitive);
+            this.storedVariableKeys.add(key);
+        }
+    }
+
+    /**
+     * Returns an unmodifiable view of variable names explicitly captured via {@link #putStored(String, Object, boolean)}.
+     *
+     * @return set of stored runtime variable names
+     */
+    public Set<String> getStoredVariableNames()
+    {
+        synchronized (this.stateLock)
+        {
+            return Collections.unmodifiableSet(new LinkedHashSet<>(this.storedVariableKeys));
+        }
     }
 
     /**
@@ -310,7 +364,11 @@ public final class SessionData
      */
     public void captureSnapshot(final int stepIndex)
     {
-        this.dynamicHistory.put(stepIndex, new HashMap<>(this.dynamicData));
+        synchronized (this.stateLock)
+        {
+            this.dynamicHistory.put(stepIndex, new HashMap<>(this.dynamicData));
+            this.storedVariableHistory.put(stepIndex, new LinkedHashSet<>(this.storedVariableKeys));
+        }
     }
 
     /**
@@ -321,15 +379,25 @@ public final class SessionData
      */
     public void rollbackToStep(final int stepIndex)
     {
-        final Map<String, DataEntry> snapshot = this.dynamicHistory.get(stepIndex);
-        if (snapshot != null)
+        synchronized (this.stateLock)
         {
-            this.dynamicData.clear();
-            this.dynamicData.putAll(snapshot);
+            final Map<String, DataEntry> snapshot = this.dynamicHistory.get(stepIndex);
+            if (snapshot != null)
+            {
+                this.dynamicData.clear();
+                this.dynamicData.putAll(snapshot);
+            }
+            final Set<String> storedSnapshot = this.storedVariableHistory.get(stepIndex);
+            if (storedSnapshot != null)
+            {
+                this.storedVariableKeys.clear();
+                this.storedVariableKeys.addAll(storedSnapshot);
+            }
+
+            // Remove history for steps after the rollback target
+            this.dynamicHistory.keySet().removeIf(idx -> idx > stepIndex);
+            this.storedVariableHistory.keySet().removeIf(idx -> idx > stepIndex);
         }
-        
-        // Remove history for steps after the rollback target
-        this.dynamicHistory.keySet().removeIf(idx -> idx > stepIndex);
     }
 
     /**

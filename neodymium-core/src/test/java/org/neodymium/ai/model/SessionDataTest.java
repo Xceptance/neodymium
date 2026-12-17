@@ -30,9 +30,19 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.action.Action;
+import org.neodymium.ai.executor.selenide.plugins.StoreAction;
+import org.neodymium.ai.pipeline.ExecutionContext;
+import org.neodymium.ai.tool.SimpleToolContext;
+import org.neodymium.ai.tool.ToolCall;
+import org.neodymium.ai.tool.ToolRegistry;
+import org.neodymium.ai.tool.ToolResult;
+import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import org.neodymium.util.Neodymium;
 
 /**
@@ -862,6 +872,105 @@ public final class SessionDataTest
         {
             Neodymium.clearThreadContext();
         }
+    }
+
+    /**
+     * Verifies that {@link SessionData#putStored(String, Object, boolean)} tracks runtime-captured variables
+     * separately from {@link SessionData#putDynamic(String, Object, boolean)} and participates in step snapshot rollback.
+     */
+    @Test
+    public void testPutStoredTrackingAndSnapshotRollback()
+    {
+        final SessionData session = new SessionData();
+        session.putDynamic("datasetTerm", "table", false);
+        session.putStored("initialOrderId", "ORD-100", false);
+
+        assertFalse(session.getStoredVariableNames().contains("datasetTerm"));
+        assertTrue(session.getStoredVariableNames().contains("initialOrderId"));
+
+        session.captureSnapshot(1);
+        session.putStored("stepTwoOrderId", "ORD-200", false);
+        assertTrue(session.getStoredVariableNames().contains("stepTwoOrderId"));
+        assertEquals("ORD-200", session.get("stepTwoOrderId"));
+
+        session.rollbackToStep(1);
+        assertTrue(session.getStoredVariableNames().contains("initialOrderId"));
+        assertFalse(session.getStoredVariableNames().contains("stepTwoOrderId"));
+        assertNull(session.get("stepTwoOrderId"));
+        assertEquals("table", session.get("datasetTerm"));
+
+        // Blank/null putStored keys ignored safely and insertion order + isSensitiveKey aligned
+        session.putStored(null, "ignored", false);
+        session.putStored("   ", "ignored", false);
+        assertNull(session.get("   "));
+        session.putStored("secondVar", "v2", false);
+        session.putStored("serviceToken", "secretTokVal", SessionData.isSensitiveKey("serviceToken"));
+        assertTrue(session.getEntry("serviceToken").sensitive());
+        assertFalse(SessionData.isSensitiveKey("passwordLength"));
+        assertEquals(List.of("initialOrderId", "secondVar", "serviceToken"), List.copyOf(session.getStoredVariableNames()));
+    }
+
+    /**
+     * Verifies that overwriting an explicitly sensitive non-heuristic key via {@link StoreAction}
+     * preserves its sensitive flag instead of downgrading it to non-sensitive.
+     *
+     * @throws Exception if execution fails
+     */
+    @Test
+    public void testStoreActionPreservesExistingSensitivityOnNonHeuristicKey() throws Exception
+    {
+        final SessionData session = new SessionData();
+        session.putDynamic("pin", "9017", true);
+        final ExecutionContext execCtx = new ExecutionContext(session);
+        final Action storeAct = new Action("STORE", "", List.of("pin", "4321"), "Update pin", "");
+        new StoreAction(execCtx).execute(storeAct);
+
+        assertTrue(session.getEntry("pin").sensitive(), "Explicitly sensitive entry must retain sensitivity on overwrite");
+        assertEquals("4321", session.get("pin"));
+        assertTrue(session.getStoredVariableNames().contains("pin"));
+    }
+
+    /**
+     * Verifies that the browser {@code store} tool preserves existing sensitivity on non-heuristic keys,
+     * records stored variable names via {@link SessionData#putStored(String, Object, boolean)},
+     * and masks sensitive values in its JSON response.
+     *
+     * @throws Exception if execution fails
+     */
+    @Test
+    public void testBrowserStoreToolPreservesExistingSensitivityAndMasksResult() throws Exception
+    {
+        final ToolRegistry toolRegistry = new ToolRegistry();
+        BrowserToolProvider.registerBrowserTools(toolRegistry);
+
+        final SessionData session = new SessionData();
+        session.putDynamic("pin", "9017", true);
+        final ExecutionContext execCtx = new ExecutionContext(session);
+        final SimpleToolContext toolCtx = new SimpleToolContext(toolRegistry);
+        toolCtx.setVariable("neodymium.executionContext", execCtx);
+
+        final ToolResult sensResult = toolRegistry.getTool("store").orElseThrow().execute(
+            new ToolCall("st-sens", "store", JsonNodeFactory.instance.objectNode()
+                .put("variableName", "pin")
+                .put("value", "4321")),
+            toolCtx);
+        assertEquals(ToolResult.Status.SUCCESS, sensResult.status());
+        assertTrue(sensResult.content().contains("${pin}"));
+        assertFalse(sensResult.content().contains("4321"));
+        assertTrue(session.getEntry("pin").sensitive(),
+            "Browser store tool must preserve sensitivity on non-heuristic sensitive entry");
+        assertEquals("4321", session.get("pin"));
+        assertTrue(session.getStoredVariableNames().contains("pin"));
+
+        final ToolResult pubResult = toolRegistry.getTool("store").orElseThrow().execute(
+            new ToolCall("st-pub", "store", JsonNodeFactory.instance.objectNode()
+                .put("variableName", "orderQty")
+                .put("value", "5")),
+            toolCtx);
+        assertEquals(ToolResult.Status.SUCCESS, pubResult.status());
+        assertTrue(pubResult.content().contains("5"));
+        assertFalse(session.getEntry("orderQty").sensitive());
+        assertEquals("5", session.get("orderQty"));
     }
 
     private static void restoreSystemProperty(final String key, final String previousValue)

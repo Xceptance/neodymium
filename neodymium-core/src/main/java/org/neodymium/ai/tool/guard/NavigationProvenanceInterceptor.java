@@ -41,6 +41,7 @@ import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolCallVariableResolver;
 import org.neodymium.ai.tool.ToolContext;
@@ -191,7 +192,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 || targetLower.startsWith("file:")
                 || targetLower.startsWith("/\\"))
         {
-            final String safeTarget = sanitizeForMessage(resolvedTarget, sessionData);
+            final String safeTarget = sanitizeForMessage(resolvedTarget, execContext, sessionData);
             return InterceptionVerdict.reject(call.callId(),
                     "Navigation to unsafe scheme or path '" + safeTarget + "' is prohibited.");
         }
@@ -243,7 +244,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         if (parsed == null)
         {
             return blockOrEscalate(call, context, sessionData,
-                    "Malformed navigation URL '" + sanitizeForMessage(resolvedTarget, sessionData) + "' blocked.",
+                    "Malformed navigation URL '" + sanitizeForMessage(resolvedTarget, execContext, sessionData) + "' blocked.",
                     MALFORMED_URL_RECOMMENDATION);
         }
 
@@ -272,7 +273,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             return InterceptionVerdict.allow("Rule C: Relative path/query provenance matched step instruction");
         }
 
-        final String safeTarget = sanitizeForMessage(resolvedTarget, sessionData);
+        final String safeTarget = sanitizeForMessage(resolvedTarget, execContext, sessionData);
         return blockOrEscalate(
                 call,
                 context,
@@ -319,6 +320,12 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             {
                 return null;
             }
+            return blockOrEscalate(
+                    call,
+                    context,
+                    sessionData,
+                    "HTTP Basic Auth credentials supplied to 'navigate' do not match the step instruction or active session placeholders.",
+                    buildBasicAuthMismatchRecommendation(resolveExecutionContext(context), sessionData));
         }
 
         final boolean usernameOk = rawUsername.isEmpty()
@@ -489,7 +496,8 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
                 return false;
             }
             final int end = idx + token.length();
-            final boolean leftValid = idx == 0 || !isCredentialWordChar(text.charAt(idx - 1));
+            final boolean leftValid = idx == 0
+                    || (!isCredentialWordChar(text.charAt(idx - 1)) && text.charAt(idx - 1) != '$');
             final boolean rightValid = end == text.length() || !isCredentialWordChar(text.charAt(end));
             if (leftValid && rightValid)
             {
@@ -512,7 +520,7 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
             final String baseReason,
             final String recommendation)
     {
-        final String sanitizedReason = sanitizeForMessage(baseReason, sessionData);
+        final String sanitizedReason = sanitizeForMessage(baseReason, resolveExecutionContext(context), sessionData);
         final int attempt = incrementBlockedAttempts(context);
         if (attempt >= 2)
         {
@@ -1354,9 +1362,11 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         if (stepObj instanceof final PlaybookStep step)
         {
             appendResolved(sb, step.getInstruction(), sessionData);
+            appendResolved(sb, step.getRawInstruction(), sessionData);
             if (step.getParent() != null)
             {
                 appendResolved(sb, step.getParent().getInstruction(), sessionData);
+                appendResolved(sb, step.getParent().getRawInstruction(), sessionData);
             }
         }
 
@@ -1426,13 +1436,45 @@ public final class NavigationProvenanceInterceptor implements ToolInterceptor
         return name;
     }
 
-    private static String sanitizeForMessage(final String text, final SessionData sessionData)
+    private static String buildBasicAuthMismatchRecommendation(
+            final ExecutionContext execContext,
+            final SessionData sessionData)
+    {
+        if (sessionData != null)
+        {
+            final SanitizationContext stepCtx = SanitizationContext.forExecutionContext(execContext, sessionData, true);
+            if (stepCtx.strictStepScoped() && !stepCtx.sensitiveAllowedVariables().isEmpty())
+            {
+                final StringBuilder sb = new StringBuilder(
+                    "This step requests HTTP Basic Auth — keep 'username' and 'password' on 'navigate' and pass the exact placeholder(s) verbatim: ");
+                boolean first = true;
+                for (final String key : stepCtx.sensitiveAllowedVariables())
+                {
+                    if (!first)
+                    {
+                        sb.append(", ");
+                    }
+                    sb.append("${").append(key).append("}");
+                    first = false;
+                }
+                sb.append(".");
+                return sb.toString();
+            }
+        }
+        return "This step requests HTTP Basic Auth — keep 'username' and 'password' on 'navigate' and pass the exact credentials or ${variable} placeholders referenced by the step.";
+    }
+
+    private static String sanitizeForMessage(
+            final String text,
+            final ExecutionContext execContext,
+            final SessionData sessionData)
     {
         if (text == null || sessionData == null)
         {
             return text;
         }
-        return new DefaultActionSanitizer().sanitizeText(text, sessionData);
+        final SanitizationContext stepCtx = SanitizationContext.forExecutionContext(execContext, sessionData, true);
+        return new DefaultActionSanitizer().sanitizeSecretsOnlyText(text, sessionData, stepCtx);
     }
 
     private record ParsedTarget(

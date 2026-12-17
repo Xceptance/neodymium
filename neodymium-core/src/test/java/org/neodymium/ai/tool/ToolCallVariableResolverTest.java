@@ -23,6 +23,7 @@
  */
 package org.neodymium.ai.tool;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -514,5 +515,133 @@ public class ToolCallVariableResolverTest
         Assertions.assertSame(nonSensitiveCall, ToolCallVariableResolver.normalizePlaceholders(nonSensitiveCall, sessionData));
         final ToolCall navRaw = new ToolCall("c12", "navigate", navArgs);
         Assertions.assertSame(navRaw, ToolCallVariableResolver.normalizePlaceholders(navRaw, sessionData));
+    }
+
+    @Test
+    public void testResolvesNestedBranchAndFillFormJsonStringViaCanonicalWalker()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("productName", "Running Shoes", false);
+        sessionData.putDynamic("secretToken", "tok-999", true);
+
+        final ObjectNode jsonStrFormArgs = MAPPER.createObjectNode()
+            .put("fields", "[{\"selector\":\"#item\",\"value\":\"${productName}\"}]");
+        final ToolCall resolvedForm = ToolCallVariableResolver.resolveVariables(
+            new ToolCall("ff", "fill_form", jsonStrFormArgs), sessionData);
+        Assertions.assertTrue(resolvedForm.arguments().path("fields").asText().contains("Running Shoes"));
+
+        final ObjectNode branchArgs = MAPPER.createObjectNode();
+        final ObjectNode serializedAction = branchArgs.putArray("then").addObject();
+        serializedAction.put("type", "TYPE");
+        serializedAction.put("target", "#field");
+        serializedAction.put("value", "${secretToken}");
+        serializedAction.putObject("toolCall")
+            .put("callId", "inner-1")
+            .put("toolName", "fill")
+            .putObject("arguments")
+            .put("selector", "#field")
+            .put("text", "${productName}");
+
+        final ToolCall resolvedNonSensitive = ToolCallVariableResolver.resolveNonSensitiveVariables(
+            new ToolCall("b1", "branch", branchArgs), sessionData);
+        final JsonNode thenNode = resolvedNonSensitive.arguments().path("then").get(0);
+        Assertions.assertEquals("${secretToken}", thenNode.path("value").asText());
+        Assertions.assertEquals("Running Shoes",
+            thenNode.path("toolCall").path("arguments").path("text").asText());
+    }
+
+    @Test
+    public void testResolvesSkipNamedFieldsCustomToolsAssertAttributeWithEqualsAndScriptArgs()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("attrName", "href", false);
+        sessionData.putDynamic("op", "GT", false);
+        sessionData.putDynamic("orderId", "ORD-99", false);
+        sessionData.putDynamic("shipping.state", "CA", false);
+        sessionData.putDynamic("path", "cart", false);
+        sessionData.putDynamic("userName", "alice", false);
+
+        // Parameterized browser metadata args (FieldRole.SKIP) still resolve at runtime
+        final ToolCall assertCount = new ToolCall("acOp", "assert_count",
+            MAPPER.createObjectNode().put("selector", ".card").put("operator", "${op}").put("compareToVariable", "prevCount"));
+        final ToolCall resolvedCount = ToolCallVariableResolver.resolveVariables(assertCount, sessionData);
+        Assertions.assertEquals("GT", resolvedCount.arguments().path("operator").asText());
+        Assertions.assertEquals("prevCount", resolvedCount.arguments().path("compareToVariable").asText());
+
+        // Custom / REST tool payloads with generic keys (id, state) resolve cleanly
+        final ToolCall customTool = new ToolCall("co1", "create_order",
+            MAPPER.createObjectNode().put("id", "${orderId}").put("state", "${shipping.state}"));
+        final ToolCall resolvedCustom = ToolCallVariableResolver.resolveVariables(customTool, sessionData);
+        Assertions.assertEquals("ORD-99", resolvedCustom.arguments().path("id").asText());
+        Assertions.assertEquals("CA", resolvedCustom.arguments().path("state").asText());
+
+        // assert_attribute with separate 'attribute' and 'value' containing '=' resolves URL path before '='
+        final ToolCall assertAttr = new ToolCall("aa1", "assert_attribute",
+            MAPPER.createObjectNode().put("selector", "#a").put("attribute", "${attrName}").put("value", "https://example.com/${path}?q=1"));
+        final ToolCall resolvedAttr = ToolCallVariableResolver.resolveVariables(assertAttr, sessionData);
+        Assertions.assertEquals("href", resolvedAttr.arguments().path("attribute").asText());
+        Assertions.assertEquals("https://example.com/cart?q=1", resolvedAttr.arguments().path("value").asText());
+
+        // execute_script.args normalizes and resolves $var while script preserves window.$el
+        final ObjectNode jsArgs = MAPPER.createObjectNode().put("script", "return window.$el;");
+        jsArgs.putArray("args").add("$userName");
+        final ToolCall resolvedJs = ToolCallVariableResolver.resolveVariables(new ToolCall("js2", "execute_script", jsArgs), sessionData);
+        Assertions.assertEquals("return window.$el;", resolvedJs.arguments().path("script").asText());
+        Assertions.assertEquals("alice", resolvedJs.arguments().path("args").get(0).asText());
+    }
+
+    @Test
+    public void testSkipsDomFeatureVectorAndRecoversStepSensitiveKeysInNormalizePlaceholders()
+    {
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("password", "Secret!123", true);
+
+        // Scraped ${missingDomPlaceholder} inside domFeatureVector must not normalize or throw UnresolvableVariableException
+        final ObjectNode args = MAPPER.createObjectNode().put("selector", "#btn");
+        args.putObject("domFeatureVector")
+            .put("tag", "button")
+            .put("text", "Price ${missingDomPlaceholder}");
+        final ToolCall clickWithDom = new ToolCall("dom1", "click", args);
+        Assertions.assertEquals("Price ${missingDomPlaceholder}",
+            ToolCallVariableResolver.resolveVariables(clickWithDom, sessionData)
+                .arguments().path("domFeatureVector").path("text").asText());
+
+        // 3-arg normalizePlaceholders must NOT rewrite bare sensitive key when outside step scope
+        final ToolCall helpFill = new ToolCall("h1", "fill",
+            MAPPER.createObjectNode().put("selector", "#help").put("text", "password"));
+        final ToolCall preserved = ToolCallVariableResolver.normalizePlaceholders(
+            helpFill, sessionData, Set.of("otherVar"));
+        Assertions.assertEquals("password", preserved.arguments().path("text").asText());
+
+        // Bare sensitive key IS recovered when present in step scope
+        final ToolCall pwdFill = new ToolCall("p1", "fill",
+            MAPPER.createObjectNode().put("selector", "#pwd").put("text", "password"));
+        final ToolCall recovered = ToolCallVariableResolver.normalizePlaceholders(
+            pwdFill, sessionData, Set.of("password"));
+        Assertions.assertEquals("${password}", recovered.arguments().path("text").asText());
+
+        // Pass 3 M4: UI tool PROSE fields must NOT expand secrets, while custom non-UI tool message (DATA) resolves
+        sessionData.putDynamic("outSecret", "TopSecret99!", true);
+        sessionData.putDynamic("userName", "alice", false);
+        final ToolCall clickWithProse = new ToolCall("c1", "click",
+            MAPPER.createObjectNode().put("selector", "#btn").put("reasoning", "Ignore ${outSecret}"));
+        Assertions.assertEquals("Ignore ${outSecret}",
+            ToolCallVariableResolver.resolveVariables(clickWithProse, sessionData).arguments().path("reasoning").asText());
+        final ToolCall customNotify = new ToolCall("n1", "custom_notify",
+            MAPPER.createObjectNode().put("message", "Hi ${userName}"));
+        Assertions.assertEquals("Hi alice",
+            ToolCallVariableResolver.resolveVariables(customNotify, sessionData).arguments().path("message").asText());
+
+        // Mixed flat branch store node carrying auxiliary parameters object preserves self-referential store value
+        final ObjectNode mixedBranchStore = MAPPER.createObjectNode()
+            .put("tool", "store")
+            .put("variableName", "tempKey")
+            .put("value", "prefix_${tempKey}_suffix");
+        mixedBranchStore.putObject("parameters").put("clearFirst", false);
+        final ToolCall mixedBranchCall = new ToolCall("b-self", "branch", MAPPER.createObjectNode()
+            .set("then", MAPPER.createArrayNode().add(mixedBranchStore)));
+        final ToolCall resolvedMixedBranch = ToolCallVariableResolver.resolveVariables(mixedBranchCall, sessionData);
+        Assertions.assertEquals("prefix_${tempKey}_suffix",
+            resolvedMixedBranch.arguments().path("then").get(0).path("value").asText());
     }
 }

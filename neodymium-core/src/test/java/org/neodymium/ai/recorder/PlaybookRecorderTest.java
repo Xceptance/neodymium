@@ -38,10 +38,13 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.structural.SessionFinishedEvent;
+import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
@@ -364,6 +367,123 @@ public class PlaybookRecorderTest
         {
             final String recordedJson = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             assertTrue(recordedJson.contains("\"sourcePath\" : \"suite/fragments/home.steps\""));
+        }
+    }
+
+    @Test
+    public void testStepScopedReasoningSanitizationPreservesLiteralsAndRedactsUnreferencedSecrets() throws IOException
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("searchTerm", "table", false);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final ExecutionContext execContext = new ExecutionContext(sessionData);
+        final PlaybookStep step = new PlaybookStep("Verify .products table shows \"Editable\"");
+        step.setReasoning("Verified .products table shows Editable, order 82901749, leaked pin 9017");
+
+        final PlaybookRecorder recorder = new PlaybookRecorder(manager, "recordings/scoped.json", List.of(step), ExecutionMode.LLM_RECORDING);
+        recorder.writeRecording(execContext);
+
+        try (final InputStream in = manager.read("recordings/scoped.json"))
+        {
+            final String json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(json.contains(".products table shows Editable"));
+            assertTrue(json.contains("82901749"));
+            assertFalse(json.contains("leaked pin 9017"));
+            assertTrue(json.contains("leaked pin [REDACTED]"));
+        }
+    }
+
+    @Test
+    public void testDefensiveSanitizationOfToolCallsActionsAndFailureReason() throws IOException
+    {
+        final InMemoryResourceManager manager = new InMemoryResourceManager();
+        final SessionData sessionData = new SessionData();
+        sessionData.putDynamic("productName", "Running Shoes", false);
+        sessionData.putDynamic("secret.pin", "9017", true);
+
+        final ExecutionContext execContext = new ExecutionContext(sessionData);
+        final PlaybookStep step = new PlaybookStep("Verify \"${productName}\" is in cart");
+        step.setRawInstruction("Verify \"${productName}\" is in cart");
+        step.setFailureReason("Failed near pin 9017");
+
+        final var tcArgs = JsonNodeFactory.instance.objectNode()
+            .put("selector", ".row:has-text('Running Shoes')")
+            .put("expectedText", "Running Shoes");
+        step.addToolCall(new ToolCall("tc1", "assert_text", tcArgs));
+        step.setActions(new ArrayList<>(List.of(
+            new Action("ASSERT_TEXT", ".row:has-text('Running Shoes')", List.of("Running Shoes"), "Verify 9017", ""))));
+
+        final PlaybookRecorder recorder = new PlaybookRecorder(manager, "recordings/defensive.json", List.of(step), ExecutionMode.LLM_RECORDING);
+        recorder.writeRecording(execContext);
+
+        try (final InputStream in = manager.read("recordings/defensive.json"))
+        {
+            final String json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(json.contains(".row:has-text('${productName}')"));
+            assertTrue(json.contains("Failed near pin [REDACTED]"));
+            assertFalse(json.contains("9017"));
+        }
+    }
+
+    @Test
+    public void testDoesNotTimeTravelFutureStoreVarsOrMutateCleanReplayWithHealingRecording() throws IOException
+    {
+        // 1. Recording mode: Step 2 putStored("itemCount", "ORD-12345") must NOT retroactively rewrite Step 1 literal "ORD-12345"
+        final InMemoryResourceManager recManager = new InMemoryResourceManager();
+        final SessionData recData = new SessionData();
+        recData.putStored("itemCount", "ORD-12345", false);
+        final ExecutionContext recCtx = new ExecutionContext(recData);
+
+        final PlaybookStep step1 = new PlaybookStep("Verify order is \"ORD-12345\"");
+        step1.setRawInstruction("Verify order is \"ORD-12345\"");
+        step1.addToolCall(new ToolCall("tc1", "assert_text", JsonNodeFactory.instance.objectNode()
+            .put("selector", "#qty").put("expectedText", "ORD-12345")));
+        step1.setActions(new ArrayList<>(List.of(new Action("ASSERT_TEXT", "#qty", List.of("ORD-12345"), "Check qty", ""))));
+
+        final PlaybookStep step2 = new PlaybookStep("Store order code as itemCount");
+        step2.setRawInstruction("Store order code as itemCount");
+
+        new PlaybookRecorder(recManager, "recordings/no_time_travel.json", List.of(step1, step2), ExecutionMode.LLM_RECORDING)
+            .writeRecording(recCtx);
+
+        try (final InputStream in = recManager.read("recordings/no_time_travel.json"))
+        {
+            final String json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertFalse(json.contains("${itemCount}"), "Future STORE var must never retroactively rewrite earlier steps");
+            assertTrue(json.contains("\"expectedText\" : \"ORD-12345\""));
+        }
+
+        // 2. REPLAY_WITH_HEALING with row-2 dataset ("chair") keeps literal "chair" untouched on unhealed steps
+        final InMemoryResourceManager replayManager = new InMemoryResourceManager();
+        final SessionData replayData = new SessionData();
+        replayData.putDynamic("searchTerm", "chair", false);
+        replayData.putDynamic("secret.pin", "9017", true);
+        final ExecutionContext replayCtx = new ExecutionContext(replayData);
+
+        final PlaybookStep existingStep = new PlaybookStep("Verify \"${searchTerm}\" and also \"chair\"");
+        existingStep.setRawInstruction("Verify \"${searchTerm}\" and also \"chair\"");
+        existingStep.addToolCall(new ToolCall("tc-a", "assert_text", JsonNodeFactory.instance.objectNode()
+            .put("selector", "#echo").put("expectedText", "${searchTerm}")));
+        existingStep.addToolCall(new ToolCall("tc-b", "assert_text", JsonNodeFactory.instance.objectNode()
+            .put("selector", "#alt").put("expectedText", "chair")));
+        existingStep.setActions(new ArrayList<>(List.of(
+            new Action("ASSERT_TEXT", "#echo", List.of("${searchTerm}"), "Echo", ""),
+            new Action("ASSERT_TEXT", "#alt", List.of("chair"), "Alt", ""))));
+        existingStep.setDomFeatureVector(new DomFeatureVector(
+            "span", "chair 9017", Set.of("alt"), Map.of("data-pin", "p-9017"), "span", "chair", "div", 0, 0, 0, 10, 10));
+
+        final PlaybookRecorder healerRecorder = new PlaybookRecorder(
+            replayManager, "recordings/healing_preserve.json", List.of(existingStep), ExecutionMode.REPLAY_WITH_HEALING);
+        healerRecorder.writeRecording(replayCtx);
+
+        try (final InputStream in = replayManager.read("recordings/healing_preserve.json"))
+        {
+            final String json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(json.contains("\"expectedText\" : \"chair\""), "REPLAY_WITH_HEALING must not corrupt existing literal 'chair'");
+            assertFalse(json.contains("9017"), "REPLAY_WITH_HEALING must still redact leaked secrets in DOM vector");
+            assertTrue(json.contains("[REDACTED]"));
         }
     }
 }

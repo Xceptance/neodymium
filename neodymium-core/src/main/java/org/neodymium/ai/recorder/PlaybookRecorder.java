@@ -27,11 +27,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
+import org.neodymium.ai.action.Action;
 import org.neodymium.ai.config.ExecutionMode;
 import org.neodymium.ai.event.ExecutionEvent;
 import org.neodymium.ai.event.ExecutionListener;
@@ -41,7 +44,9 @@ import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.resources.PlaybookResourceManager;
+import org.neodymium.ai.tool.ToolCall;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -207,13 +212,13 @@ public final class PlaybookRecorder implements ExecutionListener
 
     private String readAsString(final String path)
     {
-        try (final java.io.InputStream in = this.resourceManager.read(path))
+        try (final InputStream in = this.resourceManager.read(path))
         {
             if (in == null)
             {
                 return null;
             }
-            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
         catch (final Exception e)
         {
@@ -228,24 +233,83 @@ public final class PlaybookRecorder implements ExecutionListener
             return;
         }
         final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+        final boolean fullExplicitSanitize = this.executionMode.isRecording();
         for (final PlaybookStep step : steps)
         {
             if (step == null)
             {
                 continue;
             }
+            final SanitizationContext stepCtx = SanitizationContext.forStepWithoutStoredVariables(step, sessionData);
             if (step.getReasoning() != null)
             {
-                step.setReasoning(sanitizer.sanitizeText(step.getReasoning(), sessionData));
+                step.setReasoning(fullExplicitSanitize
+                    ? sanitizer.sanitizeText(step.getReasoning(), sessionData, stepCtx)
+                    : sanitizer.sanitizeSecretsOnlyText(step.getReasoning(), sessionData, stepCtx));
             }
             if (!step.getReasonings().isEmpty())
             {
                 final List<String> sanitizedReasonings = new ArrayList<>();
                 for (final String r : step.getReasonings())
                 {
-                    sanitizedReasonings.add(r != null ? sanitizer.sanitizeText(r, sessionData) : null);
+                    if (r == null)
+                    {
+                        sanitizedReasonings.add(null);
+                    }
+                    else
+                    {
+                        sanitizedReasonings.add(fullExplicitSanitize
+                            ? sanitizer.sanitizeText(r, sessionData, stepCtx)
+                            : sanitizer.sanitizeSecretsOnlyText(r, sessionData, stepCtx));
+                    }
                 }
                 step.setReasonings(sanitizedReasonings);
+            }
+            if (step.getFailureReason() != null)
+            {
+                step.setFailureReason(fullExplicitSanitize
+                    ? sanitizer.sanitizeText(step.getFailureReason(), sessionData, stepCtx)
+                    : sanitizer.sanitizeSecretsOnlyText(step.getFailureReason(), sessionData, stepCtx));
+            }
+            if (step.getToolCalls() != null && !step.getToolCalls().isEmpty())
+            {
+                final List<ToolCall> sanitizedCalls = new ArrayList<>(step.getToolCalls().size());
+                for (final ToolCall tc : step.getToolCalls())
+                {
+                    if (tc == null)
+                    {
+                        sanitizedCalls.add(null);
+                    }
+                    else
+                    {
+                        sanitizedCalls.add(fullExplicitSanitize
+                            ? sanitizer.sanitizeToolCall(tc, sessionData, stepCtx)
+                            : sanitizer.sanitizeSecretsOnly(tc, sessionData, stepCtx));
+                    }
+                }
+                step.setToolCalls(sanitizedCalls);
+            }
+            if (step.getActions() != null && !step.getActions().isEmpty())
+            {
+                final List<Action> sanitizedActions = new ArrayList<>(step.getActions().size());
+                for (final Action action : step.getActions())
+                {
+                    if (action == null)
+                    {
+                        sanitizedActions.add(null);
+                    }
+                    else
+                    {
+                        sanitizedActions.add(fullExplicitSanitize
+                            ? sanitizer.sanitize(action, sessionData, stepCtx)
+                            : sanitizer.sanitizeSecretsOnly(action, sessionData, stepCtx));
+                    }
+                }
+                step.setActions(sanitizedActions);
+            }
+            if (step.getDomFeatureVector() != null)
+            {
+                step.setDomFeatureVector(sanitizer.sanitizeDomFeatureVector(step.getDomFeatureVector(), sessionData, stepCtx));
             }
             if (step.hasSubSteps())
             {

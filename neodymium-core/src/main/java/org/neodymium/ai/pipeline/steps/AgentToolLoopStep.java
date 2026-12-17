@@ -76,8 +76,10 @@ import org.neodymium.ai.prompt.AiAgentPrompts;
 import org.neodymium.ai.prompt.DefaultActionSanitizer;
 import org.neodymium.ai.prompt.LlmResponseSanitizer;
 import org.neodymium.ai.prompt.LlmSanitizerHelper;
+import org.neodymium.ai.prompt.SanitizationContext;
 import org.neodymium.ai.session.AiSession;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.model.UnresolvableVariableException;
 import org.neodymium.ai.tool.AiTool;
 import org.neodymium.ai.tool.SimpleToolContext;
@@ -93,6 +95,7 @@ import org.neodymium.ai.tool.guard.CompositeToolInterceptor;
 import org.neodymium.ai.tool.guard.InterceptionVerdict;
 import org.neodymium.ai.tool.guard.NavigationProvenanceInterceptor;
 import org.neodymium.ai.tool.guard.QualityJudgeToolInterceptor;
+import org.neodymium.ai.tool.guard.ToolCallPlaceholderGuard;
 import org.neodymium.ai.tool.guard.ToolInterceptor;
 import org.neodymium.ai.util.DomQuiescenceWatcher;
 import org.openqa.selenium.ElementNotInteractableException;
@@ -115,8 +118,8 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -181,6 +184,7 @@ public final class AgentToolLoopStep implements PipelineStep
     private static ToolInterceptor createDefaultInterceptor()
     {
         return new CompositeToolInterceptor(
+                new ToolCallPlaceholderGuard(),
                 new NavigationProvenanceInterceptor(),
                 new QualityJudgeToolInterceptor());
     }
@@ -340,7 +344,8 @@ public final class AgentToolLoopStep implements PipelineStep
 
         @SuppressWarnings("unchecked")
         final List<String> milestones = (List<String>) context.getTransientData().get(ExecutionContext.KEY_INTERNAL_MILESTONES);
-        Set<String> stepTemplateRefs = extractStepTemplateRefs(step, rawInstruction, instruction, milestones, context.getSessionData());
+        final List<String> displayMilestones = buildDisplayMilestones(step, milestones);
+        Set<String> stepTemplateRefs = extractStepTemplateRefs(step, rawInstruction, instruction, displayMilestones, context.getSessionData());
 
         final TargetExecutor executor = (TargetExecutor) context.getTransientData().get(ExecutionContext.KEY_TARGET_EXECUTOR);
 
@@ -353,101 +358,71 @@ public final class AgentToolLoopStep implements PipelineStep
         String lastSeenWindowHandle = null;
 
         final StringBuilder userPrompt = new StringBuilder();
-        if (step != null && step.getParent() != null && step.getParent().getInstruction() != null)
+        if (step != null && step.getParent() != null && step.getParent().getInstruction() != null
+            && !SanitizationContext.isSyntheticSubstepsHeader(step.getParent().getInstruction())
+            && !SanitizationContext.isSyntheticSubstepsHeader(step.getParent().getRawInstruction()))
         {
-            final String parentRaw = step.getParent().getInstruction();
-            final String parentResolved = context.getSessionData() != null
-                ? context.getSessionData().resolveAvailableNonSensitiveVariables(parentRaw)
-                : parentRaw;
+            final String parentRawTemplate = step.getParent().getRawInstruction();
+            final String parentInstruction = step.getParent().getInstruction();
+            final String parentPrompt;
+            if (parentRawTemplate != null && parentRawTemplate.contains("${"))
+            {
+                parentPrompt = ExecuteActionsStep.prepareInstruction(parentRawTemplate);
+            }
+            else if (parentInstruction != null && parentInstruction.contains("${"))
+            {
+                parentPrompt = ExecuteActionsStep.prepareInstruction(parentInstruction);
+            }
+            else
+            {
+                parentPrompt = context.getSessionData() != null
+                    ? context.getSessionData().resolveAvailableNonSensitiveVariables(parentInstruction)
+                    : parentInstruction;
+            }
             userPrompt.append("### Scoping Context:\n")
-                .append(parentResolved)
+                .append(parentPrompt)
                 .append(" (Note: Scoping defines context for actions/assertions targeting this element or pronouns like 'it' / 'its'. Global page elements such as the header cart, page title, or notifications remain global and should be verified globally.)")
                 .append("\n\n");
         }
 
         final SessionData activeSessionData = context.getSessionData();
-        if (activeSessionData != null)
-        {
-            final Map<String, Object> promptVariables = new HashMap<>(activeSessionData.getGuardedDataMap());
-            final Set<String> stepSensitiveRefs = new HashSet<>();
-            for (final String key : stepTemplateRefs)
-            {
-                final SessionData.DataEntry entry = activeSessionData.getEntry(key);
-                if (entry != null && entry.sensitive())
-                {
-                    stepSensitiveRefs.add(key);
-                    promptVariables.put(key, "[SENSITIVE_VALUE]");
-                }
-            }
+        appendActiveSessionVariablesSection(userPrompt, context, step, activeSessionData, stepTemplateRefs);
 
-            if (!promptVariables.isEmpty())
-            {
-                final List<String> eligibleKeys = new ArrayList<>();
-                for (final String key : promptVariables.keySet())
-                {
-                    if (key != null && ((!key.startsWith("_") && !key.startsWith("neodymium.")) || stepSensitiveRefs.contains(key)))
-                    {
-                        eligibleKeys.add(key);
-                    }
-                }
-                if (!eligibleKeys.isEmpty())
-                {
-                    userPrompt.append("### Active Session Variables:\n");
-                    Collections.sort(eligibleKeys);
-                    for (final String key : eligibleKeys)
-                    {
-                        userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(promptVariables.get(key))).append("\"\n");
-                    }
-                    userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n");
-                    if (!stepTemplateRefs.isEmpty())
-                    {
-                        final List<String> referencedVars = new ArrayList<>();
-                        boolean hasSensitiveRef = false;
-                        for (final String key : eligibleKeys)
-                        {
-                            if (stepTemplateRefs.contains(key))
-                            {
-                                referencedVars.add(key);
-                                if (stepSensitiveRefs.contains(key))
-                                {
-                                    hasSensitiveRef = true;
-                                }
-                            }
-                        }
-                        if (!referencedVars.isEmpty())
-                        {
-                            userPrompt.append("Current step references session variable(s): ");
-                            for (int i = 0; i < referencedVars.size(); i++)
-                            {
-                                if (i > 0)
-                                {
-                                    userPrompt.append(", ");
-                                }
-                                userPrompt.append("${").append(referencedVars.get(i)).append("}");
-                            }
-                            userPrompt.append(". For count assertions against a stored variable, pass compareToVariable: \"<variableName>\" in 'assert_count' instead of hardcoding its numeric value in 'count'.");
-                            if (hasSensitiveRef)
-                            {
-                                userPrompt.append(" Pass sensitive ${variableName} placeholders verbatim with ${...} braces in tool arguments (never strip ${} or substitute placeholder text).");
-                            }
-                            userPrompt.append("\n");
-                        }
-                    }
-                    userPrompt.append("\n");
-                }
-            }
+        final String stepRawTpl = step != null ? step.getRawInstruction() : null;
+        String rawHintSource = (stepRawTpl != null && HINT_SELECTOR_PATTERN.matcher(stepRawTpl).find())
+            ? stepRawTpl
+            : null;
+        if (rawHintSource == null && step != null && step.hasSubSteps())
+        {
+            rawHintSource = findHintTemplateInSubSteps(step.getSubSteps());
         }
-
-        String displayInstruction = instruction;
-        if (rawInstruction != null)
+        if (rawHintSource == null)
         {
-            final Matcher hintMatcher = HINT_SELECTOR_PATTERN.matcher(rawInstruction);
+            rawHintSource = rawInstruction;
+        }
+        String displayInstruction;
+        if (stepRawTpl != null && stepRawTpl.contains("${"))
+        {
+            displayInstruction = ExecuteActionsStep.prepareInstruction(stepRawTpl);
+        }
+        else if (step == null && rawInstruction != null && rawInstruction.contains("${"))
+        {
+            displayInstruction = ExecuteActionsStep.prepareInstruction(rawInstruction);
+        }
+        else
+        {
+            displayInstruction = instruction;
+        }
+        if (rawHintSource != null)
+        {
+            final Matcher hintMatcher = HINT_SELECTOR_PATTERN.matcher(rawHintSource);
             if (hintMatcher.find())
             {
                 final String selectorHint = hintMatcher.group(1).trim();
                 if (displayInstruction != null && displayInstruction.toLowerCase(Locale.ROOT).contains("if is visible"))
                 {
-                    displayInstruction = IF_IS_VISIBLE_PATTERN.matcher(displayInstruction).replaceAll("If " + selectorHint + " is visible");
+                    displayInstruction = IF_IS_VISIBLE_PATTERN.matcher(displayInstruction)
+                        .replaceAll(Matcher.quoteReplacement("If " + selectorHint + " is visible"));
                 }
                 userPrompt.append("### Target Selector Hint:\n")
                         .append("Target element selector: `").append(selectorHint).append("`\n\n");
@@ -470,7 +445,7 @@ public final class AgentToolLoopStep implements PipelineStep
         }
 
         userPrompt.append("### Test Instruction:\n");
-        if (milestones != null && !milestones.isEmpty())
+        if (displayMilestones != null && !displayMilestones.isEmpty())
         {
             if (displayInstruction != null && !displayInstruction.isBlank())
             {
@@ -487,9 +462,9 @@ public final class AgentToolLoopStep implements PipelineStep
                 }
                 userPrompt.append("\n");
             }
-            for (int i = 0; i < milestones.size(); i++)
+            for (int i = 0; i < displayMilestones.size(); i++)
             {
-                userPrompt.append(i + 1).append(". ").append(milestones.get(i)).append("\n");
+                userPrompt.append(i + 1).append(". ").append(displayMilestones.get(i)).append("\n");
             }
             if (isVisual && displayInstruction != null && !displayInstruction.toLowerCase(Locale.ROOT).contains("(visual)") && !displayInstruction.toLowerCase(Locale.ROOT).contains("(layout)"))
             {
@@ -900,24 +875,29 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
                 final SessionData sessionData = context.getSessionData();
+                final SanitizationContext stepSanitizationCtx = createStepSanitizationContext(context, step, sessionData);
                 for (final ToolCall call : proposedCalls)
                 {
                     if (!"complete_step".equals(call.toolName()) && !"fail_step".equals(call.toolName()) && !"screenshot".equals(call.toolName()) && !"browser_take_screenshot".equals(call.toolName()) && !isDiscoveryTool(call.toolName()))
                     {
-                        final ToolCall sanitizedCall = sanitizeToolCall(call, sessionData, sanitizer);
+                        final ToolCall sanitizedCall = sanitizer.sanitizeToolCall(call, sessionData, stepSanitizationCtx);
                         sanitizedCalls.add(sanitizedCall);
                         Action mappedAction = mapToolCallToAction(call);
                         if ((mappedAction.getReasoning() == null || mappedAction.getReasoning().isBlank()) && thought != null && !thought.isBlank())
                         {
                             mappedAction = mappedAction.withReasoning(thought.trim());
                         }
-                        final Action canonicalAction = sessionData != null ? sanitizer.sanitize(mappedAction, sessionData) : mappedAction;
+                        final Action canonicalAction = sessionData != null
+                            ? sanitizer.sanitize(mappedAction, sessionData, stepSanitizationCtx)
+                            : mappedAction;
                         proposedActions.add(canonicalAction);
                     }
                 }
                 if (thought != null && !thought.isBlank())
                 {
-                    final String sanitizedThought = sessionData != null ? sanitizer.sanitizeText(thought.trim(), sessionData) : thought.trim();
+                    final String sanitizedThought = sessionData != null
+                        ? sanitizer.sanitizeText(thought.trim(), sessionData, stepSanitizationCtx)
+                        : thought.trim();
                     if (!step.getReasonings().contains(sanitizedThought))
                     {
                         step.addReasoning(sanitizedThought);
@@ -1035,16 +1015,21 @@ public final class AgentToolLoopStep implements PipelineStep
                         ? context.getSessionData().resolveNonSensitiveVariables(updatedRaw)
                         : updatedRaw;
                     final String preparedInstruction = ExecuteActionsStep.prepareInstruction(updatedInstruction);
-                    context.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", updatedInstruction);
-                    context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, preparedInstruction);
+                    final String editRawInstruction = (updatedRaw != null && updatedRaw.contains("${"))
+                        ? updatedRaw
+                        : updatedInstruction;
+                    final String editPreparedInstruction = (updatedRaw != null && updatedRaw.contains("${"))
+                        ? ExecuteActionsStep.prepareInstruction(updatedRaw)
+                        : preparedInstruction;
+                    context.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", editRawInstruction);
+                    context.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, editPreparedInstruction);
                     instruction = preparedInstruction;
                     safeInstruction = LlmSanitizerHelper.maskSensitiveForDisplay(instruction, context.getSessionData());
-                    rawInstruction = updatedInstruction;
-                    stepTemplateRefs = extractStepTemplateRefs(step, rawInstruction, instruction, milestones, context.getSessionData());
+                    rawInstruction = editRawInstruction;
 
                     if (step != null)
                     {
-                        step.setInstruction(updatedInstruction);
+                        step.setInstruction(editRawInstruction);
                         step.setStatus(PlaybookStepStatus.RUNNING);
                         step.setFailed(false);
                         step.setFailureReason(null);
@@ -1111,10 +1096,20 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                     }
 
+                    stepTemplateRefs = extractStepTemplateRefs(step, rawInstruction, instruction, displayMilestones, context.getSessionData());
+                    final String editDisplayInstruction = editPreparedInstruction;
                     final List<String> editSensitiveRefs = extractVisibleSensitivePlaceholders(
-                            preparedInstruction, milestones, context.getSessionData());
+                            editDisplayInstruction, displayMilestones, context.getSessionData());
                     final String editReminder = formatSensitivePlaceholderReminder(editSensitiveRefs);
-                    conversation.add(ChatMessage.user(editReminder + "Updated Test Instruction:\n" + preparedInstruction, attachments));
+                    final StringBuilder editMsg = new StringBuilder(editReminder);
+                    editMsg.append("Updated Test Instruction:\n").append(editDisplayInstruction);
+                    final StringBuilder refreshedVars = new StringBuilder();
+                    appendActiveSessionVariablesSection(refreshedVars, context, step, context.getSessionData(), stepTemplateRefs);
+                    if (refreshedVars.length() > 0)
+                    {
+                        editMsg.append("\n\n").append(refreshedVars);
+                    }
+                    conversation.add(ChatMessage.user(editMsg.toString(), attachments));
 
                     if (interactiveListener != null && step != null)
                     {
@@ -1151,8 +1146,13 @@ public final class AgentToolLoopStep implements PipelineStep
                         }
                         throw new AssertionError("Policy violation: " + LlmSanitizerHelper.maskSensitiveForDisplay(feedback, context.getSessionData()));
                     }
+                    final SanitizationContext singleShotSanCtx = createStepSanitizationContext(
+                            context, step, context.getSessionData());
+                    final Set<String> singleShotRefs = singleShotSanCtx != null && step != null
+                            ? singleShotSanCtx.explicitStepVariables()
+                            : stepTemplateRefs;
                     final ToolCall effectiveCall = ToolCallVariableResolver.normalizePlaceholders(
-                            rawEffectiveCall, context.getSessionData(), stepTemplateRefs);
+                            rawEffectiveCall, context.getSessionData(), singleShotRefs);
                     final Optional<AiTool> toolOpt = resolveTool(context, effectiveCall.toolName());
                     if (toolOpt.isPresent())
                     {
@@ -1401,8 +1401,8 @@ public final class AgentToolLoopStep implements PipelineStep
                         {
                             hasChallengedEmptyOptionalCompleteStep = true;
                             lastProposedToolWasCompleteStep = true;
-                            final String milestonesNote = (milestones != null && !milestones.isEmpty())
-                                    ? " Pending milestones: " + milestones + "."
+                            final String milestonesNote = (displayMilestones != null && !displayMilestones.isEmpty())
+                                    ? " Pending milestones: " + displayMilestones + "."
                                     : "";
                             final String rejectMsg = "Cannot complete step yet: no action or assertion has been executed for this step."
                                     + milestonesNote + " "
@@ -1425,13 +1425,13 @@ public final class AgentToolLoopStep implements PipelineStep
                                 safeInstruction);
                     }
 
-                    if (milestones != null && !milestones.isEmpty() && executedCalls.size() < milestones.size())
+                    if (displayMilestones != null && !displayMilestones.isEmpty() && executedCalls.size() < displayMilestones.size())
                     {
                         if (!lastProposedToolWasCompleteStep)
                         {
                             lastProposedToolWasCompleteStep = true;
                             final String rejectMsg = "Cannot complete step yet: this compound instruction has "
-                                    + milestones.size() + " milestones: " + milestones
+                                    + displayMilestones.size() + " milestones: " + displayMilestones
                                     + ", but only " + executedCalls.size() + " tool call(s) have been executed so far. "
                                     + "Please execute tool calls to complete the remaining milestones before calling complete_step. "
                                     + "(If all milestones have genuinely been achieved already, invoke complete_step again to confirm.)";
@@ -1515,8 +1515,9 @@ public final class AgentToolLoopStep implements PipelineStep
                     final String rawReason = extractFailStepReason(currentCall.arguments(), thought);
                     final SessionData sessionData = context.getSessionData();
                     final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+                    final SanitizationContext stepSanitizationCtx = createStepSanitizationContext(context, step, sessionData);
                     final String sanitizedReason = sessionData != null
-                            ? sanitizer.sanitizeText(rawReason, sessionData)
+                            ? sanitizer.sanitizeText(rawReason, sessionData, stepSanitizationCtx)
                             : rawReason;
 
                     if (step != null)
@@ -1593,8 +1594,13 @@ public final class AgentToolLoopStep implements PipelineStep
                 }
                 else
                 {
+                    final SanitizationContext turnSanCtx = createStepSanitizationContext(
+                            context, step, context.getSessionData());
+                    final Set<String> turnRefs = turnSanCtx != null && step != null
+                            ? turnSanCtx.explicitStepVariables()
+                            : stepTemplateRefs;
                     effectiveCall = ToolCallVariableResolver.normalizePlaceholders(
-                            rawEffectiveCall, context.getSessionData(), stepTemplateRefs);
+                            rawEffectiveCall, context.getSessionData(), turnRefs);
                     lastEffectiveCall = effectiveCall;
                     if (isVisualAssertion && !hasInteractive && ("scroll".equals(effectiveCall.toolName()) || "browser_scroll".equals(effectiveCall.toolName())))
                     {
@@ -2317,12 +2323,12 @@ public final class AgentToolLoopStep implements PipelineStep
                                 pendingVisualNote = null;
                             }
 
-                            if (milestones != null && !milestones.isEmpty())
+                            if (displayMilestones != null && !displayMilestones.isEmpty())
                             {
                                 turnPrompt.append("\n\n### Compound Milestones To Complete:\n");
-                                for (int i = 0; i < milestones.size(); i++)
+                                for (int i = 0; i < displayMilestones.size(); i++)
                                 {
-                                    turnPrompt.append(i + 1).append(". ").append(milestones.get(i)).append("\n");
+                                    turnPrompt.append(i + 1).append(". ").append(displayMilestones.get(i)).append("\n");
                                 }
                             }
                             else if (!executedCalls.isEmpty())
@@ -2751,11 +2757,14 @@ public final class AgentToolLoopStep implements PipelineStep
         {
             final SessionData sessionData = context.getSessionData();
             final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
+            final SanitizationContext stepSanitizationCtx = createStepSanitizationContext(context, currentStep, sessionData);
 
             if (summary != null && !summary.isBlank())
             {
                 final String cleanSummary = summary.trim();
-                final String sanitizedSummary = sessionData != null ? sanitizer.sanitizeText(cleanSummary, sessionData) : cleanSummary;
+                final String sanitizedSummary = sessionData != null
+                    ? sanitizer.sanitizeText(cleanSummary, sessionData, stepSanitizationCtx)
+                    : cleanSummary;
                 currentStep.setReasoning(sanitizedSummary);
                 if (!currentStep.getReasonings().contains(sanitizedSummary))
                 {
@@ -2764,7 +2773,7 @@ public final class AgentToolLoopStep implements PipelineStep
             }
             else if (currentStep.getReasoning() != null && sessionData != null)
             {
-                currentStep.setReasoning(sanitizer.sanitizeText(currentStep.getReasoning(), sessionData));
+                currentStep.setReasoning(sanitizer.sanitizeText(currentStep.getReasoning(), sessionData, stepSanitizationCtx));
             }
 
             final List<ToolCall> sanitizedCalls = new ArrayList<>();
@@ -2772,7 +2781,7 @@ public final class AgentToolLoopStep implements PipelineStep
             {
                 if (!"complete_step".equals(call.toolName()) && !"fail_step".equals(call.toolName()) && !"screenshot".equals(call.toolName()) && !"browser_take_screenshot".equals(call.toolName()) && !isDiscoveryTool(call.toolName()))
                 {
-                    sanitizedCalls.add(sanitizeToolCall(call, sessionData, sanitizer));
+                    sanitizedCalls.add(sanitizer.sanitizeToolCall(call, sessionData, stepSanitizationCtx));
                 }
             }
             currentStep.setToolCalls(sanitizedCalls);
@@ -2796,7 +2805,7 @@ public final class AgentToolLoopStep implements PipelineStep
                     {
                         mapped = mapped.withReasoning(currentStep.getReasoning());
                     }
-                    final Action sanitizedAction = sanitizer.sanitize(mapped, sessionData);
+                    final Action sanitizedAction = sanitizer.sanitize(mapped, sessionData, stepSanitizationCtx);
                     applyHealedMetadata(sanitizedAction, healedStep, context, existingActions, actIdx);
                     actIdx++;
                     actions.add(sanitizedAction);
@@ -2825,13 +2834,14 @@ public final class AgentToolLoopStep implements PipelineStep
                 partitionToolCallsAndActions(children, currentStep.getToolCalls(), currentStep.getActions(), false);
                 for (final PlaybookStep child : children)
                 {
-                    if (child.getReasoning() != null && sessionData != null)
-                    {
-                        child.setReasoning(sanitizer.sanitizeText(child.getReasoning(), sessionData));
-                    }
                     if (child.getParent() == null)
                     {
                         child.setParent(currentStep);
+                    }
+                    if (child.getReasoning() != null && sessionData != null)
+                    {
+                        final SanitizationContext childCtx = SanitizationContext.forStep(child, sessionData);
+                        child.setReasoning(sanitizer.sanitizeText(child.getReasoning(), sessionData, childCtx));
                     }
                     if (child.getStatus() == null || child.getStatus() == PlaybookStepStatus.PENDING)
                     {
@@ -3058,7 +3068,12 @@ public final class AgentToolLoopStep implements PipelineStep
         }
         final SessionData sessionData = context.getSessionData();
         final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
-        final Action canonicalAction = sessionData != null ? sanitizer.sanitize(mappedAction, sessionData) : mappedAction;
+        final Object stepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
+        final PlaybookStep activeStep = stepObj instanceof final PlaybookStep ps ? ps : null;
+        final SanitizationContext stepSanitizationCtx = createStepSanitizationContext(context, activeStep, sessionData);
+        final Action canonicalAction = sessionData != null
+            ? sanitizer.sanitize(mappedAction, sessionData, stepSanitizationCtx)
+            : mappedAction;
         applyHealedMetadata(canonicalAction, healedStep, context, existingActions, actionIndex);
         return canonicalAction;
     }
@@ -3104,7 +3119,10 @@ public final class AgentToolLoopStep implements PipelineStep
         if (sessionData != null)
         {
             final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
-            resolvedAction = sanitizer.sanitizeSensitiveOnly(resolvedAction, sessionData);
+            final Object stepObj = context.getTransientData().get(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP);
+            final PlaybookStep activeStep = stepObj instanceof final PlaybookStep ps ? ps : null;
+            final SanitizationContext stepSanitizationCtx = createStepSanitizationContext(context, activeStep, sessionData);
+            resolvedAction = sanitizer.sanitizeSecretsOnly(resolvedAction, sessionData, stepSanitizationCtx);
         }
         applyHealedMetadata(resolvedAction, healedStep, context, existingActions, actionIndex);
         return resolvedAction;
@@ -3667,80 +3685,167 @@ public final class AgentToolLoopStep implements PipelineStep
         return isCohesiveBatch(proposedCalls);
     }
 
-    private static ToolCall sanitizeToolCall(final ToolCall call, final SessionData sessionData, final DefaultActionSanitizer sanitizer)
+    private static boolean hasPlaceholderGuard(final ToolInterceptor interceptor)
     {
-        if (call == null || sessionData == null || sanitizer == null)
+        if (interceptor instanceof ToolCallPlaceholderGuard)
         {
-            return call;
+            return true;
         }
-        final JsonNode args = call.arguments();
-        if (args == null || !args.isObject())
+        if (interceptor instanceof final CompositeToolInterceptor composite)
         {
-            return call;
+            for (final ToolInterceptor child : composite.getInterceptors())
+            {
+                if (hasPlaceholderGuard(child))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private SanitizationContext createStepSanitizationContext(
+            final ExecutionContext context,
+            final PlaybookStep step,
+            final SessionData sessionData)
+    {
+        if (sessionData == null)
+        {
+            return null;
+        }
+        if (step != null)
+        {
+            return SanitizationContext.forStep(step, sessionData);
+        }
+        return SanitizationContext.forExecutionContext(context, sessionData, hasPlaceholderGuard(this.interceptor));
+    }
+
+    private void appendActiveSessionVariablesSection(
+            final StringBuilder userPrompt,
+            final ExecutionContext context,
+            final PlaybookStep step,
+            final SessionData activeSessionData,
+            final Set<String> stepTemplateRefs)
+    {
+        if (activeSessionData == null)
+        {
+            return;
         }
 
-        final String trimmedToolName = call.toolName() != null ? call.toolName().trim() : "";
-        final boolean isAssertCountCall = "assert_count".equalsIgnoreCase(trimmedToolName)
-                || "browser_assert_count".equalsIgnoreCase(trimmedToolName);
-        final Set<String> excludedVars;
-        final String variableKeyField;
-        if (isStoreTool(call.toolName()))
+        final Map<String, Object> nonSensitiveValues = new LinkedHashMap<>();
+        final Set<String> sensitiveKeys = new LinkedHashSet<>();
+
+        final boolean strictWhenStepAbsent = hasPlaceholderGuard(this.interceptor);
+        final SanitizationContext stepCtx = step != null
+            ? SanitizationContext.forStep(step, activeSessionData)
+            : SanitizationContext.forExecutionContext(context, activeSessionData, strictWhenStepAbsent);
+
+        final Set<String> candidateKeys = new LinkedHashSet<>(stepCtx.explicitStepVariables());
+        if (stepTemplateRefs != null)
         {
-            if (args.hasNonNull("variableName") && !args.path("variableName").asText().isBlank())
+            candidateKeys.addAll(stepTemplateRefs);
+        }
+        for (final String storedKey : stepCtx.storedVariables())
+        {
+            if (storedKey != null && !storedKey.startsWith("_") && !storedKey.startsWith("neodymium."))
             {
-                variableKeyField = "variableName";
+                candidateKeys.add(storedKey);
             }
-            else if (args.hasNonNull("variable") && !args.path("variable").asText().isBlank())
+        }
+        if (step == null && !stepCtx.strictStepScoped())
+        {
+            for (final String guardedKey : activeSessionData.getGuardedDataMap().keySet())
             {
-                variableKeyField = "variable";
+                if (guardedKey != null && !guardedKey.startsWith("_") && !guardedKey.startsWith("neodymium."))
+                {
+                    candidateKeys.add(guardedKey);
+                }
             }
-            else if (args.hasNonNull("name") && !args.path("name").asText().isBlank())
+        }
+
+        for (final String key : candidateKeys)
+        {
+            if (key == null || key.isBlank())
             {
-                variableKeyField = "name";
+                continue;
             }
-            else if (args.hasNonNull("key") && !args.path("key").asText().isBlank())
+            final DataEntry entry = activeSessionData.getEntry(key);
+            if (entry == null)
             {
-                variableKeyField = "key";
+                continue;
+            }
+            if (SanitizationContext.embedsSensitiveData(entry, activeSessionData))
+            {
+                sensitiveKeys.add(key);
             }
             else
             {
-                variableKeyField = null;
+                final Object rawVal = entry.value();
+                final Object displayVal = rawVal instanceof final String str && str.contains("${")
+                    ? activeSessionData.resolveAvailableNonSensitiveVariables(str)
+                    : rawVal;
+                nonSensitiveValues.put(key, displayVal);
             }
-            final String targetVar = variableKeyField != null ? args.path(variableKeyField).asText().trim() : null;
-            excludedVars = targetVar != null && !targetVar.isEmpty() ? Collections.singleton(targetVar) : Collections.emptySet();
-        }
-        else
-        {
-            variableKeyField = null;
-            excludedVars = Collections.emptySet();
         }
 
-        final ObjectNode sanitizedArgs = MAPPER.createObjectNode();
-        final Iterator<Map.Entry<String, JsonNode>> fields = args.fields();
-        while (fields.hasNext())
+        final List<String> eligibleKeys = new ArrayList<>(nonSensitiveValues.size() + sensitiveKeys.size());
+        eligibleKeys.addAll(nonSensitiveValues.keySet());
+        eligibleKeys.addAll(sensitiveKeys);
+        if (eligibleKeys.isEmpty())
         {
-            final Map.Entry<String, JsonNode> field = fields.next();
-            if (field.getValue().isTextual())
+            return;
+        }
+
+        userPrompt.append("### Active Session Variables:\n");
+        Collections.sort(eligibleKeys);
+        for (final String key : eligibleKeys)
+        {
+            if (sensitiveKeys.contains(key))
             {
-                final String fieldName = field.getKey();
-                if ((variableKeyField != null && variableKeyField.equals(fieldName))
-                        || (isAssertCountCall && "compareToVariable".equals(fieldName)))
-                {
-                    sanitizedArgs.put(fieldName, field.getValue().asText());
-                }
-                else
-                {
-                    final String rawText = field.getValue().asText();
-                    final String cleanText = sanitizer.sanitizeText(rawText, sessionData, excludedVars);
-                    sanitizedArgs.put(fieldName, cleanText);
-                }
+                userPrompt.append("- ").append(key).append(": (sensitive — pass ${").append(key).append("} verbatim)\n");
             }
             else
             {
-                sanitizedArgs.set(field.getKey(), field.getValue().deepCopy());
+                userPrompt.append("- ").append(key).append(": \"").append(escapeSessionVariableValue(nonSensitiveValues.get(key))).append("\"\n");
             }
         }
-        return new ToolCall(call.callId(), call.toolName(), sanitizedArgs);
+        userPrompt.append("When referencing session variables in tool calls, use ${variableName} syntax (e.g. ${").append(eligibleKeys.get(0)).append("}).\n");
+
+        if (stepTemplateRefs != null && !stepTemplateRefs.isEmpty())
+        {
+            final List<String> referencedVars = new ArrayList<>();
+            boolean hasSensitiveRef = false;
+            for (final String key : eligibleKeys)
+            {
+                if (stepTemplateRefs.contains(key))
+                {
+                    referencedVars.add(key);
+                    if (sensitiveKeys.contains(key))
+                    {
+                        hasSensitiveRef = true;
+                    }
+                }
+            }
+            if (!referencedVars.isEmpty())
+            {
+                userPrompt.append("Current step references session variable(s): ");
+                for (int i = 0; i < referencedVars.size(); i++)
+                {
+                    if (i > 0)
+                    {
+                        userPrompt.append(", ");
+                    }
+                    userPrompt.append("${").append(referencedVars.get(i)).append("}");
+                }
+                userPrompt.append(". Prefer using these exact ${variableName} placeholders in matching data/URL/quoted-text tool arguments (never in unquoted CSS/XPath tag or attribute names). For count assertions against a stored variable, pass compareToVariable: \"<variableName>\" in 'assert_count' instead of hardcoding its numeric value in 'count'.");
+                if (hasSensitiveRef)
+                {
+                    userPrompt.append(" Pass sensitive ${variableName} placeholders verbatim with ${...} braces in tool arguments (never strip ${} or substitute placeholder text).");
+                }
+                userPrompt.append("\n");
+            }
+        }
+        userPrompt.append("\n");
     }
 
     public static Action mapToolCallToAction(final ToolCall call)
@@ -4692,7 +4797,7 @@ public final class AgentToolLoopStep implements PipelineStep
         };
     }
 
-    private static void recordAssertionFailureAndDispatch(
+    private void recordAssertionFailureAndDispatch(
             final ToolCall effectiveCall,
             final String thought,
             final PlaybookStep step,
@@ -4711,7 +4816,10 @@ public final class AgentToolLoopStep implements PipelineStep
             }
             final SessionData sessionData = context.getSessionData();
             final DefaultActionSanitizer sanitizer = new DefaultActionSanitizer();
-            final Action canonicalAction = sessionData != null ? sanitizer.sanitize(mappedAction, sessionData) : mappedAction;
+            final SanitizationContext stepSanitizationCtx = createStepSanitizationContext(context, step, sessionData);
+            final Action canonicalAction = sessionData != null
+                ? sanitizer.sanitize(mappedAction, sessionData, stepSanitizationCtx)
+                : mappedAction;
             executedActions.add(canonicalAction);
             if (step != null)
             {
@@ -6035,6 +6143,118 @@ public final class AgentToolLoopStep implements PipelineStep
         return collapsed.substring(0, maxLen) + "...";
     }
 
+    private static String findHintTemplateInSubSteps(final List<PlaybookStep> subSteps)
+    {
+        return findHintTemplateInSubSteps(subSteps, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static String findHintTemplateInSubSteps(final List<PlaybookStep> subSteps, final Set<PlaybookStep> visited)
+    {
+        if (subSteps == null)
+        {
+            return null;
+        }
+        for (final PlaybookStep sub : subSteps)
+        {
+            if (sub == null || !visited.add(sub))
+            {
+                continue;
+            }
+            final String subRaw = sub.getRawInstruction();
+            if (subRaw != null && HINT_SELECTOR_PATTERN.matcher(subRaw).find())
+            {
+                return subRaw;
+            }
+            final String subInstr = sub.getInstruction();
+            if (subInstr != null && HINT_SELECTOR_PATTERN.matcher(subInstr).find())
+            {
+                return subInstr;
+            }
+            if (sub.hasSubSteps())
+            {
+                final String nested = findHintTemplateInSubSteps(sub.getSubSteps(), visited);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static List<String> buildDisplayMilestones(final PlaybookStep step, final List<String> milestones)
+    {
+        if (milestones == null || milestones.isEmpty())
+        {
+            return milestones;
+        }
+        if (step == null || !step.hasSubSteps())
+        {
+            return milestones;
+        }
+        final List<PlaybookStep> nonBlankSubs = new ArrayList<>();
+        for (final PlaybookStep sub : step.getSubSteps())
+        {
+            if (sub != null && sub.getInstruction() != null && !sub.getInstruction().isBlank())
+            {
+                nonBlankSubs.add(sub);
+            }
+        }
+        final List<String> result = new ArrayList<>(milestones.size());
+        for (int i = 0; i < milestones.size(); i++)
+        {
+            final String subRaw = i < nonBlankSubs.size() ? nonBlankSubs.get(i).getRawInstruction() : null;
+            if (subRaw != null && subRaw.contains("${"))
+            {
+                result.add(subRaw.trim());
+            }
+            else
+            {
+                result.add(milestones.get(i));
+            }
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    private static void addStepTextRefs(
+            final PlaybookStep step,
+            final Set<String> refsOut,
+            final SessionData sessionData)
+    {
+        if (step.getRawInstruction() != null && !step.getRawInstruction().isBlank())
+        {
+            refsOut.addAll(sessionData.extractVariableNames(step.getRawInstruction()));
+        }
+        if (step.getInstruction() != null && !step.getInstruction().isBlank())
+        {
+            refsOut.addAll(sessionData.extractVariableNames(step.getInstruction()));
+        }
+    }
+
+    private static void addDescendantTextRefs(
+            final List<PlaybookStep> subSteps,
+            final Set<String> refsOut,
+            final SessionData sessionData,
+            final Set<PlaybookStep> visited)
+    {
+        if (subSteps == null)
+        {
+            return;
+        }
+        for (final PlaybookStep sub : subSteps)
+        {
+            if (sub == null || !visited.add(sub))
+            {
+                continue;
+            }
+            addStepTextRefs(sub, refsOut, sessionData);
+            if (sub.hasSubSteps())
+            {
+                addDescendantTextRefs(sub.getSubSteps(), refsOut, sessionData, visited);
+            }
+        }
+    }
+
     private static Set<String> extractStepTemplateRefs(
             final PlaybookStep step,
             final String rawInstruction,
@@ -6049,32 +6269,49 @@ public final class AgentToolLoopStep implements PipelineStep
         final Set<String> refs = new HashSet<>();
         if (step != null)
         {
-            if (step.getRawInstruction() != null && !step.getRawInstruction().isBlank())
+            addStepTextRefs(step, refs, sessionData);
+
+            final Set<PlaybookStep> visitedAncestors = Collections.newSetFromMap(new IdentityHashMap<>());
+            visitedAncestors.add(step);
+            PlaybookStep ancestor = step.getParent();
+            while (ancestor != null && visitedAncestors.add(ancestor))
             {
-                refs.addAll(sessionData.extractVariableNames(step.getRawInstruction()));
+                if (!SanitizationContext.isSyntheticSubstepsHeader(ancestor.getRawInstruction())
+                    && !SanitizationContext.isSyntheticSubstepsHeader(ancestor.getInstruction()))
+                {
+                    addStepTextRefs(ancestor, refs, sessionData);
+                }
+                ancestor = ancestor.getParent();
             }
-            if (step.getInstruction() != null && !step.getInstruction().isBlank())
-            {
-                refs.addAll(sessionData.extractVariableNames(step.getInstruction()));
-            }
+
             if (step.hasSubSteps())
             {
-                for (final PlaybookStep sub : step.getSubSteps())
+                final Set<PlaybookStep> visitedSubs = Collections.newSetFromMap(new IdentityHashMap<>());
+                visitedSubs.add(step);
+                addDescendantTextRefs(step.getSubSteps(), refs, sessionData, visitedSubs);
+            }
+            if ((step.getRawInstruction() == null || step.getRawInstruction().isBlank())
+                && (step.getInstruction() == null || step.getInstruction().isBlank()))
+            {
+                final String fallbackTemplate = rawInstruction != null && !rawInstruction.isBlank()
+                        ? rawInstruction
+                        : instruction;
+                if (fallbackTemplate != null && !fallbackTemplate.isBlank())
                 {
-                    if (sub == null)
+                    refs.addAll(sessionData.extractVariableNames(fallbackTemplate));
+                }
+            }
+            if (!step.hasSubSteps() && milestones != null)
+            {
+                for (final String milestone : milestones)
+                {
+                    if (milestone != null && !milestone.isBlank())
                     {
-                        continue;
-                    }
-                    if (sub.getRawInstruction() != null && !sub.getRawInstruction().isBlank())
-                    {
-                        refs.addAll(sessionData.extractVariableNames(sub.getRawInstruction()));
-                    }
-                    if (sub.getInstruction() != null && !sub.getInstruction().isBlank())
-                    {
-                        refs.addAll(sessionData.extractVariableNames(sub.getInstruction()));
+                        refs.addAll(sessionData.extractVariableNames(milestone));
                     }
                 }
             }
+            return refs;
         }
         final String fallbackTemplate = rawInstruction != null && !rawInstruction.isBlank()
                 ? rawInstruction

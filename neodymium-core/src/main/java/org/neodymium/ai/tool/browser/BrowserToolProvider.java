@@ -49,6 +49,7 @@ import org.neodymium.ai.executor.selenide.plugins.IncludeAction;
 import org.neodymium.ai.model.DomFeatureVector;
 import org.neodymium.ai.model.ContextLevel;
 import org.neodymium.ai.model.SessionData;
+import org.neodymium.ai.model.SessionData.DataEntry;
 import org.neodymium.ai.monitor.ConsoleLogEntry;
 import org.neodymium.ai.monitor.ConsoleLogMonitor;
 import org.neodymium.ai.monitor.NetworkFailure;
@@ -6743,11 +6744,13 @@ public final class BrowserToolProvider
                 }
 
                 final SessionData sessionData = resolveSessionData(context);
+                final boolean isSensitive;
                 if (sessionData != null)
                 {
-                    final boolean isSensitive = variableName.toLowerCase(Locale.ROOT).contains("password")
-                            || variableName.toLowerCase(Locale.ROOT).contains("secret");
-                    sessionData.putDynamic(variableName, valueToStore, isSensitive);
+                    final DataEntry existing = sessionData.getEntry(variableName);
+                    isSensitive = SessionData.isSensitiveKey(variableName)
+                        || (existing != null && existing.sensitive());
+                    sessionData.putStored(variableName, valueToStore, isSensitive);
                 }
                 else
                 {
@@ -6757,18 +6760,25 @@ public final class BrowserToolProvider
                 final ObjectNode resultNode = MAPPER.createObjectNode();
                 resultNode.put("status", "success");
                 resultNode.put("variableName", variableName);
-                resultNode.put("storedValue", valueToStore);
+                resultNode.put("storedValue", isSensitive ? "${" + variableName + "}" : valueToStore);
                 if ("count".equals(mode) && countSnapshot != null)
                 {
                     resultNode.put("mode", "count");
-                    resultNode.put("actualCount", countSnapshot.actualCount());
-                    resultNode.put("totalInDom", countSnapshot.totalElements());
+                    if (!isSensitive)
+                    {
+                        resultNode.put("actualCount", countSnapshot.actualCount());
+                        resultNode.put("totalInDom", countSnapshot.totalElements());
+                    }
                     resultNode.put("visibleOnly", visibleOnly);
-                    resultNode.put("message", "Stored element count for '" + countSelector + "' in variable '" + variableName + "' = \"" + valueToStore + "\"");
+                    resultNode.put("message", isSensitive
+                        ? "Stored sensitive count variable '" + variableName + "' (pass ${" + variableName + "} verbatim)"
+                        : "Stored element count for '" + countSelector + "' in variable '" + variableName + "' = \"" + valueToStore + "\"");
                 }
                 else
                 {
-                    resultNode.put("message", "Stored variable '" + variableName + "' = \"" + valueToStore + "\"");
+                    resultNode.put("message", isSensitive
+                        ? "Stored sensitive variable '" + variableName + "' (pass ${" + variableName + "} verbatim)"
+                        : "Stored variable '" + variableName + "' = \"" + valueToStore + "\"");
                 }
                 return ToolResult.success(call.callId(), resultNode.toString());
             }

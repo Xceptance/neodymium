@@ -31,12 +31,14 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.config.AiConfiguration;
+import org.neodymium.ai.model.PlaybookStep;
 import org.neodymium.ai.model.SessionData;
 import org.neodymium.ai.pipeline.ExecutionContext;
 import org.neodymium.ai.tool.SimpleToolContext;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolContext;
 import org.neodymium.ai.tool.ToolRegistry;
+import org.neodymium.ai.tool.guard.InterceptionVerdict.Decision;
 
 /**
  * Unit tests verifying {@link NavigationProvenanceInterceptor} Rules A, B, and C,
@@ -634,6 +636,84 @@ public class NavigationProvenanceInterceptorTest
         Assertions.assertFalse(this.interceptor.intercept(
                 navAuthCall("https://staging.example.com", "alice", "hunter2"),
                 newStepContext("Öffne https://staging.example.com ohne HTTP Basic Auth")).isAllowed());
+    }
+
+    @Test
+    public void testBlockedNavigationFeedbackUsesStepScopedSanitizationWithoutLeakingSecretKey()
+    {
+        this.executionContext.getSessionData().putDynamic("secret.pin", "9017", true);
+        this.activeBrowserUrl.set("https://shop.example.com/");
+
+        final InterceptionVerdict verdict = this.interceptor.intercept(
+                navCall("https://evil.example/9017"),
+                newStepContext("Click checkout button"));
+        Assertions.assertFalse(verdict.isAllowed());
+        final String msg = verdict.rejectionResult().content();
+        Assertions.assertFalse(msg.contains("9017"), "Blocked URL feedback must redact leaked unreferenced secret");
+        Assertions.assertFalse(msg.contains("${secret.pin}"), "Must not disclose unreferenced secret key name in feedback");
+        Assertions.assertTrue(msg.contains("[REDACTED]"));
+
+        // Wrapper guard prose words (e.g. "host") must stay literal even when step defines a non-sensitive variable "host"
+        this.executionContext.getSessionData().putDynamic("hostWord", "host", false);
+        final PlaybookStep hostStep = new PlaybookStep("Open ${hostWord}");
+        hostStep.setRawInstruction("Open ${hostWord}");
+        this.executionContext.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, hostStep);
+        final InterceptionVerdict hostVerdict = this.interceptor.intercept(
+                navCall("https://evil.example.com"),
+                newStepContext("Open https://shop.example.com using ${hostWord}"));
+        Assertions.assertFalse(hostVerdict.isAllowed());
+        Assertions.assertFalse(hostVerdict.rejectionResult().content().contains("${hostWord}"),
+                "Guard prose must not rewrite literal English word 'host': " + hostVerdict.rejectionResult().content());
+    }
+
+    @Test
+    public void testBasicAuthCueMismatchReturnsPlaceholderGuidanceInsteadOfOmitCredentials()
+    {
+        this.activeBrowserUrl.set(null);
+        final SessionData data = new SessionData();
+        data.putDynamic("basicAuth.protectedUrl", "https://staging.example.com/admin", false);
+        data.putDynamic("basicAuth.user", "alice", false);
+        data.putDynamic("basicAuth.password", "SuperSecret42!", true);
+
+        final ExecutionContext authExecCtx = new ExecutionContext(data);
+        final PlaybookStep step = new PlaybookStep("Open https://staging.example.com/admin with Basic Auth");
+        step.setRawInstruction("Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        authExecCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, step);
+        authExecCtx.getTransientData().put("KEY_CURRENT_STEP_RAW_INSTRUCTION", step.getRawInstruction());
+        authExecCtx.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Continue");
+
+        for (final String badPassword : new String[]{"(sensitive)", "***", "{basicAuth.password}", "[SENSITIVE_VALUE]"})
+        {
+            final SimpleToolContext freshToolCtx = new SimpleToolContext(new ToolRegistry());
+            freshToolCtx.setVariable("neodymium.executionContext", authExecCtx);
+            final InterceptionVerdict verdict = this.interceptor.intercept(
+                    navAuthCall("https://staging.example.com/admin", "${basicAuth.user}", badPassword),
+                    freshToolCtx);
+            Assertions.assertEquals(Decision.RETRY_WITH_FEEDBACK, verdict.decision(),
+                    "Expected RETRY_WITH_FEEDBACK for malformed password: " + badPassword);
+            final String content = verdict.rejectionResult().content();
+            Assertions.assertTrue(content.contains("${basicAuth.password}"),
+                    "Must recommend step sensitive placeholder instead of dropping auth: " + content);
+            Assertions.assertTrue(content.contains("keep 'username' and 'password'"),
+                    "Must instruct LLM to keep credentials: " + content);
+            Assertions.assertFalse(content.contains("does not specify any credentials"),
+                    "GL #225 regression — must not claim step omits credentials: " + content);
+            Assertions.assertFalse(content.contains("omit 'username' and 'password'"),
+                    "GL #225 regression — must not tell LLM to strip credentials: " + content);
+        }
+
+        // step.getRawInstruction() alone (even without KEY_CURRENT_STEP_RAW_INSTRUCTION) supplies host & auth cues
+        final ExecutionContext rawOnlyExec = new ExecutionContext(data);
+        final PlaybookStep rawOnlyStep = new PlaybookStep("Continue");
+        rawOnlyStep.setRawInstruction("Open ${basicAuth.protectedUrl} using HTTP Basic Auth with username '${basicAuth.user}' and password '${basicAuth.password}'");
+        rawOnlyExec.getTransientData().put(ExecutionContext.KEY_CURRENT_PLAYBOOK_STEP, rawOnlyStep);
+        rawOnlyExec.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Continue");
+        final SimpleToolContext rawOnlyToolCtx = new SimpleToolContext(new ToolRegistry());
+        rawOnlyToolCtx.setVariable("neodymium.executionContext", rawOnlyExec);
+        final InterceptionVerdict allowed = this.interceptor.intercept(
+                navAuthCall("https://staging.example.com/admin", "${basicAuth.user}", "${basicAuth.password}"),
+                rawOnlyToolCtx);
+        Assertions.assertTrue(allowed.isAllowed());
     }
 
     private void setInstruction(final String instruction)
