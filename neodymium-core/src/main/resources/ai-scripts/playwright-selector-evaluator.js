@@ -61,6 +61,32 @@ return (function(contextRoot, rawSelector) {
         return false;
     }
 
+    // Helper: Compute length of a CSS backslash escape sequence starting at idx (CSS Syntax Level 3 §4.3.7)
+    function cssEscapeLength(str, idx) {
+        var len = str.length;
+        if (idx >= len || str.charAt(idx) !== '\\' || idx + 1 >= len) {
+            return 1;
+        }
+        var next = str.charAt(idx + 1);
+        if (/[0-9a-fA-F]/.test(next)) {
+            var j = idx + 1;
+            var maxEnd = Math.min(len, idx + 7);
+            while (j < maxEnd && /[0-9a-fA-F]/.test(str.charAt(j))) {
+                j++;
+            }
+            if (j < len) {
+                var ws = str.charAt(j);
+                if (ws === '\r' && j + 1 < len && str.charAt(j + 1) === '\n') {
+                    j += 2;
+                } else if (ws === ' ' || ws === '\t' || ws === '\n' || ws === '\r' || ws === '\f') {
+                    j++;
+                }
+            }
+            return j - idx;
+        }
+        return 2;
+    }
+
     // Helper: Split selector clauses by >> outside quotes, brackets, parens, and regex
     function splitClauses(selector) {
         var clauses = [];
@@ -74,7 +100,7 @@ return (function(contextRoot, rawSelector) {
         for (var i = 0; i < len; i++) {
             var c = selector.charAt(i);
             if (c === '\\' && i + 1 < len) {
-                i++;
+                i += (inQuote || inRegex) ? 1 : (cssEscapeLength(selector, i) - 1);
                 continue;
             }
             if (inQuote) {
@@ -241,7 +267,7 @@ return (function(contextRoot, rawSelector) {
         for (var k = openIdx; k < len; k++) {
             var ch = str.charAt(k);
             if (ch === '\\' && k + 1 < len) {
-                k++;
+                k += inQuote ? 1 : (cssEscapeLength(str, k) - 1);
                 continue;
             }
             if (inQuote) {
@@ -284,7 +310,7 @@ return (function(contextRoot, rawSelector) {
         for (var i = 0; i < str.length; i++) {
             var ch = str.charAt(i);
             if (ch === '\\' && i + 1 < str.length) {
-                i++;
+                i += inQuote ? 1 : (cssEscapeLength(str, i) - 1);
                 continue;
             }
             if (inQuote) {
@@ -328,7 +354,7 @@ return (function(contextRoot, rawSelector) {
         for (var i = 0; i < len; i++) {
             var ch = sel.charAt(i);
             if (ch === '\\' && i + 1 < len) {
-                i++;
+                i += inQuote ? 1 : (cssEscapeLength(sel, i) - 1);
                 continue;
             }
             if (inQuote) {
@@ -387,8 +413,9 @@ return (function(contextRoot, rawSelector) {
         while (i < len) {
             var ch = str.charAt(i);
             if (ch === '\\' && i + 1 < len) {
-                out.push(ch + str.charAt(i + 1));
-                i += 2;
+                var escLen = inQuote ? 2 : cssEscapeLength(str, i);
+                out.push(str.substring(i, i + escLen));
+                i += escLen;
                 continue;
             }
             if (inQuote) {
@@ -417,7 +444,7 @@ return (function(contextRoot, rawSelector) {
             }
             if (bracketDepth === 0 && ch === '#') {
                 var xcMatch = str.substring(i).match(/^#xc([a-zA-Z0-9_\-]+)/);
-                if (xcMatch) {
+                if (xcMatch && str.charAt(i + xcMatch[0].length) !== '\\') {
                     out.push('[data-ai="xc' + xcMatch[1] + '"]');
                     i += xcMatch[0].length;
                     continue;
@@ -441,8 +468,9 @@ return (function(contextRoot, rawSelector) {
         while (i < len) {
             var ch = compoundCss.charAt(i);
             if (ch === '\\' && i + 1 < len) {
-                nativeParts.push(ch + compoundCss.charAt(i + 1));
-                i += 2;
+                var escLen = inQuote ? 2 : cssEscapeLength(compoundCss, i);
+                nativeParts.push(compoundCss.substring(i, i + escLen));
+                i += escLen;
                 continue;
             }
             if (inQuote) {
@@ -473,7 +501,7 @@ return (function(contextRoot, rawSelector) {
                 if (ch === '#') {
                     // Rewrite Neodymium automation IDs outside quotes/brackets: #xc... -> [data-ai="xc..."]
                     var xcMatch = compoundCss.substring(i).match(/^#xc([a-zA-Z0-9_\-]+)/);
-                    if (xcMatch) {
+                    if (xcMatch && compoundCss.charAt(i + xcMatch[0].length) !== '\\') {
                         nativeParts.push('[data-ai="xc' + xcMatch[1] + '"]');
                         i += xcMatch[0].length;
                         continue;
@@ -912,7 +940,7 @@ return (function(contextRoot, rawSelector) {
         for (var i = 0; i < len; i++) {
             var c = css.charAt(i);
             if (c === '\\' && i + 1 < len) {
-                i++;
+                i += inQuote ? 1 : (cssEscapeLength(css, i) - 1);
                 continue;
             }
             if (inQuote) {
@@ -955,8 +983,9 @@ return (function(contextRoot, rawSelector) {
             var ch = css[i];
 
             if (ch === '\\' && i + 1 < css.length) {
-                currentToken += ch + css[i + 1];
-                i += 2;
+                var escLen = inQuote ? 2 : cssEscapeLength(css, i);
+                currentToken += css.substring(i, i + escLen);
+                i += escLen;
                 continue;
             }
 

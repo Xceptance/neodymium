@@ -23,6 +23,8 @@
  */
 package org.neodymium.ai.executor.selenide.selector;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.openqa.selenium.InvalidSelectorException;
@@ -240,5 +242,114 @@ public class PlaywrightSelectorParserTest
         final CssAst.IdSelector idSel = (CssAst.IdSelector) second.getSimpleSelectors().get(0);
         Assertions.assertEquals("xc4o48u", idSel.getId());
         Assertions.assertTrue(idSel.isAutomationId());
+    }
+
+    @Test
+    public void testParseEscapedColonIdDescendantSelector()
+    {
+        final SelectorChain chain = PlaywrightSelectorParser.parse("#dialog\\:\\:r4r\\:\\:content input[name=\"email\"]");
+        Assertions.assertEquals(1, chain.getSteps().size());
+        Assertions.assertEquals(SelectorEngine.CSS, chain.getSteps().get(0).getEngine());
+
+        final CssAst.Root css = (CssAst.Root) chain.getSteps().get(0).getParsed();
+        Assertions.assertEquals(1, css.getSelectors().size());
+
+        final CssAst.ComplexSelector complex = css.getSelectors().get(0);
+        Assertions.assertEquals(2, complex.getCompounds().size());
+        Assertions.assertEquals(List.of(CssAst.Combinator.DESCENDANT), complex.getCombinators());
+
+        final CssAst.CompoundSelector dialogCompound = complex.getCompounds().get(0);
+        Assertions.assertNull(dialogCompound.getTagName());
+        Assertions.assertEquals(1, dialogCompound.getSimpleSelectors().size());
+        final CssAst.IdSelector idSelector = (CssAst.IdSelector) dialogCompound.getSimpleSelectors().get(0);
+        Assertions.assertEquals("dialog::r4r::content", idSelector.getId());
+        Assertions.assertFalse(idSelector.isAutomationId());
+
+        final CssAst.CompoundSelector inputCompound = complex.getCompounds().get(1);
+        Assertions.assertEquals("input", inputCompound.getTagName());
+        Assertions.assertEquals(1, inputCompound.getSimpleSelectors().size());
+        final CssAst.AttributeSelector attrSelector = (CssAst.AttributeSelector) inputCompound.getSimpleSelectors().get(0);
+        Assertions.assertEquals("name", attrSelector.getName());
+        Assertions.assertEquals("=", attrSelector.getOperator());
+        Assertions.assertEquals("email", attrSelector.getValue());
+    }
+
+    @Test
+    public void testParseEscapedIdsClassesAttributesAndUnicodeEscapes()
+    {
+        assertSingleId("#field\\:\\:address", "field::address");
+        assertSingleId("#select\\:\\:r50\\:\\:select", "select::r50::select");
+        assertSingleId("#toast\\:toast\\:6f8ulgm", "toast:toast:6f8ulgm");
+        assertSingleId("#\\:r0\\:", ":r0:");
+        assertSingleId("#\\31 23", "123");
+
+        final SelectorChain escapedXcChain = PlaywrightSelectorParser.parse("#xc1\\:foo");
+        final CssAst.Root escapedXcCss = (CssAst.Root) escapedXcChain.getSteps().get(0).getParsed();
+        final CssAst.IdSelector escapedXcId = (CssAst.IdSelector) escapedXcCss.getSelectors().get(0).getCompounds().get(0).getSimpleSelectors().get(0);
+        Assertions.assertEquals("xc1:foo", escapedXcId.getId());
+        Assertions.assertFalse(escapedXcId.isAutomationId(), "Escaped #xc1\\:foo must not be classified as a Neodymium automation ID");
+
+        final SelectorChain classChain = PlaywrightSelectorParser.parse("div.md\\:grid-cols-2.w-1\\/2");
+        final CssAst.Root classCss = (CssAst.Root) classChain.getSteps().get(0).getParsed();
+        final CssAst.CompoundSelector divCompound = classCss.getSelectors().get(0).getCompounds().get(0);
+        Assertions.assertEquals("div", divCompound.getTagName());
+        Assertions.assertEquals(2, divCompound.getSimpleSelectors().size());
+        Assertions.assertEquals("md:grid-cols-2", ((CssAst.ClassSelector) divCompound.getSimpleSelectors().get(0)).getClassName());
+        Assertions.assertEquals("w-1/2", ((CssAst.ClassSelector) divCompound.getSimpleSelectors().get(1)).getClassName());
+
+        final SelectorChain attrChain = PlaywrightSelectorParser.parse("div[xml\\:lang=\"en\"]");
+        final CssAst.Root attrCss = (CssAst.Root) attrChain.getSteps().get(0).getParsed();
+        final CssAst.CompoundSelector attrCompound = attrCss.getSelectors().get(0).getCompounds().get(0);
+        Assertions.assertEquals("div", attrCompound.getTagName());
+        final CssAst.AttributeSelector attrSel = (CssAst.AttributeSelector) attrCompound.getSimpleSelectors().get(0);
+        Assertions.assertEquals("xml:lang", attrSel.getName());
+        Assertions.assertEquals("=", attrSel.getOperator());
+        Assertions.assertEquals("en", attrSel.getValue());
+        Assertions.assertFalse(attrSel.isCaseInsensitive());
+    }
+
+    @Test
+    public void testParseEscapedSelectorsWithPseudosAndChains()
+    {
+        final SelectorChain chained = PlaywrightSelectorParser.parse("#dialog\\:\\:r4r\\:\\:content >> button:visible");
+        Assertions.assertEquals(2, chained.getSteps().size());
+        Assertions.assertEquals(SelectorEngine.CSS, chained.getSteps().get(0).getEngine());
+        Assertions.assertEquals(SelectorEngine.CSS, chained.getSteps().get(1).getEngine());
+        final CssAst.Root firstCss = (CssAst.Root) chained.getSteps().get(0).getParsed();
+        final CssAst.IdSelector firstId = (CssAst.IdSelector) firstCss.getSelectors().get(0).getCompounds().get(0).getSimpleSelectors().get(0);
+        Assertions.assertEquals("dialog::r4r::content", firstId.getId());
+
+        final SelectorChain hasChain = PlaywrightSelectorParser.parse("div:has(> #field\\:\\:address)");
+        Assertions.assertEquals(1, hasChain.getSteps().size());
+        final CssAst.Root hasCss = (CssAst.Root) hasChain.getSteps().get(0).getParsed();
+        final CssAst.CompoundSelector hasDiv = hasCss.getSelectors().get(0).getCompounds().get(0);
+        Assertions.assertEquals("div", hasDiv.getTagName());
+        final CssAst.PseudoClassSelector hasPseudo = (CssAst.PseudoClassSelector) hasDiv.getSimpleSelectors().get(0);
+        Assertions.assertEquals("has", hasPseudo.getName());
+        Assertions.assertNotNull(hasPseudo.getArgument());
+
+        final SelectorChain notChain = PlaywrightSelectorParser.parse("div:not(.md\\:hidden)");
+        Assertions.assertEquals(1, notChain.getSteps().size());
+        final CssAst.Root notCss = (CssAst.Root) notChain.getSteps().get(0).getParsed();
+        final CssAst.CompoundSelector notDiv = notCss.getSelectors().get(0).getCompounds().get(0);
+        Assertions.assertEquals("div", notDiv.getTagName());
+        final CssAst.PseudoClassSelector notPseudo = (CssAst.PseudoClassSelector) notDiv.getSimpleSelectors().get(0);
+        Assertions.assertEquals("not", notPseudo.getName());
+        Assertions.assertNotNull(notPseudo.getArgument());
+    }
+
+    private static void assertSingleId(final String selector, final String expectedId)
+    {
+        final SelectorChain chain = PlaywrightSelectorParser.parse(selector);
+        Assertions.assertEquals(1, chain.getSteps().size());
+        Assertions.assertEquals(SelectorEngine.CSS, chain.getSteps().get(0).getEngine());
+
+        final CssAst.Root css = (CssAst.Root) chain.getSteps().get(0).getParsed();
+        Assertions.assertEquals(1, css.getSelectors().size());
+        final CssAst.CompoundSelector compound = css.getSelectors().get(0).getCompounds().get(0);
+        Assertions.assertNull(compound.getTagName());
+        Assertions.assertEquals(1, compound.getSimpleSelectors().size());
+        final CssAst.IdSelector idSelector = (CssAst.IdSelector) compound.getSimpleSelectors().get(0);
+        Assertions.assertEquals(expectedId, idSelector.getId());
     }
 }
