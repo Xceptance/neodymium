@@ -154,8 +154,8 @@ public final class BrowserToolProvider
 
     /**
      * Matches runs of Unicode whitespace characters (ASCII whitespace plus Unicode {@code White_Space}
-     * separators such as NBSP {@code \u00A0}, narrow no-break space {@code \u202F}, and thin space {@code \u2009})
-     * without matching zero-width format characters (e.g. {@code \u200B}, {@code \u00AD}, {@code \uFEFF}).
+     * separators such as NBSP {@code U+00A0}, narrow no-break space {@code U+202F}, and thin space {@code U+2009})
+     * without matching zero-width format characters (e.g. {@code U+200B}, {@code U+00AD}, {@code U+FEFF}).
      */
     private static final Pattern UNICODE_WHITESPACE_RUN = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
 
@@ -2518,7 +2518,7 @@ public final class BrowserToolProvider
 
     /**
      * Checks whether a string is empty or contains only ASCII or Unicode whitespace characters
-     * (including non-breaking spaces such as {@code \u00A0}, {@code \u2007}, and {@code \u202F},
+     * (including non-breaking spaces such as {@code U+00A0}, {@code U+2007}, and {@code U+202F},
      * which {@link String#isBlank()} excludes).
      *
      * @param text non-null input string

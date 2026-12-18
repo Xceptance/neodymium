@@ -2502,17 +2502,19 @@ public class BrowserToolProviderStabilityTest
     @Test
     public void testMatchesCandidateNormalizesUnicodeSpacesWhilePreservingBoundaries()
     {
-        // NBSP (\u00a0) in substring and exact matching
+        // NBSP (U+00A0) in substring and exact matching
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("Step 2\u00a0/\u00a04", "2 / 4", false, false));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("Step 2\u00a0/\u00a04", "Step 2 / 4", false, true));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("€\u00a0449,00", "€ 449,00", false, false));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("€\u00a0449,00", "€ 449,00", false, true));
 
-        // Narrow no-break space (\u202f) and thin space (\u2009)
+        // Narrow no-break space (U+202F), thin space (U+2009), and figure space (U+2007)
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("6\u202fMonaten", "6 Monaten", false, false));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("6\u202fMonaten", "6 Monaten", false, true));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("100\u2009km", "100 km", false, false));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("100\u2009km", "100 km", false, true));
+        Assertions.assertTrue(BrowserToolProvider.matchesCandidate("1\u2007000", "1 000", false, false));
+        Assertions.assertTrue(BrowserToolProvider.matchesCandidate("1\u2007000", "1 000", false, true));
 
         // Mixed ASCII + Unicode whitespace runs, reverse direction, and leading/trailing Unicode spaces
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("Step  \u00a0\t\u202f2\u2009/\u00a0 4", "Step 2 / 4", false, true));
@@ -2526,11 +2528,13 @@ public class BrowserToolProviderStabilityTest
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("100\u2009km", "^100 km$", true, false));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u00a0", "^\\s+$", true, false));
 
-        // Symmetric blank handling for Unicode spaces (\u00a0, \u202f, \u2009)
+        // Symmetric blank handling for Unicode spaces (U+00A0, U+202F, U+2009, U+2007)
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u00a0", "", false, false));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u00a0", "   ", false, true));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("   ", "\u00a0", false, true));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u202f", "", false, true));
+        Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u2007", "", false, true));
+        Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u2007", "   ", false, true));
         Assertions.assertTrue(BrowserToolProvider.matchesCandidate("\u00a0", "   ", true, false));
         Assertions.assertFalse(BrowserToolProvider.matchesCandidate("Hello World", "\u00a0\u00a0", false, false));
 
@@ -2541,6 +2545,7 @@ public class BrowserToolProviderStabilityTest
         Assertions.assertFalse(BrowserToolProvider.matchesCandidate("1\u00a04", "14", false, true));
         Assertions.assertFalse(BrowserToolProvider.matchesCandidate("1\u00a04", "14", true, false));
         Assertions.assertFalse(BrowserToolProvider.matchesCandidate("Step 2\u00a0/\u00a04", "2/4", false, false));
+        Assertions.assertFalse(BrowserToolProvider.matchesCandidate("Step 2\u00a0/\u00a04", "2 / 4", false, true));
         Assertions.assertFalse(BrowserToolProvider.matchesCandidate("6\u202fMonaten", "6Monaten", false, false));
         Assertions.assertFalse(BrowserToolProvider.matchesCandidate("Kinder\u200bwagen", "Kinder wagen", false, false));
     }
