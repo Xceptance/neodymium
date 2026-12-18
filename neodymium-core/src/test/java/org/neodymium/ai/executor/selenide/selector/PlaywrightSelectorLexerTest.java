@@ -126,4 +126,70 @@ public class PlaywrightSelectorLexerTest
         }
         Assertions.assertFalse(sawTopId, "Should NOT parse #top inside attribute as an ID token");
     }
+
+    @Test
+    public void testTokenizeAttributeCaseFlagsDoesNotEmitCombinatorInsideBrackets()
+    {
+        final List<PlaywrightSelectorLexer.Token> flagITokens = PlaywrightSelectorLexer.tokenize("button[aria-label*=\"Close\" i]:visible");
+        final List<PlaywrightSelectorLexer.TokenType> flagITypes = flagITokens.stream()
+                .map(PlaywrightSelectorLexer.Token::type)
+                .toList();
+        Assertions.assertEquals(
+                List.of(
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.LBRACKET,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.ATTR_OP,
+                        PlaywrightSelectorLexer.TokenType.STRING,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.RBRACKET,
+                        PlaywrightSelectorLexer.TokenType.PSEUDO,
+                        PlaywrightSelectorLexer.TokenType.EOF
+                ),
+                flagITypes,
+                "Whitespace before case-insensitive flag inside [...] must not emit COMBINATOR"
+        );
+        Assertions.assertEquals("i", flagITokens.get(5).value());
+
+        final List<PlaywrightSelectorLexer.Token> spacedAttrTokens = PlaywrightSelectorLexer.tokenize("[ aria-label *= \"Close\" s ]");
+        final List<PlaywrightSelectorLexer.TokenType> spacedAttrTypes = spacedAttrTokens.stream()
+                .map(PlaywrightSelectorLexer.Token::type)
+                .toList();
+        Assertions.assertEquals(
+                List.of(
+                        PlaywrightSelectorLexer.TokenType.LBRACKET,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.ATTR_OP,
+                        PlaywrightSelectorLexer.TokenType.STRING,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.RBRACKET,
+                        PlaywrightSelectorLexer.TokenType.EOF
+                ),
+                spacedAttrTypes,
+                "Whitespace inside attribute brackets must not emit COMBINATOR"
+        );
+        Assertions.assertEquals("s", spacedAttrTokens.get(4).value());
+
+        final List<PlaywrightSelectorLexer.Token> descendantAfterBracketTokens = PlaywrightSelectorLexer.tokenize("div[data-role=\"modal\" i] button:visible");
+        final List<PlaywrightSelectorLexer.TokenType> descendantAfterBracketTypes = descendantAfterBracketTokens.stream()
+                .map(PlaywrightSelectorLexer.Token::type)
+                .toList();
+        Assertions.assertEquals(
+                List.of(
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.LBRACKET,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.ATTR_OP,
+                        PlaywrightSelectorLexer.TokenType.STRING,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.RBRACKET,
+                        PlaywrightSelectorLexer.TokenType.COMBINATOR,
+                        PlaywrightSelectorLexer.TokenType.TAG,
+                        PlaywrightSelectorLexer.TokenType.PSEUDO,
+                        PlaywrightSelectorLexer.TokenType.EOF
+                ),
+                descendantAfterBracketTypes,
+                "Whitespace outside attribute brackets must still emit descendant COMBINATOR"
+        );
+    }
 }

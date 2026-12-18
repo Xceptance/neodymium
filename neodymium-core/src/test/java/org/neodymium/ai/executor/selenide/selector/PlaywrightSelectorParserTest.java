@@ -241,4 +241,88 @@ public class PlaywrightSelectorParserTest
         Assertions.assertEquals("xc4o48u", idSel.getId());
         Assertions.assertTrue(idSel.isAutomationId());
     }
+
+    @Test
+    public void testAttributeCaseInsensitiveAndSensitiveFlagsParseCleanly()
+    {
+        final SelectorChain lowerIChain = PlaywrightSelectorParser.parse("button[aria-label*=\"Close\" i]:visible");
+        Assertions.assertEquals(1, lowerIChain.getSteps().size());
+        final CssAst.Root lowerIRoot = (CssAst.Root) lowerIChain.getSteps().get(0).getParsed();
+        final CssAst.CompoundSelector lowerICompound = lowerIRoot.getSelectors().get(0).getCompounds().get(0);
+        Assertions.assertEquals("button", lowerICompound.getTagName());
+        Assertions.assertEquals(2, lowerICompound.getSimpleSelectors().size());
+
+        final CssAst.AttributeSelector lowerIAttr = (CssAst.AttributeSelector) lowerICompound.getSimpleSelectors().get(0);
+        Assertions.assertEquals("aria-label", lowerIAttr.getName());
+        Assertions.assertEquals("*=", lowerIAttr.getOperator());
+        Assertions.assertEquals("Close", lowerIAttr.getValue());
+        Assertions.assertTrue(lowerIAttr.isCaseInsensitive());
+
+        final CssAst.PseudoClassSelector visiblePseudo = (CssAst.PseudoClassSelector) lowerICompound.getSimpleSelectors().get(1);
+        Assertions.assertEquals("visible", visiblePseudo.getName());
+
+        final SelectorChain upperIChain = PlaywrightSelectorParser.parse("button[aria-label*=\"Close\" I]");
+        final CssAst.Root upperIRoot = (CssAst.Root) upperIChain.getSteps().get(0).getParsed();
+        final CssAst.AttributeSelector upperIAttr = (CssAst.AttributeSelector) upperIRoot.getSelectors().get(0)
+                .getCompounds().get(0).getSimpleSelectors().get(0);
+        Assertions.assertTrue(upperIAttr.isCaseInsensitive());
+
+        final SelectorChain sensitiveChain = PlaywrightSelectorParser.parse("button[aria-label*=\"Close\" s]");
+        final CssAst.Root sensitiveRoot = (CssAst.Root) sensitiveChain.getSteps().get(0).getParsed();
+        final CssAst.AttributeSelector sensitiveAttr = (CssAst.AttributeSelector) sensitiveRoot.getSelectors().get(0)
+                .getCompounds().get(0).getSimpleSelectors().get(0);
+        Assertions.assertFalse(sensitiveAttr.isCaseInsensitive());
+
+        final SelectorChain spacedChain = PlaywrightSelectorParser.parse("[ aria-label *= \"Close\" i ]");
+        final CssAst.Root spacedRoot = (CssAst.Root) spacedChain.getSteps().get(0).getParsed();
+        final CssAst.AttributeSelector spacedAttr = (CssAst.AttributeSelector) spacedRoot.getSelectors().get(0)
+                .getCompounds().get(0).getSimpleSelectors().get(0);
+        Assertions.assertEquals("aria-label", spacedAttr.getName());
+        Assertions.assertEquals("*=", spacedAttr.getOperator());
+        Assertions.assertEquals("Close", spacedAttr.getValue());
+        Assertions.assertTrue(spacedAttr.isCaseInsensitive());
+    }
+
+    @Test
+    public void testAttributeCaseFlagsInCommaListAndChainedNth()
+    {
+        final SelectorChain chain = PlaywrightSelectorParser.parse(
+                "button[aria-label*=\"Close\" i]:visible, button[title*=\"Close\" i]:visible >> nth=0");
+        Assertions.assertEquals(2, chain.getSteps().size());
+
+        final SelectorStep cssStep = chain.getSteps().get(0);
+        Assertions.assertEquals(SelectorEngine.CSS, cssStep.getEngine());
+        final CssAst.Root root = (CssAst.Root) cssStep.getParsed();
+        Assertions.assertEquals(2, root.getSelectors().size());
+
+        final CssAst.CompoundSelector firstBranch = root.getSelectors().get(0).getCompounds().get(0);
+        final CssAst.AttributeSelector firstAttr = (CssAst.AttributeSelector) firstBranch.getSimpleSelectors().get(0);
+        Assertions.assertEquals("aria-label", firstAttr.getName());
+        Assertions.assertTrue(firstAttr.isCaseInsensitive());
+        Assertions.assertEquals("visible", ((CssAst.PseudoClassSelector) firstBranch.getSimpleSelectors().get(1)).getName());
+
+        final CssAst.CompoundSelector secondBranch = root.getSelectors().get(1).getCompounds().get(0);
+        final CssAst.AttributeSelector secondAttr = (CssAst.AttributeSelector) secondBranch.getSimpleSelectors().get(0);
+        Assertions.assertEquals("title", secondAttr.getName());
+        Assertions.assertTrue(secondAttr.isCaseInsensitive());
+        Assertions.assertEquals("visible", ((CssAst.PseudoClassSelector) secondBranch.getSimpleSelectors().get(1)).getName());
+
+        final SelectorStep nthStep = chain.getSteps().get(1);
+        Assertions.assertEquals(SelectorEngine.NTH, nthStep.getEngine());
+        Assertions.assertEquals("0", nthStep.getBody().trim());
+
+        final SelectorChain quotedBracketsChain = PlaywrightSelectorParser.parse("input[name=\"items[0]\" i]");
+        final CssAst.Root quotedBracketsRoot = (CssAst.Root) quotedBracketsChain.getSteps().get(0).getParsed();
+        final CssAst.AttributeSelector quotedBracketsAttr = (CssAst.AttributeSelector) quotedBracketsRoot.getSelectors().get(0)
+                .getCompounds().get(0).getSimpleSelectors().get(0);
+        Assertions.assertEquals("name", quotedBracketsAttr.getName());
+        Assertions.assertEquals("=", quotedBracketsAttr.getOperator());
+        Assertions.assertEquals("items[0]", quotedBracketsAttr.getValue());
+        Assertions.assertTrue(quotedBracketsAttr.isCaseInsensitive());
+
+        Assertions.assertThrows(
+                InvalidSelectorException.class,
+                () -> PlaywrightSelectorParser.parse("button[aria-label*=\"Close\" x]")
+        );
+    }
 }

@@ -28,6 +28,7 @@ import java.util.List;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.action.LocatorCandidate;
 import org.neodymium.ai.client.LlmRequest;
+import org.neodymium.ai.client.ReasoningEffort;
 import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.executor.probe.LocatorProbeResult;
@@ -388,7 +389,11 @@ public class QualityJudgePrompt implements AiPrompt<QualityJudgePrompt.QualityJu
             compiledSystemPrompt = compiledSystemPrompt + "\n\n" + AiAgentPrompts.getSelenideLocatorRule().trim();
         }
 
-        return new LlmRequest(compiledSystemPrompt, userMsg, Collections.emptyList(), ResponseSchema.JUDGE, temp, timeout);
+        final ReasoningEffort reasoningEffort = aiConfig != null
+                ? aiConfig.getReasoningEffort("judge", ReasoningEffort.LOW)
+                : ReasoningEffort.LOW;
+
+        return new LlmRequest(compiledSystemPrompt, userMsg, Collections.emptyList(), ResponseSchema.JUDGE, temp, timeout, reasoningEffort);
     }
 
     /**

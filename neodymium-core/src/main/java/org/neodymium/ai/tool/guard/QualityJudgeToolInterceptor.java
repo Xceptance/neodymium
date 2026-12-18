@@ -33,6 +33,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -730,31 +731,151 @@ public final class QualityJudgeToolInterceptor implements ToolInterceptor
 
         final String bestVerified = selectBestVerifiedFallback(
                 probedCache, eligibleFallbackLocators, initialCandidateScores, selector, lastProposal, call.toolName(), instruction);
+        final int bestTier = bestVerified != null ? classifyProbeTier(probedCache.get(bestVerified)) : 0;
 
-        if (bestVerified != null && bestVerified.equals(lastProposal))
+        if (bestTier == 3)
         {
-            if (!lastProposal.equals(selector))
+            if (bestVerified.equals(lastProposal))
+            {
+                if (!lastProposal.equals(selector))
+                {
+                    final ObjectNode newArgs = call.arguments().deepCopy();
+                    applyLocator(newArgs, lastProposal);
+                    final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
+                    return InterceptionVerdict.deliberated(adjusted, "Max discussion turns (" + maxTurns + ") reached; proceeded with last proposal: " + lastProposal);
+                }
+                return InterceptionVerdict.allow("Max discussion turns (" + maxTurns + ") reached; proceeded with locator: " + selector);
+            }
+
+            if (!bestVerified.equals(selector))
             {
                 final ObjectNode newArgs = call.arguments().deepCopy();
-                applyLocator(newArgs, lastProposal);
+                applyLocator(newArgs, bestVerified);
                 final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
-                return InterceptionVerdict.deliberated(adjusted, "Max discussion turns (" + maxTurns + ") reached; proceeded with last proposal: " + lastProposal);
+                return InterceptionVerdict.deliberated(
+                        adjusted,
+                        "Max discussion turns (" + maxTurns + ") reached; last proposal '" + lastProposal + "' unusable; fell back to verified candidate: " + bestVerified);
             }
-            return InterceptionVerdict.allow("Max discussion turns (" + maxTurns + ") reached; proceeded with locator: " + selector);
+
+            return InterceptionVerdict.allow(
+                    "Max discussion turns (" + maxTurns + ") reached; last proposal '" + lastProposal + "' unusable; retaining original locator: " + selector);
         }
 
-        if (bestVerified != null && !bestVerified.equals(selector))
+        if (isNegativeStateAssertion(call))
         {
-            final ObjectNode newArgs = call.arguments().deepCopy();
-            applyLocator(newArgs, bestVerified);
-            final ToolCall adjusted = new ToolCall(call.callId(), call.toolName(), newArgs);
-            return InterceptionVerdict.deliberated(
-                    adjusted,
-                    "Max discussion turns (" + maxTurns + ") reached; last proposal '" + lastProposal + "' unusable; fell back to verified candidate: " + bestVerified);
+            return InterceptionVerdict.allow(
+                    "Max discussion turns (" + maxTurns + ") reached for negative-state assertion; retaining original locator: " + selector);
         }
 
-        return InterceptionVerdict.allow(
-                "Max discussion turns (" + maxTurns + ") reached; last proposal '" + lastProposal + "' unusable; retaining original locator: " + selector);
+        final String telemetry = formatExhaustionProbeTelemetry(selector, lastProposal, probedCache);
+        LOGGER.warn("⚠️ [Quality Judge] Exhausted {} turn(s) without finding a unique visible locator for '{}'; returning RETRY_WITH_FEEDBACK. Probe telemetry: {}",
+                maxTurns, selector, telemetry);
+        return InterceptionVerdict.retryWithFeedback(
+                call.callId(),
+                "Quality Judge exhausted " + maxTurns + " deliberation turn(s) without finding a unique visible locator for '" + selector
+                        + "'. Live probe telemetry: " + telemetry,
+                "Refine the selector using a unique parent container, semantic attribute (e.g. id, data-testid, aria-label), or ':visible' / 'role=...' filter, or inspect the DOM with 'query_dom' / 'mark_elements' before retrying."
+        );
+    }
+
+    private static boolean isNegativeStateAssertion(final ToolCall call)
+    {
+        if (call == null || call.toolName() == null)
+        {
+            return false;
+        }
+        final String rawName = call.toolName();
+        final String toolName = rawName.startsWith("browser_") ? rawName.substring("browser_".length()) : rawName;
+        if (!"assert_element_state".equals(toolName))
+        {
+            return false;
+        }
+        final JsonNode args = call.arguments();
+        if (args == null)
+        {
+            return false;
+        }
+        String rawState = args.path("state").asText("");
+        if (rawState.isBlank())
+        {
+            rawState = args.path("expectedState").asText("");
+        }
+        if (rawState.isBlank())
+        {
+            return false;
+        }
+        final String[] tokens = rawState.toLowerCase(Locale.ROOT).split("[,\\s]+");
+        for (final String token : tokens)
+        {
+            if ("hidden".equals(token) || "absent".equals(token) || "invisible".equals(token)
+                    || "not_visible".equals(token) || "not_exist".equals(token) || "detached".equals(token))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String formatExhaustionProbeTelemetry(
+            final String selector,
+            final String lastProposal,
+            final Map<String, LocatorProbeResult> probedCache)
+    {
+        final Set<String> orderedLocators = new LinkedHashSet<>();
+        if (selector != null && !selector.isBlank())
+        {
+            orderedLocators.add(selector);
+        }
+        if (lastProposal != null && !lastProposal.isBlank())
+        {
+            orderedLocators.add(lastProposal);
+        }
+        if (probedCache != null)
+        {
+            for (final String loc : probedCache.keySet())
+            {
+                if (loc != null && !loc.isBlank())
+                {
+                    orderedLocators.add(loc);
+                }
+            }
+        }
+
+        final List<String> entries = new ArrayList<>();
+        for (final String loc : orderedLocators)
+        {
+            if (entries.size() >= 5)
+            {
+                break;
+            }
+            final LocatorProbeResult pr = probedCache != null ? probedCache.get(loc) : null;
+            if (pr == null)
+            {
+                continue;
+            }
+            if (pr.getErrorMessage() != null)
+            {
+                entries.add("'" + loc + "': ERROR (" + pr.getErrorMessage() + ")");
+            }
+            else if (pr.getMatchCount() == 0)
+            {
+                entries.add("'" + loc + "': 0 matches (dead)");
+            }
+            else if (classifyProbeTier(pr) == 1)
+            {
+                entries.add("'" + loc + "': " + pr.getMatchCount() + " match(es), all hidden");
+            }
+            else if (classifyProbeTier(pr) == 2)
+            {
+                final long visibleCount = pr.getMatches().stream().filter(ProbeElementSummary::isVisible).count();
+                entries.add("'" + loc + "': " + pr.getMatchCount() + " matches (ambiguous, " + visibleCount + " visible in probe sample)");
+            }
+            else
+            {
+                entries.add("'" + loc + "': " + pr.getMatchCount() + " match(es)");
+            }
+        }
+        return entries.isEmpty() ? "no probe details available" : String.join("; ", entries);
     }
 
     private static boolean cacheProbeResults(
