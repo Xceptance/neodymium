@@ -56,6 +56,8 @@ public final class PlaywrightSelectorParser
 
     private static final Pattern ENGINE_PREFIX_PATTERN = Pattern.compile("^(\\*?)([a-zA-Z0-9_\\-]+(?:\\:[a-zA-Z0-9_\\-]+)?\\*?)=(.*)$", Pattern.DOTALL);
 
+    private static final Pattern AUTOMATION_ID_PATTERN = Pattern.compile("^xc[a-zA-Z0-9_\\-]+$");
+
     private PlaywrightSelectorParser()
     {
     }
@@ -148,7 +150,7 @@ public final class PlaywrightSelectorParser
         {
             return new SelectorStep(captured, SelectorEngine.TEXT, "text", withoutCapture, withoutCapture);
         }
-        if (withoutCapture.matches("^xc[a-zA-Z0-9_\\-]+$"))
+        if (AUTOMATION_ID_PATTERN.matcher(withoutCapture).matches())
         {
             return new SelectorStep(captured, SelectorEngine.AUTOMATION_ID, "data-ai", withoutCapture, withoutCapture);
         }
@@ -306,7 +308,7 @@ public final class PlaywrightSelectorParser
             }
             else if (t.type() == PlaywrightSelectorLexer.TokenType.HASH)
             {
-                final boolean isAutoId = t.value().startsWith("xc");
+                final boolean isAutoId = AUTOMATION_ID_PATTERN.matcher(t.value()).matches();
                 simpleSelectors.add(new CssAst.IdSelector(t.value(), isAutoId));
                 idx++;
             }

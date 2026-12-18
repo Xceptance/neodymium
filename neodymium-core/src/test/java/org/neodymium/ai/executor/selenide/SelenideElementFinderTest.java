@@ -151,6 +151,22 @@ public class SelenideElementFinderTest
     }
 
     @Test
+    public void testIsAutomationIdSelectorIgnoresEscapedAndQuotedHashIds()
+    {
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector("#xc1\\:foo"));
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector("#xc1\\3a foo"));
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector("div > #xc1\\:foo"));
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector("div:not(#xc1\\:foo)"));
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector(".foo\\#xc1"));
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector("text=\"Open #xc123\""));
+        Assertions.assertFalse(SelenideElementFinder.isAutomationIdSelector("a[href='#xc123']"));
+
+        Assertions.assertTrue(SelenideElementFinder.isAutomationIdSelector("div:not(#xc123)"));
+        Assertions.assertTrue(SelenideElementFinder.isAutomationIdSelector("#xc1\\:foo #xc2bar"));
+        Assertions.assertTrue(SelenideElementFinder.isAutomationIdSelector(".foo\\\\#xc1"));
+    }
+
+    @Test
     public void testResolveLocatorTransformsHashAutomationId()
     {
         final By resolvedHash = SelenideElementFinder.resolveLocator("#xc123");

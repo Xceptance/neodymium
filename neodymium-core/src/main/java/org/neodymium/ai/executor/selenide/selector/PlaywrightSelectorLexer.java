@@ -303,13 +303,9 @@ public final class PlaywrightSelectorLexer
                 {
                     i++; // double colon
                 }
-                final int nameStart = i;
-                while (i < len && isIdentChar(css.charAt(i)))
-                {
-                    i++;
-                }
-                final String pseudoName = css.substring(nameStart, i);
-                tokens.add(new Token(TokenType.PSEUDO, pseudoName, start, i));
+                final StringBuilder pseudoName = new StringBuilder();
+                i = readIdent(css, i, pseudoName);
+                tokens.add(new Token(TokenType.PSEUDO, pseudoName.toString(), start, i));
                 continue;
             }
 
@@ -318,13 +314,9 @@ public final class PlaywrightSelectorLexer
             {
                 final int start = i;
                 i++;
-                final int nameStart = i;
-                while (i < len && isIdentChar(css.charAt(i)))
-                {
-                    i++;
-                }
-                final String className = css.substring(nameStart, i);
-                tokens.add(new Token(TokenType.CLASS, className, start, i));
+                final StringBuilder className = new StringBuilder();
+                i = readIdent(css, i, className);
+                tokens.add(new Token(TokenType.CLASS, className.toString(), start, i));
                 continue;
             }
 
@@ -333,13 +325,9 @@ public final class PlaywrightSelectorLexer
             {
                 final int start = i;
                 i++;
-                final int nameStart = i;
-                while (i < len && isIdentChar(css.charAt(i)))
-                {
-                    i++;
-                }
-                final String idName = css.substring(nameStart, i);
-                tokens.add(new Token(TokenType.HASH, idName, start, i));
+                final StringBuilder idName = new StringBuilder();
+                i = readIdent(css, i, idName);
+                tokens.add(new Token(TokenType.HASH, idName.toString(), start, i));
                 continue;
             }
 
@@ -442,16 +430,12 @@ public final class PlaywrightSelectorLexer
             }
 
             // Identifier or tag name
-            if (isIdentStart(c))
+            if (isIdentStart(c) || c == '\\')
             {
                 final int start = i;
-                i++;
-                while (i < len && isIdentChar(css.charAt(i)))
-                {
-                    i++;
-                }
-                final String ident = css.substring(start, i);
-                tokens.add(new Token(TokenType.TAG, ident, start, i));
+                final StringBuilder ident = new StringBuilder();
+                i = readIdent(css, i, ident);
+                tokens.add(new Token(TokenType.TAG, ident.toString(), start, i));
                 continue;
             }
 
@@ -460,6 +444,118 @@ public final class PlaywrightSelectorLexer
 
         tokens.add(new Token(TokenType.EOF, "", len, len));
         return tokens;
+    }
+
+    /**
+     * Scans a CSS identifier starting at {@code startPos}, decoding CSS backslash escape sequences
+     * per CSS Syntax Level 3 §4.3.7 into {@code out}.
+     *
+     * @param css raw CSS selector string
+     * @param startPos starting index of the identifier
+     * @param out destination buffer for the decoded identifier
+     * @return index immediately after the scanned identifier
+     */
+    private static int readIdent(final String css, final int startPos, final StringBuilder out)
+    {
+        final int len = css.length();
+        int i = startPos;
+        while (i < len)
+        {
+            final char c = css.charAt(i);
+            if (c == '\\')
+            {
+                i = readCssEscape(css, i, out);
+            }
+            else if (isIdentChar(c))
+            {
+                out.append(c);
+                i++;
+            }
+            else
+            {
+                break;
+            }
+        }
+        return i;
+    }
+
+    /**
+     * Decodes a single CSS backslash escape sequence starting at {@code backslashPos} per
+     * CSS Syntax Level 3 §4.3.7 (escaped punctuation or 1–6 hex digits with optional single trailing whitespace).
+     *
+     * @param css raw CSS selector string
+     * @param backslashPos index of the leading {@code '\\'} character
+     * @param out destination buffer for the decoded code point
+     * @return index immediately after the escape sequence
+     */
+    private static int readCssEscape(final String css, final int backslashPos, final StringBuilder out)
+    {
+        final int len = css.length();
+        if (backslashPos + 1 >= len)
+        {
+            throw new InvalidSelectorException("Invalid CSS escape: trailing backslash at position " + backslashPos + " in selector: " + css);
+        }
+
+        final char next = css.charAt(backslashPos + 1);
+        if (isCssNewline(next))
+        {
+            throw new InvalidSelectorException("Invalid CSS escape: unexpected newline after backslash at position " + backslashPos + " in selector: " + css);
+        }
+
+        if (isHexDigit(next))
+        {
+            int idx = backslashPos + 1;
+            final int maxEnd = Math.min(len, idx + 6);
+            int codePoint = 0;
+            while (idx < maxEnd && isHexDigit(css.charAt(idx)))
+            {
+                codePoint = (codePoint << 4) | Character.digit(css.charAt(idx), 16);
+                idx++;
+            }
+
+            if (codePoint == 0 || codePoint > Character.MAX_CODE_POINT
+                    || (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE))
+            {
+                out.append('\uFFFD');
+            }
+            else
+            {
+                out.appendCodePoint(codePoint);
+            }
+
+            if (idx < len)
+            {
+                final char ws = css.charAt(idx);
+                if (ws == '\r' && idx + 1 < len && css.charAt(idx + 1) == '\n')
+                {
+                    idx += 2;
+                }
+                else if (isCssWhitespace(ws))
+                {
+                    idx++;
+                }
+            }
+            return idx;
+        }
+
+        final int codePoint = css.codePointAt(backslashPos + 1);
+        out.appendCodePoint(codePoint);
+        return backslashPos + 1 + Character.charCount(codePoint);
+    }
+
+    private static boolean isHexDigit(final char c)
+    {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    private static boolean isCssNewline(final char c)
+    {
+        return c == '\n' || c == '\r' || c == '\f';
+    }
+
+    private static boolean isCssWhitespace(final char c)
+    {
+        return c == ' ' || c == '\t' || isCssNewline(c);
     }
 
     private static boolean isIdentStart(final char c)

@@ -29,11 +29,13 @@ import java.util.List;
 
 import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.Selenide;
+import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.WebDriverRunner;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebElement;
 
@@ -807,6 +809,116 @@ public class PlaywrightSelectorEvaluatorBrowserTest
         Assertions.assertEquals(1, capturedVirtualItem.size(),
                 "*div:has-text(...) >> visible=true >> button:... must propagate pruning to captured element");
         Assertions.assertEquals("item-42", capturedVirtualItem.get(0).getAttribute("id"));
+    }
+
+    @Test
+    public void testCssBackslashEscapedIdsClassesAndUnicodeEscapesViaPlaywrightBy()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div id="dialog::r4r::content">
+                <input name="email" value="user@example.com" />
+                <button type="button">Continue</button>
+              </div>
+              <input id="field::address" type="text" value="Main St" />
+              <select id="select::r50::select">
+                <option value="us">US</option>
+              </select>
+              <div id="toast:toast:6f8ulgm">Saved</div>
+              <input id=":r0:" type="text" value="react-id" />
+              <div id="tw-box" class="md:grid-cols-2 w-1/2">Grid</div>
+              <div id="123">
+                <span id="numeric-child">Numeric</span>
+              </div>
+              <div id="1">
+                <span id="single-digit-child">Single</span>
+              </div>
+              <div id="escaped-xc-container">
+                <div id="xc1:foo">Escaped XC</div>
+                <div id="real-auto-xc1" data-ai="xc1">Auto XC1</div>
+              </div>
+              <div id="shadow::host"></div>
+              <script>
+                const shadowHost = document.getElementById('shadow::host');
+                const shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+                shadowRoot.innerHTML = '<input id="shadow::input" name="shadow-email" />';
+              </script>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> emailMatches = evaluateViaPlaywrightBy(driver, "#dialog\\:\\:r4r\\:\\:content input[name=\"email\"]");
+        Assertions.assertEquals(1, emailMatches.size());
+        Assertions.assertEquals("user@example.com", emailMatches.get(0).getAttribute("value"));
+
+        final List<WebElement> addressMatches = evaluateViaPlaywrightBy(driver, "#field\\:\\:address");
+        Assertions.assertEquals(1, addressMatches.size());
+        Assertions.assertEquals("field::address", addressMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> selectMatches = evaluateViaPlaywrightBy(driver, "#select\\:\\:r50\\:\\:select");
+        Assertions.assertEquals(1, selectMatches.size());
+        Assertions.assertEquals("select::r50::select", selectMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> toastMatches = evaluateViaPlaywrightBy(driver, "#toast\\:toast\\:6f8ulgm");
+        Assertions.assertEquals(1, toastMatches.size());
+        Assertions.assertEquals("Saved", toastMatches.get(0).getText().trim());
+
+        final List<WebElement> reactIdMatches = evaluateViaPlaywrightBy(driver, "#\\:r0\\:");
+        Assertions.assertEquals(1, reactIdMatches.size());
+        Assertions.assertEquals(":r0:", reactIdMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> classMatches = evaluateViaPlaywrightBy(driver, ".md\\:grid-cols-2.w-1\\/2");
+        Assertions.assertEquals(1, classMatches.size());
+        Assertions.assertEquals("tw-box", classMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> unicodeNumericMatches = evaluateViaPlaywrightBy(driver, "#\\31 23");
+        Assertions.assertEquals(1, unicodeNumericMatches.size());
+        Assertions.assertEquals("123", unicodeNumericMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> unicodeDescendantMatches = evaluateViaPlaywrightBy(driver, "#\\31 23 span");
+        Assertions.assertEquals(1, unicodeDescendantMatches.size());
+        Assertions.assertEquals("numeric-child", unicodeDescendantMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> unicodeReactMatches = evaluateViaPlaywrightBy(driver, "#\\3a r0\\3a ");
+        Assertions.assertEquals(1, unicodeReactMatches.size());
+        Assertions.assertEquals(":r0:", unicodeReactMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> chainedButtonMatches = evaluateViaPlaywrightBy(driver, "#dialog\\:\\:r4r\\:\\:content >> button:visible");
+        Assertions.assertEquals(1, chainedButtonMatches.size());
+        Assertions.assertEquals("Continue", chainedButtonMatches.get(0).getText().trim());
+
+        final List<WebElement> shadowMatches = evaluateViaPlaywrightBy(driver, "#shadow\\:\\:host input[name=\"shadow-email\"]");
+        Assertions.assertEquals(1, shadowMatches.size());
+        Assertions.assertEquals("shadow::input", shadowMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> escapedXcMatches = evaluateViaPlaywrightBy(driver, "#xc1\\:foo");
+        Assertions.assertEquals(1, escapedXcMatches.size());
+        Assertions.assertEquals("xc1:foo", escapedXcMatches.get(0).getAttribute("id"));
+        Assertions.assertEquals("Escaped XC", escapedXcMatches.get(0).getText().trim());
+
+        final List<WebElement> unicodeTwoSpaceMatches = evaluateViaPlaywrightBy(driver, "#\\31  span");
+        Assertions.assertEquals(1, unicodeTwoSpaceMatches.size());
+        Assertions.assertEquals("single-digit-child", unicodeTwoSpaceMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> unicodeChildCombMatches = evaluateViaPlaywrightBy(driver, "#\\31 > span");
+        Assertions.assertEquals(1, unicodeChildCombMatches.size());
+        Assertions.assertEquals("single-digit-child", unicodeChildCombMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> notEscapedXcMatches = evaluateViaPlaywrightBy(driver, "#escaped-xc-container > div:not(#xc1\\:foo)");
+        Assertions.assertEquals(1, notEscapedXcMatches.size());
+        Assertions.assertEquals("real-auto-xc1", notEscapedXcMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> notRealXcMatches = evaluateViaPlaywrightBy(driver, "#escaped-xc-container > div:not(#xc1)");
+        Assertions.assertEquals(1, notRealXcMatches.size());
+        Assertions.assertEquals("xc1:foo", notRealXcMatches.get(0).getAttribute("id"));
+
+        final SelenideElement resolvedViaFinder = SelenideElementFinder.findElement("#xc1\\:foo");
+        Assertions.assertEquals("xc1:foo", resolvedViaFinder.getAttribute("id"));
+        Assertions.assertEquals("Escaped XC", resolvedViaFinder.getText().trim());
     }
 
     private static WebDriver openBase64Html(final String html)

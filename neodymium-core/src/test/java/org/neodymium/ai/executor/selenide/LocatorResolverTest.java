@@ -370,4 +370,25 @@ public class LocatorResolverTest
         final By resolvedNullPrefix = LocatorResolver.buildPseudoSelectorXpath(null, "Submit", false);
         Assertions.assertEquals(PlaywrightBy.of(":has-text(\"Submit\")"), resolvedNullPrefix);
     }
+
+    @Test
+    public void testCssBackslashEscapedSelectorsResolveToPlaywrightBy()
+    {
+        final String[] selectors = {
+            "#dialog\\:\\:r4r\\:\\:content input[name=\"email\"]",
+            "#field\\:\\:address",
+            "#select\\:\\:r50\\:\\:select",
+            "#toast\\:toast\\:6f8ulgm",
+            "#\\:r0\\:",
+            ".md\\:grid-cols-2",
+            "#\\31 23"
+        };
+
+        for (final String selector : selectors)
+        {
+            final By resolved = LocatorResolver.resolveLocator(selector);
+            Assertions.assertInstanceOf(PlaywrightBy.class, resolved);
+            Assertions.assertEquals(PlaywrightBy.of(selector), resolved);
+        }
+    }
 }
