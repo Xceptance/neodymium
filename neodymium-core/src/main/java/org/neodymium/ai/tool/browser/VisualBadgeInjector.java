@@ -64,8 +64,7 @@ public final class VisualBadgeInjector
                 walk(start);
                 return roots;
             }
-            function querySelectorDeep(sel) {
-                var roots = collectAllRoots(document);
+            function querySelectorDeep(sel, roots) {
                 for (var r = 0; r < roots.length; r++) {
                     try {
                         var hit = roots[r].querySelector(sel);
@@ -113,7 +112,7 @@ public final class VisualBadgeInjector
             var limit = (typeof maxLimit === 'number' && maxLimit > 0) ? maxLimit : 100;
             var root = document;
             if (scopeSelector && typeof scopeSelector === 'string' && scopeSelector.trim()) {
-                var scopedEl = querySelectorDeep(scopeSelector.trim());
+                var scopedEl = querySelectorDeep(scopeSelector.trim(), allDocRoots);
                 if (scopedEl) {
                     try {
                         scopedEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
@@ -129,7 +128,7 @@ public final class VisualBadgeInjector
                 + '[role="switch"], [role="combobox"], [role="option"], [role="slider"], [role="spinbutton"], [role="searchbox"], [role="treeitem"], '
                 + '[onclick], [data-action], [data-clickable], '
                 + '[class*="btn"], [class*="clickable"], [class*="swatch"], [class*="chip"], [class*="pill"], svg';
-            var scopeRoots = collectAllRoots(root);
+            var scopeRoots = (root === document) ? allDocRoots : collectAllRoots(root);
             var rawElements = [];
             var seenRaw = new Set();
             for (var sr = 0; sr < scopeRoots.length; sr++) {
@@ -168,19 +167,19 @@ public final class VisualBadgeInjector
                 if (rect.width <= 0 || rect.height <= 0) continue;
                 if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) continue;
 
+                var style = window.getComputedStyle(el);
                 var hiddenByStyle = false;
                 var curAnc = el;
                 while (curAnc && curAnc !== document.documentElement) {
-                    var ancStyle = window.getComputedStyle(curAnc);
-                    if (ancStyle.display === 'none' || ancStyle.visibility === 'hidden' || ancStyle.opacity === '0') {
+                    var ancStyle = (curAnc === el) ? style : window.getComputedStyle(curAnc);
+                    var ancOp = parseFloat(ancStyle.opacity);
+                    if (ancStyle.display === 'none' || ancStyle.visibility === 'hidden' || (!isNaN(ancOp) && ancOp < 0.01)) {
                         hiddenByStyle = true;
                         break;
                     }
                     curAnc = getComposedParent(curAnc);
                 }
                 if (hiddenByStyle) continue;
-
-                var style = window.getComputedStyle(el);
 
                 // For non-semantic class-matched elements, verify they exhibit clickable cursor or event handler
                 var tag = el.tagName.toLowerCase();

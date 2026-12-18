@@ -425,26 +425,21 @@ public final class SelenideElementFinder
         final By markerBy = resolveMarkerLocator(clean);
         if (markerBy != null)
         {
-            final int colonIdx = clean.indexOf(':');
-            final String markerNum = clean.substring(colonIdx + 1).trim();
-            if (!markerNum.isBlank())
+            try
             {
-                try
+                final ElementsCollection markedEls = Selenide.$$(markerBy);
+                final SelenideElement matchedMarked = selectDirectMatch(markedEls, clean, requireVisible);
+                if (matchedMarked != null)
                 {
-                    final ElementsCollection markedEls = Selenide.$$(markerBy);
-                    final SelenideElement matchedMarked = selectDirectMatch(markedEls, clean, requireVisible);
-                    if (matchedMarked != null)
-                    {
-                        return matchedMarked;
-                    }
-                    if (!markedEls.isEmpty())
-                    {
-                        return markedEls.first();
-                    }
+                    return matchedMarked;
                 }
-                catch (final AssertionError | Exception ignored)
+                if (!markedEls.isEmpty())
                 {
+                    return markedEls.first();
                 }
+            }
+            catch (final AssertionError | Exception ignored)
+            {
             }
             return null;
         }
@@ -1140,20 +1135,29 @@ public final class SelenideElementFinder
         }
     }
 
-    private static By resolveMarkerLocator(final String rawTarget)
+    private static boolean isMarkerTarget(final String rawTarget)
     {
         if (rawTarget == null || rawTarget.isBlank())
+        {
+            return false;
+        }
+        final String lowerClean = rawTarget.trim().toLowerCase(Locale.ROOT);
+        return lowerClean.startsWith("marker:") || lowerClean.startsWith("badge:");
+    }
+
+    private static By resolveMarkerLocator(final String rawTarget)
+    {
+        if (!isMarkerTarget(rawTarget))
         {
             return null;
         }
         final String clean = rawTarget.trim();
-        final String lowerClean = clean.toLowerCase(Locale.ROOT);
-        if (!lowerClean.startsWith("marker:") && !lowerClean.startsWith("badge:"))
-        {
-            return null;
-        }
         final int colonIdx = clean.indexOf(':');
         final String markerNum = clean.substring(colonIdx + 1).trim();
+        if (markerNum.isBlank())
+        {
+            throw new InvalidSelectorException("Invalid marker locator '" + clean + "': marker ID cannot be blank");
+        }
         final String escapedMarker = markerNum.replace("\\", "\\\\").replace("'", "\\'");
         return LocatorResolver.resolveLocator("[data-m='" + escapedMarker + "']");
     }

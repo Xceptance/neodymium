@@ -1161,7 +1161,8 @@ public final class BrowserToolProvider
                             }
                         }
                         if (!el || el.id === '__neo_som_badges__' || (el.parentElement && el.parentElement.id === '__neo_som_badges__')) {
-                            el = querySelectorDeep('[data-m="' + arguments[0] + '"]');
+                            var escapedMarker = String(arguments[0]).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+                            el = querySelectorDeep('[data-m="' + escapedMarker + '"]');
                         }
                         if (el) {
                             var rect = el.getBoundingClientRect();
@@ -4428,6 +4429,10 @@ public final class BrowserToolProvider
         {
             final int colonIdx = selector.indexOf(':');
             final String markerNum = colonIdx >= 0 ? selector.substring(colonIdx + 1).trim() : selector.trim();
+            if (markerNum.isBlank())
+            {
+                return By.cssSelector(":not(*)");
+            }
             final String escapedMarker = markerNum.replace("\\", "\\\\").replace("'", "\\'");
             final String markerCss = "[data-m='" + escapedMarker + "']";
             try

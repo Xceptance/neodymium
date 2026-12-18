@@ -47,7 +47,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 /**
  * Reproducing headless-browser tests for GitLab Issue #235 covering open Shadow DOM traversal
  * in {@code query_dom}, {@code inspect}, {@code mark_elements} ({@link VisualBadgeInjector}),
- * and marker-based {@code click}.
+ * and marker-based {@code click}, {@code type}, and {@code inspect}.
  *
  * @author AI-generated: Claude 4.6 Sonnet
  * @author Xceptance GmbH 2026
@@ -572,6 +572,9 @@ public class BrowserToolProviderShadowDomTest
               <section id="locator-section">
                 <place-search-widget id="place-widget"></place-search-widget>
               </section>
+              <div id="faded-mark-wrapper" style="opacity: 0.005;">
+                <faded-mark-widget id="faded-mark-widget"></faded-mark-widget>
+              </div>
               <script>
                 class PlaceSearchWidget extends HTMLElement {
                   connectedCallback() {
@@ -583,6 +586,14 @@ public class BrowserToolProviderShadowDomTest
                   }
                 }
                 customElements.define('place-search-widget', PlaceSearchWidget);
+
+                class FadedMarkWidget extends HTMLElement {
+                  connectedCallback() {
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<button id="faded-mark-btn" type="button" style="width: 100px; height: 32px;">Faded</button>';
+                  }
+                }
+                customElements.define('faded-mark-widget', FadedMarkWidget);
               </script>
             </body>
             </html>
@@ -600,10 +611,14 @@ public class BrowserToolProviderShadowDomTest
                 "return document.getElementById('place-widget').shadowRoot.getElementById('shadow-mark-input').getAttribute('data-m');");
         final String btnMarker = (String) js.executeScript(
                 "return document.getElementById('place-widget').shadowRoot.getElementById('shadow-mark-btn').getAttribute('data-m');");
+        final Object fadedBtnMarker = js.executeScript(
+                "return document.getElementById('faded-mark-widget').shadowRoot.getElementById('faded-mark-btn').getAttribute('data-m');");
         Assertions.assertNotNull(inputMarker, "Shadow input must be stamped with data-m");
         Assertions.assertFalse(inputMarker.isBlank(), "Shadow input data-m must be non-empty");
         Assertions.assertNotNull(btnMarker, "Shadow button must be stamped with data-m");
         Assertions.assertFalse(btnMarker.isBlank(), "Shadow button data-m must be non-empty");
+        Assertions.assertNull(fadedBtnMarker,
+                "Shadow button inside ancestor with opacity 0.005 (< 0.01) must not be marked");
 
         final JsonNode scopedMarkOn = executeToolJson("mark_elements", "mark-scoped",
                 MAPPER.createObjectNode().put("action", "on").put("scope", "#place-widget"));
@@ -652,6 +667,11 @@ public class BrowserToolProviderShadowDomTest
         js.executeScript(
                 "document.getElementById('action-host').shadowRoot.getElementById('shadow-click-btn').setAttribute('data-m', '1');");
 
+        final ReanchoringBridge.ReanchoredElement resolvedBeforeClick = ReanchoringBridge.resolveMarkedElement(driver, "1");
+        Assertions.assertNotNull(resolvedBeforeClick,
+                "ReanchoringBridge.resolveMarkedElement must resolve marked shadow button");
+        Assertions.assertEquals("button", resolvedBeforeClick.tagName());
+
         final AiTool clickTool = this.registry.getTool("click").orElseThrow();
         final ToolResult result = clickTool.execute(
                 new ToolCall("click-marker-1", "click", MAPPER.createObjectNode().put("target", "marker:1")),
@@ -661,6 +681,20 @@ public class BrowserToolProviderShadowDomTest
 
         final String status = (String) js.executeScript("return document.getElementById('click-status').textContent;");
         Assertions.assertEquals("clicked", status, "Shadow button click handler must have fired");
+
+        js.executeScript(
+                "document.getElementById('click-status').textContent = 'idle';"
+                + "document.getElementById('action-host').shadowRoot.getElementById('shadow-click-btn').setAttribute('data-m', '1\"x');");
+        final ReanchoringBridge.ReanchoredElement resolvedQuoted = ReanchoringBridge.resolveMarkedElement(driver, "1\"x");
+        Assertions.assertNotNull(resolvedQuoted,
+                "ReanchoringBridge.resolveMarkedElement must escape quotes in marker IDs cleanly");
+        final ToolResult quotedClickResult = clickTool.execute(
+                new ToolCall("click-marker-quoted", "click", MAPPER.createObjectNode().put("target", "marker:1\"x")),
+                null);
+        Assertions.assertEquals(ToolResult.Status.SUCCESS, quotedClickResult.status(),
+                "click(target: 'marker:1\"x') must escape quotes cleanly: " + quotedClickResult.content());
+        final String quotedStatus = (String) js.executeScript("return document.getElementById('click-status').textContent;");
+        Assertions.assertEquals("clicked", quotedStatus, "Shadow button click handler must fire for escaped marker ID");
     }
 
     @Test

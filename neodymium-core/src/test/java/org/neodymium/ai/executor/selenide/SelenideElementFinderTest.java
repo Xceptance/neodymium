@@ -434,6 +434,34 @@ public class SelenideElementFinderTest
             "Normal visible input must never be flagged as a focus-trap shim");
     }
 
+    @Test
+    public void testMarkerLocatorResolutionAndBlankMarkerRejection()
+    {
+        final By markerBy = SelenideElementFinder.resolveLocator("marker:1");
+        Assertions.assertInstanceOf(PlaywrightBy.class, markerBy);
+        Assertions.assertTrue(markerBy.toString().contains("[data-m='1']"),
+            "marker:1 must resolve to shadow-piercing [data-m='1'], got: " + markerBy);
+
+        final By badgeBy = SelenideElementFinder.resolveLocator("badge:42");
+        Assertions.assertInstanceOf(PlaywrightBy.class, badgeBy);
+        Assertions.assertTrue(badgeBy.toString().contains("[data-m='42']"),
+            "badge:42 must resolve to shadow-piercing [data-m='42'], got: " + badgeBy);
+
+        final InvalidSelectorException blankMarkerEx = Assertions.assertThrows(InvalidSelectorException.class,
+            () -> SelenideElementFinder.resolveLocator("marker:"));
+        Assertions.assertTrue(blankMarkerEx.getMessage().contains("blank"));
+
+        final InvalidSelectorException whitespaceMarkerEx = Assertions.assertThrows(InvalidSelectorException.class,
+            () -> SelenideElementFinder.resolveLocator("marker:   "));
+        Assertions.assertTrue(whitespaceMarkerEx.getMessage().contains("blank"));
+
+        final InvalidSelectorException blankBadgeEx = Assertions.assertThrows(InvalidSelectorException.class,
+            () -> SelenideElementFinder.resolveLocator("badge:"));
+        Assertions.assertTrue(blankBadgeEx.getMessage().contains("blank"));
+
+        Assertions.assertFalse(SelenideElementFinder.isDirectlyPresent("marker:"));
+    }
+
     private static WebElement createMockInput(
         final String id,
         final String ariaHidden,

@@ -244,7 +244,8 @@ public final class ReanchoringBridge
         "return (function(markerId) {\n"
         + EXTRACT_ELEMENT_HELPER_JS
         + """
-            var el = querySelectorDeep('[data-m="' + markerId + '"]');
+            var escapedMarker = String(markerId).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+            var el = querySelectorDeep('[data-m="' + escapedMarker + '"]');
             if (!el) {
                 return null;
             }
