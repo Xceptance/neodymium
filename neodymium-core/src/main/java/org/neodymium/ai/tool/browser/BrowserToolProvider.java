@@ -1077,6 +1077,10 @@ public final class BrowserToolProvider
                     final String markerNum = markerTarget.toLowerCase(Locale.ROOT).startsWith("marker:")
                             ? markerTarget.substring("marker:".length()).trim()
                             : markerTarget.substring("badge:".length()).trim();
+                    if (markerNum.isBlank())
+                    {
+                        throw new InvalidSelectorException("Invalid marker locator '" + markerTarget + "': marker ID cannot be blank");
+                    }
                     final String clickBadgeScript = """
                         function collectAllRoots(start) {
                             var roots = [];
@@ -5730,8 +5734,9 @@ public final class BrowserToolProvider
                                 if (pos & 4) return -1;
                                 if (pos & 2) return 1;
                             }
-                            var inShadowA = !!(nextRootA && nextRootA.host);
-                            var inShadowB = !!(nextRootB && nextRootB.host);
+                            var commonAncestor = idx > 0 ? chainA[idx - 1] : null;
+                            var inShadowA = !!(commonAncestor && nextRootA && nextRootA.host === commonAncestor);
+                            var inShadowB = !!(commonAncestor && nextRootB && nextRootB.host === commonAncestor);
                             if (inShadowA !== inShadowB) {
                                 return inShadowA ? -1 : 1;
                             }
@@ -5959,24 +5964,30 @@ public final class BrowserToolProvider
                         {
                             SelenideElementFinder.ensureAutomationIdsStampedIfNeeded(selector);
                         }
-                        preResolved = WebDriverRunner.getWebDriver().findElements(LocatorResolver.resolveLocator(selector));
-                        if (preResolved.isEmpty())
+                        preResolved = WebDriverRunner.getWebDriver().findElements(SelenideElementFinder.resolveLocator(selector));
+                        if (preResolved != null && preResolved.isEmpty())
                         {
                             final String caseInsensitiveSelector = toCaseInsensitiveAttributeSelector(selector);
                             if (!caseInsensitiveSelector.equals(selector))
                             {
-                                preResolved = WebDriverRunner.getWebDriver().findElements(LocatorResolver.resolveLocator(caseInsensitiveSelector));
+                                try
+                                {
+                                    preResolved = WebDriverRunner.getWebDriver().findElements(SelenideElementFinder.resolveLocator(caseInsensitiveSelector));
+                                }
+                                catch (final Exception ignored)
+                                {
+                                    preResolved = null;
+                                }
                             }
                         }
                     }
                     catch (final Exception ignored)
                     {
+                        preResolved = null;
                     }
                 }
 
-                // Pass preResolved only when non-empty so empty PlaywrightBy results allow case-insensitive fallback in JS
-                final List<WebElement> passedElements = (preResolved != null && !preResolved.isEmpty()) ? preResolved : null;
-                final Object res = Selenide.executeJavaScript(queryScript, selector, text, limit, includeAncestors, passedElements);
+                final Object res = Selenide.executeJavaScript(queryScript, selector, text, limit, includeAncestors, preResolved);
                 final String resStr = res != null ? res.toString() : "[]";
                 final ObjectNode rootNode = successNode("query_dom");
                 JsonNode matchesNode;

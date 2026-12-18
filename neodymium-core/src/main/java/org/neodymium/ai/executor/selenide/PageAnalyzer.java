@@ -28,8 +28,6 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -48,7 +46,6 @@ import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebElement;
 import org.openqa.selenium.WrapsElement;
-import org.openqa.selenium.chromium.HasCdp;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1176,12 +1173,14 @@ public class PageAnalyzer
                               }
                               return false;
                             }
-                            function escapeId(str) {
-                              if (typeof CSS !== 'undefined' && CSS.escape) { return CSS.escape(str); }
-                              return str;
-                            }
                             function escapeAttr(str) {
-                              return (str || '').replaceAll("'", "\\\\'");
+                              return (str || '').replaceAll("\\\\", "\\\\\\\\").replaceAll("'", "\\\\'");
+                            }
+                            function formatIdSelector(idStr) {
+                              if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(idStr)) {
+                                return '#' + idStr;
+                              }
+                              return "[id='" + escapeAttr(idStr) + "']";
                             }
                             var cachedDocRoots = null;
                             function getDocRoots(doc) {
@@ -1214,7 +1213,7 @@ public class PageAnalyzer
                               try { return countMatchesDeep(el.ownerDocument, sel) === 1; } catch (e) { return false; }
                             }
                             if (el.id && !isVolatile(el.id)) {
-                              var idSel = '#' + escapeId(el.id);
+                              var idSel = formatIdSelector(el.id);
                               if (isUnique(idSel)) { return idSel; }
                             }
                             if (el.name) {
@@ -1238,7 +1237,7 @@ public class PageAnalyzer
                             var path = [];
                             while (el && el.nodeType === 1) {
                               if (el.id && !isVolatile(el.id)) {
-                                var ancestorIdSel = '#' + escapeId(el.id);
+                                var ancestorIdSel = formatIdSelector(el.id);
                                 if (isUnique(ancestorIdSel)) {
                                   path.unshift(ancestorIdSel);
                                   break;

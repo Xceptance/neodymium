@@ -23,6 +23,8 @@
  */
 package org.neodymium.ai.executor.selenide;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 import org.neodymium.ai.executor.selenide.selector.PlaywrightBy;
@@ -84,16 +86,12 @@ public final class LocatorResolver
             return By.xpath(xpath);
         }
 
-        // 2. Legacy explicit ::shadow syntax for backwards compatibility
-        if (clean.contains("::shadow"))
+        // 2. Legacy explicit ::shadow syntax for backwards compatibility (only outside quotes, brackets, and parens)
+        final List<String> legacyShadowParts = splitLegacyShadowCombinator(clean);
+        if (legacyShadowParts != null)
         {
-            final String[] parts = clean.split("::shadow");
-            final String shadowTarget = parts[parts.length - 1].trim();
-            final String[] shadowHosts = new String[parts.length - 1];
-            for (int i = 0; i < parts.length - 1; i++)
-            {
-                shadowHosts[i] = parts[i].trim();
-            }
+            final String shadowTarget = legacyShadowParts.get(legacyShadowParts.size() - 1);
+            final String[] shadowHosts = legacyShadowParts.subList(0, legacyShadowParts.size() - 1).toArray(new String[0]);
             return Selectors.shadowCss(shadowTarget, shadowHosts);
         }
 
@@ -101,6 +99,117 @@ public final class LocatorResolver
         // Parse and validate upfront via PlaywrightSelectorParser; throws InvalidSelectorException with actionable diagnostics
         PlaywrightSelectorParser.parse(clean);
         return PlaywrightBy.of(clean);
+    }
+
+    /**
+     * Splits a selector on top-level, unquoted legacy {@code ::shadow} combinators.
+     * Ignores {@code ::shadow} occurrences inside quotes, attribute brackets, or parentheses,
+     * as well as pseudo-elements whose names merely start with {@code ::shadow} (e.g. {@code ::shadow-box}).
+     *
+     * @param selector trimmed selector string
+     * @return non-empty segments if at least one valid legacy {@code ::shadow} combinator was found, or {@code null}
+     */
+    private static List<String> splitLegacyShadowCombinator(final String selector)
+    {
+        if (!selector.contains("::shadow"))
+        {
+            return null;
+        }
+        final String combinator = "::shadow";
+        final int combinatorLen = combinator.length();
+        final int len = selector.length();
+        final List<String> parts = new ArrayList<>();
+        int segmentStart = 0;
+        char inQuote = 0;
+        int bracketDepth = 0;
+        int parenDepth = 0;
+
+        for (int i = 0; i < len; i++)
+        {
+            final char c = selector.charAt(i);
+            if (c == '\\' && i + 1 < len)
+            {
+                i++;
+                continue;
+            }
+            if (inQuote != 0)
+            {
+                if (c == inQuote)
+                {
+                    inQuote = 0;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"')
+            {
+                inQuote = c;
+                continue;
+            }
+            if (c == '[')
+            {
+                bracketDepth++;
+                continue;
+            }
+            if (c == ']')
+            {
+                if (bracketDepth > 0)
+                {
+                    bracketDepth--;
+                }
+                continue;
+            }
+            if (c == '(')
+            {
+                parenDepth++;
+                continue;
+            }
+            if (c == ')')
+            {
+                if (parenDepth > 0)
+                {
+                    parenDepth--;
+                }
+                continue;
+            }
+
+            if (bracketDepth == 0 && parenDepth == 0 && selector.startsWith(combinator, i))
+            {
+                final int nextIdx = i + combinatorLen;
+                final boolean followedByIdentChar = nextIdx < len && isCssIdentChar(selector.charAt(nextIdx));
+                if (!followedByIdentChar)
+                {
+                    final String segment = selector.substring(segmentStart, i).trim();
+                    if (segment.isEmpty())
+                    {
+                        return null;
+                    }
+                    parts.add(segment);
+                    segmentStart = nextIdx;
+                    i = nextIdx - 1;
+                }
+            }
+        }
+
+        if (parts.isEmpty())
+        {
+            return null;
+        }
+        final String tail = selector.substring(segmentStart).trim();
+        if (tail.isEmpty())
+        {
+            return null;
+        }
+        parts.add(tail);
+        return parts;
+    }
+
+    private static boolean isCssIdentChar(final char c)
+    {
+        return (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-';
     }
 
     /**

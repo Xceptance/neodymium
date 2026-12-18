@@ -529,6 +529,135 @@ public class ShadowDomCaptureAndHelpersTest
         }
     }
 
+    @Test
+    public void testPageAnalyzerSuppressesAssignedSlotFallbackWhileCapturingSlottedChild()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Shadow DOM Assigned Slot Suppression</title></head>
+            <body>
+              <slotted-panel-host id="slotted-host">
+                <button id="slotted-btn" type="button" style="width: 140px; height: 32px;">Slotted Action</button>
+              </slotted-panel-host>
+              <script>
+                class SlottedPanelHost extends HTMLElement {
+                  connectedCallback() {
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = `
+                      <div class="slot-wrapper">
+                        <slot>
+                          <button id="slot-fallback-btn" type="button" style="width: 140px; height: 32px;">Should Not Render</button>
+                        </slot>
+                      </div>
+                    `;
+                  }
+                }
+                customElements.define('slotted-panel-host', SlottedPanelHost);
+              </script>
+            </body>
+            </html>
+            """;
+        openBase64Html(html);
+
+        final PageAnalyzer analyzer = new PageAnalyzer(WebDriverRunner.getWebDriver());
+        final String standardDom = analyzer.captureSimplifiedDom(ContextLevel.STANDARD);
+        final String leanDom = analyzer.captureSimplifiedDom(ContextLevel.LEAN);
+
+        Assertions.assertNotNull(standardDom);
+        Assertions.assertNotNull(leanDom);
+
+        final int firstStdIdx = standardDom.indexOf("slotted-btn");
+        Assertions.assertTrue(firstStdIdx >= 0 && standardDom.contains("Slotted Action"),
+                "STANDARD DOM must capture assigned slotted light-DOM child: " + standardDom);
+        Assertions.assertEquals(-1, standardDom.indexOf("slotted-btn", firstStdIdx + 1),
+                "STANDARD DOM must capture slotted light-DOM child only once: " + standardDom);
+        Assertions.assertFalse(standardDom.contains("slot-fallback-btn") || standardDom.contains("Should Not Render"),
+                "STANDARD DOM must suppress fallback inside assigned <slot>: " + standardDom);
+
+        final int firstLeanIdx = leanDom.indexOf("slotted-btn");
+        Assertions.assertTrue(firstLeanIdx >= 0,
+                "LEAN DOM must capture assigned slotted light-DOM child: " + leanDom);
+        Assertions.assertEquals(-1, leanDom.indexOf("slotted-btn", firstLeanIdx + 1),
+                "LEAN DOM must capture slotted light-DOM child only once: " + leanDom);
+        Assertions.assertFalse(leanDom.contains("slot-fallback-btn") || leanDom.contains("Should Not Render"),
+                "LEAN DOM must suppress fallback inside assigned <slot>: " + leanDom);
+    }
+
+    @Test
+    public void testPageAnalyzerEmitsPlaywrightCompatibleIdSelectorForColonIdShadowIframe() throws IOException
+    {
+        final String frameHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Colon ID Shadow Frame</title></head>
+            <body>
+              <button id="frame-shadow-btn" type="button" style="width: 180px; height: 32px;">Inside Colon ID Frame</button>
+            </body>
+            </html>
+            """;
+        final String indexHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Colon ID Shadow DOM Iframe Host</title></head>
+            <body>
+              <embedded-map-widget id="field::map-host"></embedded-map-widget>
+              <script>
+                class EmbeddedMapWidget extends HTMLElement {
+                  connectedCallback() {
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<iframe id="field::shadow-frame" src="/frame.html" style="width: 300px; height: 150px;"></iframe>';
+                  }
+                }
+                customElements.define('embedded-map-widget', EmbeddedMapWidget);
+              </script>
+            </body>
+            </html>
+            """;
+
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        registerHtmlRoute(server, "/index.html", indexHtml);
+        registerHtmlRoute(server, "/frame.html", frameHtml);
+        server.start();
+        try
+        {
+            Configuration.browser = "chrome";
+            Configuration.headless = true;
+            Selenide.open("http://127.0.0.1:" + server.getAddress().getPort() + "/index.html");
+
+            final WebDriver driver = WebDriverRunner.getWebDriver();
+            final JavascriptExecutor js = (JavascriptExecutor) driver;
+
+            final boolean frameReady = awaitCondition(
+                    js,
+                    "const f = document.getElementById('field::map-host').shadowRoot.getElementById('field::shadow-frame');"
+                            + "return !!(f && f.contentDocument && f.contentDocument.getElementById('frame-shadow-btn'));",
+                    5_000L);
+            Assertions.assertTrue(frameReady, "Colon-ID iframe inside shadowRoot must finish loading");
+
+            final PageAnalyzer analyzer = new PageAnalyzer(driver);
+            final String standardDom = analyzer.captureSimplifiedDom(ContextLevel.STANDARD);
+
+            Assertions.assertTrue(standardDom.contains("frame-shadow-btn") && standardDom.contains("Inside Colon ID Frame"),
+                    "STANDARD DOM must capture content from colon-ID shadow iframe: " + standardDom);
+            Assertions.assertTrue(standardDom.contains("[id='field::shadow-frame']"),
+                    "STANDARD DOM must emit Playwright-compatible [id='field::shadow-frame'] frame selector: " + standardDom);
+            Assertions.assertFalse(standardDom.contains("#field\\:\\:shadow-frame"),
+                    "STANDARD DOM must not emit backslash-escaped #id selector unsupported by PlaywrightSelectorLexer: " + standardDom);
+
+            try (final FrameContextManager.FrameScope ignored = FrameContextManager.enter(driver, "[id='field::shadow-frame']"))
+            {
+                Assertions.assertEquals(Boolean.TRUE,
+                        js.executeScript("return document.getElementById('frame-shadow-btn') !== null;"),
+                        "Emitted [id='field::shadow-frame'] selector must enter shadow iframe cleanly");
+            }
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
     private static boolean awaitCondition(final JavascriptExecutor js, final String script, final long timeoutMs)
     {
         final long deadline = System.currentTimeMillis() + timeoutMs;

@@ -2708,6 +2708,60 @@ public class BrowserToolProviderStabilityTest
     }
 
     @Test
+    public void testQueryDomPassesEmptyPreResolvedListWithoutRedundantJsFallbackOnZeroMatches() throws Exception
+    {
+        final AtomicInteger findElementsCount = new AtomicInteger();
+        final AtomicInteger executeScriptCount = new AtomicInteger();
+        final AtomicReference<Object[]> capturedScriptArgs = new AtomicReference<>();
+
+        final MockJsDriver mockDriver = createProxy(MockJsDriver.class,
+                (proxy, method, args) -> {
+                    final String name = method.getName();
+                    if ("executeScript".equals(name))
+                    {
+                        executeScriptCount.incrementAndGet();
+                        capturedScriptArgs.set(args);
+                        return "[]";
+                    }
+                    if ("findElements".equals(name))
+                    {
+                        findElementsCount.incrementAndGet();
+                        return Collections.emptyList();
+                    }
+                    return null;
+                }
+        );
+        WebDriverRunner.setWebDriver(mockDriver);
+
+        try
+        {
+            final AiTool tool = this.registry.getTool("query_dom").orElseThrow();
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "input[placeholder*='NO_MATCH']");
+
+            final ToolResult result = tool.execute(new ToolCall("call-query-dom-empty", "query_dom", args), null);
+            Assertions.assertEquals(ToolResult.Status.SUCCESS, result.status());
+            Assertions.assertEquals(2, findElementsCount.get(),
+                    "Java pre-resolution must run exact lookup plus case-insensitive retry");
+            Assertions.assertEquals(1, executeScriptCount.get(),
+                    "query_dom must invoke executeScript only once when Java pre-resolution succeeds with zero matches");
+
+            final Object[] rawArgs = capturedScriptArgs.get();
+            Assertions.assertNotNull(rawArgs, "Script arguments must be captured");
+            final Object[] jsVarargs = (rawArgs.length == 2 && rawArgs[1] instanceof Object[] arr) ? arr : rawArgs;
+            final Object passedElements = jsVarargs.length > 4 ? jsVarargs[4] : null;
+            Assertions.assertInstanceOf(List.class, passedElements,
+                    "Zero-match Java pre-resolution must pass non-null empty List to skip redundant JS sweeps");
+            Assertions.assertTrue(((List<?>) passedElements).isEmpty(),
+                    "Passed preResolved list must be empty");
+        }
+        finally
+        {
+            WebDriverRunner.closeWebDriver();
+        }
+    }
+
+    @Test
     public void testAssertTextReturnsErrorWhenElementNotFoundInDom() throws Exception
     {
         final MockJsDriver mockDriver = createProxy(MockJsDriver.class,

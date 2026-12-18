@@ -25,6 +25,7 @@ package org.neodymium.ai.tool.browser;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Map;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -34,6 +35,7 @@ import org.neodymium.ai.tool.AiTool;
 import org.neodymium.ai.tool.ToolCall;
 import org.neodymium.ai.tool.ToolRegistry;
 import org.neodymium.ai.tool.ToolResult;
+import org.openqa.selenium.InvalidSelectorException;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.WebDriver;
 
@@ -730,6 +732,13 @@ public class BrowserToolProviderShadowDomTest
         Assertions.assertTrue(inspectJson.path("outerHTML").asText().contains("shadow-type-input"),
                 "inspect(selector: 'marker:1') must resolve marked input inside open shadowRoot: " + inspectJson);
 
+        final JsonNode queryMarkerJson = executeToolJson("query_dom", "query-marker-1",
+                MAPPER.createObjectNode().put("selector", "marker:1"));
+        Assertions.assertEquals(1, queryMarkerJson.path("matchCount").asInt(),
+                "query_dom(selector: 'marker:1') must match marked input inside open shadowRoot: " + queryMarkerJson);
+        Assertions.assertTrue(queryMarkerJson.path("matches").get(0).path("outerHtml").asText().contains("shadow-type-input"),
+                "query_dom(selector: 'marker:1') must return #shadow-type-input: " + queryMarkerJson);
+
         final JsonNode typeJson = executeToolJson("type", "type-marker-1",
                 MAPPER.createObjectNode()
                         .put("selector", "marker:1")
@@ -764,6 +773,137 @@ public class BrowserToolProviderShadowDomTest
         {
             Configuration.timeout = originalTimeout;
         }
+    }
+
+    @Test
+    public void testQueryDomComposedOrderForNestedShadowHostWithShadowAndLightChildren() throws Exception
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Nested Shadow Host Composed Order</title></head>
+            <body>
+              <outer-shell id="outer-shell"></outer-shell>
+              <script>
+                class InnerCard extends HTMLElement {
+                  connectedCallback() {
+                    if (this.shadowRoot) return;
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<button id="inner-shadow-first" type="button" style="width: 120px; height: 30px;">Inner Shadow</button><slot></slot>';
+                  }
+                }
+                customElements.define('inner-card', InnerCard);
+
+                class OuterShell extends HTMLElement {
+                  connectedCallback() {
+                    if (this.shadowRoot) return;
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<inner-card id="inner-card"><button id="inner-light-second" type="button" style="width: 120px; height: 30px;">Inner Light</button></inner-card>';
+                  }
+                }
+                customElements.define('outer-shell', OuterShell);
+              </script>
+            </body>
+            </html>
+            """;
+        openBase64Html(html);
+
+        final JsonNode reversedQuery = executeToolJson("query_dom", "q-nested-order-rev",
+                MAPPER.createObjectNode().put("selector", "#inner-light-second, #inner-shadow-first"));
+        final int shadowIdxRev = findDomIndexByOuterHtmlSubstring(reversedQuery, "inner-shadow-first");
+        final int lightIdxRev = findDomIndexByOuterHtmlSubstring(reversedQuery, "inner-light-second");
+        Assertions.assertTrue(shadowIdxRev < lightIdxRev,
+                "Inner shadow child (" + shadowIdxRev + ") must precede inner light child (" + lightIdxRev
+                + ") even when queried in reversed selector order");
+
+        final JsonNode tagQuery = executeToolJson("query_dom", "q-nested-order-tag",
+                MAPPER.createObjectNode().put("selector", "button"));
+        final int shadowIdxTag = findDomIndexByOuterHtmlSubstring(tagQuery, "inner-shadow-first");
+        final int lightIdxTag = findDomIndexByOuterHtmlSubstring(tagQuery, "inner-light-second");
+        Assertions.assertTrue(shadowIdxTag < lightIdxTag,
+                "Inner shadow child (" + shadowIdxTag + ") must precede inner light child (" + lightIdxTag
+                + ") in tag query order");
+    }
+
+    @Test
+    public void testReanchoringBridgeResolveElementAtPointPiercesOpenShadowDom()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Shadow DOM Point Reanchoring</title></head>
+            <body>
+              <point-action-host id="point-host"></point-action-host>
+              <script>
+                class PointActionHost extends HTMLElement {
+                  connectedCallback() {
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<button id="point-shadow-btn" type="button" style="width: 160px; height: 40px;"><span>Hit Shadow</span></button>';
+                  }
+                }
+                customElements.define('point-action-host', PointActionHost);
+              </script>
+            </body>
+            </html>
+            """;
+        openBase64Html(html);
+
+        final WebDriver driver = WebDriverRunner.getWebDriver();
+        final JavascriptExecutor js = (JavascriptExecutor) driver;
+        final Map<?, ?> coords = (Map<?, ?>) js.executeScript(
+                "const span = document.getElementById('point-host').shadowRoot.querySelector('#point-shadow-btn span');"
+                + "const r = span.getBoundingClientRect();"
+                + "return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };");
+        final int vx = ((Number) coords.get("x")).intValue();
+        final int vy = ((Number) coords.get("y")).intValue();
+
+        final ReanchoringBridge.ReanchoredElement resolved = ReanchoringBridge.resolveElementAtPoint(driver, vx, vy);
+        Assertions.assertNotNull(resolved, "resolveElementAtPoint must pierce open shadowRoot");
+        Assertions.assertEquals("button", resolved.tagName(),
+                "resolveElementAtPoint must ascend from inner shadow <span> to <button>");
+        Assertions.assertTrue(resolved.selector().contains("point-shadow-btn"),
+                "Resolved selector must reference #point-shadow-btn, got: " + resolved.selector());
+    }
+
+    @Test
+    public void testClickRejectsBlankMarkerIdWithoutClickingPageElement() throws Exception
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Blank Marker Rejection</title></head>
+            <body>
+              <button id="empty-marker-btn" data-m="" type="button" style="width: 120px; height: 32px;">Empty Marker</button>
+              <button id="valid-btn" type="button" style="width: 120px; height: 32px;">Valid</button>
+              <span id="click-status">idle</span>
+              <script>
+                document.getElementById('empty-marker-btn').addEventListener('click', () => {
+                  document.getElementById('click-status').textContent = 'clicked';
+                });
+              </script>
+            </body>
+            </html>
+            """;
+        openBase64Html(html);
+
+        executeToolJson("mark_elements", "mark-on", MAPPER.createObjectNode().put("action", "on"));
+
+        final AiTool clickTool = this.registry.getTool("click").orElseThrow();
+        final InvalidSelectorException blankMarkerEx = Assertions.assertThrows(InvalidSelectorException.class,
+                () -> clickTool.execute(
+                        new ToolCall("click-blank-marker", "click", MAPPER.createObjectNode().put("target", "marker:")),
+                        null));
+        Assertions.assertTrue(blankMarkerEx.getMessage().contains("blank"));
+
+        final InvalidSelectorException blankBadgeEx = Assertions.assertThrows(InvalidSelectorException.class,
+                () -> clickTool.execute(
+                        new ToolCall("click-blank-badge", "click", MAPPER.createObjectNode().put("target", "badge:   ")),
+                        null));
+        Assertions.assertTrue(blankBadgeEx.getMessage().contains("blank"));
+
+        final String status = (String) ((JavascriptExecutor) WebDriverRunner.getWebDriver())
+                .executeScript("return document.getElementById('click-status').textContent;");
+        Assertions.assertEquals("idle", status, "Blank marker click must be rejected without clicking page elements");
     }
 
     private static int findDomIndexByOuterHtmlSubstring(final JsonNode queryResponse, final String expectedSubstring)
