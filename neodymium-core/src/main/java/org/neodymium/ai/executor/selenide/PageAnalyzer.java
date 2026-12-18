@@ -149,19 +149,12 @@ public class PageAnalyzer
 
                 // Map of assigned automation IDs (data-ai) to handle unique stamping
                 var usedIds = {};
+            """
+            + FINGERPRINT_JS_FUNCTIONS
+            + """
 
                 // Collect all shadow roots once to avoid O(N^2) DOM traversal
-                var allRoots = [document];
-                function findShadowRoots(root) {
-                    var els = root.querySelectorAll('*');
-                    for (var i = 0; i < els.length; i++) {
-                        if (els[i].shadowRoot) {
-                            allRoots.push(els[i].shadowRoot);
-                            findShadowRoots(els[i].shadowRoot);
-                        }
-                    }
-                }
-                findShadowRoots(document);
+                var allRoots = collectOpenShadowRoots(document);
 
                 var seenRefs = {};
 
@@ -188,9 +181,6 @@ public class PageAnalyzer
                         });
                     }
                 }
-            """
-            + FINGERPRINT_JS_FUNCTIONS
-            + """
                 // Retrieves or generates and stamps a unique 'data-ai' ID on the DOM element
                 function assignId(el) {
                     if (!isDataAiEnabled) {
@@ -216,7 +206,7 @@ public class PageAnalyzer
                 function isVisible(el) {
                     if (!el.isConnected) return false;
                     // Never extract elements located inside the Neodymium AI Interactive HUD itself
-                    if (el.closest && el.closest('.neodymium-ai-hud')) return false;
+                    if (closestComposed(el, '.neodymium-ai-hud')) return false;
 
                     var tagName = el.tagName ? el.tagName.toLowerCase() : '';
                     if (tagName === 'option' || tagName === 'optgroup') {
@@ -229,17 +219,31 @@ public class PageAnalyzer
                     var style = window.getComputedStyle(el);
                     if (style.display === 'none' || style.visibility === 'hidden') {
                         if (isCheckableInput) {
-                            var label = (el.labels && el.labels.length > 0) ? el.labels[0] : (el.closest ? el.closest('label') : null);
+                            var label = (el.labels && el.labels.length > 0) ? el.labels[0] : closestComposed(el, 'label');
                             if (label && isVisible(label)) return true;
                         }
                         return false;
+                    }
+
+                    // Elements with display:contents or <slot> have a 0x0 layout box even when descendants render;
+                    // propagate visibility from composed ancestors so shadow children inside them are not pruned.
+                    if (style.display === 'contents' || tagName === 'slot') {
+                        var anc = getComposedParent(el);
+                        while (anc && anc !== document.documentElement) {
+                            var ancStyle = window.getComputedStyle(anc);
+                            if (ancStyle.display === 'none' || ancStyle.visibility === 'hidden') {
+                                return false;
+                            }
+                            anc = getComposedParent(anc);
+                        }
+                        return true;
                     }
 
                     var rect = el.getBoundingClientRect();
                     if (rect.width > 0 && rect.height > 0) return true;
 
                     if (isCheckableInput) {
-                        var label = (el.labels && el.labels.length > 0) ? el.labels[0] : (el.closest ? el.closest('label') : null);
+                        var label = (el.labels && el.labels.length > 0) ? el.labels[0] : closestComposed(el, 'label');
                         if (label && isVisible(label)) return true;
                     }
 
@@ -370,7 +374,7 @@ public class PageAnalyzer
                         for (var i = 0; i < els.length; i++) {
                             var el = els[i];
                             if (!isVisible(el)) continue;
-                            if (el.closest('a')) continue; // Skip if already wrapped inside standard anchor link
+                            if (closestComposed(el, 'a')) continue; // Skip if already wrapped inside standard anchor link
 
                             var style = window.getComputedStyle(el);
                             // A custom element is considered clickable if it has pointer cursor, onclick attribute, or onclick handler
@@ -425,7 +429,7 @@ public class PageAnalyzer
                         var forms = queryAllDeep('form');
                         for (var f = 0; f < forms.length; f++) {
                             var form = forms[f];
-                            if (form.closest && form.closest('.neodymium-ai-hud')) continue;
+                            if (closestComposed(form, '.neodymium-ai-hud')) continue;
                             var formId = assignId(form);
 
                             var fields = [];
@@ -478,7 +482,7 @@ public class PageAnalyzer
                     var item = elLabels[i];
                     if (textCounts[item.txt] > 1) {
                         var parentText = '';
-                        var p = item.el.parentElement;
+                        var p = getComposedParent(item.el);
                         var depth = 0;
                         while (p && p !== document.body && depth < 3) {
                             var tag = p.tagName ? p.tagName.toLowerCase() : '';
@@ -495,7 +499,7 @@ public class PageAnalyzer
                                 break;
                             }
                             if (pText.length >= 300) break;
-                            p = p.parentElement;
+                            p = getComposedParent(p);
                             depth++;
                         }
                         if (parentText && typeof item.el.setAttribute === 'function') {
@@ -520,7 +524,7 @@ public class PageAnalyzer
                     if (id.includes('btn') || id.includes('button') || id.includes('click') || id.includes('nav') || id.includes('cart') || id.includes('trigger') || id.includes('suggestion') ||
                         cls.includes('btn') || cls.includes('button') || cls.includes('click') || cls.includes('nav') || cls.includes('cart') || cls.includes('trigger') || cls.includes('suggestion') || cls.includes('dropdown-item')) return true;
                     var style = window.getComputedStyle(el);
-                    if (style.cursor === 'pointer' && !el.closest('a')) return true;
+                    if (style.cursor === 'pointer' && !closestComposed(el, 'a')) return true;
                     return false;
                 }
 
@@ -544,10 +548,16 @@ public class PageAnalyzer
                     if (!el) return null;
                     var tag = el.tagName ? el.tagName.toLowerCase() : '';
                     if (['script', 'style', 'svg', 'noscript', 'meta', 'link', 'head'].indexOf(tag) !== -1) return null;
-                    if (el.closest && el.closest('.neodymium-ai-hud')) return null;
+                    if (closestComposed(el, '.neodymium-ai-hud')) return null;
+
+                    // Slotted light-DOM nodes are already captured under the host's children;
+                    // suppress assigned <slot>s (checking direct assignedNodes(), since flatten:true includes fallback nodes).
+                    if (tag === 'slot' && typeof el.assignedNodes === 'function' && el.assignedNodes().length > 0) {
+                        return null;
+                    }
 
                     var vis = isVisible(el);
-                    var inForm = !!(el.closest && el.closest('form'));
+                    var inForm = !!closestComposed(el, 'form');
                     var isContentEditable = (el.isContentEditable === true) || el.getAttribute('contenteditable') === 'true' || el.hasAttribute('contenteditable');
                     var isFormContainer = (inForm && ['fieldset','div','span','p','table','tbody','tr','td'].indexOf(tag) !== -1) || isContentEditable;
                     var isFormInput = inForm && ['input','select','textarea','button'].indexOf(tag) !== -1;
@@ -1024,23 +1034,6 @@ public class PageAnalyzer
         try {
             final String currentWindow = driver.getWindowHandle();
 
-            boolean showFrameId = true;
-            try {
-                final java.util.Set<String> windowHandles = driver.getWindowHandles();
-                if (windowHandles.size() == 1) {
-                    if (driver instanceof final JavascriptExecutor js) {
-                        final Object frameCount = js.executeScript("return document.querySelectorAll('iframe, frame').length;");
-                        if (frameCount instanceof final Number n && n.intValue() == 0) {
-                            showFrameId = false;
-                        }
-                    } else if (driver.findElements(By.cssSelector("iframe, frame")).isEmpty()) {
-                        showFrameId = false;
-                    }
-                }
-            } catch (final Exception e) {
-                // fallback
-            }
-
             try {
                 final Set<String> windowHandles = driver.getWindowHandles();
                 final List<String> windowList = new ArrayList<>(windowHandles);
@@ -1050,12 +1043,27 @@ public class PageAnalyzer
                     final String logicalWindowName = "win_" + i;
                     driver.switchTo().window(windowHandle);
 
+                    List<WebElement> preCollectedFrames = null;
+                    boolean showFrameId = true;
+                    if (windowList.size() == 1) {
+                        try {
+                            if (driver instanceof final JavascriptExecutor js) {
+                                preCollectedFrames = collectFramesDeep(driver, js);
+                            } else {
+                                preCollectedFrames = driver.findElements(By.cssSelector("iframe, frame"));
+                            }
+                            showFrameId = !preCollectedFrames.isEmpty();
+                        } catch (final Exception e) {
+                            // fallback
+                        }
+                    }
+
                     if (showFrameId || windowList.size() > 1) {
                         dom.append("=== Window: ").append(logicalWindowName).append(" ===\n");
                         dom.append("URL: ").append(driver.getCurrentUrl()).append("\n");
                         dom.append("Title: ").append(driver.getTitle()).append("\n\n");
                     }
-                    totalElements += captureFrameTree(dom, level, logicalWindowName, "main", showFrameId, driver);
+                    totalElements += captureFrameTree(dom, level, logicalWindowName, "main", showFrameId, driver, preCollectedFrames);
                 }
             } catch (final Exception e) {
                 LOG.warn("Error capturing full frame tree: {}", e.getMessage());
@@ -1097,7 +1105,8 @@ public class PageAnalyzer
 
     @SuppressWarnings("unchecked")
     private int captureFrameTree(final StringBuilder dom, final ContextLevel level, final String windowHandle,
-            final String framePath, final boolean showFrameId, final WebDriver driver) {
+            final String framePath, final boolean showFrameId, final WebDriver driver,
+            final List<WebElement> preCollectedFrames) {
         final String frameId = windowHandle + ":" + framePath;
         if (!(driver instanceof final JavascriptExecutor js)) {
             return 0;
@@ -1127,9 +1136,9 @@ public class PageAnalyzer
             }
             LOG.debug("   ⚡ [Stage 2: JS Execution] Frame '{}' extracted {} nodes in {} ms", frameId, elementCount, scriptMs);
 
-            // Now recursively process iframes in this frame
+            // Now recursively process iframes in this frame (including inside open shadow roots)
             final long frameStart = System.nanoTime();
-            final List<WebElement> frames = driver.findElements(By.cssSelector("iframe, frame"));
+            final List<WebElement> frames = preCollectedFrames != null ? preCollectedFrames : collectFramesDeep(driver, js);
             int skippedFrames = 0;
             for (int i = 0; i < frames.size(); i++) {
                 try {
@@ -1174,8 +1183,35 @@ public class PageAnalyzer
                             function escapeAttr(str) {
                               return (str || '').replaceAll("'", "\\\\'");
                             }
+                            var cachedDocRoots = null;
+                            function getDocRoots(doc) {
+                              if (cachedDocRoots) return cachedDocRoots;
+                              var roots = [doc];
+                              var seenRoots = new Set([doc]);
+                              function walk(r) {
+                                var all = r.querySelectorAll('*');
+                                for (var k = 0; k < all.length; k++) {
+                                  if (all[k].shadowRoot && !seenRoots.has(all[k].shadowRoot)) {
+                                    seenRoots.add(all[k].shadowRoot);
+                                    roots.push(all[k].shadowRoot);
+                                    walk(all[k].shadowRoot);
+                                  }
+                                }
+                              }
+                              walk(doc);
+                              cachedDocRoots = roots;
+                              return roots;
+                            }
+                            function countMatchesDeep(doc, sel) {
+                              var roots = getDocRoots(doc);
+                              var total = 0;
+                              for (var m = 0; m < roots.length; m++) {
+                                total += roots[m].querySelectorAll(sel).length;
+                              }
+                              return total;
+                            }
                             function isUnique(sel) {
-                              try { return el.ownerDocument.querySelectorAll(sel).length === 1; } catch (e) { return false; }
+                              try { return countMatchesDeep(el.ownerDocument, sel) === 1; } catch (e) { return false; }
                             }
                             if (el.id && !isVolatile(el.id)) { return '#' + escapeId(el.id); }
                             if (el.name) {
@@ -1205,13 +1241,18 @@ public class PageAnalyzer
                               var tag = el.tagName.toLowerCase();
                               var parent = el.parentNode;
                               if (parent) {
-                                var siblings = Array.from(parent.children).filter(function(s) { return s.tagName === el.tagName; });
+                                var childrenList = parent.children ? Array.from(parent.children) : [];
+                                var siblings = childrenList.filter(function(s) { return s.tagName === el.tagName; });
                                 if (siblings.length > 1) {
                                   tag += ':nth-of-type(' + (siblings.indexOf(el) + 1) + ')';
                                 }
                               }
                               path.unshift(tag);
-                              el = el.parentNode;
+                              if (parent && parent.nodeType === 11 && parent.host) {
+                                el = parent.host;
+                              } else {
+                                el = parent;
+                              }
                             }
                             return path.join(' > ');
                             """,
@@ -1222,7 +1263,7 @@ public class PageAnalyzer
                         continue;
                     }
                     driver.switchTo().frame(frames.get(i));
-                    elementCount += captureFrameTree(dom, level, windowHandle, framePath + " >>> " + selector, showFrameId, driver);
+                    elementCount += captureFrameTree(dom, level, windowHandle, framePath + " >>> " + selector, showFrameId, driver, null);
                     driver.switchTo().parentFrame();
                 } catch (final Exception e) {
                     LOG.debug("Could not switch to or process frame: {}", e.getMessage());
@@ -1245,6 +1286,71 @@ public class PageAnalyzer
             LOG.warn("Failed to capture DOM for frame {}: {}", frameId, e.getMessage());
         }
         return elementCount;
+    }
+
+    private static final String COLLECT_FRAMES_DEEP_SCRIPT = """
+            var roots = [document];
+            var visited = new Set([document]);
+            function collectRoots(root) {
+                try {
+                    var all = root.querySelectorAll('*');
+                    for (var i = 0; i < all.length; i++) {
+                        if (all[i].shadowRoot && !visited.has(all[i].shadowRoot)) {
+                            visited.add(all[i].shadowRoot);
+                            roots.push(all[i].shadowRoot);
+                            collectRoots(all[i].shadowRoot);
+                        }
+                    }
+                } catch (e) {}
+            }
+            collectRoots(document);
+            var frames = [];
+            var seenFrames = new Set();
+            for (var r = 0; r < roots.length; r++) {
+                try {
+                    var found = roots[r].querySelectorAll('iframe, frame');
+                    for (var j = 0; j < found.length; j++) {
+                        if (!seenFrames.has(found[j])) {
+                            seenFrames.add(found[j]);
+                            frames.push(found[j]);
+                        }
+                    }
+                } catch (e) {}
+            }
+            return frames;
+            """;
+
+    /**
+     * Collects all {@code iframe} and {@code frame} elements in the current browsing context,
+     * including frames hosted inside open Shadow DOM roots.
+     *
+     * @param driver the active WebDriver
+     * @param js     the JavaScript executor for the active driver
+     * @return list of discovered frame elements
+     */
+    private List<WebElement> collectFramesDeep(final WebDriver driver, final JavascriptExecutor js)
+    {
+        try
+        {
+            final Object result = js.executeScript(COLLECT_FRAMES_DEEP_SCRIPT);
+            if (result instanceof final List<?> rawList)
+            {
+                final List<WebElement> frames = new ArrayList<>(rawList.size());
+                for (final Object item : rawList)
+                {
+                    if (item instanceof final WebElement el)
+                    {
+                        frames.add(el);
+                    }
+                }
+                return frames;
+            }
+        }
+        catch (final Exception e)
+        {
+            LOG.debug("Shadow-aware frame discovery failed, falling back to light DOM: {}", e.getMessage());
+        }
+        return driver.findElements(By.cssSelector("iframe, frame"));
     }
 
     /**

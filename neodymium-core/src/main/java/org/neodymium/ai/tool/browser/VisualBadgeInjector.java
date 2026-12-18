@@ -41,18 +41,79 @@ public final class VisualBadgeInjector
 {
     private static final String INJECT_MARKERS_SCRIPT = """
         return (function(scopeSelector, maxLimit) {
+            function collectAllRoots(start) {
+                var roots = [];
+                if (!start) return roots;
+                var seen = new Set();
+                function walk(r) {
+                    if (!r || seen.has(r)) return;
+                    seen.add(r);
+                    roots.push(r);
+                    if (r.shadowRoot) {
+                        walk(r.shadowRoot);
+                    }
+                    if (typeof r.querySelectorAll === 'function') {
+                        var all = r.querySelectorAll('*');
+                        for (var k = 0; k < all.length; k++) {
+                            if (all[k].shadowRoot) {
+                                walk(all[k].shadowRoot);
+                            }
+                        }
+                    }
+                }
+                walk(start);
+                return roots;
+            }
+            function querySelectorDeep(sel) {
+                var roots = collectAllRoots(document);
+                for (var r = 0; r < roots.length; r++) {
+                    try {
+                        var hit = roots[r].querySelector(sel);
+                        if (hit) return hit;
+                    } catch (e) {}
+                }
+                return null;
+            }
+            function getComposedParent(node) {
+                if (!node) return null;
+                if (node.parentElement) return node.parentElement;
+                if (typeof node.getRootNode === 'function') {
+                    var r = node.getRootNode();
+                    if (r && r.host && r.host !== node) {
+                        return r.host;
+                    }
+                }
+                return null;
+            }
+            function closestComposed(node, sel) {
+                if (!node || !sel) return null;
+                var cur = node;
+                while (cur) {
+                    if (cur.nodeType === 1 && typeof cur.matches === 'function') {
+                        try {
+                            if (cur.matches(sel)) return cur;
+                        } catch (e) {}
+                    }
+                    cur = getComposedParent(cur);
+                }
+                return null;
+            }
+
             var existing = document.getElementById('__neo_som_badges__');
             if (existing) existing.remove();
 
-            var oldStamped = document.querySelectorAll('[data-m]');
-            for (var k = 0; k < oldStamped.length; k++) {
-                oldStamped[k].removeAttribute('data-m');
+            var allDocRoots = collectAllRoots(document);
+            for (var r = 0; r < allDocRoots.length; r++) {
+                var oldStamped = allDocRoots[r].querySelectorAll('[data-m]');
+                for (var k = 0; k < oldStamped.length; k++) {
+                    oldStamped[k].removeAttribute('data-m');
+                }
             }
 
             var limit = (typeof maxLimit === 'number' && maxLimit > 0) ? maxLimit : 100;
             var root = document;
             if (scopeSelector && typeof scopeSelector === 'string' && scopeSelector.trim()) {
-                var scopedEl = document.querySelector(scopeSelector.trim());
+                var scopedEl = querySelectorDeep(scopeSelector.trim());
                 if (scopedEl) {
                     try {
                         scopedEl.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
@@ -68,8 +129,19 @@ public final class VisualBadgeInjector
                 + '[role="switch"], [role="combobox"], [role="option"], [role="slider"], [role="spinbutton"], [role="searchbox"], [role="treeitem"], '
                 + '[onclick], [data-action], [data-clickable], '
                 + '[class*="btn"], [class*="clickable"], [class*="swatch"], [class*="chip"], [class*="pill"], svg';
-            var rawElements = Array.prototype.slice.call(root.querySelectorAll(interactiveSelectors));
-            if (root !== document && root.matches && root.matches(interactiveSelectors)) {
+            var scopeRoots = collectAllRoots(root);
+            var rawElements = [];
+            var seenRaw = new Set();
+            for (var sr = 0; sr < scopeRoots.length; sr++) {
+                var found = scopeRoots[sr].querySelectorAll(interactiveSelectors);
+                for (var fi = 0; fi < found.length; fi++) {
+                    if (!seenRaw.has(found[fi])) {
+                        seenRaw.add(found[fi]);
+                        rawElements.push(found[fi]);
+                    }
+                }
+            }
+            if (root !== document && root.matches && root.matches(interactiveSelectors) && !seenRaw.has(root)) {
                 rawElements.unshift(root);
             }
             var seen = new Set();
@@ -80,13 +152,15 @@ public final class VisualBadgeInjector
                 if (seen.has(el)) continue;
                 seen.add(el);
 
+                if (closestComposed(el, '.neodymium-ai-hud')) continue;
+
                 // If label wraps an interactive control, target the control directly rather than duplicating
                 if (el.tagName.toLowerCase() === 'label' && el.querySelector('input, select, textarea, button')) {
                     continue;
                 }
 
                 // If child is inside an interactive ancestor, suppress child so the parent container gets marked
-                if (el.parentElement && el.parentElement.closest('a, button, select, textarea, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"]')) {
+                if (closestComposed(getComposedParent(el), 'a, button, select, textarea, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"]')) {
                     continue;
                 }
 
@@ -94,8 +168,19 @@ public final class VisualBadgeInjector
                 if (rect.width <= 0 || rect.height <= 0) continue;
                 if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) continue;
 
+                var hiddenByStyle = false;
+                var curAnc = el;
+                while (curAnc && curAnc !== document.documentElement) {
+                    var ancStyle = window.getComputedStyle(curAnc);
+                    if (ancStyle.display === 'none' || ancStyle.visibility === 'hidden' || ancStyle.opacity === '0') {
+                        hiddenByStyle = true;
+                        break;
+                    }
+                    curAnc = getComposedParent(curAnc);
+                }
+                if (hiddenByStyle) continue;
+
                 var style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
 
                 // For non-semantic class-matched elements, verify they exhibit clickable cursor or event handler
                 var tag = el.tagName.toLowerCase();
@@ -198,9 +283,27 @@ public final class VisualBadgeInjector
     private static final String REMOVE_MARKERS_SCRIPT = """
         var existing = document.getElementById('__neo_som_badges__');
         if (existing) existing.remove();
-        var stamped = document.querySelectorAll('[data-m]');
-        for (var i = 0; i < stamped.length; i++) {
-            stamped[i].removeAttribute('data-m');
+        var roots = [document];
+        var visited = new Set([document]);
+        function walk(r) {
+            if (!r) return;
+            if (typeof r.querySelectorAll === 'function') {
+                var all = r.querySelectorAll('*');
+                for (var k = 0; k < all.length; k++) {
+                    if (all[k].shadowRoot && !visited.has(all[k].shadowRoot)) {
+                        visited.add(all[k].shadowRoot);
+                        roots.push(all[k].shadowRoot);
+                        walk(all[k].shadowRoot);
+                    }
+                }
+            }
+        }
+        walk(document);
+        for (var r = 0; r < roots.length; r++) {
+            var stamped = roots[r].querySelectorAll('[data-m]');
+            for (var i = 0; i < stamped.length; i++) {
+                stamped[i].removeAttribute('data-m');
+            }
         }
         """;
 

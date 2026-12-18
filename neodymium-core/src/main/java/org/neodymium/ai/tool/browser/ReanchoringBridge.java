@@ -41,6 +41,72 @@ public final class ReanchoringBridge
 {
 
     private static final String EXTRACT_ELEMENT_HELPER_JS = """
+        function collectAllRoots(start) {
+            var roots = [];
+            if (!start) return roots;
+            var seen = new Set();
+            function walk(r) {
+                if (!r || seen.has(r)) return;
+                seen.add(r);
+                roots.push(r);
+                if (r.shadowRoot) {
+                    walk(r.shadowRoot);
+                }
+                if (typeof r.querySelectorAll === 'function') {
+                    var all = r.querySelectorAll('*');
+                    for (var k = 0; k < all.length; k++) {
+                        if (all[k].shadowRoot) {
+                            walk(all[k].shadowRoot);
+                        }
+                    }
+                }
+            }
+            walk(start);
+            return roots;
+        }
+        function querySelectorDeep(sel) {
+            var roots = collectAllRoots(document);
+            for (var r = 0; r < roots.length; r++) {
+                try {
+                    var hit = roots[r].querySelector(sel);
+                    if (hit) return hit;
+                } catch (e) {}
+            }
+            return null;
+        }
+        function getComposedParent(node) {
+            if (!node) return null;
+            if (node.parentElement) return node.parentElement;
+            if (typeof node.getRootNode === 'function') {
+                var r = node.getRootNode();
+                if (r && r.host && r.host !== node) {
+                    return r.host;
+                }
+            }
+            return null;
+        }
+        function closestComposed(node, sel) {
+            if (!node || !sel) return null;
+            var cur = node;
+            while (cur) {
+                if (cur.nodeType === 1 && typeof cur.matches === 'function') {
+                    try {
+                        if (cur.matches(sel)) return cur;
+                    } catch (e) {}
+                }
+                cur = getComposedParent(cur);
+            }
+            return null;
+        }
+        function elementFromPointDeep(vx, vy) {
+            var el = document.elementFromPoint(vx, vy);
+            while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+                var inner = el.shadowRoot.elementFromPoint(vx, vy);
+                if (!inner || inner === el) break;
+                el = inner;
+            }
+            return el;
+        }
         function computeGraphicSig(el) {
             if (!el) return '';
             var tName = el.tagName ? el.tagName.toLowerCase() : '';
@@ -120,9 +186,11 @@ public final class ReanchoringBridge
             var role = el.getAttribute('role') || '';
             var accessibleName = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder')
                 || (el.labels && el.labels[0] ? el.labels[0].innerText : '') || text;
-            var parentTag = el.parentElement ? (el.parentElement.tagName ? el.parentElement.tagName.toLowerCase() : '') : '';
-            var siblingIndex = (el.parentElement && el.parentElement.children)
-                ? Array.prototype.indexOf.call(el.parentElement.children, el) : 0;
+            var composedParent = getComposedParent(el);
+            var parentTag = composedParent && composedParent.tagName ? composedParent.tagName.toLowerCase() : '';
+            var siblingParent = el.parentElement || (el.parentNode && el.parentNode.children ? el.parentNode : null);
+            var siblingIndex = (siblingParent && siblingParent.children)
+                ? Array.prototype.indexOf.call(siblingParent.children, el) : 0;
 
             var effVx = (typeof vx === 'number') ? vx : Math.round(rect.left + rect.width / 2);
             var effVy = (typeof vy === 'number') ? vy : Math.round(rect.top + rect.height / 2);
@@ -152,21 +220,19 @@ public final class ReanchoringBridge
         "return (function(vx, vy) {\n"
         + EXTRACT_ELEMENT_HELPER_JS
         + """
-            var el = document.elementFromPoint(vx, vy);
+            var el = elementFromPointDeep(vx, vy);
             if (!el || el === document.body || el === document.documentElement) {
                 return null;
             }
-            if (el.closest) {
-                var marked = el.closest('[data-m]');
-                if (marked) {
-                    el = marked;
-                } else {
-                    var t = el.tagName ? el.tagName.toLowerCase() : '';
-                    if (['svg', 'path', 'circle', 'rect', 'line', 'polygon', 'polyline', 'use', 'g', 'span', 'i', 'em', 'strong', 'b', 'img'].indexOf(t) !== -1) {
-                        var inter = el.closest('button, a, input, select, textarea, summary, label, [role="button"], [role="link"], [role="checkbox"], [role="switch"], [role="radio"], [role="menuitem"], [role="tab"], [onclick]');
-                        if (inter) {
-                            el = inter;
-                        }
+            var marked = closestComposed(el, '[data-m]');
+            if (marked) {
+                el = marked;
+            } else {
+                var t = el.tagName ? el.tagName.toLowerCase() : '';
+                if (['svg', 'path', 'circle', 'rect', 'line', 'polygon', 'polyline', 'use', 'g', 'span', 'i', 'em', 'strong', 'b', 'img'].indexOf(t) !== -1) {
+                    var inter = closestComposed(el, 'button, a, input, select, textarea, summary, label, [role="button"], [role="link"], [role="checkbox"], [role="switch"], [role="radio"], [role="menuitem"], [role="tab"], [onclick]');
+                    if (inter) {
+                        el = inter;
                     }
                 }
             }
@@ -178,7 +244,7 @@ public final class ReanchoringBridge
         "return (function(markerId) {\n"
         + EXTRACT_ELEMENT_HELPER_JS
         + """
-            var el = document.querySelector('[data-m="' + markerId + '"]');
+            var el = querySelectorDeep('[data-m="' + markerId + '"]');
             if (!el) {
                 return null;
             }
