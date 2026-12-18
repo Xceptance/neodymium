@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import org.neodymium.ai.tool.browser.BrowserToolProvider;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WrapsDriver;
@@ -421,8 +422,11 @@ public final class DomQuiescenceWatcher
             if (container.shadowRoot) return true;
             var text = (container.innerText || '').trim();
             if (text.length > 0) return true;
-            if (container.querySelector('a, button, input, select, textarea, img, svg, canvas, video, iframe') !== null) {
-                return true;
+            var interactiveOrMedia = container.querySelectorAll('a, button, input:not([type="hidden"]), select, textarea, img, svg, canvas, video, iframe');
+            for (var im = 0; im < interactiveOrMedia.length; im++) {
+                if (isNotHiddenByCss(interactiveOrMedia[im])) {
+                    return true;
+                }
             }
             var descendants = container.querySelectorAll('*');
             var limit = Math.min(descendants.length, 100);
@@ -547,6 +551,38 @@ public final class DomQuiescenceWatcher
     }
 
     /**
+     * Registers the network tracker preload script via CDP or WebDriver BiDi before navigation
+     * starts so bootstrap {@code fetch} and {@code XMLHttpRequest} calls are captured from
+     * document creation even on the very first page load.
+     *
+     * @param startDriverIfNeeded {@code true} to ensure a WebDriver session is started before
+     *                            registering (omit for flows configuring proxy/auth at startup)
+     */
+    public static void prepareEarlyTrackerBeforeNavigation(final boolean startDriverIfNeeded)
+    {
+        try
+        {
+            if (!WebDriverRunner.hasWebDriverStarted() && !startDriverIfNeeded)
+            {
+                return;
+            }
+            final WebDriver driver = startDriverIfNeeded
+                    ? WebDriverRunner.getAndCheckWebDriver()
+                    : WebDriverRunner.getWebDriver();
+            if (driver == null || BrowserToolProvider.isAlertPresent(driver))
+            {
+                return;
+            }
+            BrowserToolProvider.ensureValidWindowFocus(driver);
+            ensureEarlyTrackerRegistered(driver);
+        }
+        catch (final Exception | AssertionError e)
+        {
+            LOGGER.debug("Pre-navigation early tracker registration skipped: {}", e.getMessage());
+        }
+    }
+
+    /**
      * Registers the network tracker script to execute automatically at document creation on
      * future navigations for the given driver (per window handle for CDP, per session for BiDi),
      * if not already registered and not past the failure cap.
@@ -555,6 +591,18 @@ public final class DomQuiescenceWatcher
      * @return {@code true} if a preload script was registered via CDP or BiDi on this call
      */
     static boolean ensureEarlyTrackerRegistered(final WebDriver driver)
+    {
+        return ensureEarlyTrackerRegistered(driver, DomQuiescenceWatcher::registerBidiPreloadScript);
+    }
+
+    /**
+     * Testable overload allowing injection of the WebDriver BiDi preload registration action.
+     *
+     * @param driver        the active WebDriver instance
+     * @param bidiRegistrar callback executing BiDi preload registration against the unwrapped driver
+     * @return {@code true} if a preload script was registered via CDP or BiDi on this call
+     */
+    static boolean ensureEarlyTrackerRegistered(final WebDriver driver, final Consumer<WebDriver> bidiRegistrar)
     {
         if (driver == null)
         {
@@ -602,8 +650,7 @@ public final class DomQuiescenceWatcher
             {
                 try
                 {
-                    final Script script = new Script(unwrapped);
-                    script.addPreloadScript("() => { " + INSTALL_TRACKER_SCRIPT + " }");
+                    bidiRegistrar.accept(unwrapped);
                     stateMap.put(BIDI_REGISTRATION_KEY, REGISTERED_SENTINEL);
                     LOGGER.debug("Registered early DOM network tracker via WebDriver BiDi preload script.");
                     return true;
@@ -617,6 +664,12 @@ public final class DomQuiescenceWatcher
         }
 
         return false;
+    }
+
+    private static void registerBidiPreloadScript(final WebDriver unwrapped)
+    {
+        final Script script = new Script(unwrapped);
+        script.addPreloadScript("() => { " + INSTALL_TRACKER_SCRIPT + " }");
     }
 
     private static Map<String, Integer> getOrCreateStateMap(final WebDriver unwrapped)

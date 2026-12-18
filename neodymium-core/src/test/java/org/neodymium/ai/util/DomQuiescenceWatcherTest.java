@@ -47,11 +47,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.neodymium.ai.util.DomQuiescenceWatcher.HydrationState;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WrapsDriver;
+import org.openqa.selenium.bidi.BiDi;
+import org.openqa.selenium.bidi.HasBiDi;
 import org.openqa.selenium.chromium.HasCdp;
 
 /**
@@ -215,6 +218,90 @@ final class DomQuiescenceWatcherTest
     }
 
     @Test
+    void testEnsureEarlyTrackerRegisteredBidiIdempotentAndFallbackAfterCdpFailures()
+    {
+        final AtomicInteger bidiOnlyCalls = new AtomicInteger(0);
+        final AtomicBoolean failBidiOnce = new AtomicBoolean(true);
+        final WebDriver bidiDriver = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] { WebDriver.class, HasBiDi.class },
+                (proxy, method, args) -> {
+                    if ("getBiDi".equals(method.getName()))
+                    {
+                        return (BiDi) null;
+                    }
+                    if ("hashCode".equals(method.getName()))
+                    {
+                        return System.identityHashCode(proxy);
+                    }
+                    if ("equals".equals(method.getName()))
+                    {
+                        return proxy == args[0];
+                    }
+                    return null;
+                });
+
+        final Consumer<WebDriver> transientBidiRegistrar = driver -> {
+            bidiOnlyCalls.incrementAndGet();
+            if (failBidiOnce.getAndSet(false))
+            {
+                throw new RuntimeException("Transient BiDi failure");
+            }
+        };
+
+        assertFalse(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(bidiDriver, transientBidiRegistrar),
+                "Transient BiDi failure must return false");
+        assertTrue(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(bidiDriver, transientBidiRegistrar),
+                "BiDi retry after transient failure must succeed");
+        assertFalse(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(bidiDriver, transientBidiRegistrar),
+                "Repeated BiDi registration must be an idempotent no-op");
+        assertEquals(2, bidiOnlyCalls.get());
+
+        // Driver supporting both CDP and BiDi: once CDP reaches MAX_EARLY_REGISTRATION_FAILURES (2),
+        // subsequent attempts must fall back cleanly to BiDi preload registration.
+        final AtomicInteger cdpFailures = new AtomicInteger(0);
+        final AtomicInteger fallbackBidiCalls = new AtomicInteger(0);
+        final WebDriver dualDriver = (WebDriver) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] { WebDriver.class, HasCdp.class, HasBiDi.class },
+                (proxy, method, args) -> {
+                    if ("getWindowHandle".equals(method.getName()))
+                    {
+                        return "tab-dual";
+                    }
+                    if ("executeCdpCommand".equals(method.getName()))
+                    {
+                        cdpFailures.incrementAndGet();
+                        throw new RuntimeException("CDP command unsupported on target");
+                    }
+                    if ("hashCode".equals(method.getName()))
+                    {
+                        return System.identityHashCode(proxy);
+                    }
+                    if ("equals".equals(method.getName()))
+                    {
+                        return proxy == args[0];
+                    }
+                    return null;
+                });
+
+        final Consumer<WebDriver> fallbackBidiRegistrar = driver -> fallbackBidiCalls.incrementAndGet();
+        assertFalse(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(dualDriver, fallbackBidiRegistrar),
+                "1st CDP failure must return false before exhausting failure cap");
+        assertFalse(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(dualDriver, fallbackBidiRegistrar),
+                "2nd CDP failure must return false while reaching failure cap");
+        assertEquals(2, cdpFailures.get());
+        assertEquals(0, fallbackBidiCalls.get());
+
+        assertTrue(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(dualDriver, fallbackBidiRegistrar),
+                "3rd attempt after exhausting CDP failure cap must fall back to BiDi");
+        assertFalse(DomQuiescenceWatcher.ensureEarlyTrackerRegistered(dualDriver, fallbackBidiRegistrar),
+                "Subsequent attempt after BiDi fallback succeeded must be a no-op");
+        assertEquals(2, cdpFailures.get());
+        assertEquals(1, fallbackBidiCalls.get());
+    }
+
+    @Test
     void testBareFetchCallAfterInstallingTracker()
     {
         assertBareFetchSucceeds(DomQuiescenceWatcher::installTracker);
@@ -236,6 +323,18 @@ final class DomQuiescenceWatcherTest
         assertTrue(emptyMainState.hydrating(), "Empty <main> skeleton must report hydrating=true");
         assertTrue(emptyMainState.mainLandmarkUnpopulated(), "Empty <main> must report mainLandmarkUnpopulated=true");
         assertFalse(emptyMainState.loadingIndicatorVisible());
+
+        // Hidden CSRF input and display:none placeholder image inside skeleton <main> must still count as unpopulated
+        Selenide.executeJavaScript("""
+            var main = document.querySelector('main');
+            main.innerHTML = '<input type="hidden" name="csrf" value="abc">'
+                + '<div style="display:none"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></div>';
+            """);
+        final HydrationState hiddenNodesOnlyMainState = DomQuiescenceWatcher.probeHydrationState();
+        assertTrue(hiddenNodesOnlyMainState.hydrating(),
+                "<main> with only hidden input and display:none media must report hydrating=true");
+        assertTrue(hiddenNodesOnlyMainState.mainLandmarkUnpopulated(),
+                "<main> with only hidden input and display:none media must report mainLandmarkUnpopulated=true");
 
         // Populate <main> with <svg> only (media/chart page) + determinate progressbar (aria-valuenow="60")
         // + opacity:0 ancestor spinner + display:none ancestor empty <main> -> must all be IDLE

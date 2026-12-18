@@ -438,7 +438,7 @@ public final class SelenideElementFinder
                             + " if (!el || !el.isConnected) return false;"
                             + " if (el.disabled === true) return false;"
                             + " if (el.getAttribute && String(el.getAttribute('aria-disabled')).toLowerCase() === 'true') return false;"
-                            + " if (el.closest && el.closest('[disabled], [aria-disabled=\"true\"]')) return false;"
+                            + " if (el.closest && el.closest('[disabled], [aria-disabled=\"true\" i]')) return false;"
                             + " return true;",
                     webElement));
         }

@@ -261,7 +261,7 @@ public final class PlaybookToolReplayer
                     result = activeTool.execute(finalCall, effectiveContext);
                     if (result != null && result.status() == ToolResult.Status.ERROR
                             && !isToolHealed
-                            && lastHydrationOutcome[0] == null
+                            && !hasConsumedHydrationWait(lastHydrationOutcome)
                             && isRecoverableToolErrorResult(finalCall, result))
                     {
                         lastHydrationOutcome[0] = waitForHydrationAndTarget(finalCall, step);
@@ -703,20 +703,12 @@ public final class PlaybookToolReplayer
             return null;
         }
 
-        final boolean requireVisible;
-        if (isAssertElementStateTool(cleanTool))
+        if (isAssertElementStateTool(cleanTool)
+                && shouldSkipProactiveHealingForElementState(resolveAssertElementStates(args)))
         {
-            final List<String> resolvedStates = resolveAssertElementStates(args);
-            if (shouldSkipProactiveHealingForElementState(resolvedStates))
-            {
-                return null;
-            }
-            requireVisible = requiresVisibleTargetForElementState(resolvedStates);
+            return null;
         }
-        else
-        {
-            requireVisible = true;
-        }
+        final boolean requireVisible = requiresVisibleTarget(call);
 
         final String currentTarget = args.hasNonNull("target") ? args.path("target").asText().trim() : args.path("selector").asText().trim();
         final boolean isCoordinateTarget = currentTarget.startsWith("coord:")
@@ -765,7 +757,7 @@ public final class PlaybookToolReplayer
                 {
                     if (requiresInteractiveReadiness(call)
                             && !SelenideElementFinder.isDirectlyEnabled(currentTarget, requireVisible)
-                            && (lastHydrationOutcome == null || lastHydrationOutcome[0] == null))
+                            && !hasConsumedHydrationWait(lastHydrationOutcome))
                     {
                         final HydrationWaitOutcome outcome = waitForHydrationAndTarget(call, step);
                         if (lastHydrationOutcome != null)
@@ -801,7 +793,7 @@ public final class PlaybookToolReplayer
         {
             // On-demand SPA hydration wait: if the page is actively hydrating, wait for the
             // recorded selector to mount and become ready before running PageAnalyzer scans.
-            if (!isCoordinateTarget && (lastHydrationOutcome == null || lastHydrationOutcome[0] == null))
+            if (!isCoordinateTarget && !hasConsumedHydrationWait(lastHydrationOutcome))
             {
                 final HydrationWaitOutcome outcome = waitForHydrationAndTarget(call, step);
                 if (lastHydrationOutcome != null)
@@ -1836,8 +1828,18 @@ public final class PlaybookToolReplayer
         ALREADY_READY,
         /** Actively waited for SPA hydration and/or interactive readiness and the target became ready. */
         BECAME_READY,
-        /** Target did not become ready (page idle/not hydrating, timed out, or thread interrupted). */
+        /** Page had no active hydration signals and target was not mounted-but-disabled (0ms waited). */
+        PAGE_IDLE,
+        /** Target did not become ready after consuming wait budget (timed out, settled missing, disabled, or interrupted). */
         NOT_READY
+    }
+
+    private static boolean hasConsumedHydrationWait(final HydrationWaitOutcome[] lastHydrationOutcome)
+    {
+        return lastHydrationOutcome != null
+                && lastHydrationOutcome.length > 0
+                && lastHydrationOutcome[0] != null
+                && lastHydrationOutcome[0] != HydrationWaitOutcome.PAGE_IDLE;
     }
 
     private static RecoveryOutcome attemptReactiveRecovery(
@@ -1864,10 +1866,10 @@ public final class PlaybookToolReplayer
         // Phase 1: On-demand SPA hydration wait and direct retry of the original recorded selector
         // (safe in both REPLAY_WITH_HEALING and REPLAY_STRICT since no selector mutation occurs).
         // Only retries when we actively waited and the selector BECAME_READY (never on ALREADY_READY).
-        HydrationWaitOutcome hydrationOutcome = (lastHydrationOutcome != null && lastHydrationOutcome[0] != null)
+        HydrationWaitOutcome hydrationOutcome = hasConsumedHydrationWait(lastHydrationOutcome)
                 ? lastHydrationOutcome[0]
-                : HydrationWaitOutcome.NOT_READY;
-        if (lastHydrationOutcome == null || lastHydrationOutcome[0] == null)
+                : HydrationWaitOutcome.PAGE_IDLE;
+        if (!hasConsumedHydrationWait(lastHydrationOutcome))
         {
             hydrationOutcome = waitForHydrationAndTarget(finalCall, step);
             if (lastHydrationOutcome != null)
@@ -1928,7 +1930,8 @@ public final class PlaybookToolReplayer
 
         // If the original selector became ready during DOM quiescence (and was not already ready or
         // already retried after BECAME_READY in Phase 1), retry it directly without healing.
-        if (hydrationOutcome == HydrationWaitOutcome.NOT_READY && isCallTargetDirectlyReady(finalCall))
+        if ((hydrationOutcome == HydrationWaitOutcome.NOT_READY || hydrationOutcome == HydrationWaitOutcome.PAGE_IDLE)
+                && isCallTargetDirectlyReady(finalCall))
         {
             try
             {
@@ -2029,7 +2032,7 @@ public final class PlaybookToolReplayer
     /**
      * On-demand SPA hydration wait loop. Returns immediately when the target is already ready
      * ({@link HydrationWaitOutcome#ALREADY_READY}) or when the page has no active hydration signals
-     * and the target is not mounted-but-disabled ({@link HydrationWaitOutcome#NOT_READY}).
+     * and the target is not mounted-but-disabled ({@link HydrationWaitOutcome#PAGE_IDLE}).
      *
      * @param target              recorded selector being awaited (for logging)
      * @param requireEnabled      {@code true} for interactive actions requiring visible + enabled readiness
@@ -2041,7 +2044,7 @@ public final class PlaybookToolReplayer
      * @param readinessTimeoutMs  grace period in milliseconds once mounted for element to become enabled
      * @param clockMs             monotonic/wall-clock millisecond supplier
      * @param sleeper             sleep callback receiving milliseconds to pause
-     * @return {@link HydrationWaitOutcome} distinguishing already-ready, became-ready, and not-ready
+     * @return {@link HydrationWaitOutcome} distinguishing already-ready, became-ready, page-idle, and not-ready
      */
     static HydrationWaitOutcome waitForHydrationAndTarget(
             final String target,
@@ -2069,7 +2072,7 @@ public final class PlaybookToolReplayer
         final HydrationState initialState = hydrationProbe.get();
 
         // Fast path: page is already hydrated. Only wait briefly if the element is already mounted
-        // and visible but temporarily disabled (interactive readiness transition).
+        // and visible (or attached if visibility is not required) but temporarily disabled (interactive readiness transition).
         if (initialState == null || !initialState.hydrating())
         {
             if (requireEnabled && effectiveReadinessMs > 0L && targetPresentCheck.getAsBoolean())
@@ -2101,7 +2104,7 @@ public final class PlaybookToolReplayer
                         ? HydrationWaitOutcome.BECAME_READY
                         : HydrationWaitOutcome.NOT_READY;
             }
-            return HydrationWaitOutcome.NOT_READY;
+            return HydrationWaitOutcome.PAGE_IDLE;
         }
 
         final long start = clockMs.getAsLong();
@@ -2228,7 +2231,7 @@ public final class PlaybookToolReplayer
         }
     }
 
-    private static String extractTargetForHydration(final ToolCall call)
+    static String extractTargetForHydration(final ToolCall call)
     {
         if (call == null || call.arguments() == null || !call.arguments().isObject())
         {
@@ -2261,14 +2264,29 @@ public final class PlaybookToolReplayer
         final String target = args.hasNonNull("target") ? args.path("target").asText().trim() : args.path("selector").asText().trim();
         final boolean isCoordinateTarget = target.startsWith("coord:")
                 || (args.hasNonNull("x") && args.hasNonNull("y") && (!args.hasNonNull("selector") || args.path("selector").asText().isBlank()));
-        if (target.isBlank() || isCoordinateTarget)
+        if (target.isBlank() || isCoordinateTarget || hasExplicitFrameContext(call, target))
         {
             return null;
         }
         return target;
     }
 
-    private static boolean requiresVisibleTarget(final ToolCall call)
+    private static boolean hasExplicitFrameContext(final ToolCall call, final String target)
+    {
+        if (target != null && target.contains(">>>"))
+        {
+            return true;
+        }
+        if (call == null || call.arguments() == null)
+        {
+            return false;
+        }
+        final JsonNode args = call.arguments();
+        return (args.hasNonNull("frame") && !args.path("frame").asText().isBlank())
+                || (args.hasNonNull("frameId") && !args.path("frameId").asText().isBlank());
+    }
+
+    static boolean requiresVisibleTarget(final ToolCall call)
     {
         if (call == null || call.arguments() == null)
         {
@@ -2276,9 +2294,25 @@ public final class PlaybookToolReplayer
         }
         final String toolName = call.toolName() != null ? call.toolName().trim().toLowerCase(Locale.ROOT) : "";
         final String cleanTool = stripNamespacePrefix(toolName);
-        if ("upload_file".equals(cleanTool) || "browser_upload_file".equals(cleanTool))
+        if ("upload_file".equals(cleanTool) || "browser_upload_file".equals(cleanTool)
+                || "check".equals(cleanTool) || "browser_check".equals(cleanTool)
+                || "select".equals(cleanTool) || "browser_select".equals(cleanTool))
         {
             return false;
+        }
+        if ("assert_text".equals(cleanTool) || "browser_assert_text".equals(cleanTool))
+        {
+            final JsonNode args = call.arguments();
+            final String selector = args.hasNonNull("target")
+                    ? args.path("target").asText("")
+                    : args.path("selector").asText("");
+            final String trimmed = selector.trim();
+            if ("title".equalsIgnoreCase(trimmed)
+                    || "head > title".equalsIgnoreCase(trimmed)
+                    || "head title".equalsIgnoreCase(trimmed))
+            {
+                return false;
+            }
         }
         if (isAssertElementStateTool(cleanTool))
         {
