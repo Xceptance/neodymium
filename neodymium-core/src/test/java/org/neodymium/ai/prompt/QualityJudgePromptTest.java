@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.neodymium.ai.action.Action;
 import org.neodymium.ai.action.LocatorCandidate;
 import org.neodymium.ai.client.LlmRequest;
+import org.neodymium.ai.client.ReasoningEffort;
 import org.neodymium.ai.client.ResponseSchema;
 import org.neodymium.ai.config.AiConfiguration;
 import org.neodymium.ai.executor.probe.LocatorProbeResult;
@@ -260,5 +261,88 @@ public class QualityJudgePromptTest
         {
             ExecutionContext.setActiveContext(null);
         }
+    }
+
+    @Test
+    public void testCompileDiscussionRequestDefaultsToLowReasoningEffort()
+    {
+        final QualityJudgePrompt prompt = new QualityJudgePrompt();
+        final LocatorProbeResult p1 = LocatorProbeResult.supported(
+                "text=\"×\"", 6,
+                List.of(new ProbeElementSummary(0, "button", "×", Map.of("class", "modal-close-btn"), true, true, false, null, ""))
+        );
+
+        final LlmRequest reqWithAction = prompt.compileDiscussionRequest(
+                "Close the region modal.",
+                "click",
+                "text=\"×\"",
+                "",
+                List.of(),
+                List.of(p1),
+                List.of(),
+                1,
+                3,
+                "=== DOM Context ===",
+                AiConfiguration.getInstance());
+        assertNotNull(reqWithAction);
+        assertEquals(ReasoningEffort.LOW, reqWithAction.reasoningEffort(),
+                "Discussion requests with action metadata should default to LOW reasoning effort");
+
+        final LlmRequest reqLegacy = prompt.compileDiscussionRequest(
+                "Close the region modal.",
+                List.of(p1),
+                List.of("Turn 1 Critique: Ambiguous"),
+                2,
+                3,
+                "=== DOM Context ===",
+                AiConfiguration.getInstance());
+        assertNotNull(reqLegacy);
+        assertEquals(ReasoningEffort.LOW, reqLegacy.reasoningEffort(),
+                "Legacy discussion request overload should also default to LOW reasoning effort");
+    }
+
+    @Test
+    public void testCompileDiscussionRequestHonorsJudgeReasoningEffortOverride()
+    {
+        final QualityJudgePrompt prompt = new QualityJudgePrompt();
+        final LocatorProbeResult p1 = LocatorProbeResult.supported("button.close", 2, List.of());
+
+        System.setProperty("neodymium.ai.judge.reasoningEffort", "MEDIUM");
+        try
+        {
+            final LlmRequest overridden = prompt.compileDiscussionRequest(
+                    "Close modal.",
+                    "click",
+                    "button.close",
+                    "",
+                    List.of(),
+                    List.of(p1),
+                    List.of(),
+                    1,
+                    3,
+                    "=== DOM Context ===",
+                    AiConfiguration.getInstance());
+            assertEquals(ReasoningEffort.MEDIUM, overridden.reasoningEffort(),
+                    "Explicit neodymium.ai.judge.reasoningEffort=MEDIUM override must be honored");
+        }
+        finally
+        {
+            System.clearProperty("neodymium.ai.judge.reasoningEffort");
+        }
+
+        final LlmRequest restoredDefault = prompt.compileDiscussionRequest(
+                "Close modal.",
+                "click",
+                "button.close",
+                "",
+                List.of(),
+                List.of(p1),
+                List.of(),
+                1,
+                3,
+                "=== DOM Context ===",
+                AiConfiguration.getInstance());
+        assertEquals(ReasoningEffort.LOW, restoredDefault.reasoningEffort(),
+                "Clearing override must restore LOW default reasoning effort for discussion requests");
     }
 }

@@ -809,6 +809,212 @@ public class PlaywrightSelectorEvaluatorBrowserTest
         Assertions.assertEquals("item-42", capturedVirtualItem.get(0).getAttribute("id"));
     }
 
+    @Test
+    public void testVisibleAndRoleExcludeInteractiveElementsInsideDisplayNoneAncestors()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <meta charset="utf-8">
+              <style>
+                .modal-overlay { display: none; }
+                .modal-overlay.active { display: flex; }
+              </style>
+            </head>
+            <body>
+              <div class="modal-overlay" id="search-modal-overlay">
+                <div class="modal">
+                  <button id="search-modal-close" type="button" aria-label="Close search modal">&times;</button>
+                </div>
+              </div>
+              <div class="modal-overlay" id="marketing-modal-overlay">
+                <div class="modal">
+                  <button id="marketing-modal-close" type="button" aria-label="Close marketing modal">&times;</button>
+                </div>
+              </div>
+              <div class="modal-overlay active" id="country-modal-overlay">
+                <div class="modal">
+                  <button id="country-modal-close" type="button" aria-label="Close region modal">&times;</button>
+                </div>
+              </div>
+              <div id="hidden-form" style="display: none">
+                <input id="hidden-input" type="text">
+                <a id="hidden-link" href="#x">Hidden Link</a>
+                <select id="hidden-select"><option>A</option></select>
+                <textarea id="hidden-textarea">Hidden</textarea>
+              </div>
+              <div id="visible-form">
+                <input id="visible-input" type="text">
+                <a id="visible-link" href="#y">Visible Link</a>
+                <select id="visible-select"><option>B</option></select>
+                <textarea id="visible-textarea">Visible</textarea>
+              </div>
+              <c-hidden-modal id="shadow-hidden-host" style="display: none"></c-hidden-modal>
+              <script>
+                class HiddenModal extends HTMLElement {
+                  connectedCallback() {
+                    if (this.shadowRoot) return;
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<button id="shadow-hidden-close" type="button" aria-label="Close shadow modal">&times;</button>';
+                  }
+                }
+                customElements.define('c-hidden-modal', HiddenModal);
+              </script>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> closeButtonsVisible = evaluateViaPlaywrightBy(driver, "button:has-text(\"×\"):visible");
+        Assertions.assertEquals(1, closeButtonsVisible.size(), "Only the active modal close button must match button:has-text('×'):visible");
+        Assertions.assertEquals("country-modal-close", closeButtonsVisible.get(0).getAttribute("id"));
+
+        final List<WebElement> visibleButtons = evaluateViaPlaywrightBy(driver, "button:visible");
+        Assertions.assertEquals(1, visibleButtons.size(), "button:visible must exclude buttons inside display:none light/shadow ancestors");
+        Assertions.assertEquals("country-modal-close", visibleButtons.get(0).getAttribute("id"));
+
+        final List<WebElement> visibleInputs = evaluateViaPlaywrightBy(driver, "input:visible");
+        Assertions.assertEquals(1, visibleInputs.size(), "input:visible must exclude inputs inside display:none ancestors");
+        Assertions.assertEquals("visible-input", visibleInputs.get(0).getAttribute("id"));
+
+        final List<WebElement> visibleLinks = evaluateViaPlaywrightBy(driver, "a:visible");
+        Assertions.assertEquals(1, visibleLinks.size(), "a:visible must exclude links inside display:none ancestors");
+        Assertions.assertEquals("visible-link", visibleLinks.get(0).getAttribute("id"));
+
+        final List<WebElement> visibleSelects = evaluateViaPlaywrightBy(driver, "select:visible");
+        Assertions.assertEquals(1, visibleSelects.size(), "select:visible must exclude selects inside display:none ancestors");
+        Assertions.assertEquals("visible-select", visibleSelects.get(0).getAttribute("id"));
+
+        final List<WebElement> visibleTextareas = evaluateViaPlaywrightBy(driver, "textarea:visible");
+        Assertions.assertEquals(1, visibleTextareas.size(), "textarea:visible must exclude textareas inside display:none ancestors");
+        Assertions.assertEquals("visible-textarea", visibleTextareas.get(0).getAttribute("id"));
+
+        final List<WebElement> chainedVisibleTrue = evaluateViaPlaywrightBy(driver, "button >> visible=true");
+        Assertions.assertEquals(1, chainedVisibleTrue.size(), "button >> visible=true must match only the active modal close button");
+        Assertions.assertEquals("country-modal-close", chainedVisibleTrue.get(0).getAttribute("id"));
+
+        final List<WebElement> chainedVisibleFalse = evaluateViaPlaywrightBy(driver, "button >> visible=false");
+        Assertions.assertEquals(3, chainedVisibleFalse.size(), "button >> visible=false must match the three buttons inside display:none ancestors");
+        final List<String> hiddenIds = chainedVisibleFalse.stream().map(el -> el.getAttribute("id")).toList();
+        Assertions.assertTrue(hiddenIds.contains("search-modal-close"));
+        Assertions.assertTrue(hiddenIds.contains("marketing-modal-close"));
+        Assertions.assertTrue(hiddenIds.contains("shadow-hidden-close"));
+
+        final List<WebElement> roleVisible = evaluateViaPlaywrightBy(driver, "role=button[name=\"Close\"]");
+        Assertions.assertEquals(1, roleVisible.size(), "role=button without include-hidden must exclude buttons inside display:none ancestors");
+        Assertions.assertEquals("country-modal-close", roleVisible.get(0).getAttribute("id"));
+
+        final List<WebElement> roleIncludeHidden = evaluateViaPlaywrightBy(driver, "role=button[name=\"Close\"][include-hidden=true]");
+        Assertions.assertEquals(4, roleIncludeHidden.size(), "role=button with include-hidden=true must include hidden modal buttons");
+    }
+
+    @Test
+    public void testVisibleHandlesZeroSizeInteractiveControlsVisibilityCollapseAndVisibilityOverride()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <button id="visible-btn" type="button">Visible</button>
+              <button id="zero-size-btn" type="button" style="width:0;height:0;padding:0;border:0;margin:0;overflow:hidden;font-size:0;line-height:0;"></button>
+              <button id="collapsed-btn" type="button" style="visibility: collapse">Collapsed</button>
+              <div id="vis-hidden-parent" style="visibility: hidden">
+                <button id="inherited-hidden-btn" type="button">Inherited Hidden</button>
+                <button id="override-visible-btn" type="button" style="visibility: visible">Override Visible</button>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<String> visibleIds = evaluateViaPlaywrightBy(driver, "button:visible").stream()
+                .map(el -> el.getAttribute("id"))
+                .toList();
+        Assertions.assertEquals(
+                List.of("visible-btn", "override-visible-btn"),
+                visibleIds,
+                "button:visible must reject 0x0 and visibility:collapse buttons while preserving visibility:visible descendants of visibility:hidden parents"
+        );
+    }
+
+    @Test
+    public void testAttributeCaseInsensitiveFlagEvaluatesViaPlaywrightByWithVisible()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <meta charset="utf-8">
+              <style>
+                .modal-overlay { display: none; }
+                .modal-overlay.active { display: flex; }
+              </style>
+            </head>
+            <body>
+              <div class="modal-overlay" id="hidden-modal">
+                <button id="hidden-close" type="button" aria-label="Close search modal">&times;</button>
+              </div>
+              <div class="modal-overlay active" id="active-modal">
+                <button id="active-close" type="button" aria-label="close region modal">&times;</button>
+              </div>
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<WebElement> caseInsensitiveVisible = evaluateViaPlaywrightBy(driver, "button[aria-label*=\"Close\" i]:visible");
+        Assertions.assertEquals(1, caseInsensitiveVisible.size(), "Case-insensitive attribute flag [aria-label*=\"Close\" i]:visible must match active modal close button");
+        Assertions.assertEquals("active-close", caseInsensitiveVisible.get(0).getAttribute("id"));
+
+        final List<WebElement> caseSensitiveVisible = evaluateViaPlaywrightBy(driver, "button[aria-label*=\"Close\" s]:visible");
+        Assertions.assertTrue(caseSensitiveVisible.isEmpty(), "Case-sensitive flag [aria-label*=\"Close\" s]:visible must not match lowercase 'close region modal'");
+    }
+
+    @Test
+    public void testVisibleExcludesOpacityZeroAncestorAndDisplayNoneWithVisibleChildWhilePreservingSelfOpacityZeroInput()
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"></head>
+            <body>
+              <div style="opacity: 0">
+                <button id="opacity-ancestor-btn" type="button">Faded Modal Button</button>
+              </div>
+              <div style="display: none">
+                <button id="display-none-vis-child" type="button" style="visibility: visible">Never Visible</button>
+              </div>
+              <button id="normal-visible-btn" type="button">Normal Visible</button>
+              <input id="self-opacity-zero-file" type="file" style="opacity: 0; width: 120px; height: 32px">
+            </body>
+            </html>
+            """;
+        final WebDriver driver = openBase64Html(html);
+
+        final List<String> visibleButtons = evaluateViaPlaywrightBy(driver, "button:visible").stream()
+                .map(el -> el.getAttribute("id"))
+                .toList();
+        Assertions.assertEquals(
+                List.of("normal-visible-btn"),
+                visibleButtons,
+                "button:visible must exclude opacity:0 ancestors and display:none ancestors even when child has visibility:visible"
+        );
+
+        final List<WebElement> fadedRole = evaluateViaPlaywrightBy(driver, "role=button[name=\"Faded Modal Button\"]");
+        Assertions.assertTrue(fadedRole.isEmpty(), "role=button without include-hidden must exclude buttons inside opacity:0 ancestors");
+
+        final List<String> visibleInputs = evaluateViaPlaywrightBy(driver, "input:visible").stream()
+                .map(el -> el.getAttribute("id"))
+                .toList();
+        Assertions.assertEquals(
+                List.of("self-opacity-zero-file"),
+                visibleInputs,
+                "input:visible must preserve self opacity:0 inputs with non-zero hit geometry"
+        );
+    }
+
     private static WebDriver openBase64Html(final String html)
     {
         Selenide.open("data:text/html;base64," + Base64.getEncoder().encodeToString(html.getBytes(StandardCharsets.UTF_8)));

@@ -32,6 +32,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,7 @@ import org.neodymium.ai.client.LlmRegistry;
 import org.neodymium.ai.client.LlmRequest;
 import org.neodymium.ai.client.LlmResponse;
 import org.neodymium.ai.client.MockLlmProvider;
+import org.neodymium.ai.client.ReasoningEffort;
 import org.neodymium.ai.client.TokenUsage;
 import org.neodymium.ai.event.ExecutionEventBus;
 import org.neodymium.ai.executor.MockTargetExecutor;
@@ -2039,6 +2041,313 @@ public class QualityJudgeToolInterceptorTest
             System.clearProperty("neodymium.ai.judge.enabled");
             System.clearProperty("neodymium.ai.judge.mode");
             System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeDispatchesLowReasoningEffortRequest()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        System.setProperty("neodymium.ai.judge.discussion.fastPath", "false");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "APPROVED",
+                  "chosenLocator": "#country-modal-close",
+                  "reasoning": "Unique visible modal close button"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("#country-modal-close", LocatorProbeResult.supported(
+                    "#country-modal-close", 1, List.of(new ProbeElementSummary(
+                            0, "button", "×", true, true, new ProbeBoundingRect(400.0, 20.0, 24.0, 24.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Close the region modal.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "#country-modal-close");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "#country-modal-close");
+            c1.put("strategy", "ID");
+            c1.put("score", 0.70);
+
+            final ToolCall call = new ToolCall("call-low-effort", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertTrue(verdict.isAllowed());
+            Assertions.assertNotNull(mockLlm.getLastRequest());
+            Assertions.assertEquals(ReasoningEffort.LOW, mockLlm.getLastRequest().reasoningEffort(),
+                    "Quality Judge discussion turns must dispatch with LOW reasoning effort");
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+            System.clearProperty("neodymium.ai.judge.discussion.fastPath");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionReturnsRetryWithFeedbackWhenOriginalAndProposalsAreAmbiguousOrError()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "3");
+        System.setProperty("neodymium.ai.judge.discussion.fastPath", "false");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button:has-text(\\"×\\"):visible",
+                  "reasoning": "Narrow to visible close button"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button[aria-label*=\\"Close\\" i]:visible",
+                  "reasoning": "Match aria-label close case-insensitively"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "button.modal-close-btn",
+                  "reasoning": "Fallback to modal close button class"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult("text=\"×\"", LocatorProbeResult.supported(
+                    "text=\"×\"", 6, List.of(
+                            new ProbeElementSummary(0, "button", "×", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)),
+                            new ProbeElementSummary(1, "button", "×", true, true, new ProbeBoundingRect(400.0, 20.0, 24.0, 24.0)))));
+            targetExecutor.registerProbeResult("button:has-text(\"×\"):visible", LocatorProbeResult.supported(
+                    "button:has-text(\"×\"):visible", 6, List.of(
+                            new ProbeElementSummary(0, "button", "×", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)),
+                            new ProbeElementSummary(1, "button", "×", true, true, new ProbeBoundingRect(400.0, 20.0, 24.0, 24.0)))));
+            targetExecutor.registerProbeResult("button[aria-label*=\"Close\" i]:visible",
+                    LocatorProbeResult.error("button[aria-label*=\"Close\" i]:visible", "Unclosed attribute bracket"));
+            targetExecutor.registerProbeResult("button.modal-close-btn", LocatorProbeResult.supported(
+                    "button.modal-close-btn", 3, List.of(
+                            new ProbeElementSummary(0, "button", "×", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)),
+                            new ProbeElementSummary(1, "button", "×", true, true, new ProbeBoundingRect(400.0, 20.0, 24.0, 24.0)))));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Close the region modal.");
+            ExecutionContext.setActiveContext(execContext);
+
+            final ObjectNode args = MAPPER.createObjectNode();
+            args.put("selector", "text=\"×\"");
+            final ArrayNode candidates = args.putArray("candidates");
+            final ObjectNode c1 = candidates.addObject();
+            c1.put("locator", "text=\"×\"");
+            c1.put("strategy", "TEXT");
+            c1.put("score", 0.50);
+
+            final ToolCall call = new ToolCall("call-exhaust-ambiguous", "browser_click", args);
+            final InterceptionVerdict verdict = this.interceptor.intercept(call, this.context);
+
+            Assertions.assertFalse(verdict.isAllowed(),
+                    "Exhausted judge with only Tier < 3 candidates must NOT allow/execute failing locator");
+            Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, verdict.decision());
+            Assertions.assertNull(verdict.adjustedCall());
+            Assertions.assertNotNull(verdict.rejectionResult());
+
+            final String feedback = verdict.rejectionResult().content();
+            Assertions.assertFalse(feedback.isBlank());
+            Assertions.assertTrue(
+                    feedback.contains("text=") || feedback.contains("button.modal-close-btn"),
+                    "RETRY_WITH_FEEDBACK payload must include probed locator telemetry: " + feedback);
+            Assertions.assertTrue(
+                    feedback.contains("6") || feedback.contains("3") || feedback.contains("Unclosed attribute bracket"),
+                    "RETRY_WITH_FEEDBACK payload must include live match count or error telemetry: " + feedback);
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+            System.clearProperty("neodymium.ai.judge.discussion.fastPath");
+        }
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionReturnsRetryWithFeedbackWhenOriginalAndProposalsAreDeadOrHidden()
+    {
+        // Scenario A: Tier 0 (original 0 matches + proposal 0 matches)
+        final MockTargetExecutor deadExecutor = new MockTargetExecutor();
+        deadExecutor.registerProbeResult("button.missing-original", LocatorProbeResult.supported("button.missing-original", 0, List.of()));
+        deadExecutor.registerProbeResult("button.missing-refined", LocatorProbeResult.supported("button.missing-refined", 0, List.of()));
+
+        final InterceptionVerdict deadVerdict = runDiscussionScenario(
+                1,
+                deadExecutor,
+                "button.missing-original",
+                List.of("""
+                    {
+                      "status": "NEED_REFINEMENT",
+                      "refinedProposal": "button.missing-refined",
+                      "reasoning": "Try alternative missing class"
+                    }
+                    """));
+        Assertions.assertFalse(deadVerdict.isAllowed(),
+                "Exhausted judge with all Tier 0 locators must return RETRY_WITH_FEEDBACK instead of ALLOW");
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, deadVerdict.decision());
+        Assertions.assertNull(deadVerdict.adjustedCall());
+        Assertions.assertNotNull(deadVerdict.rejectionResult());
+        final String deadFeedback = deadVerdict.rejectionResult().content();
+        Assertions.assertTrue(
+                deadFeedback.contains("button.missing-original") || deadFeedback.contains("button.missing-refined"),
+                "Dead exhaustion feedback must reference probed locator(s): " + deadFeedback);
+        Assertions.assertTrue(
+                deadFeedback.contains("0") || deadFeedback.toLowerCase(Locale.ROOT).contains("dead")
+                        || deadFeedback.toLowerCase(Locale.ROOT).contains("no match"),
+                "Dead exhaustion feedback must include 0-match telemetry: " + deadFeedback);
+
+        // Scenario B: Tier 1 (original hidden + proposal hidden)
+        final MockTargetExecutor hiddenExecutor = new MockTargetExecutor();
+        hiddenExecutor.registerProbeResult("button.hidden-original", LocatorProbeResult.supported(
+                "button.hidden-original", 1, List.of(new ProbeElementSummary(
+                        0, "button", "Close", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)))));
+        hiddenExecutor.registerProbeResult("button.hidden-refined", LocatorProbeResult.supported(
+                "button.hidden-refined", 1, List.of(new ProbeElementSummary(
+                        0, "button", "Close", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)))));
+
+        final InterceptionVerdict hiddenVerdict = runDiscussionScenario(
+                1,
+                hiddenExecutor,
+                "button.hidden-original",
+                List.of("""
+                    {
+                      "status": "NEED_REFINEMENT",
+                      "refinedProposal": "button.hidden-refined",
+                      "reasoning": "Try alternative hidden class"
+                    }
+                    """));
+        Assertions.assertFalse(hiddenVerdict.isAllowed(),
+                "Exhausted judge with all Tier 1 (hidden) locators must return RETRY_WITH_FEEDBACK instead of ALLOW");
+        Assertions.assertEquals(InterceptionVerdict.Decision.RETRY_WITH_FEEDBACK, hiddenVerdict.decision());
+        Assertions.assertNull(hiddenVerdict.adjustedCall());
+        Assertions.assertNotNull(hiddenVerdict.rejectionResult());
+        final String hiddenFeedback = hiddenVerdict.rejectionResult().content();
+        Assertions.assertTrue(
+                hiddenFeedback.contains("button.hidden-original") || hiddenFeedback.contains("button.hidden-refined"),
+                "Hidden exhaustion feedback must reference probed locator(s): " + hiddenFeedback);
+        Assertions.assertTrue(
+                hiddenFeedback.toLowerCase(Locale.ROOT).contains("hidden"),
+                "Hidden exhaustion feedback must report hidden-match telemetry: " + hiddenFeedback);
+    }
+
+    @Test
+    public void testDiscussionModeTurnExhaustionAllowsNegativeStateAssertionOnHiddenOrAbsentElement()
+    {
+        System.setProperty("neodymium.ai.judge.enabled", "true");
+        System.setProperty("neodymium.ai.judge.mode", "DISCUSSION");
+        System.setProperty("neodymium.ai.judge.discussion.maxTurns", "1");
+        System.setProperty("neodymium.ai.judge.discussion.fastPath", "false");
+        try
+        {
+            final MockLlmProvider mockLlm = new MockLlmProvider();
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "#country-modal-overlay.closed",
+                  "reasoning": "Try explicit closed class"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+            mockLlm.addResponse(new LlmResponse("""
+                {
+                  "status": "NEED_REFINEMENT",
+                  "refinedProposal": "#toast-banner-absent",
+                  "reasoning": "Try specific banner id"
+                }
+                """, new TokenUsage(20, 10, 30), "mock-judge"));
+
+            final LlmRegistry registry = new LlmRegistry();
+            registry.setDefaultProvider(mockLlm);
+            registry.registerProvider(mockLlm);
+
+            final MockTargetExecutor targetExecutor = new MockTargetExecutor();
+            targetExecutor.registerProbeResult(".modal-overlay", LocatorProbeResult.supported(
+                    ".modal-overlay", 1, List.of(new ProbeElementSummary(
+                            0, "div", "", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)))));
+            targetExecutor.registerProbeResult("#country-modal-overlay.closed", LocatorProbeResult.supported(
+                    "#country-modal-overlay.closed", 1, List.of(new ProbeElementSummary(
+                            0, "div", "", false, true, new ProbeBoundingRect(0.0, 0.0, 0.0, 0.0)))));
+            targetExecutor.registerProbeResult(".toast-banner", LocatorProbeResult.supported(".toast-banner", 0, List.of()));
+            targetExecutor.registerProbeResult("#toast-banner-absent", LocatorProbeResult.supported("#toast-banner-absent", 0, List.of()));
+
+            final AiSession session = AiSession.mock(new SessionData(new HashMap<>()), registry, new ExecutionEventBus(), targetExecutor);
+            final ExecutionContext execContext = session.getExecutionContext();
+            execContext.getTransientData().put(ExecutionContext.KEY_SESSION, session);
+            execContext.getTransientData().put(ExecutionContext.KEY_CURRENT_INSTRUCTION, "Assert modal is hidden and toast is absent.");
+            ExecutionContext.setActiveContext(execContext);
+
+            // Case 1: browser_assert_element_state with state="hidden" (Tier 1)
+            final ObjectNode hiddenArgs = MAPPER.createObjectNode();
+            hiddenArgs.put("selector", ".modal-overlay");
+            hiddenArgs.put("state", "hidden");
+            final ArrayNode hiddenCandidates = hiddenArgs.putArray("candidates");
+            final ObjectNode hc1 = hiddenCandidates.addObject();
+            hc1.put("locator", ".modal-overlay");
+            hc1.put("strategy", "CLASS");
+            hc1.put("score", 0.50);
+
+            final InterceptionVerdict hiddenAssertVerdict = this.interceptor.intercept(
+                    new ToolCall("call-neg-hidden", "browser_assert_element_state", hiddenArgs), this.context);
+            Assertions.assertTrue(hiddenAssertVerdict.isAllowed(),
+                    "Negative state assertion (hidden) must not be blocked by RETRY_WITH_FEEDBACK on exhaustion");
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, hiddenAssertVerdict.decision());
+
+            // Case 2: assert_element_state with expectedState="absent" (Tier 0)
+            final ObjectNode absentArgs = MAPPER.createObjectNode();
+            absentArgs.put("selector", ".toast-banner");
+            absentArgs.put("expectedState", "absent");
+            final ArrayNode absentCandidates = absentArgs.putArray("candidates");
+            final ObjectNode ac1 = absentCandidates.addObject();
+            ac1.put("locator", ".toast-banner");
+            ac1.put("strategy", "CLASS");
+            ac1.put("score", 0.50);
+
+            final InterceptionVerdict absentAssertVerdict = this.interceptor.intercept(
+                    new ToolCall("call-neg-absent", "assert_element_state", absentArgs), this.context);
+            Assertions.assertTrue(absentAssertVerdict.isAllowed(),
+                    "Negative state assertion (absent) must not be blocked by RETRY_WITH_FEEDBACK on exhaustion");
+            Assertions.assertEquals(InterceptionVerdict.Decision.ALLOW, absentAssertVerdict.decision());
+        }
+        finally
+        {
+            ExecutionContext.setActiveContext(null);
+            System.clearProperty("neodymium.ai.judge.enabled");
+            System.clearProperty("neodymium.ai.judge.mode");
+            System.clearProperty("neodymium.ai.judge.discussion.maxTurns");
+            System.clearProperty("neodymium.ai.judge.discussion.fastPath");
         }
     }
 

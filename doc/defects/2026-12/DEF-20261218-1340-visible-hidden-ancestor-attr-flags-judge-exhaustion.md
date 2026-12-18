@@ -1,0 +1,27 @@
+# [DEF-20261218-1340] `:visible` Hidden-Ancestor Leaks, Attribute Case-Flag Lexing Failure, and Quality Judge Exhaustion Fallback
+
+- **Status:** `Resolved`
+- **Opened:** 2026-12-14 18:57
+- **Closed:** 2026-12-18 13:48
+- **Component:** `neodymium-core` (`playwright-selector-evaluator.js`, `PlaywrightSelectorLexer`, `QualityJudgePrompt`, `QualityJudgeToolInterceptor`)
+- **Scope:** `Core Engine`
+- **Issue:** [GitLab #227](https://gitlab.xceptance.de/testautomation/test-automation-team-tasks/-/work_items/227), Jenkins Build `#324` (`org.neodymium.ai.integration.verla.checkout.pwa_chaos.judge.CheckoutTest#live` + cascading `#replay`)
+- **Symptom:**
+  In Jenkins Build `#324`, Step #2 (`"Validate that United States as country is selected."`) failed with `TokenBudgetExceededException` (`102402 > 100000` tokens). Attempting to close the region modal via `click(selector="text=\"×\"")` triggered a 92-second, 3-turn Quality Judge deliberation where Turn 1's `button:has-text("×"):visible` still matched all 6 buttons (including hidden modals), Turn 2's `button[aria-label*="Close" i]:visible` threw `InvalidSelectorException: Unclosed attribute bracket` after a `MEDIUM`-effort thinking truncation auto-retry, and max-turn exhaustion fell back to `ALLOW` on the broken original `text="×"`, triggering a failed click and `RICH` DOM escalation that breached the 100k token budget.
+- **Root Cause:**
+  1. `isElementVisible(el)` in `playwright-selector-evaluator.js` did not walk composed light/shadow ancestors for `display: none` (or `opacity < 0.01`), omitted `visibility: collapse`, and unconditionally returned `true` for `['input', 'button', 'a', 'select', 'textarea']` even with `0×0` bounding boxes.
+  2. `PlaywrightSelectorLexer.tokenize(...)` did not track `[...]` bracket depth, emitting a spurious `TokenType.COMBINATOR(" ")` before CSS4 attribute case flags (`i`/`s`) and whitespace inside brackets, causing `PlaywrightSelectorParser` to throw `InvalidSelectorException: Unclosed attribute bracket`.
+  3. `QualityJudgePrompt.compileDiscussionRequest(...)` constructed `LlmRequest` without an explicit `ReasoningEffort`, defaulting to `ResponseSchema.JUDGE` (`MEDIUM`) and exhausting output tokens on thinking, while `QualityJudgeToolInterceptor.buildExhaustionVerdict(...)` fell back to `ALLOW`/`DELIBERATED` on Tier `< 3` (dead/hidden/ambiguous) locators when no Tier-3 unique visible candidate was found.
+- **Detection Gap ("What did we miss?"):**
+  1. `PlaywrightSelectorEvaluatorBrowserTest` tested `:visible` only on visible buttons and a directly styled `display: none` button, with no coverage for interactive controls inside `display: none` / `opacity: 0` light or shadow ancestors, `0×0` interactive elements, `visibility: collapse`, or `visibility: hidden` -> `visibility: visible` overrides.
+  2. `PlaywrightSelectorLexerTest` and `PlaywrightSelectorParserTest` did not cover CSS4 attribute case flags (`i`/`s`) or whitespace inside `[...]`.
+  3. `QualityJudgePromptTest` did not assert `ReasoningEffort.LOW` for discussion requests, and all existing `QualityJudgeToolInterceptorTest` exhaustion tests registered a Tier-3 unique visible original locator (never exercising exhaustion when original and Judge proposals are all Tier `< 3`).
+- **Resolution:**
+  1. Hardened `isElementVisible(el)` in `playwright-selector-evaluator.js` to walk composed ancestors (`getComposedParent`) checking `display === 'none'` and ancestor `opacity < 0.01`, check `visibility === 'hidden' || visibility === 'collapse'` strictly on `el` itself, and remove the zero-size interactive-tag bypass.
+  2. Updated `PlaywrightSelectorLexer.tokenize(...)` to track `bracketDepth` and suppress `COMBINATOR` emission for whitespace inside `[...]`.
+  3. Updated `QualityJudgePrompt.compileDiscussionRequest(...)` to resolve `ReasoningEffort` via `aiConfig.getReasoningEffort("judge", ReasoningEffort.LOW)` (defaulting to `LOW`), and updated `QualityJudgeToolInterceptor.buildExhaustionVerdict(...)` to return `RETRY_WITH_FEEDBACK` carrying live probe telemetry when no Tier-3 unique visible candidate exists (excluding negative-state `assert_element_state` checks).
+- **Safety Net Added:**
+  - Browser tests in `PlaywrightSelectorEvaluatorBrowserTest` covering `display: none` light/shadow ancestors, `opacity: 0` ancestors vs. self `opacity: 0` non-zero inputs, `0×0` controls, `visibility: collapse`, `visibility: hidden` -> `visibility: visible` overrides, `role=...` visibility filtering, and end-to-end `[aria-label*="Close" i]:visible` / `s` evaluation.
+  - Unit tests in `PlaywrightSelectorLexerTest` and `PlaywrightSelectorParserTest` covering `i`/`I`/`s` flags, bracket whitespace, quoted brackets inside values, comma lists + `>> nth=0`, descendant combinators after `]`, and invalid flag rejection.
+  - Unit tests in `QualityJudgePromptTest` and `QualityJudgeToolInterceptorTest` covering `LOW` reasoning effort defaults & override, `RETRY_WITH_FEEDBACK` with probe telemetry across ambiguous/error (Tier 2/0), dead (Tier 0), and hidden (Tier 1) exhaustion scenarios, and negative-state `assert_element_state` preservation.
+  - Verified via `mvn test -pl neodymium-core -Dtest="PlaywrightSelectorLexerTest,PlaywrightSelectorParserTest,PlaywrightSelectorEvaluatorBrowserTest,LocatorResolverTest,LocatorResolverBrowserTest,QualityJudgePromptTest,QualityJudgeToolInterceptorTest"` (`136` tests run, `0` failures, `0` errors, `0` skipped).

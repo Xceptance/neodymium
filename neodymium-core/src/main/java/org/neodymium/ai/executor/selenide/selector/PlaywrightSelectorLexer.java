@@ -213,6 +213,7 @@ public final class PlaywrightSelectorLexer
         final List<Token> tokens = new ArrayList<>();
         final int len = css.length();
         int i = 0;
+        int bracketDepth = 0;
 
         while (i < len)
         {
@@ -226,7 +227,7 @@ public final class PlaywrightSelectorLexer
                 {
                     i++;
                 }
-                if (i < len)
+                if (bracketDepth == 0 && i < len)
                 {
                     final char next = css.charAt(i);
                     // Whitespace acts as descendant combinator if between simple selectors and not next to >, +, ~, ,
@@ -268,6 +269,7 @@ public final class PlaywrightSelectorLexer
 
             if (c == '[')
             {
+                bracketDepth++;
                 tokens.add(new Token(TokenType.LBRACKET, "[", i, i + 1));
                 i++;
                 continue;
@@ -275,6 +277,10 @@ public final class PlaywrightSelectorLexer
 
             if (c == ']')
             {
+                if (bracketDepth > 0)
+                {
+                    bracketDepth--;
+                }
                 tokens.add(new Token(TokenType.RBRACKET, "]", i, i + 1));
                 i++;
                 continue;

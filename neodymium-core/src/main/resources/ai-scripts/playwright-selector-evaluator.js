@@ -46,17 +46,31 @@ return (function(contextRoot, rawSelector) {
         return roots;
     }
 
-    // Helper: Determine if element is visible
+    // Helper: Determine if element is visible (walking composed light/shadow ancestors)
     function isElementVisible(el) {
         if (!el || !el.isConnected) return false;
         var tag = (el.tagName || '').toLowerCase();
         if (tag === 'body' || tag === 'html') return true;
         try {
-            var style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            var cur = el;
+            while (cur && cur.nodeType === 1) {
+                var curStyle = window.getComputedStyle(cur);
+                if (curStyle) {
+                    if (curStyle.display === 'none') return false;
+                    if (cur === el && (curStyle.visibility === 'hidden' || curStyle.visibility === 'collapse')) {
+                        return false;
+                    }
+                    if (cur !== el) {
+                        var ancestorOpacity = parseFloat(curStyle.opacity);
+                        if (!isNaN(ancestorOpacity) && ancestorOpacity < 0.01) {
+                            return false;
+                        }
+                    }
+                }
+                cur = getComposedParent(cur);
+            }
             var rect = el.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) return true;
-            if (['input', 'button', 'a', 'select', 'textarea'].indexOf(tag) !== -1) return true;
+            return rect.width > 0 && rect.height > 0;
         } catch (e) {}
         return false;
     }
