@@ -248,7 +248,10 @@ public class PlaywrightSelectorLexerTest
             ".bar\\",
             "div\\",
             "#foo\\\nbar",
-            "#foo\\\rbar"
+            "#foo\\\rbar",
+            "#foo\\\fbar",
+            "\\",
+            ":\\"
         };
 
         for (final String selector : invalidSelectors)

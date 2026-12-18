@@ -29,11 +29,13 @@ import java.util.List;
 
 import com.codeborne.selenide.Configuration;
 import com.codeborne.selenide.Selenide;
+import com.codeborne.selenide.SelenideElement;
 import com.codeborne.selenide.WebDriverRunner;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.executor.selenide.SelenideElementFinder;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.WebElement;
 
@@ -831,7 +833,13 @@ public class PlaywrightSelectorEvaluatorBrowserTest
               <div id="123">
                 <span id="numeric-child">Numeric</span>
               </div>
-              <div id="xc1:foo">Escaped XC</div>
+              <div id="1">
+                <span id="single-digit-child">Single</span>
+              </div>
+              <div id="escaped-xc-container">
+                <div id="xc1:foo">Escaped XC</div>
+                <div id="real-auto-xc1" data-ai="xc1">Auto XC1</div>
+              </div>
               <div id="shadow::host"></div>
               <script>
                 const shadowHost = document.getElementById('shadow::host');
@@ -891,6 +899,26 @@ public class PlaywrightSelectorEvaluatorBrowserTest
         Assertions.assertEquals(1, escapedXcMatches.size());
         Assertions.assertEquals("xc1:foo", escapedXcMatches.get(0).getAttribute("id"));
         Assertions.assertEquals("Escaped XC", escapedXcMatches.get(0).getText().trim());
+
+        final List<WebElement> unicodeTwoSpaceMatches = evaluateViaPlaywrightBy(driver, "#\\31  span");
+        Assertions.assertEquals(1, unicodeTwoSpaceMatches.size());
+        Assertions.assertEquals("single-digit-child", unicodeTwoSpaceMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> unicodeChildCombMatches = evaluateViaPlaywrightBy(driver, "#\\31 > span");
+        Assertions.assertEquals(1, unicodeChildCombMatches.size());
+        Assertions.assertEquals("single-digit-child", unicodeChildCombMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> notEscapedXcMatches = evaluateViaPlaywrightBy(driver, "#escaped-xc-container > div:not(#xc1\\:foo)");
+        Assertions.assertEquals(1, notEscapedXcMatches.size());
+        Assertions.assertEquals("real-auto-xc1", notEscapedXcMatches.get(0).getAttribute("id"));
+
+        final List<WebElement> notRealXcMatches = evaluateViaPlaywrightBy(driver, "#escaped-xc-container > div:not(#xc1)");
+        Assertions.assertEquals(1, notRealXcMatches.size());
+        Assertions.assertEquals("xc1:foo", notRealXcMatches.get(0).getAttribute("id"));
+
+        final SelenideElement resolvedViaFinder = SelenideElementFinder.findElement("#xc1\\:foo");
+        Assertions.assertEquals("xc1:foo", resolvedViaFinder.getAttribute("id"));
+        Assertions.assertEquals("Escaped XC", resolvedViaFinder.getText().trim());
     }
 
     private static WebDriver openBase64Html(final String html)

@@ -74,6 +74,9 @@ public final class SelenideElementFinder
     private static final Logger LOG = LoggerFactory.getLogger(SelenideElementFinder.class);
     private static final long RETRY_INTERVAL_MS = 100L;
     private static final long DOM_STAMP_THROTTLE_MS = 1200L;
+    private static final Pattern BARE_AUTOMATION_ID_PATTERN = Pattern.compile("^xc[a-zA-Z0-9_\\-]+$");
+    private static final Pattern DATA_AI_AUTOMATION_ID_PATTERN = Pattern.compile("data-ai\\s*=\\s*['\"]?(xc[a-zA-Z0-9_\\-]+)['\"]?");
+    private static final Pattern HASH_AUTOMATION_ID_PREFIX_PATTERN = Pattern.compile("#xc([a-zA-Z0-9_\\-]+)");
     private static volatile long lastGlobalDomStampTime = 0L;
     private static volatile String lastStampedUrl = "";
 
@@ -564,15 +567,30 @@ public final class SelenideElementFinder
 
     private static SelenideElement tryResolveAutomationId(final String clean, final boolean requireVisible)
     {
-        final Matcher matcher = Pattern.compile("(xc[a-zA-Z0-9_\\-]+)").matcher(clean);
-        if (!matcher.find())
+        final StringBuilder rewritten = new StringBuilder(clean.length());
+        String neoId = scanHashAutomationIds(clean, rewritten);
+        if (neoId == null)
+        {
+            if (BARE_AUTOMATION_ID_PATTERN.matcher(clean).matches())
+            {
+                neoId = clean;
+            }
+            else
+            {
+                final Matcher dataAiMatcher = DATA_AI_AUTOMATION_ID_PATTERN.matcher(clean);
+                if (dataAiMatcher.find())
+                {
+                    neoId = dataAiMatcher.group(1);
+                }
+            }
+        }
+        if (neoId == null)
         {
             return null;
         }
-        final String neoId = matcher.group(1);
         try
         {
-            final String transformedCss = clean.replaceAll("#(xc[a-zA-Z0-9_\\-]+)", "[data-ai='$1']");
+            final String transformedCss = rewritten.toString();
             ElementsCollection els = Selenide.$$(By.cssSelector(transformedCss));
             SelenideElement matched = selectDirectMatch(els, clean, requireVisible);
             if (matched != null)
@@ -611,6 +629,123 @@ public final class SelenideElementFinder
     }
 
     /**
+     * Scans {@code selector} for unescaped, unquoted, outside-bracket {@code #xc...} automation IDs,
+     * skipping escaped CSS identifiers (such as {@code #xc1\:foo}) where the matched prefix is followed
+     * immediately by {@code '\'}. Optionally rewrites matched automation IDs to {@code [data-ai='...']}.
+     *
+     * @param selector raw selector string
+     * @param rewrittenOut optional buffer receiving the rewritten selector (may be {@code null})
+     * @return the first matched automation ID (without leading {@code '#'}), or {@code null} if none
+     */
+    private static String scanHashAutomationIds(final String selector, final StringBuilder rewrittenOut)
+    {
+        if (selector == null || selector.indexOf('#') == -1)
+        {
+            if (rewrittenOut != null && selector != null)
+            {
+                rewrittenOut.append(selector);
+            }
+            return null;
+        }
+
+        final int len = selector.length();
+        char inQuote = 0;
+        int bracketDepth = 0;
+        String firstAutomationId = null;
+
+        int i = 0;
+        while (i < len)
+        {
+            final char ch = selector.charAt(i);
+            if (ch == '\\' && i + 1 < len)
+            {
+                if (rewrittenOut != null)
+                {
+                    rewrittenOut.append(ch).append(selector.charAt(i + 1));
+                }
+                i += 2;
+                continue;
+            }
+            if (inQuote != 0)
+            {
+                if (rewrittenOut != null)
+                {
+                    rewrittenOut.append(ch);
+                }
+                if (ch == inQuote)
+                {
+                    inQuote = 0;
+                }
+                i++;
+                continue;
+            }
+            if (ch == '"' || ch == '\'')
+            {
+                inQuote = ch;
+                if (rewrittenOut != null)
+                {
+                    rewrittenOut.append(ch);
+                }
+                i++;
+                continue;
+            }
+            if (ch == '[')
+            {
+                bracketDepth++;
+                if (rewrittenOut != null)
+                {
+                    rewrittenOut.append(ch);
+                }
+                i++;
+                continue;
+            }
+            if (ch == ']')
+            {
+                if (bracketDepth > 0)
+                {
+                    bracketDepth--;
+                }
+                if (rewrittenOut != null)
+                {
+                    rewrittenOut.append(ch);
+                }
+                i++;
+                continue;
+            }
+            if (bracketDepth == 0 && ch == '#')
+            {
+                final Matcher m = HASH_AUTOMATION_ID_PREFIX_PATTERN.matcher(selector);
+                m.region(i, len);
+                if (m.lookingAt())
+                {
+                    final int matchEnd = m.end();
+                    if (matchEnd >= len || selector.charAt(matchEnd) != '\\')
+                    {
+                        final String autoId = "xc" + m.group(1);
+                        if (firstAutomationId == null)
+                        {
+                            firstAutomationId = autoId;
+                        }
+                        if (rewrittenOut != null)
+                        {
+                            rewrittenOut.append("[data-ai='").append(autoId).append("']");
+                        }
+                        i = matchEnd;
+                        continue;
+                    }
+                }
+            }
+            if (rewrittenOut != null)
+            {
+                rewrittenOut.append(ch);
+            }
+            i++;
+        }
+
+        return firstAutomationId;
+    }
+
+    /**
      * Determines whether the given selector targets a Neodymium automation ID (data-ai or xc... signature).
      *
      * @param target the target selector string
@@ -624,9 +759,8 @@ public final class SelenideElementFinder
         }
         final String clean = target.trim();
         return clean.contains("data-ai=")
-                || clean.startsWith("[data-ai=")
-                || clean.matches(".*#xc[a-zA-Z0-9_\\-]+.*")
-                || clean.matches("^xc[a-zA-Z0-9_\\-]+$");
+                || BARE_AUTOMATION_ID_PATTERN.matcher(clean).matches()
+                || scanHashAutomationIds(clean, null) != null;
     }
 
     /**
