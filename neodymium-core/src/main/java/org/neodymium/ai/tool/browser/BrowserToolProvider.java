@@ -1638,6 +1638,7 @@ public final class BrowserToolProvider
                 // Never touch HTTP Basic Auth unless credentials are actually provided
                 if (!hasUsername && !hasPasswordText)
                 {
+                    DomQuiescenceWatcher.prepareEarlyTrackerBeforeNavigation(true);
                     Selenide.open(url);
                     HoverStateManager.clear();
                     DomQuiescenceWatcher.installTracker();
@@ -1659,6 +1660,7 @@ public final class BrowserToolProvider
                 final BasicAuthHelper.BasicAuthResult authResult;
                 try
                 {
+                    DomQuiescenceWatcher.prepareEarlyTrackerBeforeNavigation(false);
                     authResult = BasicAuthHelper.openWithBasicAuth(url, username, password);
                 }
                 catch (final IllegalArgumentException | IllegalStateException e)
@@ -2278,8 +2280,10 @@ public final class BrowserToolProvider
             @Override
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
+                DomQuiescenceWatcher.prepareEarlyTrackerBeforeNavigation(false);
                 Selenide.back();
                 HoverStateManager.clear();
+                DomQuiescenceWatcher.installTracker();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("back");
                 if (driver != null)
@@ -2308,8 +2312,10 @@ public final class BrowserToolProvider
             @Override
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
+                DomQuiescenceWatcher.prepareEarlyTrackerBeforeNavigation(false);
                 Selenide.forward();
                 HoverStateManager.clear();
+                DomQuiescenceWatcher.installTracker();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("forward");
                 if (driver != null)
@@ -2338,8 +2344,10 @@ public final class BrowserToolProvider
             @Override
             public ToolResult execute(final ToolCall call, final ToolContext context)
             {
+                DomQuiescenceWatcher.prepareEarlyTrackerBeforeNavigation(false);
                 Selenide.refresh();
                 HoverStateManager.clear();
+                DomQuiescenceWatcher.installTracker();
                 final WebDriver driver = WebDriverRunner.hasWebDriverStarted() ? WebDriverRunner.getWebDriver() : null;
                 final ObjectNode res = successNode("refresh");
                 if (driver != null)
@@ -7008,6 +7016,7 @@ public final class BrowserToolProvider
                 {
                     final String switchedHandle = switchWindow(driver, target);
                     HoverStateManager.clear();
+                    DomQuiescenceWatcher.installTracker();
                     final ObjectNode res = successNode("switch_tab");
                     res.put("target", target != null ? target : "");
                     res.put("activeHandle", switchedHandle);
