@@ -663,6 +663,75 @@ public class BrowserToolProviderShadowDomTest
         Assertions.assertEquals("clicked", status, "Shadow button click handler must have fired");
     }
 
+    @Test
+    public void testTypeAndInspectByMarkerTargetOperateOnControlInsideOpenShadowDom() throws Exception
+    {
+        final String html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Shadow DOM Marker Type and Inspect</title></head>
+            <body>
+              <shadow-input-host id="input-host"></shadow-input-host>
+              <script>
+                class ShadowInputHost extends HTMLElement {
+                  connectedCallback() {
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<input id="shadow-type-input" type="text" placeholder="Postal Code" style="width: 220px; height: 32px;">';
+                  }
+                }
+                customElements.define('shadow-input-host', ShadowInputHost);
+              </script>
+            </body>
+            </html>
+            """;
+        openBase64Html(html);
+
+        final WebDriver driver = WebDriverRunner.getWebDriver();
+        final JavascriptExecutor js = (JavascriptExecutor) driver;
+        js.executeScript(
+                "document.getElementById('input-host').shadowRoot.getElementById('shadow-type-input').setAttribute('data-m', '1');");
+
+        final JsonNode inspectJson = executeToolJson("inspect", "inspect-marker-1",
+                MAPPER.createObjectNode().put("selector", "marker:1"));
+        Assertions.assertTrue(inspectJson.path("outerHTML").asText().contains("shadow-type-input"),
+                "inspect(selector: 'marker:1') must resolve marked input inside open shadowRoot: " + inspectJson);
+
+        final JsonNode typeJson = executeToolJson("type", "type-marker-1",
+                MAPPER.createObjectNode()
+                        .put("selector", "marker:1")
+                        .put("text", "10115"));
+        Assertions.assertEquals("type", typeJson.path("action").asText());
+
+        final String typedValue = (String) js.executeScript(
+                "return document.getElementById('input-host').shadowRoot.getElementById('shadow-type-input').value;");
+        Assertions.assertEquals("10115", typedValue,
+                "type(selector: 'marker:1') must type into marked input inside open shadowRoot");
+
+        final Object markerAfterType = js.executeScript(
+                "return document.getElementById('input-host').shadowRoot.getElementById('shadow-type-input').getAttribute('data-m');");
+        Assertions.assertNull(markerAfterType,
+                "type(selector: 'marker:1') must clean up data-m attribute after marker re-anchoring");
+
+        final long originalTimeout = Configuration.timeout;
+        try
+        {
+            Configuration.timeout = 400L;
+            final AiTool inspectTool = this.registry.getTool("inspect").orElseThrow();
+            final ToolResult missingResult = inspectTool.execute(
+                    new ToolCall("inspect-missing-marker", "inspect",
+                            MAPPER.createObjectNode().put("selector", "marker:999")),
+                    null);
+            Assertions.assertEquals(ToolResult.Status.ERROR, missingResult.status(),
+                    "Missing marker must return ERROR: " + missingResult.content());
+            Assertions.assertFalse(missingResult.content().contains("Unknown pseudo-class"),
+                    "Missing marker must not fall through into PlaywrightSelectorParser: " + missingResult.content());
+        }
+        finally
+        {
+            Configuration.timeout = originalTimeout;
+        }
+    }
+
     private static int findDomIndexByOuterHtmlSubstring(final JsonNode queryResponse, final String expectedSubstring)
     {
         for (final JsonNode match : queryResponse.path("matches"))

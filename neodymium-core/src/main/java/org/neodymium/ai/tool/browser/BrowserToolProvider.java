@@ -4428,7 +4428,16 @@ public final class BrowserToolProvider
         {
             final int colonIdx = selector.indexOf(':');
             final String markerNum = colonIdx >= 0 ? selector.substring(colonIdx + 1).trim() : selector.trim();
-            return By.cssSelector("[data-m='" + markerNum + "']");
+            final String escapedMarker = markerNum.replace("\\", "\\\\").replace("'", "\\'");
+            final String markerCss = "[data-m='" + escapedMarker + "']";
+            try
+            {
+                return LocatorResolver.resolveLocator(markerCss);
+            }
+            catch (final Exception ignored)
+            {
+                return By.cssSelector(markerCss);
+            }
         }
         try
         {

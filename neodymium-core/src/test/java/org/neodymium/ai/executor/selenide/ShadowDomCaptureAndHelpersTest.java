@@ -35,6 +35,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.neodymium.ai.executor.selenide.frame.FrameContextManager;
 import org.neodymium.ai.model.ContextLevel;
 import org.openqa.selenium.JavascriptExecutor;
 import org.openqa.selenium.WebDriver;
@@ -389,19 +390,11 @@ public class ShadowDomCaptureAndHelpersTest
             final WebDriver driver = WebDriverRunner.getWebDriver();
             final JavascriptExecutor js = (JavascriptExecutor) driver;
 
-            final long deadline = System.currentTimeMillis() + 5_000L;
-            boolean frameReady = false;
-            while (System.currentTimeMillis() < deadline)
-            {
-                final Object ready = js.executeScript(
-                        "const f = document.getElementById('map-widget').shadowRoot.getElementById('shadow-frame');"
-                                + "return !!(f && f.contentDocument && f.contentDocument.getElementById('frame-shadow-btn'));");
-                if (Boolean.TRUE.equals(ready))
-                {
-                    frameReady = true;
-                    break;
-                }
-            }
+            final boolean frameReady = awaitCondition(
+                    js,
+                    "const f = document.getElementById('map-widget').shadowRoot.getElementById('shadow-frame');"
+                            + "return !!(f && f.contentDocument && f.contentDocument.getElementById('frame-shadow-btn'));",
+                    5_000L);
             Assertions.assertTrue(frameReady, "Same-origin iframe inside shadowRoot must finish loading");
 
             final Object frameHref = js.executeScript(
@@ -422,6 +415,140 @@ public class ShadowDomCaptureAndHelpersTest
         {
             server.stop(0);
         }
+    }
+
+    @Test
+    public void testPageAnalyzerDisambiguatesDuplicateIdIframesAcrossShadowHosts() throws IOException
+    {
+        final String frameHtmlA = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Shadow Frame A</title></head>
+            <body>
+              <button id="btn-frame-a" type="button" style="width: 180px; height: 32px;">Alpha Frame Button</button>
+            </body>
+            </html>
+            """;
+        final String frameHtmlB = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Shadow Frame B</title></head>
+            <body>
+              <button id="btn-frame-b" type="button" style="width: 180px; height: 32px;">Beta Frame Button</button>
+            </body>
+            </html>
+            """;
+        final String indexHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><title>Duplicate Shadow Iframe IDs</title></head>
+            <body>
+              <embedded-map-widget id="map-a" data-variant="a"></embedded-map-widget>
+              <embedded-map-widget id="map-b" data-variant="b"></embedded-map-widget>
+              <script>
+                class EmbeddedMapWidget extends HTMLElement {
+                  connectedCallback() {
+                    if (this.shadowRoot) return;
+                    const variant = this.getAttribute('data-variant');
+                    const shadow = this.attachShadow({ mode: 'open' });
+                    shadow.innerHTML = '<div id="dup-wrap"><iframe id="shadow-frame" src="/frame.html?variant='
+                      + variant + '" style="width: 300px; height: 150px;"></iframe></div>';
+                  }
+                }
+                customElements.define('embedded-map-widget', EmbeddedMapWidget);
+              </script>
+            </body>
+            </html>
+            """;
+
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        registerHtmlRoute(server, "/index.html", indexHtml);
+        server.createContext("/frame.html", exchange -> {
+            final String query = exchange.getRequestURI().getQuery();
+            final String responseHtml = (query != null && query.contains("variant=b")) ? frameHtmlB : frameHtmlA;
+            final byte[] body = responseHtml.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
+            exchange.sendResponseHeaders(200, body.length);
+            try (final OutputStream out = exchange.getResponseBody())
+            {
+                out.write(body);
+            }
+        });
+        server.start();
+        try
+        {
+            Configuration.browser = "chrome";
+            Configuration.headless = true;
+            Selenide.open("http://127.0.0.1:" + server.getAddress().getPort() + "/index.html");
+
+            final WebDriver driver = WebDriverRunner.getWebDriver();
+            final JavascriptExecutor js = (JavascriptExecutor) driver;
+
+            final boolean bothFramesReady = awaitCondition(
+                    js,
+                    "const fa = document.getElementById('map-a').shadowRoot.getElementById('shadow-frame');"
+                            + "const fb = document.getElementById('map-b').shadowRoot.getElementById('shadow-frame');"
+                            + "return !!(fa && fa.contentDocument && fa.contentDocument.getElementById('btn-frame-a')"
+                            + " && fb && fb.contentDocument && fb.contentDocument.getElementById('btn-frame-b'));",
+                    5_000L);
+            Assertions.assertTrue(bothFramesReady, "Both shadow-hosted iframes must finish loading");
+
+            final PageAnalyzer analyzer = new PageAnalyzer(driver);
+            final String standardDom = analyzer.captureSimplifiedDom(ContextLevel.STANDARD);
+
+            Assertions.assertTrue(standardDom.contains("btn-frame-a") && standardDom.contains("Alpha Frame Button"),
+                    "STANDARD DOM must capture first duplicate-id shadow iframe content: " + standardDom);
+            Assertions.assertTrue(standardDom.contains("btn-frame-b") && standardDom.contains("Beta Frame Button"),
+                    "STANDARD DOM must capture second duplicate-id shadow iframe content: " + standardDom);
+            Assertions.assertTrue(standardDom.contains("#map-a > div > iframe"),
+                    "STANDARD DOM must disambiguate first shadow iframe path via host #map-a: " + standardDom);
+            Assertions.assertTrue(standardDom.contains("#map-b > div > iframe"),
+                    "STANDARD DOM must disambiguate second shadow iframe path via host #map-b: " + standardDom);
+            Assertions.assertFalse(standardDom.contains("Frame: win_0:main >>> #shadow-frame)"),
+                    "STANDARD DOM must not emit ambiguous non-unique #shadow-frame path: " + standardDom);
+            Assertions.assertFalse(standardDom.contains("Frame: win_0:main >>> #dup-wrap > iframe)"),
+                    "STANDARD DOM must not emit ambiguous non-unique #dup-wrap ancestor path: " + standardDom);
+
+            try (final FrameContextManager.FrameScope ignored = FrameContextManager.enter(driver, "#map-a > div > iframe"))
+            {
+                Assertions.assertEquals(Boolean.TRUE,
+                        js.executeScript("return document.getElementById('btn-frame-a') !== null && document.getElementById('btn-frame-b') === null;"),
+                        "Emitted #map-a > div > iframe path must enter frame A");
+            }
+
+            try (final FrameContextManager.FrameScope ignored = FrameContextManager.enter(driver, "#map-b > div > iframe"))
+            {
+                Assertions.assertEquals(Boolean.TRUE,
+                        js.executeScript("return document.getElementById('btn-frame-b') !== null && document.getElementById('btn-frame-a') === null;"),
+                        "Emitted #map-b > div > iframe path must enter frame B");
+            }
+        }
+        finally
+        {
+            server.stop(0);
+        }
+    }
+
+    private static boolean awaitCondition(final JavascriptExecutor js, final String script, final long timeoutMs)
+    {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline)
+        {
+            if (Boolean.TRUE.equals(js.executeScript(script)))
+            {
+                return true;
+            }
+            try
+            {
+                Thread.sleep(25L);
+            }
+            catch (final InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
     }
 
     private static void registerHtmlRoute(final HttpServer server, final String path, final String html)

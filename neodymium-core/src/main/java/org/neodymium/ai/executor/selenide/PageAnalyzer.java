@@ -1213,7 +1213,10 @@ public class PageAnalyzer
                             function isUnique(sel) {
                               try { return countMatchesDeep(el.ownerDocument, sel) === 1; } catch (e) { return false; }
                             }
-                            if (el.id && !isVolatile(el.id)) { return '#' + escapeId(el.id); }
+                            if (el.id && !isVolatile(el.id)) {
+                              var idSel = '#' + escapeId(el.id);
+                              if (isUnique(idSel)) { return idSel; }
+                            }
                             if (el.name) {
                               var nameSel = el.tagName.toLowerCase() + "[name='" + escapeAttr(el.name) + "']";
                               if (isUnique(nameSel)) { return nameSel; }
@@ -1235,8 +1238,11 @@ public class PageAnalyzer
                             var path = [];
                             while (el && el.nodeType === 1) {
                               if (el.id && !isVolatile(el.id)) {
-                                path.unshift('#' + escapeId(el.id));
-                                break;
+                                var ancestorIdSel = '#' + escapeId(el.id);
+                                if (isUnique(ancestorIdSel)) {
+                                  path.unshift(ancestorIdSel);
+                                  break;
+                                }
                               }
                               var tag = el.tagName.toLowerCase();
                               var parent = el.parentNode;
