@@ -1077,7 +1077,82 @@ public final class BrowserToolProvider
                     final String markerNum = markerTarget.toLowerCase(Locale.ROOT).startsWith("marker:")
                             ? markerTarget.substring("marker:".length()).trim()
                             : markerTarget.substring("badge:".length()).trim();
+                    if (markerNum.isBlank())
+                    {
+                        throw new InvalidSelectorException("Invalid marker locator '" + markerTarget + "': marker ID cannot be blank");
+                    }
                     final String clickBadgeScript = """
+                        function collectAllRoots(start) {
+                            var roots = [];
+                            if (!start) return roots;
+                            var seen = new Set();
+                            function walk(r) {
+                                if (!r || seen.has(r)) return;
+                                seen.add(r);
+                                roots.push(r);
+                                if (r.shadowRoot) {
+                                    walk(r.shadowRoot);
+                                }
+                                if (typeof r.querySelectorAll === 'function') {
+                                    var all = r.querySelectorAll('*');
+                                    for (var k = 0; k < all.length; k++) {
+                                        if (all[k].shadowRoot) {
+                                            walk(all[k].shadowRoot);
+                                        }
+                                    }
+                                }
+                            }
+                            walk(start);
+                            return roots;
+                        }
+                        var allDocRoots = collectAllRoots(document);
+                        function querySelectorDeep(sel) {
+                            for (var r = 0; r < allDocRoots.length; r++) {
+                                try {
+                                    var hit = allDocRoots[r].querySelector(sel);
+                                    if (hit) return hit;
+                                } catch (e) {}
+                            }
+                            return null;
+                        }
+                        function querySelectorAllDeep(sel) {
+                            var out = [];
+                            var seen = new Set();
+                            for (var r = 0; r < allDocRoots.length; r++) {
+                                try {
+                                    var list = allDocRoots[r].querySelectorAll(sel);
+                                    for (var n = 0; n < list.length; n++) {
+                                        if (!seen.has(list[n])) {
+                                            seen.add(list[n]);
+                                            out.push(list[n]);
+                                        }
+                                    }
+                                } catch (e) {}
+                            }
+                            return out;
+                        }
+                        function getComposedParent(node) {
+                            if (!node) return null;
+                            if (node.parentElement) return node.parentElement;
+                            if (typeof node.getRootNode === 'function') {
+                                var root = node.getRootNode();
+                                if (root && root.host && root.host !== node) {
+                                    return root.host;
+                                }
+                            }
+                            return null;
+                        }
+                        function composedContains(ancestor, descendant) {
+                            if (!ancestor || !descendant) return false;
+                            if (ancestor === descendant) return true;
+                            var cur = getComposedParent(descendant);
+                            while (cur) {
+                                if (cur === ancestor) return true;
+                                cur = getComposedParent(cur);
+                            }
+                            return false;
+                        }
+
                         var badges = document.querySelectorAll('#_neo_som_badges_ > div, #__neo_som_badges__ > div');
                         var container = document.getElementById('__neo_som_badges__') || document.getElementById('_neo_som_badges_');
                         var activeScope = container ? container.getAttribute('data-scope') : (arguments[1] || null);
@@ -1090,7 +1165,8 @@ public final class BrowserToolProvider
                             }
                         }
                         if (!el || el.id === '__neo_som_badges__' || (el.parentElement && el.parentElement.id === '__neo_som_badges__')) {
-                            el = document.querySelector('[data-m="' + arguments[0] + '"]');
+                            var escapedMarker = String(arguments[0]).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+                            el = querySelectorDeep('[data-m="' + escapedMarker + '"]');
                         }
                         if (el) {
                             var rect = el.getBoundingClientRect();
@@ -1111,20 +1187,20 @@ public final class BrowserToolProvider
                             var anchorSelector = null;
                             if (activeScope) {
                                 try {
-                                    var sc = document.querySelector(activeScope);
-                                    if (sc && (sc === el || sc.contains(el))) {
+                                    var sc = querySelectorDeep(activeScope);
+                                    if (sc && (sc === el || composedContains(sc, el))) {
                                         anchor = sc;
                                         anchorSelector = activeScope;
                                     }
                                 } catch (e) {}
                             }
                             if (!anchor) {
-                                var curr = el.parentElement;
+                                var curr = getComposedParent(el);
                                 while (curr && curr !== document.body && curr !== document.documentElement) {
                                     if (curr.id && !/[0-9]{4,}/.test(curr.id)) {
                                         try {
                                             var sel = /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(curr.id) ? ('#' + curr.id) : ('[id="' + curr.id.replace(/"/g, '\\\\"') + '"]');
-                                            if (document.querySelectorAll(sel).length === 1) {
+                                            if (querySelectorAllDeep(sel).length === 1) {
                                                 anchor = curr;
                                                 anchorSelector = sel;
                                                 break;
@@ -1136,7 +1212,7 @@ public final class BrowserToolProvider
                                         try {
                                             var attrName = curr.getAttribute('data-testid') ? 'data-testid' : (curr.getAttribute('data-test-id') ? 'data-test-id' : (curr.getAttribute('data-test') ? 'data-test' : (curr.getAttribute('data-qa') ? 'data-qa' : 'data-cy')));
                                             var tSel = '[' + attrName + '="' + testId.replace(/"/g, '\\\\"') + '"]';
-                                            if (document.querySelectorAll(tSel).length === 1) {
+                                            if (querySelectorAllDeep(tSel).length === 1) {
                                                 anchor = curr;
                                                 anchorSelector = tSel;
                                                 break;
@@ -1146,10 +1222,10 @@ public final class BrowserToolProvider
                                     var tag = curr.tagName ? curr.tagName.toLowerCase() : '';
                                     if (['article', 'tr', 'li', 'div', 'section', 'form', 'fieldset'].indexOf(tag) !== -1) {
                                         var heading = curr.querySelector && curr.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"], legend, th');
-                                        if (heading && heading !== el && !el.contains(heading)) {
+                                        if (heading && heading !== el && !composedContains(el, heading)) {
                                             var hText = (heading.innerText || heading.textContent || '').trim().replace(/\\s+/g, ' ');
                                             if (hText && hText.length >= 2 && hText.length <= 60 && /[a-zA-Z]{2,}/.test(hText)) {
-                                                var sameContainers = document.querySelectorAll(tag);
+                                                var sameContainers = querySelectorAllDeep(tag);
                                                 var matchCount = 0;
                                                 for (var k = 0; k < sameContainers.length; k++) {
                                                     var ct = (sameContainers[k].innerText || sameContainers[k].textContent || '');
@@ -1165,14 +1241,14 @@ public final class BrowserToolProvider
                                     }
                                     if (['form', 'main', 'nav', 'header', 'footer', 'section', 'article', 'table'].indexOf(tag) !== -1) {
                                         try {
-                                            if (document.querySelectorAll(tag).length === 1) {
+                                            if (querySelectorAllDeep(tag).length === 1) {
                                                 anchor = curr;
                                                 anchorSelector = tag;
                                                 break;
                                             }
                                         } catch (e) {}
                                     }
-                                    curr = curr.parentElement;
+                                    curr = getComposedParent(curr);
                                 }
                             }
                             if (anchor) {
@@ -4357,7 +4433,20 @@ public final class BrowserToolProvider
         {
             final int colonIdx = selector.indexOf(':');
             final String markerNum = colonIdx >= 0 ? selector.substring(colonIdx + 1).trim() : selector.trim();
-            return By.cssSelector("[data-m='" + markerNum + "']");
+            if (markerNum.isBlank())
+            {
+                return By.cssSelector(":not(*)");
+            }
+            final String escapedMarker = markerNum.replace("\\", "\\\\").replace("'", "\\'");
+            final String markerCss = "[data-m='" + escapedMarker + "']";
+            try
+            {
+                return LocatorResolver.resolveLocator(markerCss);
+            }
+            catch (final Exception ignored)
+            {
+                return By.cssSelector(markerCss);
+            }
         }
         try
         {
@@ -5530,24 +5619,148 @@ public final class BrowserToolProvider
 
                 final String queryScript = """
                     return (function(sel, searchText, maxCount, ancestorLevels, passedElements) {
+                        function getComposedParent(node) {
+                            if (!node) return null;
+                            if (node.parentElement) return node.parentElement;
+                            if (typeof node.getRootNode === 'function') {
+                                var root = node.getRootNode();
+                                if (root && root.host && root.host !== node) {
+                                    return root.host;
+                                }
+                            }
+                            return null;
+                        }
+                        function closestComposed(node, cssSel) {
+                            if (!node || !cssSel) return null;
+                            var cur = node;
+                            while (cur) {
+                                if (cur.nodeType === 1 && typeof cur.matches === 'function') {
+                                    try {
+                                        if (cur.matches(cssSel)) return cur;
+                                    } catch (e) {}
+                                }
+                                cur = getComposedParent(cur);
+                            }
+                            return null;
+                        }
+                        function isStrictComposedAncestor(ancestor, descendant) {
+                            if (!ancestor || !descendant || ancestor === descendant) return false;
+                            var cur = getComposedParent(descendant);
+                            while (cur) {
+                                if (cur === ancestor) return true;
+                                cur = getComposedParent(cur);
+                            }
+                            return false;
+                        }
+                        function collectAllRoots(startRoot) {
+                            var roots = [];
+                            if (!startRoot) return roots;
+                            var visited = new Set();
+                            function walk(r) {
+                                if (!r || visited.has(r)) return;
+                                visited.add(r);
+                                roots.push(r);
+                                if (r.shadowRoot) {
+                                    walk(r.shadowRoot);
+                                }
+                                if (typeof r.querySelectorAll === 'function') {
+                                    var all = r.querySelectorAll('*');
+                                    for (var k = 0; k < all.length; k++) {
+                                        if (all[k].shadowRoot) {
+                                            walk(all[k].shadowRoot);
+                                        }
+                                    }
+                                }
+                            }
+                            walk(startRoot);
+                            return roots;
+                        }
+                        var cachedDocRoots = null;
+                        function getDocRoots() {
+                            if (!cachedDocRoots) {
+                                cachedDocRoots = collectAllRoots(document);
+                            }
+                            return cachedDocRoots;
+                        }
+                        function queryAllDeep(cssSel) {
+                            var roots = getDocRoots();
+                            var out = [];
+                            var seenNodes = new Set();
+                            for (var r = 0; r < roots.length; r++) {
+                                var list = roots[r].querySelectorAll(cssSel);
+                                for (var n = 0; n < list.length; n++) {
+                                    if (!seenNodes.has(list[n])) {
+                                        seenNodes.add(list[n]);
+                                        out.push(list[n]);
+                                    }
+                                }
+                            }
+                            return out;
+                        }
+                        function getComposedAncestorChain(node) {
+                            var chain = [];
+                            var cur = node;
+                            while (cur) {
+                                chain.push(cur);
+                                cur = getComposedParent(cur);
+                            }
+                            chain.reverse();
+                            return chain;
+                        }
+                        function compareComposedDocumentOrder(a, b) {
+                            if (a === b) return 0;
+                            var rootA = typeof a.getRootNode === 'function' ? a.getRootNode() : document;
+                            var rootB = typeof b.getRootNode === 'function' ? b.getRootNode() : document;
+                            if (rootA === rootB && typeof a.compareDocumentPosition === 'function') {
+                                var posSame = a.compareDocumentPosition(b);
+                                if (posSame & 4) return -1;
+                                if (posSame & 2) return 1;
+                            }
+                            var chainA = getComposedAncestorChain(a);
+                            var chainB = getComposedAncestorChain(b);
+                            var minLen = Math.min(chainA.length, chainB.length);
+                            var idx = 0;
+                            while (idx < minLen && chainA[idx] === chainB[idx]) {
+                                idx++;
+                            }
+                            if (idx === chainA.length) return -1;
+                            if (idx === chainB.length) return 1;
+                            var nextA = chainA[idx];
+                            var nextB = chainB[idx];
+                            var nextRootA = typeof nextA.getRootNode === 'function' ? nextA.getRootNode() : document;
+                            var nextRootB = typeof nextB.getRootNode === 'function' ? nextB.getRootNode() : document;
+                            if (nextRootA === nextRootB && typeof nextA.compareDocumentPosition === 'function') {
+                                var pos = nextA.compareDocumentPosition(nextB);
+                                if (pos & 4) return -1;
+                                if (pos & 2) return 1;
+                            }
+                            var commonAncestor = idx > 0 ? chainA[idx - 1] : null;
+                            var inShadowA = !!(commonAncestor && nextRootA && nextRootA.host === commonAncestor);
+                            var inShadowB = !!(commonAncestor && nextRootB && nextRootB.host === commonAncestor);
+                            if (inShadowA !== inShadowB) {
+                                return inShadowA ? -1 : 1;
+                            }
+                            return 0;
+                        }
+
                         ancestorLevels = (typeof ancestorLevels === 'number' && ancestorLevels > 0) ? ancestorLevels : 0;
                         var candidates = [];
                         if (passedElements && Array.isArray(passedElements)) {
                             candidates = Array.from(passedElements);
                         } else if (sel && sel.trim()) {
                             try {
-                                candidates = Array.from(document.querySelectorAll(sel));
+                                candidates = queryAllDeep(sel);
                             } catch(e) {}
                             if (candidates.length === 0) {
                                 try {
                                     var caseInsensitiveSel = sel.replace(/\\[([a-zA-Z0-9_:-]+[~|^$*]?=(?:"[^"]*"|'[^']*'|[^\\]\\s]+))\\]/g, '[$1 i]');
                                     if (caseInsensitiveSel !== sel) {
-                                        candidates = Array.from(document.querySelectorAll(caseInsensitiveSel));
+                                        candidates = queryAllDeep(caseInsensitiveSel);
                                     }
                                 } catch(e) {}
                             }
                         } else {
-                            candidates = Array.from(document.querySelectorAll('button, a, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="option"], label, h1, h2, h3, h4, p, span, div, tr, td, th, li, [role="row"], [role="cell"]'));
+                            candidates = queryAllDeep('button, a, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="option"], label, h1, h2, h3, h4, p, span, div, tr, td, th, li, [role="row"], [role="cell"]');
                         }
 
                         var lowerText = (searchText || '').toLowerCase().trim();
@@ -5591,7 +5804,7 @@ public final class BrowserToolProvider
                                 var cand = uniqueFiltered[a];
                                 var isAncestorOfMatch = false;
                                 for (var b = 0; b < uniqueFiltered.length; b++) {
-                                    if (a !== b && cand.contains(uniqueFiltered[b])) {
+                                    if (a !== b && isStrictComposedAncestor(cand, uniqueFiltered[b])) {
                                         isAncestorOfMatch = true;
                                         break;
                                     }
@@ -5603,7 +5816,7 @@ public final class BrowserToolProvider
                         }
                         function isVisible(node) {
                             if (!node || !node.isConnected) return false;
-                            if (node.closest && node.closest('.neodymium-ai-hud')) return false;
+                            if (closestComposed(node, '.neodymium-ai-hud')) return false;
 
                             if (typeof node.checkVisibility === 'function') {
                                 try {
@@ -5624,7 +5837,7 @@ public final class BrowserToolProvider
                                 if (!isNaN(op) && op < 0.01) {
                                     return false;
                                 }
-                                cur = cur.parentElement;
+                                cur = getComposedParent(cur);
                             }
 
                             var rect = node.getBoundingClientRect();
@@ -5632,7 +5845,7 @@ public final class BrowserToolProvider
                             if (rect.width === 0 || rect.height === 0) {
                                 var isCheckable = tagName === 'input' && (node.type === 'radio' || node.type === 'checkbox');
                                 if (isCheckable) {
-                                    var label = (node.labels && node.labels.length > 0) ? node.labels[0] : (node.closest ? node.closest('label') : null);
+                                    var label = (node.labels && node.labels.length > 0) ? node.labels[0] : closestComposed(node, 'label');
                                     if (label && isVisible(label)) return true;
                                 }
                                 return false;
@@ -5641,15 +5854,7 @@ public final class BrowserToolProvider
                         }
 
                         var toProcess = leafMatches.length > 0 ? leafMatches : uniqueFiltered;
-                        var domOrdered = toProcess.slice().sort(function(a, b) {
-                            if (a === b) return 0;
-                            if (typeof a.compareDocumentPosition === 'function') {
-                                var pos = a.compareDocumentPosition(b);
-                                if (pos & 4) return -1;
-                                if (pos & 2) return 1;
-                            }
-                            return 0;
-                        });
+                        var domOrdered = toProcess.slice().sort(compareComposedDocumentOrder);
                         var domIndexMap = new Map();
                         for (var di = 0; di < domOrdered.length; di++) {
                             domIndexMap.set(domOrdered[di], di);
@@ -5683,8 +5888,9 @@ public final class BrowserToolProvider
                             var el = rawEl;
                             if (ancestorLevels > 0) {
                                 for (var lvl = 0; lvl < ancestorLevels; lvl++) {
-                                    if (el.parentElement && el.parentElement !== document.body && el.parentElement !== document.documentElement) {
-                                        el = el.parentElement;
+                                    var parentEl = getComposedParent(el);
+                                    if (parentEl && parentEl !== document.body && parentEl !== document.documentElement) {
+                                        el = parentEl;
                                     } else {
                                         break;
                                     }
@@ -5758,10 +5964,26 @@ public final class BrowserToolProvider
                         {
                             SelenideElementFinder.ensureAutomationIdsStampedIfNeeded(selector);
                         }
-                        preResolved = WebDriverRunner.getWebDriver().findElements(LocatorResolver.resolveLocator(selector));
+                        preResolved = WebDriverRunner.getWebDriver().findElements(SelenideElementFinder.resolveLocator(selector));
+                        if (preResolved != null && preResolved.isEmpty())
+                        {
+                            final String caseInsensitiveSelector = toCaseInsensitiveAttributeSelector(selector);
+                            if (!caseInsensitiveSelector.equals(selector))
+                            {
+                                try
+                                {
+                                    preResolved = WebDriverRunner.getWebDriver().findElements(SelenideElementFinder.resolveLocator(caseInsensitiveSelector));
+                                }
+                                catch (final Exception ignored)
+                                {
+                                    preResolved = null;
+                                }
+                            }
+                        }
                     }
                     catch (final Exception ignored)
                     {
+                        preResolved = null;
                     }
                 }
 
@@ -6036,134 +6258,185 @@ public final class BrowserToolProvider
                         var rect = el.getBoundingClientRect();
                         var computedStyle = window.getComputedStyle(el);
                         var rawOuterHtml = el.outerHTML || '';
-                        var originalOuterHtmlLength = rawOuterHtml.length;
 
-                        var clone = el.cloneNode(true);
-
-                        // 1. Strip script, style, and noscript blocks inside the cloned subtree
-                        var noiseEls = clone.querySelectorAll('script, style, noscript');
-                        for (var ni = 0; ni < noiseEls.length; ni++) {
-                            if (noiseEls[ni].parentNode) {
-                                noiseEls[ni].parentNode.removeChild(noiseEls[ni]);
-                            }
-                        }
-
-                        // 2. Strip HTML comment nodes
-                        if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
-                            var commentWalker = document.createTreeWalker(clone, NodeFilter.SHOW_COMMENT, null);
-                            var comments = [];
-                            var cNode;
-                            while ((cNode = commentWalker.nextNode())) {
-                                comments.push(cNode);
-                            }
-                            for (var ci = 0; ci < comments.length; ci++) {
-                                if (comments[ci].parentNode) {
-                                    comments[ci].parentNode.removeChild(comments[ci]);
+                        function cloneWithShadowDom(srcNode) {
+                            var cloned = srcNode.cloneNode(false);
+                            if (srcNode.nodeType === 1) {
+                                if (srcNode.shadowRoot) {
+                                    var tpl = document.createElement('template');
+                                    tpl.setAttribute('shadowrootmode', 'open');
+                                    for (var s = 0; s < srcNode.shadowRoot.childNodes.length; s++) {
+                                        tpl.content.appendChild(cloneWithShadowDom(srcNode.shadowRoot.childNodes[s]));
+                                    }
+                                    cloned.appendChild(tpl);
                                 }
-                            }
-                        }
-
-                        // 3. Strip redundant <source> elements inside <picture> when an <img> is present
-                        var pictures = [];
-                        if (clone.tagName && clone.tagName.toLowerCase() === 'picture') {
-                            pictures.push(clone);
-                        }
-                        var descPictures = clone.querySelectorAll('picture');
-                        for (var pi = 0; pi < descPictures.length; pi++) {
-                            pictures.push(descPictures[pi]);
-                        }
-                        for (var pj = 0; pj < pictures.length; pj++) {
-                            var pic = pictures[pj];
-                            if (pic.querySelector('img')) {
-                                var sources = pic.querySelectorAll('source');
-                                for (var si = 0; si < sources.length; si++) {
-                                    if (sources[si] !== clone && sources[si].parentNode) {
-                                        sources[si].parentNode.removeChild(sources[si]);
+                                if (srcNode.tagName && srcNode.tagName.toLowerCase() === 'template' && srcNode.content && cloned.content) {
+                                    for (var tc = 0; tc < srcNode.content.childNodes.length; tc++) {
+                                        cloned.content.appendChild(cloneWithShadowDom(srcNode.content.childNodes[tc]));
                                     }
                                 }
+                                for (var c = 0; c < srcNode.childNodes.length; c++) {
+                                    cloned.appendChild(cloneWithShadowDom(srcNode.childNodes[c]));
+                                }
                             }
+                            return cloned;
                         }
 
-                        // 4. Collapse SVG vector bodies while preserving <svg> attributes and accessible titles
-                        var svgs = [];
-                        if (clone.tagName && clone.tagName.toLowerCase() === 'svg') {
-                            svgs.push(clone);
-                        }
-                        var descSvgs = clone.querySelectorAll('svg');
-                        for (var vi = 0; vi < descSvgs.length; vi++) {
-                            svgs.push(descSvgs[vi]);
-                        }
+                        var clone = cloneWithShadowDom(el);
+                        var originalOuterHtmlLength = Math.max(rawOuterHtml.length, (clone.outerHTML || '').length);
+
                         var vectorSelector = 'path, defs, clipPath, clippath, mask, linearGradient, lineargradient, radialGradient, radialgradient, stop, polygon, polyline, circle, rect, ellipse, line, use, symbol, filter, pattern, image, metadata';
-                        for (var vj = 0; vj < svgs.length; vj++) {
-                            var svg = svgs[vj];
-                            var vectorNodes = svg.querySelectorAll(vectorSelector);
-                            var removedVectorCount = 0;
-                            for (var vk = 0; vk < vectorNodes.length; vk++) {
-                                if (vectorNodes[vk].parentNode) {
-                                    vectorNodes[vk].parentNode.removeChild(vectorNodes[vk]);
-                                    removedVectorCount++;
+                        function sanitizeSubtree(root) {
+                            // 1. Strip script, style, and noscript blocks inside the subtree
+                            var noiseEls = root.querySelectorAll('script, style, noscript');
+                            for (var ni = 0; ni < noiseEls.length; ni++) {
+                                if (noiseEls[ni].parentNode) {
+                                    noiseEls[ni].parentNode.removeChild(noiseEls[ni]);
                                 }
                             }
-                            var groups = svg.querySelectorAll('g');
-                            for (var gi = groups.length - 1; gi >= 0; gi--) {
-                                var grp = groups[gi];
-                                if (grp.children.length === 0 && !grp.querySelector('title, desc, text, tspan, foreignObject') && (grp.textContent || '').trim() === '' && grp.parentNode) {
-                                    grp.parentNode.removeChild(grp);
-                                    removedVectorCount++;
+
+                            // 2. Strip HTML comment nodes
+                            if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+                                var commentWalker = document.createTreeWalker(root, NodeFilter.SHOW_COMMENT, null);
+                                var comments = [];
+                                var cNode;
+                                while ((cNode = commentWalker.nextNode())) {
+                                    comments.push(cNode);
+                                }
+                                for (var ci = 0; ci < comments.length; ci++) {
+                                    if (comments[ci].parentNode) {
+                                        comments[ci].parentNode.removeChild(comments[ci]);
+                                    }
                                 }
                             }
-                            for (var sc = svg.childNodes.length - 1; sc >= 0; sc--) {
-                                var ch = svg.childNodes[sc];
-                                if (ch.nodeType === 3 && !ch.nodeValue.trim()) {
-                                    svg.removeChild(ch);
+
+                            // 3. Strip redundant <source> elements inside <picture> when an <img> is present
+                            var pictures = [];
+                            if (root.nodeType === 1 && root.tagName && root.tagName.toLowerCase() === 'picture') {
+                                pictures.push(root);
+                            }
+                            var descPictures = root.querySelectorAll('picture');
+                            for (var pi = 0; pi < descPictures.length; pi++) {
+                                pictures.push(descPictures[pi]);
+                            }
+                            for (var pj = 0; pj < pictures.length; pj++) {
+                                var pic = pictures[pj];
+                                if (pic.querySelector('img')) {
+                                    var sources = pic.querySelectorAll('source');
+                                    for (var si = 0; si < sources.length; si++) {
+                                        if (sources[si] !== clone && sources[si].parentNode) {
+                                            sources[si].parentNode.removeChild(sources[si]);
+                                        }
+                                    }
                                 }
                             }
-                            if (removedVectorCount > 0) {
-                                svg.appendChild(document.createComment(' svg vector content omitted '));
+
+                            // 4. Collapse SVG vector bodies while preserving <svg> attributes and accessible titles
+                            var svgs = [];
+                            if (root.nodeType === 1 && root.tagName && root.tagName.toLowerCase() === 'svg') {
+                                svgs.push(root);
+                            }
+                            var descSvgs = root.querySelectorAll('svg');
+                            for (var vi = 0; vi < descSvgs.length; vi++) {
+                                svgs.push(descSvgs[vi]);
+                            }
+                            for (var vj = 0; vj < svgs.length; vj++) {
+                                var svg = svgs[vj];
+                                var vectorNodes = svg.querySelectorAll(vectorSelector);
+                                var removedVectorCount = 0;
+                                for (var vk = 0; vk < vectorNodes.length; vk++) {
+                                    if (vectorNodes[vk].parentNode) {
+                                        vectorNodes[vk].parentNode.removeChild(vectorNodes[vk]);
+                                        removedVectorCount++;
+                                    }
+                                }
+                                var groups = svg.querySelectorAll('g');
+                                for (var gi = groups.length - 1; gi >= 0; gi--) {
+                                    var grp = groups[gi];
+                                    if (grp.children.length === 0 && !grp.querySelector('title, desc, text, tspan, foreignObject') && (grp.textContent || '').trim() === '' && grp.parentNode) {
+                                        grp.parentNode.removeChild(grp);
+                                        removedVectorCount++;
+                                    }
+                                }
+                                for (var sc = svg.childNodes.length - 1; sc >= 0; sc--) {
+                                    var ch = svg.childNodes[sc];
+                                    if (ch.nodeType === 3 && !ch.nodeValue.trim()) {
+                                        svg.removeChild(ch);
+                                    }
+                                }
+                                if (removedVectorCount > 0) {
+                                    svg.appendChild(document.createComment(' svg vector content omitted '));
+                                }
+                            }
+
+                            // 5. Sanitize attributes (base64 data URIs, srcset, oversized style, and mega-attributes)
+                            var allNodes = root.nodeType === 1 ? [root] : [];
+                            var descNodes = root.querySelectorAll('*');
+                            for (var di = 0; di < descNodes.length; di++) {
+                                allNodes.push(descNodes[di]);
+                            }
+                            for (var ai = 0; ai < allNodes.length; ai++) {
+                                var node = allNodes[ai];
+                                if (!node.attributes) continue;
+                                for (var aj = 0; aj < node.attributes.length; aj++) {
+                                    var attr = node.attributes[aj];
+                                    var aName = (attr.name || '').toLowerCase();
+                                    var aVal = attr.value || '';
+                                    var updated = redactBase64(aVal);
+                                    if ((aName === 'srcset' || aName === 'data-srcset') && updated.length > maxSrcsetLen) {
+                                        if (node !== clone) {
+                                            var omittedSrcset = '[omitted ' + updated.length + ' chars]';
+                                            if (omittedSrcset.length < updated.length) {
+                                                updated = omittedSrcset;
+                                            }
+                                        } else {
+                                            var cappedSrcset = updated.substring(0, maxSrcsetLen) + '... [omitted ' + (updated.length - maxSrcsetLen) + ' chars]';
+                                            if (cappedSrcset.length < updated.length) {
+                                                updated = cappedSrcset;
+                                            }
+                                        }
+                                    } else if (aName === 'style' && updated.length > maxStyleLen) {
+                                        var cappedStyle = updated.substring(0, maxStyleLen) + '... [omitted ' + (updated.length - maxStyleLen) + ' chars]';
+                                        if (cappedStyle.length < updated.length) {
+                                            updated = cappedStyle;
+                                        }
+                                    } else if (updated.length > maxGenericAttrLen) {
+                                        var cappedAttr = updated.substring(0, genericAttrPreviewLen) + '... [omitted ' + (updated.length - genericAttrPreviewLen) + ' chars]';
+                                        if (cappedAttr.length < updated.length) {
+                                            updated = cappedAttr;
+                                        }
+                                    }
+                                    if (updated !== aVal) {
+                                        attr.value = updated;
+                                    }
+                                }
                             }
                         }
 
-                        // 5. Sanitize attributes (base64 data URIs, srcset, oversized style, and mega-attributes)
-                        var allNodes = [clone];
-                        var descNodes = clone.querySelectorAll('*');
-                        for (var di = 0; di < descNodes.length; di++) {
-                            allNodes.push(descNodes[di]);
-                        }
-                        for (var ai = 0; ai < allNodes.length; ai++) {
-                            var node = allNodes[ai];
-                            if (!node.attributes) continue;
-                            for (var aj = 0; aj < node.attributes.length; aj++) {
-                                var attr = node.attributes[aj];
-                                var aName = (attr.name || '').toLowerCase();
-                                var aVal = attr.value || '';
-                                var updated = redactBase64(aVal);
-                                if ((aName === 'srcset' || aName === 'data-srcset') && updated.length > maxSrcsetLen) {
-                                    if (node !== clone) {
-                                        var omittedSrcset = '[omitted ' + updated.length + ' chars]';
-                                        if (omittedSrcset.length < updated.length) {
-                                            updated = omittedSrcset;
-                                        }
-                                    } else {
-                                        var cappedSrcset = updated.substring(0, maxSrcsetLen) + '... [omitted ' + (updated.length - maxSrcsetLen) + ' chars]';
-                                        if (cappedSrcset.length < updated.length) {
-                                            updated = cappedSrcset;
-                                        }
+                        var sanitizeRoots = [clone];
+                        var seenSanitizeRoots = new Set([clone]);
+                        var shadowContentRoots = [];
+                        for (var ri = 0; ri < sanitizeRoots.length; ri++) {
+                            var sRoot = sanitizeRoots[ri];
+                            var templates = [];
+                            if (sRoot.nodeType === 1 && sRoot.tagName && sRoot.tagName.toLowerCase() === 'template') {
+                                templates.push(sRoot);
+                            }
+                            var descTemplates = sRoot.querySelectorAll('template');
+                            for (var ti = 0; ti < descTemplates.length; ti++) {
+                                templates.push(descTemplates[ti]);
+                            }
+                            for (var tj = 0; tj < templates.length; tj++) {
+                                var tEl = templates[tj];
+                                if (tEl.content && !seenSanitizeRoots.has(tEl.content)) {
+                                    seenSanitizeRoots.add(tEl.content);
+                                    sanitizeRoots.push(tEl.content);
+                                    if (tEl.getAttribute && tEl.getAttribute('shadowrootmode') === 'open') {
+                                        shadowContentRoots.push(tEl.content);
                                     }
-                                } else if (aName === 'style' && updated.length > maxStyleLen) {
-                                    var cappedStyle = updated.substring(0, maxStyleLen) + '... [omitted ' + (updated.length - maxStyleLen) + ' chars]';
-                                    if (cappedStyle.length < updated.length) {
-                                        updated = cappedStyle;
-                                    }
-                                } else if (updated.length > maxGenericAttrLen) {
-                                    var cappedAttr = updated.substring(0, genericAttrPreviewLen) + '... [omitted ' + (updated.length - genericAttrPreviewLen) + ' chars]';
-                                    if (cappedAttr.length < updated.length) {
-                                        updated = cappedAttr;
-                                    }
-                                }
-                                if (updated !== aVal) {
-                                    attr.value = updated;
                                 }
                             }
+                            sanitizeSubtree(sRoot);
                         }
 
                         var sanitizedHtml = redactBase64(clone.outerHTML || '');
@@ -6173,7 +6446,18 @@ public final class BrowserToolProvider
                             outerHtmlTruncated = true;
                         }
 
-                        var rawText = redactBase64(((typeof el.innerText === 'string' ? el.innerText : (clone.textContent || '')) || '').trim());
+                        var rawTextStr = (typeof el.innerText === 'string' ? el.innerText : '').trim();
+                        if (!rawTextStr) {
+                            var textParts = [];
+                            var lightText = (clone.textContent || '').trim();
+                            if (lightText) textParts.push(lightText);
+                            for (var si = 0; si < shadowContentRoots.length; si++) {
+                                var st = (shadowContentRoots[si].textContent || '').trim();
+                                if (st) textParts.push(st);
+                            }
+                            rawTextStr = textParts.join(' ').trim();
+                        }
+                        var rawText = redactBase64(rawTextStr);
                         var textTruncated = false;
                         if (rawText.length > maxTextLen) {
                             rawText = rawText.substring(0, maxTextLen) + '... [truncated, total ' + rawText.length + ' chars]';

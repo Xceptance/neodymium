@@ -80,15 +80,82 @@ function isVolatileId(id) {
 }
 
 /**
- * Returns the 0-based same-tag index of an element relative to its parent's relevant element children.
+ * Returns the logical parent element in the composed DOM tree, crossing open ShadowRoot
+ * boundaries via {@code getRootNode().host} when {@code parentElement} is null.
+ */
+function getComposedParent(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    if (typeof el.getRootNode === 'function') {
+        var root = el.getRootNode();
+        if (root && root.host && root.host !== el) {
+            return root.host;
+        }
+    }
+    return null;
+}
+
+/**
+ * Finds the nearest ancestor (including {@code el} itself) matching {@code selector}
+ * across open Shadow DOM boundaries.
+ */
+function closestComposed(el, selector) {
+    if (!el || !selector) return null;
+    var cur = el;
+    while (cur) {
+        if (cur.nodeType === 1 && typeof cur.matches === 'function') {
+            try {
+                if (cur.matches(selector)) {
+                    return cur;
+                }
+            } catch (e) {}
+        }
+        cur = getComposedParent(cur);
+    }
+    return null;
+}
+
+/**
+ * Recursively collects {@code startRoot} and all reachable open {@code shadowRoot}s
+ * in document order without duplicates.
+ */
+function collectOpenShadowRoots(startRoot) {
+    var roots = [];
+    if (!startRoot) return roots;
+    var seen = new Set();
+    function walk(root) {
+        if (!root || seen.has(root)) return;
+        seen.add(root);
+        roots.push(root);
+        if (root.shadowRoot) {
+            walk(root.shadowRoot);
+        }
+        if (typeof root.querySelectorAll === 'function') {
+            var els = root.querySelectorAll('*');
+            for (var i = 0; i < els.length; i++) {
+                if (els[i].shadowRoot) {
+                    walk(els[i].shadowRoot);
+                }
+            }
+        }
+    }
+    walk(startRoot);
+    return roots;
+}
+
+/**
+ * Returns the 0-based same-tag index of an element relative to its parent's relevant element children
+ * (including direct children of a {@code ShadowRoot}).
  * Ignores scripts, styles, links, and HUD overlays to ensure index stability across runs.
  */
 function getElementIndex(el) {
-    if (!el || !el.parentElement) return 0;
+    if (!el) return 0;
+    var container = el.parentElement || (el.parentNode && el.parentNode.firstElementChild ? el.parentNode : null);
+    if (!container) return 0;
     var targetTag = el.tagName ? el.tagName.toLowerCase() : '';
     if (targetTag === 'script' || targetTag === 'style' || targetTag === 'link') return 0;
     var count = 0;
-    var child = el.parentElement.firstElementChild;
+    var child = container.firstElementChild;
     while (child) {
         if (child === el) return count;
         if (child.tagName && child.tagName.toLowerCase() === targetTag) {
@@ -102,11 +169,12 @@ function getElementIndex(el) {
 }
 
 /**
- * Constructs a concise ancestor path for an element up to 3 levels, stripping transient state classes.
+ * Constructs a concise ancestor path for an element up to 3 levels across open Shadow DOM
+ * boundaries, stripping transient state classes.
  */
 function getAncestorPath(el) {
     var parts = [];
-    var curr = el.parentElement;
+    var curr = getComposedParent(el);
     var depth = 0;
     while (curr && curr.tagName && depth < 3) {
         var tag = curr.tagName.toLowerCase();
@@ -117,7 +185,7 @@ function getAncestorPath(el) {
             cls = cls.replace(new RegExp('\\b(is-active|active|is-open|open|hovered|focused|loading|disabled|collapsed|show|expanded|checked|hydrated)\\b', 'g'), '').trim().split(new RegExp('\\s+'))[0] || '';
         }
         parts.push(tag + (cls ? '.' + cls : ''));
-        curr = curr.parentElement;
+        curr = getComposedParent(curr);
         depth++;
     }
     return parts.join('>');

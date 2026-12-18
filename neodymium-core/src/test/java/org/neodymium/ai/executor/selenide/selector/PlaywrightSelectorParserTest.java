@@ -241,4 +241,31 @@ public class PlaywrightSelectorParserTest
         Assertions.assertEquals("xc4o48u", idSel.getId());
         Assertions.assertTrue(idSel.isAutomationId());
     }
+
+    @Test
+    public void testAttributeCaseInsensitiveAndSensitiveFlagsParsedCorrectly()
+    {
+        final SelectorChain ciChain = PlaywrightSelectorParser.parse("place-search-widget input[placeholder*='ENTER ADDRESS' i]");
+        final CssAst.Root ciCss = (CssAst.Root) ciChain.getSteps().get(0).getParsed();
+        final CssAst.ComplexSelector ciComplex = ciCss.getSelectors().get(0);
+        Assertions.assertEquals(2, ciComplex.getCompounds().size());
+
+        final CssAst.CompoundSelector inputCompound = ciComplex.getCompounds().get(1);
+        Assertions.assertEquals("input", inputCompound.getTagName());
+        final CssAst.AttributeSelector ciAttr = (CssAst.AttributeSelector) inputCompound.getSimpleSelectors().get(0);
+        Assertions.assertEquals("placeholder", ciAttr.getName());
+        Assertions.assertEquals("*=", ciAttr.getOperator());
+        Assertions.assertEquals("ENTER ADDRESS", ciAttr.getValue());
+        Assertions.assertTrue(ciAttr.isCaseInsensitive(), "Attribute flag 'i' must set caseInsensitive=true");
+        Assertions.assertTrue(ciAttr.toString().contains(" i]"), "Serialized attribute selector must preserve ' i' flag: " + ciAttr);
+
+        final SelectorChain csChain = PlaywrightSelectorParser.parse("div[ data-mode = 'Strict' s ]");
+        final CssAst.Root csCss = (CssAst.Root) csChain.getSteps().get(0).getParsed();
+        final CssAst.CompoundSelector divCompound = csCss.getSelectors().get(0).getCompounds().get(0);
+        final CssAst.AttributeSelector csAttr = (CssAst.AttributeSelector) divCompound.getSimpleSelectors().get(0);
+        Assertions.assertEquals("data-mode", csAttr.getName());
+        Assertions.assertEquals("=", csAttr.getOperator());
+        Assertions.assertEquals("Strict", csAttr.getValue());
+        Assertions.assertFalse(csAttr.isCaseInsensitive(), "Attribute flag 's' must set caseInsensitive=false");
+    }
 }

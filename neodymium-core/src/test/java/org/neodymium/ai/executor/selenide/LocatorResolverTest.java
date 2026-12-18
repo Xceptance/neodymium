@@ -282,6 +282,23 @@ public class LocatorResolverTest
     }
 
     @Test
+    public void testQuotedShadowSubstringInAttributeOrPseudoIsNotSplitAsLegacyShadow()
+    {
+        Assertions.assertEquals(
+            PlaywrightBy.of("[id='field::shadow-frame']"),
+            LocatorResolver.resolveLocator("[id='field::shadow-frame']"));
+        Assertions.assertEquals(
+            PlaywrightBy.of("[data-test=\"card::shadow\"]"),
+            LocatorResolver.resolveLocator("[data-test=\"card::shadow\"]"));
+        Assertions.assertEquals(
+            PlaywrightBy.of("button:has-text('::shadow')"),
+            LocatorResolver.resolveLocator("button:has-text('::shadow')"));
+        Assertions.assertEquals(
+            Selectors.shadowCss(".inner", "host"),
+            LocatorResolver.resolveLocator("host::shadow .inner"));
+    }
+
+    @Test
     public void testDefectScenarioNoDotInAttributeBleeding()
     {
         // Root cause of DEF-20261013-1642: header.top-nav-bar a[href="index.html"]:contains("VÉRLA")
